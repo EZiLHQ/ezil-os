@@ -176,7 +176,8 @@ def exercise_container(cfg, desktop, runtime, pin):
         return desktop.exec_(cfg, argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=timeout, **options)
 
-    start = inside(["/usr/bin/python3", "-I", "-c", OFFLINE_STAGE, json.dumps(pin)], timeout=12)
+    # Match both real callers so first reads from snapshot-backed storage get the production budget.
+    start = inside(["/usr/bin/python3", "-I", "-c", OFFLINE_STAGE, json.dumps(pin)], timeout=20)
     require(start.returncode == 0 and start.stdout == b"ezil-cli-bootstrap:ok\n", "offline-bootstrap-failed")
     payload = os.urandom(96)
     tag = cfg.containerId + "-fd3"

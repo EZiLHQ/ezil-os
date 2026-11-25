@@ -12,9 +12,17 @@ const source = (name: string) => readFileSync(fileURLToPath(new URL(`../repo-ope
 const sha = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
 
 describe('ephemeral standalone CLI source pin', () => {
-  it('agrees with the host pin and derives the asset name from its version', () => {
+  it('pins both supervisors and shares the standalone CLI release with the host', () => {
     const host = JSON.parse(readFileSync(new URL('../../infra/host-agent/lib/ezil_host/standalone_git_assets/pin.json', import.meta.url), 'utf8'));
-    expect(STANDALONE_CLI_CANDIDATE).toEqual(host);
+    const { supervisorSha256: hostSupervisor, ...hostCli } = host;
+    const { supervisorSha256: workerSupervisor, ...workerCli } = STANDALONE_CLI_CANDIDATE;
+    expect(hostCli).toEqual(workerCli);
+    // The AWS supervisor recognizes protected assignment terminal settings. Each platform pins its own supervisor.
+    expect(hostSupervisor).toBe('a820cdc20fb1336ee778b7e19115d5802b7317f2cd1499ed8294449b9182ccbc');
+    expect(workerSupervisor).toBe('29c9d0a4f2b688f3de76727db05d330cdc162fe46547636f2823927271609046');
+    const hostAssets = new URL('../../infra/host-agent/lib/ezil_host/standalone_git_assets/', import.meta.url);
+    expect(sha(readFileSync(new URL('supervise.py', hostAssets)))).toBe(hostSupervisor);
+    expect(readFileSync(new URL('stage.py', hostAssets))).toEqual(source('stage.py'));
     const version = STANDALONE_CLI_CANDIDATE.version;
     const release = version.split('-standalone.')[1];
     expect(STANDALONE_CLI_CANDIDATE.url).toBe(`https://github.com/EZiLHQ/ezil-cli/releases/download/standalone-${release}/ezil-cli-${version}.tar.gz`);

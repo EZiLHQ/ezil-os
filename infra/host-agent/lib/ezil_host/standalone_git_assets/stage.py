@@ -17,6 +17,9 @@ import urllib.parse
 import urllib.request
 
 RUN_DIR = '/run/ezil'
+BOOTSTRAP_TIMEOUT_SECONDS = 18
+# Snapshot-backed desktops can spend several seconds loading Node and the verified CLI on first use.
+VERSION_PROBE_TIMEOUT_SECONDS = 15
 MAX_ARCHIVE_BYTES = 2 * 1024 * 1024
 MAX_MEMBER_BYTES = 2 * 1024 * 1024
 PATH = '/usr/local/bin:/usr/bin:/bin'
@@ -145,7 +148,14 @@ def node_binary():
     raise StageError('Node missing')
 
 
-def command_version(command, expected, timeout=2):
+def probe_timeout(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise StageError('bootstrap deadline')
+    return min(VERSION_PROBE_TIMEOUT_SECONDS, remaining)
+
+
+def command_version(command, expected, timeout):
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=timeout, check=False,
                             env={'PATH': PATH, 'HOME': RUN_DIR})
@@ -153,12 +163,12 @@ def command_version(command, expected, timeout=2):
         raise StageError('version mismatch')
 
 
-def check_node():
+def check_node(timeout=VERSION_PROBE_TIMEOUT_SECONDS):
     if not any(os.path.isfile(path) and os.access(path, os.X_OK)
                for path in ('/usr/local/bin/git', '/usr/bin/git', '/bin/git')):
         raise StageError('Git missing')
     result = subprocess.run([node_binary(), '--version'], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
                             check=False, env={'PATH': PATH, 'HOME': RUN_DIR})
     if result.returncode != 0:
         raise StageError('Node version')
@@ -167,7 +177,7 @@ def check_node():
         raise StageError('Node below 22')
 
 
-def verify_files(bin_dir, pin, supervisor, owner):
+def verify_files(bin_dir, pin, supervisor, owner, deadline):
     cli_path = os.path.join(bin_dir, 'ezil')
     supervisor_path = os.path.join(bin_dir, 'supervise.py')
     metadata = {'sha256': pin['cliSha256'], 'version': pin['version'],
@@ -189,7 +199,7 @@ def verify_files(bin_dir, pin, supervisor, owner):
         with open(os.path.join(bin_dir, name), 'rb') as handle:
             if json.loads(handle.read(1025)) != metadata:
                 return False
-    command_version([cli_path, '--version'], f'ezil {pin["version"]}\n'.encode())
+    command_version([cli_path, '--version'], f'ezil {pin["version"]}\n'.encode(), probe_timeout(deadline))
     return True
 
 
@@ -210,6 +220,8 @@ def install_file(bin_dir, name, data, mode, owner):
 
 
 def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0):
+    # Leave enough time to kill and reap a stuck version process before the outer alarm.
+    version_deadline = time.monotonic() + BOOTSTRAP_TIMEOUT_SECONDS - 1
     validate_pin(pin)
     if digest(supervisor) != pin['supervisorSha256']:
         raise StageError('supervisor source mismatch')
@@ -219,7 +231,7 @@ def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0):
         parent = os.lstat('/run')
         if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
             raise StageError('unsafe runtime parent')
-    check_node()
+    check_node(probe_timeout(version_deadline))
     checked_dir(root, owner)
     bin_dir = os.path.join(root, 'bin')
     checked_dir(bin_dir, owner)
@@ -238,7 +250,7 @@ def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0):
                 if time.monotonic() >= deadline:
                     raise StageError('runtime lock busy')
                 time.sleep(0.05)
-        if verify_files(bin_dir, pin, supervisor, owner):
+        if verify_files(bin_dir, pin, supervisor, owner, version_deadline):
             return
         archive = fetch(pin['url'])
         if len(archive) > MAX_ARCHIVE_BYTES or digest(archive) != pin['archiveSha256']:
@@ -252,13 +264,13 @@ def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0):
                               sort_keys=True, separators=(',', ':')).encode()
         install_file(bin_dir, 'cli-pin.json', metadata, 0o400, owner)
         install_file(bin_dir, 'installed-pin.json', metadata, 0o400, owner)
-        if not verify_files(bin_dir, pin, supervisor, owner):
+        if not verify_files(bin_dir, pin, supervisor, owner, version_deadline):
             raise StageError('install verification')
 
 
 def main():
     try:
-        signal.alarm(18)
+        signal.alarm(BOOTSTRAP_TIMEOUT_SECONDS)
         if len(sys.argv) != 3:
             raise StageError('arguments')
         pin = json.loads(sys.argv[1])

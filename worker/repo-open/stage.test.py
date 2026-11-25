@@ -4,6 +4,8 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tarfile
 import tempfile
@@ -75,6 +77,57 @@ class RuntimeStage(unittest.TestCase):
             stage.stage(pin, SUPERVISOR, fetch=fetch, root=root, owner=os.geteuid())
             self.assertEqual(len(calls), 2)
             self.assertEqual(binary.read_bytes(), CLI)
+
+    def test_cold_node_and_verified_cli_share_one_bootstrap_deadline(self):
+        archive, pin = fixture()
+        clock = [100.0]
+        observed = []
+
+        def run(argv, *, timeout, **options):
+            self.assertEqual(argv[1:], ['--version'])
+            self.assertEqual(options['stdin'], subprocess.DEVNULL)
+            self.assertEqual(options['stderr'], subprocess.DEVNULL)
+            self.assertEqual(options['env'], {'PATH': stage.PATH, 'HOME': stage.RUN_DIR})
+            # The first AWS disk-backed opens took 2.312 and 6.153 seconds.
+            is_node = argv[0] == '/usr/local/bin/node'
+            duration = 2.312 if is_node else 6.153
+            self.assertGreater(timeout, duration)
+            self.assertLessEqual(timeout, stage.VERSION_PROBE_TIMEOUT_SECONDS)
+            self.assertLessEqual(clock[0] + timeout, 100 + stage.BOOTSTRAP_TIMEOUT_SECONDS - 1)
+            observed.append((Path(argv[0]).name, timeout))
+            clock[0] += duration
+            output = b'v22.22.3\n' if is_node else f'ezil {VERSION}\n'.encode()
+            return subprocess.CompletedProcess(argv, 0, output)
+
+        def fetch(_url):
+            clock[0] += 5.5
+            return archive
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(stage, 'node_binary', return_value='/usr/local/bin/node'), \
+                patch.object(stage.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(stage.subprocess, 'run', side_effect=run):
+            stage.stage(pin, SUPERVISOR, fetch=fetch, root=str(Path(folder) / 'run'), owner=os.geteuid())
+        self.assertEqual([name for name, _ in observed], ['node', 'ezil'])
+        self.assertLess(observed[1][1], observed[0][1])
+
+    def test_exhausted_budget_refuses_before_spawning(self):
+        with patch.object(stage.time, 'monotonic', return_value=17), patch.object(stage.subprocess, 'run') as run:
+            with self.assertRaisesRegex(stage.StageError, 'bootstrap deadline'):
+                stage.probe_timeout(17)
+            run.assert_not_called()
+
+    def test_stuck_version_process_is_terminated_and_reaped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pidfile = Path(folder) / 'pid'
+            script = ("import os, sys, time\nfrom pathlib import Path\n"
+                      "Path(sys.argv[1]).write_text(str(os.getpid()))\ntime.sleep(30)")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                stage.command_version([sys.executable, '-c', script, str(pidfile)], b'expected', .5)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), 0)
+
+    def test_wrong_cli_output_is_refused(self):
+        with self.assertRaisesRegex(stage.StageError, 'version mismatch'):
+            stage.command_version([sys.executable, '-c', "print('wrong')"], b'expected', 1)
 
     def test_wrong_archive_hash_never_installs_cli(self):
         archive, pin = fixture()
