@@ -109,6 +109,31 @@ class RuntimeStage(unittest.TestCase):
         self.assertEqual([name for name, _ in observed], ['node', 'ezil'])
         self.assertLess(observed[1][1], observed[0][1])
 
+    def test_host_absolute_deadline_includes_cold_interpreter_and_both_probes(self):
+        archive, pin = fixture()
+        # Host entered the 35s public phase at 100; snapshot-backed interpreter/imports consumed 10.3s.
+        clock = [110.3]
+        waits = []
+        def version(argv, *, timeout, **kwargs):
+            waits.append(timeout)
+            clock[0] += 6
+            output = b'v22.22.3\n' if len(waits) == 1 else f'ezil {VERSION}\n'.encode()
+            return subprocess.CompletedProcess(argv, 0, output)
+        with tempfile.TemporaryDirectory() as folder, patch.object(stage, 'node_binary', return_value='/bin/node'), \
+                patch.object(stage.time, 'monotonic', side_effect=lambda: clock[0]), patch.object(stage.subprocess, 'run', side_effect=version):
+            stage.stage(pin, SUPERVISOR, fetch=lambda _: archive, root=str(Path(folder) / 'run'),
+                        owner=os.geteuid(), public_deadline=135)
+        self.assertEqual(len(waits), 2)
+        self.assertAlmostEqual(waits[0], 23.7)
+        self.assertAlmostEqual(waits[1], 17.7)
+
+    def test_invalid_or_expired_host_deadlines_refuse_before_subprocess(self):
+        with patch.object(stage.time, 'monotonic', return_value=100), patch.object(stage.subprocess, 'run') as run:
+            for deadline in (float('inf'), float('nan'), 99, 100, 100.999, 146):
+                with self.subTest(deadline=deadline), self.assertRaisesRegex(stage.StageError, 'bootstrap deadline'):
+                    stage.stage({}, b'', public_deadline=deadline)
+            run.assert_not_called()
+
     def test_exhausted_budget_refuses_before_spawning(self):
         with patch.object(stage.time, 'monotonic', return_value=17), patch.object(stage.subprocess, 'run') as run:
             with self.assertRaisesRegex(stage.StageError, 'bootstrap deadline'):
