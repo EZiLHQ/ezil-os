@@ -6,7 +6,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PRODUCTION_RECEIPT_ONLY_PINS, runProductionNativeSchema } from './billing-production-native.mjs';
+import { PRODUCTION_RECEIPT_ONLY_PINS, runProductionNativeSchema, OVERRIDE_FILE, OVERRIDE_SHA256 } from './billing-production-native.mjs';
+import { runOperatorOverrides } from './billing-operator-overrides.mjs';
 
 export const STAGING_REF = 'yjnwyugyhfpalqpqrnnt';
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -149,11 +150,17 @@ export function renderPlan(files, logged = null, receiptOnlyPins = {}) {
 
 export function parseArgs(args) {
     let yes = false, target = 'ezil-os-awstest', expectSystemId, only;
+    let operatorOverrides = false;
     let nativeProduction = false, hardenReceiptAcl = false, expectRole, expectDatabase, expectEventTriggerSha256, expectReceiptAclSha256;
     const positional = [], seen = new Set();
     for (let i = 0; i < args.length; i++) {
         const arg = args[i];
         if (arg === '--yes') { yes = true; continue; }
+        if (arg === '--operator-access-overrides') {
+            if (operatorOverrides) refuse('Duplicate --operator-access-overrides.');
+            operatorOverrides = true;
+            continue;
+        }
         if (arg === '--native-production') {
             if (nativeProduction) refuse('Duplicate --native-production.');
             nativeProduction = true;
@@ -182,9 +189,22 @@ export function parseArgs(args) {
     if (target.startsWith('aws-') && !/^[0-9]+$/.test(expectSystemId ?? '')) refuse(`${target} requires --expect-system-id <digits>.`);
     if (!target.startsWith('aws-') && expectSystemId !== undefined) refuse('--expect-system-id requires an aws-* target.');
     const mode = positional.shift() ?? 'plan';
-    if (!['plan', 'apply', 'baseline'].includes(mode)) refuse('Usage: billing-staging-schema.mjs [plan | apply [--only <file>] --yes | baseline <file...> --yes] [--target ezil-os-awstest|aws-preview|aws-production] [--expect-system-id <digits>] [--native-production --expect-role <role> --expect-database <name> [--expect-event-trigger-sha256 <digest>] [--harden-receipt-acl [--expect-receipt-acl-sha256 <digest>]]]');
-    if (mode !== 'plan' && !yes) refuse(`${mode} requires --yes.`);
+    if (!['plan', 'apply', 'baseline', 'rollback-preflight'].includes(mode)) refuse('Unknown schema operation; use plan, apply, baseline, or rollback-preflight with --operator-access-overrides.');
+    if (['apply', 'baseline'].includes(mode) && !yes) refuse(`${mode} requires --yes.`);
     if (mode === 'baseline' ? positional.length === 0 : positional.length !== 0) refuse('Only baseline accepts file arguments; baseline needs at least one file.');
+    if (operatorOverrides) {
+        if (!target.startsWith('aws-') || nativeProduction || hardenReceiptAcl || expectReceiptAclSha256 !== undefined || only !== undefined || mode === 'baseline') {
+            refuse('0038 requires its exclusive --operator-access-overrides mode on an aws-* target; never baseline.');
+        }
+        if (!['postgres', 'supabase_admin'].includes(expectRole) || !/^[a-zA-Z0-9_]{1,63}$/.test(expectDatabase ?? '')) {
+            refuse('0038 requires explicit --expect-role postgres|supabase_admin and --expect-database.');
+        }
+        if (mode === 'apply' ? !HASH.test(expectEventTriggerSha256 ?? '') : expectEventTriggerSha256 !== undefined) {
+            refuse('Only 0038 apply requires --expect-event-trigger-sha256 from reviewed preflight.');
+        }
+        return { mode, files: [], yes, target, expectSystemId, operatorOverrides, expectRole, expectDatabase, expectEventTriggerSha256 };
+    }
+    if (mode === 'rollback-preflight') refuse('rollback-preflight requires --operator-access-overrides.');
     // Targeted apply: exactly one named file (a second --only is refused above); the default apply still runs every pending file.
     if (only !== undefined && mode !== 'apply') refuse('--only is accepted only by apply.');
     // Only the delegation replay ledger is targetable, by its exact canonical path (no basename or ./ alias).
@@ -229,8 +249,8 @@ export function run(args = process.argv.slice(2), {
     const emit = (message) => write(redact(message, databaseUrl));
     try {
         const { mode, files: baselineFiles, target, expectSystemId, only, nativeProduction, expectRole, expectDatabase, expectEventTriggerSha256,
-            hardenReceiptAcl, expectReceiptAclSha256 } = parseArgs(args);
-        const receiptOnlyPins = target === 'aws-production' ? PRODUCTION_RECEIPT_ONLY_PINS : {};
+            hardenReceiptAcl, expectReceiptAclSha256, operatorOverrides } = parseArgs(args);
+        const receiptOnlyPins = target === 'aws-production' ? PRODUCTION_RECEIPT_ONLY_PINS : { [OVERRIDE_FILE]: OVERRIDE_SHA256 };
         // The files this run may write: baseline's arguments or apply's single --only file; undefined for a full apply.
         const requested = only === undefined ? baselineFiles : [only];
         const connection = databaseUrl ? validateDatabaseUrl(databaseUrl, target) : null;
@@ -279,10 +299,10 @@ export function run(args = process.argv.slice(2), {
             PGCONNECT_TIMEOUT: connection.searchParams.get('connect_timeout') || '15',
             PGPASSFILE: '/dev/null',
         });
-        const psql = (parameters, { readOnly = false } = {}) => {
+        const psql = (parameters, { readOnly = false, repeatableRead = false } = {}) => {
             let result;
             try {
-                result = spawnSyncImpl('psql', ['-X', '--no-password', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', ...(readOnly ? ['-c', 'SET TRANSACTION READ ONLY;'] : []), ...(target.startsWith('aws-') && !parameters.includes('SELECT system_identifier FROM pg_control_system();') ?
+                result = spawnSyncImpl('psql', ['-X', '--no-password', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', ...(readOnly ? ['-c', repeatableRead ? 'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;' : 'SET TRANSACTION READ ONLY;'] : []), ...(target.startsWith('aws-') && !parameters.includes('SELECT system_identifier FROM pg_control_system();') ?
                         ['-c', `DO $pin$ BEGIN IF (SELECT system_identifier::text FROM pg_control_system()) IS DISTINCT FROM ${literal(expectSystemId)} THEN RAISE EXCEPTION 'System identifier mismatch'; END IF; END; $pin$;`] : []), ...parameters], {
                     cwd: ROOT, env: childEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
                 });
@@ -290,6 +310,9 @@ export function run(args = process.argv.slice(2), {
             if (result.error || result.signal || result.status !== 0) refuse('psql failed; stopped without retry. Outcome may be unconfirmed; run plan before retrying. Diagnostics suppressed to protect credentials.');
             return result.stdout;
         };
+        if (operatorOverrides) {
+            return runOperatorOverrides({ mode, target, expectRole, expectDatabase, expectEventTriggerSha256, legacyFiles: files, psql, emit });
+        }
         if (nativeProduction) {
             const legacyFiles = files.filter(({ file }) => EXPLICIT_FILES.includes(file) && basename(file) !== '0012_compute_reverse_moves.sql');
             return runProductionNativeSchema({ mode, expectRole, expectDatabase, expectEventTriggerSha256, hardenReceiptAcl,
@@ -339,6 +362,7 @@ export function run(args = process.argv.slice(2), {
         }
         return 0;
     } catch (error) {
+        if (args.includes('--operator-access-overrides')) emit('0038 availability=unknown; HOLD. No count or rollback authorization.');
         emit(error instanceof Refusal ? error.message : 'Staging schema operation failed; diagnostics suppressed to protect credentials.');
         return 1;
     }

@@ -45,11 +45,15 @@ export function nativePreflight(expectRole, expectDatabase) {
 
 
 const REPLAY_FILE = 'app/drizzle/0030_delegation_replay.sql';
+export const OVERRIDE_FILE = 'app/drizzle/0038_operator_access_overrides.sql';
+export const OVERRIDE_SHA256 = '04ae74d9fe1b34cd26a72bec5d85ee5213cfcfc7389c3560268acab06901d0d0';
 export const NATIVE_PRODUCTION_FILES = Object.freeze(Object.keys(NATIVE_SQL_PINS).slice(2).filter(file => file !== REPLAY_FILE));
 export const PRODUCTION_RECEIPT_ONLY_PINS = Object.freeze({
     // Exact historical apply receipt from the production operator path; current main also ships its SQL.
     'app/drizzle/0023_operator_issued_by.sql': '7bae267c2e9a281c60d9e1e96cf8a64788e43dbfd51c65e44214182b6ead5c92',
     ...Object.fromEntries(NATIVE_PRODUCTION_FILES.map(file => [file, NATIVE_SQL_PINS[file]])),
+    // Receipt recognition only. Execution requires the separate explicit 0038 mode.
+    [OVERRIDE_FILE]: OVERRIDE_SHA256,
 });
 
 const RELATION = 'public.ezil_staging_schema_log';
@@ -62,7 +66,7 @@ const clientPrivilege = (relation, privilege) => ['anon', 'authenticated'].map(r
 ).join(' OR ');
 
 const receiptColumns = { file: 'text', sha256: 'text', mode: 'text', applied_at: 'timestamp with time zone' };
-const logShape = guard('native_log_shape', [
+export const logShape = guard('native_log_shape', [
     refuseIf("NOT EXISTS (SELECT 1 FROM pg_class WHERE oid=to_regclass(" + literal(RELATION) +
         ") AND relkind='r' AND relpersistence='p' AND pg_has_role(current_user,relowner,'USAGE'))", 'Untrusted native receipt relation'),
     refuseIf('(SELECT count(*) FROM pg_attribute WHERE attrelid=' + literal(RELATION) +
@@ -83,7 +87,7 @@ const logShape = guard('native_log_shape', [
 ].join('\n'));
 
 // Bind enabled triggers and their functions, using stable names and definitions instead of OIDs.
-const eventTriggerDigest = "SELECT encode(sha256(convert_to(COALESCE(jsonb_agg(jsonb_build_array(e.evtname,e.evtevent,e.evtenabled,e.evttags," +
+export const eventTriggerDigest = "SELECT encode(sha256(convert_to(COALESCE(jsonb_agg(jsonb_build_array(e.evtname,e.evtevent,e.evtenabled,e.evttags," +
     "r.rolname,n.nspname,p.proname,pg_get_userbyid(p.proowner),pg_get_functiondef(p.oid)) ORDER BY e.evtname)::text,'[]'),'UTF8')),'hex')" +
     " FROM pg_event_trigger e JOIN pg_proc p ON p.oid=e.evtfoid JOIN pg_namespace n ON n.oid=p.pronamespace" +
     " JOIN pg_roles r ON r.oid=e.evtowner WHERE e.evtenabled <> 'D'";
@@ -154,7 +158,7 @@ const clientColumnPrivilege = (relation, privilege) => CLIENTS.map(role =>
 ).join(' OR ');
 const receiptWritable = '(' + clientPrivilege(literal(RELATION), RECEIPT_WRITE) + ' OR ' +
     clientColumnPrivilege(literal(RELATION), 'INSERT,UPDATE') + ')';
-const verifyReceiptAcl = guard('native_receipt_acl', refuseIf(receiptWritable, 'Native receipts must not be client-writable'));
+export const verifyReceiptAcl = guard('native_receipt_acl', refuseIf(receiptWritable, 'Native receipts must not be client-writable'));
 const aclScope = 'a.grantee IN (' + CLIENTS.map(role => literal(role) + '::regrole').join(',') +
     ') AND a.privilege_type IN (' + RECEIPT_WRITE.split(',').map(literal).join(',') + ')';
 const receiptRelation = literal(RELATION) + '::regclass';
