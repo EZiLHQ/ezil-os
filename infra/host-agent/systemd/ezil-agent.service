@@ -13,3 +13,5 @@ UMask=0077
 ExecStart=/opt/ezil-host/bin/ezil-host-agent agent
 Restart=on-failure
 RestartSec=5
+# Canary unit_stop (opt-in; '-': it never fails the unit or changes a restart decision).
+ExecStopPost=-/opt/ezil-host/bin/ezil-host-agent canary-unit-stopped agent

@@ -24,7 +24,7 @@ class Canary(unittest.TestCase):
         self.root = Path(temp.name)
         self.cfg = config.Config(json.loads(json.dumps(config.DEFAULTS)))
         self.cfg.update(canaryConsole=True, runDir=str(self.root / "run"),
-                        dataMount=str(self.root / "data"))
+                        dataMount=str(self.root / "data"), stateDir=str(self.root / "state"))
         self.home = Path(desktop.merged(self.cfg)) / "root"
         self.home.mkdir(parents=True)
         Path(self.cfg.dataMount).mkdir()
@@ -57,6 +57,8 @@ class Canary(unittest.TestCase):
                     canary.probe(self.cfg, "boot")
                     canary.desktop_started(self.cfg)
                     canary.stopped(self.cfg, "clean")
+                    canary.unit_stop(self.cfg, "cloudflared", "process", "sigterm", token_kept=True)
+                    canary.unit_stop(self.cfg, "edge", "systemd", service={"SERVICE_RESULT": "signal"})
         self.writer.assert_not_called()
 
     def test_guard_uses_committed_marker_and_projects_last_stop(self):
@@ -166,11 +168,13 @@ class Canary(unittest.TestCase):
         with mock.patch.object(desktop, "runc", return_value=SimpleNamespace(
                 returncode=0, stdout=json.dumps({"status": "running", **secrets}))):
             canary.desktop_started(self.cfg, wait_seconds=0)
+        canary.unit_stop(self.cfg, payload, payload, payload, token_kept=payload, system_state=payload,
+                         service={**secrets, "SERVICE_RESULT": payload, "EXIT_CODE": payload, "EXIT_STATUS": payload})
         output = b"".join(c.args[0] for c in self.writer.call_args_list)
         for key, secret in secrets.items():
             self.assertNotIn(key.encode(), output)
             self.assertNotIn(secret.encode(), output)
-        self.assertEqual(len(self.records()), 5)
+        self.assertEqual(len(self.records()), 6)
 
     def test_console_failure_is_best_effort(self):
         self.writer.side_effect = OSError("synthetic secret must not be logged")
@@ -196,6 +200,88 @@ class Canary(unittest.TestCase):
                  returncode=0, stdout='{"status":"running"}')):
             self.assertEqual(cli.main(["canary-desktop-started"]), 0)
         self.assertEqual(self.records()[-1]["result"], "started")
+
+    def test_unit_stop_projects_enums_only(self):
+        canary.unit_stop(self.cfg, "cloudflared", "process", "sigterm", token_kept=True)
+        canary.unit_stop(self.cfg, "edge", "refusal", "edge_stopping", token_kept=False)
+        canary.unit_stop(self.cfg, "agent", "refusal", "a_new_refusal_code", token_kept="yes")
+        canary.unit_stop(self.cfg, "desktop", "elsewhere", None)
+        self.assertEqual(self.records(), [
+            {"v": 1, "event": "unit_stop", "unit": "cloudflared", "source": "process", "reason": "sigterm", "tokenKept": True},
+            {"v": 1, "event": "unit_stop", "unit": "edge", "source": "refusal", "reason": "edge_stopping", "tokenKept": False},
+            {"v": 1, "event": "unit_stop", "unit": "agent", "source": "refusal", "reason": "other", "tokenKept": None},
+            {"v": 1, "event": "unit_stop", "unit": "unknown", "source": "unknown", "reason": None, "tokenKept": None}])
+
+    def test_unit_stop_from_systemd_covers_signals_and_oom(self):
+        with mock.patch.object(canary, "_uptime", return_value=86400):
+            for env, result, code, status in (
+                    ({"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0"}, "success", "exited", 0),
+                    ({"SERVICE_RESULT": "exit-code", "EXIT_CODE": "exited", "EXIT_STATUS": "2"}, "exit-code", "exited", 2),
+                    ({"SERVICE_RESULT": "signal", "EXIT_CODE": "killed", "EXIT_STATUS": "KILL"}, "signal", "killed", "KILL"),
+                    ({"SERVICE_RESULT": "oom-kill", "EXIT_CODE": "killed", "EXIT_STATUS": "KILL"}, "oom-kill", "killed", "KILL"),
+                    ({"SERVICE_RESULT": "x", "EXIT_CODE": "y", "EXIT_STATUS": "256"}, None, None, None),
+                    ({}, None, None, None)):
+                with self.subTest(env=env):
+                    canary.unit_stop(self.cfg, "cloudflared", "systemd", token_kept=True, system_state="running", service=env)
+                    self.assertEqual(self.records()[-1], {
+                        "v": 1, "event": "unit_stop", "unit": "cloudflared", "source": "systemd", "reason": None,
+                        "tokenKept": True, "serviceResult": result, "exitCode": code, "exitStatus": status,
+                        "systemState": "running", "uptime": 86400})
+        canary.unit_stop(self.cfg, "agent", "systemd", system_state="rebooting", service=None)
+        self.assertEqual(self.records()[-1]["systemState"], "unknown")
+        self.assertTrue(self.records()[-1]["uptime"] is None or type(self.records()[-1]["uptime"]) is int)
+
+    def test_unit_stop_worst_case_fits_one_record(self):
+        before = len(self.writer.call_args_list)
+        with mock.patch.object(canary, "_uptime", return_value=(1 << 63) - 1):
+            canary.unit_stop(self.cfg, "cloudflared", "systemd", "token_epoch_mismatch", token_kept=False,
+                             system_state="initializing",
+                             service={"SERVICE_RESULT": "start-limit-hit", "EXIT_CODE": "dumped", "EXIT_STATUS": "XCPU"})
+            canary.unit_stop(self.cfg, "cloudflared", "refusal", max(canary.UNIT_REASONS, key=len), token_kept=False)
+        self.assertEqual(len(self.writer.call_args_list), before + 2)
+        self.records()                                    # each <= 512 bytes, one line
+
+    def test_unit_stop_hook_needs_no_lease_and_never_fails_the_unit(self):
+        Path(self.cfg.stateDir).mkdir()
+        env = {"SERVICE_RESULT": "signal", "EXIT_CODE": "killed", "EXIT_STATUS": "TERM",
+               "TUNNEL_TOKEN": "synthetic-token-DO-NOT-PRINT"}
+        with mock.patch.object(config, "load", return_value=self.cfg), mock.patch.dict(os.environ, env), \
+             mock.patch.object(cli, "_lease", side_effect=AssertionError("lease read")), \
+             mock.patch.object(cli.tunnel, "system_state", return_value="running"):
+            self.assertEqual(cli.main(["canary-unit-stopped", "edge"]), 0)
+        record = self.records()[-1]
+        self.assertEqual((record["unit"], record["source"], record["serviceResult"], record["exitStatus"],
+                          record["systemState"], record["tokenKept"]), ("edge", "systemd", "signal", "TERM", "running", False))
+        self.assertNotIn(b"synthetic-token", b"".join(c.args[0] for c in self.writer.call_args_list))
+        self.cfg["canaryConsole"] = False
+        with mock.patch.object(config, "load", return_value=self.cfg), \
+             mock.patch.object(cli.tunnel, "system_state", side_effect=AssertionError("systemctl while off")):
+            self.assertEqual(cli.main(["canary-unit-stopped", "agent"]), 0)
+
+    def test_refusals_of_the_long_lived_steps_are_reported(self):
+        with mock.patch.object(config, "load", return_value=self.cfg), \
+             mock.patch.object(cli, "step", side_effect=Refused("tunnel_token_missing")), mock.patch("builtins.print"):
+            self.assertEqual(cli.main(["cloudflared"]), 2)
+            self.assertEqual(self.records()[-1], {"v": 1, "event": "unit_stop", "unit": "cloudflared",
+                                                  "source": "refusal", "reason": "tunnel_token_missing", "tokenKept": False})
+            count = len(self.writer.call_args_list)
+            self.assertEqual(cli.main(["overlay"]), 2)    # not a long-lived unit: no unit_stop
+            self.assertEqual(len(self.writer.call_args_list), count)
+
+    def test_edge_and_agent_exits_are_reported(self):
+        for outcome, reason in ((None, "stopped"), (RuntimeError("private"), "error"), (Refused("edge_stopping"), None)):
+            with self.subTest(reason=reason):
+                count = len(self.writer.call_args_list)
+                run = mock.Mock(side_effect=outcome)
+                if outcome is None:
+                    self.assertEqual(cli._reported_exit(self.cfg, "edge", run, "edge stopped"), "edge stopped")
+                else:
+                    with self.assertRaises(type(outcome)):
+                        cli._reported_exit(self.cfg, "edge", run, "edge stopped")
+                if reason is None:                        # main() reports a refusal, once
+                    self.assertEqual(len(self.writer.call_args_list), count)
+                else:
+                    self.assertEqual((self.records()[-1]["source"], self.records()[-1]["reason"]), ("process", reason))
 
     def test_detached_start_reports_only_after_success(self):
         with mock.patch.object(desktop, "runc", side_effect=[

@@ -11,6 +11,8 @@ from .standalone_git import MIN_MS, failure, host_ready, valid_request, validate
 from . import lease as leasemod
 
 ASSETS = Path(__file__).with_name("standalone_git_assets")
+PUBLIC_STAGE_LIMIT_SECONDS = 45
+CLEANUP_RESERVE_MS = 5000
 
 # No secret in this code/argv. Grant arrives once on anonymous stdin, is
 # re-piped into FD 3, and is never passed to a shell or a named file.
@@ -65,6 +67,11 @@ def acknowledge_assignment(cfg, checkout, witness, timeout):
     return result.returncode == 0 and result.stdout == b"ezil-assignment-preload:ack\n"
 
 
+def public_stage_deadline(request_deadline, now):
+    # Keep the original five-second cleanup reserve and the full minimum private checkout.
+    return min(now + PUBLIC_STAGE_LIMIT_SECONDS, request_deadline - (MIN_MS + CLEANUP_RESERVE_MS) / 1000)
+
+
 def execute(cfg, lease, req, ready=host_ready, clock=time.monotonic, wall=time.time):
     """One monotonic budget covers public bootstrap, private open and kill grace."""
     end = clock() + req["timeoutMs"] / 1000
@@ -72,14 +79,19 @@ def execute(cfg, lease, req, ready=host_ready, clock=time.monotonic, wall=time.t
         return failure("runtime_not_running", "runtime_not_running"), False
     try:
         pin, command = runtime_command()
-        stage = desktop.exec_(cfg, command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, timeout=min(20, end - clock()))
+        now = clock()
+        deadline = public_stage_deadline(end, now)
+        if deadline - now <= 1:
+            return failure("repo_open_timeout", "budget_exhausted"), False
+        # Start the clock before runc or the snapshot-backed guest interpreter touches a page.
+        stage = desktop.exec_(cfg, [*command, str(deadline)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=deadline - now)
         if stage.returncode or stage.stdout.strip() != b"ezil-cli-bootstrap:ok":
             return failure("repo_open_git_missing", "bootstrap_unavailable"), False
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         # This command has no grant or checkout and cannot leave a Git writer.
         return failure("repo_open_git_missing", "bootstrap_unavailable"), False
-    remaining = int((end - clock()) * 1000) - 5000
+    remaining = int((end - clock()) * 1000) - CLEANUP_RESERVE_MS
     if remaining < MIN_MS:
         return failure("repo_open_timeout", "budget_exhausted"), False
     if not valid_request({**req, "timeoutMs": remaining}, wall() * 1000):

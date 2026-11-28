@@ -1,9 +1,19 @@
 """cloudflared supervision (C-6 step 5/6).
 
 Runs cloudflared with the per-epoch token passed in the ENVIRONMENT (TUNNEL_TOKEN), not
-argv, restarts it on failure with capped backoff, and on a fence — the fence file
-(written by the control channel on an epoch change or a stop), a token whose epoch is
-not this lease's, or SIGTERM — stops cloudflared and wipes the local token.
+argv, and restarts it on failure with capped backoff. A fence (the fence file, written by
+the control channel on an epoch change or a stop) or a token whose epoch is not this
+lease's stops cloudflared and wipes the local token.
+
+SIGTERM stops cloudflared and wipes the token only when this host is going away: the agent
+committed to stopping (runDir/stopping or runDir/shutdown-pending; its shutdown also writes
+the fence) or systemd reports the system `stopping`. Any other SIGTERM (a unit restart, e.g.
+needrestart after a library upgrade) and an exception keep the token, so the restarted
+supervisor reconnects with it; an unreadable system state keeps it too. Keeping it is safe:
+the agent fences before every poweroff, a token from another epoch is refused below, and a
+same-epoch token is already reused across a same-instance reboot (cli.enroll_or_reuse).
+Incident da062ae8: a restart that wiped it left the unit refusing (tunnel_token_missing,
+exit 2, never restarted) while the instance kept running.
 """
 import json
 import os
@@ -11,8 +21,13 @@ import signal
 import subprocess
 import time
 
+from . import canary, desktop
 from .enroll import TOKEN_FILE, wipe
 from .fsops import Refused
+
+SHUTDOWN_PENDING = "shutdown-pending"   # = agent.SHUTDOWN_PENDING (agent imports this module)
+# systemd's own answer; tests patch this. Anything but "stopping", or no answer, keeps the token.
+SYSTEM_STATE_CMD = ("/usr/bin/systemctl", "is-system-running")
 
 
 def fence_path(cfg):
@@ -23,6 +38,30 @@ def fence(cfg, reason):
     os.makedirs(cfg.runDir, mode=0o700, exist_ok=True)
     with open(fence_path(cfg), "w") as f:
         json.dump({"reason": reason, "at": int(time.time())}, f)
+
+
+def system_state(timeout=5):
+    """One of canary.SYSTEM_STATES, or "unknown" when systemd does not answer in time."""
+    try:
+        out = subprocess.run(SYSTEM_STATE_CMD, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                             timeout=timeout).stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return "unknown"
+    return out if out in canary.SYSTEM_STATES else "unknown"
+
+
+def host_stopping(cfg):
+    """The agent is stopping this host: runDir/stopping (a blocked idle flush clears it again),
+    or its shutdown began (it writes shutdown-pending and the fence before any quiesce)."""
+    return any(os.path.exists(os.path.join(cfg.runDir, name))
+               for name in ("fence", desktop.STOPPING, SHUTDOWN_PENDING))
+
+
+def wipe_on_exit(cfg, reason):
+    """Wipe on a fence or a foreign-epoch token, or when the host or system is stopping."""
+    if reason in ("fence", "token_epoch_mismatch") or host_stopping(cfg):
+        return True
+    return system_state() == "stopping"
 
 
 def _stop(child, grace=10):
@@ -76,6 +115,9 @@ def supervise(cfg, lease, max_backoff=30, poll=0.5, log=lambda m: print(m, flush
             time.sleep(poll)
     finally:
         _stop(child)
-        wiped = wipe(tok_path)
-        log(f"cloudflared stopped ({reason}); token wiped={wiped}")
+        wiped = False
+        if wipe_on_exit(cfg, reason):
+            wiped = wipe(tok_path)
+        log(f"cloudflared stopped ({reason or 'error'}); token wiped={wiped}")
+        canary.unit_stop(cfg, "cloudflared", "process", reason or "error", token_kept=os.path.exists(tok_path))
     return reason, restarts

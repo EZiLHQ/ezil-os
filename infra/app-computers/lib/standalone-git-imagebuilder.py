@@ -91,14 +91,22 @@ print(json.dumps({'tagged': tagged, 'remaining': remaining}))
 # archive transport changes: the test guest receives a read-only local file and
 # stays in an isolated network namespace with no host credentials.
 OFFLINE_STAGE = r"""
-import json, pathlib, sys
+import signal, sys, time
+deadline = float(sys.argv[2])
+# The host and runc guest share CLOCK_MONOTONIC; the alarm covers imports and the stager.
+signal.setitimer(signal.ITIMER_REAL, max(deadline - time.monotonic(), 0.001))
+import json, pathlib
 assets = '/run/ezil-qualification-assets'
 scope = {'__name__': 'ezil_qualification_stage'}
 source = pathlib.Path(assets, 'stage.py').read_bytes()
 exec(compile(source, 'stage.py', 'exec'), scope)
+# Mirror the stager CLI: re-arm with its own range-checked remaining budget.
+signal.setitimer(signal.ITIMER_REAL, scope['public_seconds_left'](deadline))
 pin = json.loads(sys.argv[1])
 supervisor = pathlib.Path(assets, 'supervise.py').read_bytes()
-scope['stage'](pin, supervisor, fetch=lambda _: pathlib.Path(assets, 'archive.tgz').read_bytes())
+scope['stage'](pin, supervisor, fetch=lambda _: pathlib.Path(assets, 'archive.tgz').read_bytes(),
+               public_deadline=deadline)
+signal.setitimer(signal.ITIMER_REAL, 0)
 print('ezil-cli-bootstrap:ok')
 """
 
@@ -176,7 +184,15 @@ def exercise_container(cfg, desktop, runtime, pin):
         return desktop.exec_(cfg, argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=timeout, **options)
 
-    start = inside(["/usr/bin/python3", "-I", "-c", OFFLINE_STAGE, json.dumps(pin)], timeout=12)
+    # A representative 60s request: the production helper reserves private checkout and cleanup.
+    now = time.monotonic()
+    deadline = runtime.public_stage_deadline(now + 60, now)
+    require(isinstance(deadline, float) and abs(deadline - now - 35) < 0.01, "public-budget-mismatch")
+    try:
+        start = inside(["/usr/bin/python3", "-I", "-c", OFFLINE_STAGE, json.dumps(pin), repr(deadline)],
+                       timeout=deadline - time.monotonic())
+    except subprocess.TimeoutExpired:
+        raise QualificationRefused("offline-stage-timeout") from None
     require(start.returncode == 0 and start.stdout == b"ezil-cli-bootstrap:ok\n", "offline-bootstrap-failed")
     payload = os.urandom(96)
     tag = cfg.containerId + "-fd3"
@@ -188,7 +204,10 @@ def exercise_container(cfg, desktop, runtime, pin):
             argv.append("--deadline-probe")
         return inside(argv, payload=payload)
 
-    result = probe()
+    try:
+        result = probe()
+    except subprocess.TimeoutExpired:
+        raise QualificationRefused("fd3-probe-timeout") from None
     require(result.returncode == 0 and len(result.stdout) < 4096, "fd3-probe-failed")
     proof = json.loads(result.stdout)
     require(proof["fifo"] and proof["inheritable"] and proof["eof"] and proof["stdinDevNull"]
@@ -214,7 +233,10 @@ def exercise_container(cfg, desktop, runtime, pin):
             if len(seen) >= 5 and len(set(seen.values())) >= 3:
                 break
             time.sleep(0.1)
-        timed = active.result(timeout=11)
+        try:
+            timed = active.result(timeout=11)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            raise QualificationRefused("fd3-deadline-probe-timeout") from None
     require(len(seen) >= 5 and len(set(seen.values())) >= 3, "escaped-session-not-observed")
     require(timed.returncode == 126 and not timed.stdout, "deadline-did-not-fail-closed")
     after = observe(list(seen))
@@ -237,7 +259,10 @@ def qualify(host_root, lower, image_id, agent_sha):
     stager = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(stager)
     stager.validate_pin(pin)
-    archive = stager.download(pin["url"])
+    try:
+        archive = stager.download(pin["url"])
+    except Exception:
+        raise QualificationRefused("release-fetch-failed") from None
     require(digest(archive) == pin["archiveSha256"], "published-archive-digest-mismatch")
 
     with tempfile.TemporaryDirectory(prefix="ezil-imagebuilder-git-", dir="/run") as run_dir:
@@ -255,11 +280,17 @@ def qualify(host_root, lower, image_id, agent_sha):
             result = exercise_container(cfg, desktop, runtime, pin)
         finally:
             try:
-                desktop.runc(cfg, "delete", "--force", cfg.containerId,
-                             stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+                try:
+                    desktop.runc(cfg, "delete", "--force", cfg.containerId,
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=8)
+                except subprocess.SubprocessError:
+                    raise QualificationRefused("scratch-container-delete-failed") from None
                 require(desktop.state(cfg) == "absent", "scratch-container-cleanup-failed")
             finally:
-                command(["umount", str(merged)])
+                try:
+                    command(["umount", str(merged)])
+                except subprocess.SubprocessError:
+                    raise QualificationRefused("scratch-unmount-failed") from None
     return {"qualified": True, "agentSource": agent_sha, "lower": image_id, "runc": version,
             "runcSha256": digest(Path(cfg.runcBin).read_bytes()),
             "runtimeSourceSha256": digest(Path(runtime.__file__).read_bytes()),

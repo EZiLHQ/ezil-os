@@ -448,6 +448,32 @@ class MoreAdmission(unittest.TestCase):
                 if jobs.status("b"*64)["state"]=="done":break
                 time.sleep(.01)
 
+    def test_public_runc_deadline_reserves_checkout_and_cleanup(self):
+        for request_ms, budget in ((27000, 2), (60000, 35), (130000, 45)):
+            req = dict(fresh(), timeoutMs=request_ms)
+            with self.subTest(request_ms=request_ms), mock.patch.object(
+                desktop, "exec_", side_effect=subprocess.TimeoutExpired("public stage", budget)
+            ) as run:
+                result, uncertain = rt.execute(None, {}, req, ready=lambda *a: True, clock=lambda: 100, wall=lambda: NOW)
+            args, kw = run.call_args
+            self.assertEqual(float(args[1][-1]), 100 + budget)
+            self.assertEqual(kw["timeout"], budget)
+            self.assertEqual(kw["stdin"], subprocess.DEVNULL)
+            self.assertNotIn("input", kw)
+            self.assertNotIn(SECRET, repr(args))
+            self.assertFalse(uncertain)
+            self.assertEqual(result["diagnosticReason"], "bootstrap_unavailable")
+
+    def test_short_request_or_elapsed_guard_time_never_starts_public_process(self):
+        for request_ms, waited in ((20000, 0), (26000, 0), (60000, 34)):
+            clock = iter([100, 100 + waited])
+            with self.subTest(request_ms=request_ms, waited=waited), mock.patch.object(desktop, "exec_") as run:
+                result, uncertain = rt.execute(None, {}, dict(fresh(), timeoutMs=request_ms),
+                                               ready=lambda *a: True, clock=lambda: next(clock), wall=lambda: NOW)
+            run.assert_not_called()
+            self.assertFalse(uncertain)
+            self.assertEqual(result["diagnosticReason"], "budget_exhausted")
+
     def test_bootstrap_budget_is_charged_before_private_input(self):
         moments=iter([0,0,45])
         with mock.patch.object(desktop,"exec_",return_value=subprocess.CompletedProcess([],0,b"ezil-cli-bootstrap:ok")) as run:

@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import signal
@@ -17,6 +18,10 @@ import urllib.parse
 import urllib.request
 
 RUN_DIR = '/run/ezil'
+BOOTSTRAP_TIMEOUT_SECONDS = 18
+# Snapshot-backed desktops can spend several seconds loading Node and the verified CLI on first use.
+VERSION_PROBE_TIMEOUT_SECONDS = 15
+MAX_AWS_PUBLIC_SECONDS = 45
 MAX_ARCHIVE_BYTES = 2 * 1024 * 1024
 MAX_MEMBER_BYTES = 2 * 1024 * 1024
 PATH = '/usr/local/bin:/usr/bin:/bin'
@@ -145,7 +150,22 @@ def node_binary():
     raise StageError('Node missing')
 
 
-def command_version(command, expected, timeout=2):
+def public_seconds_left(deadline):
+    # Linux runc and the host share CLOCK_MONOTONIC. The host never delegates its request deadline.
+    remaining = deadline - time.monotonic()
+    if not math.isfinite(remaining) or not 1 < remaining <= MAX_AWS_PUBLIC_SECONDS:
+        raise StageError('bootstrap deadline')
+    return remaining
+
+
+def probe_timeout(deadline, limit=VERSION_PROBE_TIMEOUT_SECONDS):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise StageError('bootstrap deadline')
+    return min(limit, remaining)
+
+
+def command_version(command, expected, timeout):
     result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL, timeout=timeout, check=False,
                             env={'PATH': PATH, 'HOME': RUN_DIR})
@@ -153,12 +173,12 @@ def command_version(command, expected, timeout=2):
         raise StageError('version mismatch')
 
 
-def check_node():
+def check_node(timeout=VERSION_PROBE_TIMEOUT_SECONDS):
     if not any(os.path.isfile(path) and os.access(path, os.X_OK)
                for path in ('/usr/local/bin/git', '/usr/bin/git', '/bin/git')):
         raise StageError('Git missing')
     result = subprocess.run([node_binary(), '--version'], stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout,
                             check=False, env={'PATH': PATH, 'HOME': RUN_DIR})
     if result.returncode != 0:
         raise StageError('Node version')
@@ -167,7 +187,7 @@ def check_node():
         raise StageError('Node below 22')
 
 
-def verify_files(bin_dir, pin, supervisor, owner):
+def verify_files(bin_dir, pin, supervisor, owner, deadline, probe_limit=VERSION_PROBE_TIMEOUT_SECONDS):
     cli_path = os.path.join(bin_dir, 'ezil')
     supervisor_path = os.path.join(bin_dir, 'supervise.py')
     metadata = {'sha256': pin['cliSha256'], 'version': pin['version'],
@@ -189,7 +209,7 @@ def verify_files(bin_dir, pin, supervisor, owner):
         with open(os.path.join(bin_dir, name), 'rb') as handle:
             if json.loads(handle.read(1025)) != metadata:
                 return False
-    command_version([cli_path, '--version'], f'ezil {pin["version"]}\n'.encode())
+    command_version([cli_path, '--version'], f'ezil {pin["version"]}\n'.encode(), probe_timeout(deadline, probe_limit))
     return True
 
 
@@ -209,7 +229,15 @@ def install_file(bin_dir, name, data, mode, owner):
             os.unlink(temporary)
 
 
-def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0):
+def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0, *, public_deadline=None):
+    # Leave enough time to kill and reap a stuck version process before the outer alarm.
+    probe_limit = VERSION_PROBE_TIMEOUT_SECONDS
+    if public_deadline is None:
+        version_deadline = time.monotonic() + BOOTSTRAP_TIMEOUT_SECONDS - 1
+    else:
+        public_seconds_left(public_deadline)
+        version_deadline = public_deadline - 1
+        probe_limit = MAX_AWS_PUBLIC_SECONDS
     validate_pin(pin)
     if digest(supervisor) != pin['supervisorSha256']:
         raise StageError('supervisor source mismatch')
@@ -219,7 +247,7 @@ def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0):
         parent = os.lstat('/run')
         if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0 or parent.st_mode & 0o022:
             raise StageError('unsafe runtime parent')
-    check_node()
+    check_node(probe_timeout(version_deadline, probe_limit))
     checked_dir(root, owner)
     bin_dir = os.path.join(root, 'bin')
     checked_dir(bin_dir, owner)
@@ -238,7 +266,7 @@ def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0):
                 if time.monotonic() >= deadline:
                     raise StageError('runtime lock busy')
                 time.sleep(0.05)
-        if verify_files(bin_dir, pin, supervisor, owner):
+        if verify_files(bin_dir, pin, supervisor, owner, version_deadline, probe_limit):
             return
         archive = fetch(pin['url'])
         if len(archive) > MAX_ARCHIVE_BYTES or digest(archive) != pin['archiveSha256']:
@@ -252,18 +280,22 @@ def stage(pin, supervisor, fetch=download, root=RUN_DIR, owner=0):
                               sort_keys=True, separators=(',', ':')).encode()
         install_file(bin_dir, 'cli-pin.json', metadata, 0o400, owner)
         install_file(bin_dir, 'installed-pin.json', metadata, 0o400, owner)
-        if not verify_files(bin_dir, pin, supervisor, owner):
+        if not verify_files(bin_dir, pin, supervisor, owner, version_deadline, probe_limit):
             raise StageError('install verification')
 
 
 def main():
     try:
-        signal.alarm(18)
-        if len(sys.argv) != 3:
+        if len(sys.argv) not in (3, 4):
             raise StageError('arguments')
+        public_deadline = float(sys.argv[3]) if len(sys.argv) == 4 else None
+        if public_deadline is None:
+            signal.alarm(BOOTSTRAP_TIMEOUT_SECONDS)
+        else:
+            signal.setitimer(signal.ITIMER_REAL, public_seconds_left(public_deadline))
         pin = json.loads(sys.argv[1])
         supervisor = base64.b64decode(sys.argv[2], validate=True)
-        stage(pin, supervisor)
+        stage(pin, supervisor, public_deadline=public_deadline)
         print('ezil-cli-bootstrap:ok')
         return 0
     except Exception:

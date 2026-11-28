@@ -17,13 +17,16 @@ done
 for u in ezil-cloudflared ezil-agent; do
     check "$u: requires and is ordered after ezil-enroll" bash -c "grep -qx ezil-enroll.service <(dep $u.service Requires) && grep -qx ezil-enroll.service <(dep $u.service After)"
 done
-check "edge: requires and is ordered after enroll and agent (gateway contract GW-2/GW-3)" bash -c "for d in ezil-enroll ezil-agent; do grep -qx \$d.service <(dep ezil-edge.service Requires) && grep -qx \$d.service <(dep ezil-edge.service After) || exit 1; done"
+check "edge: requires enroll, wants the agent, ordered after both (gateway contract GW-2/GW-3)" bash -c "grep -qx ezil-enroll.service <(dep ezil-edge.service Requires) && grep -qx ezil-agent.service <(dep ezil-edge.service Wants) && for d in ezil-enroll ezil-agent; do grep -qx \$d.service <(dep ezil-edge.service After) || exit 1; done"
 check "desktop: requires the overlay; ordered LAST, after agent, edge and cloudflared (the relay config arrives through them)" bash -c "grep -qx ezil-overlay.service <(dep ezil-desktop.service Requires) && for d in ezil-overlay ezil-agent ezil-edge ezil-cloudflared; do grep -qx \$d.service <(dep ezil-desktop.service After) || exit 1; done"
 check "nothing Requires= the desktop: an agent-driven desktop restart never cascades into enrollment or the tunnel" bash -c "! grep -l '^Requires=.*ezil-desktop' '$S'/*.service"
 check "the desktop is not bound to the agent: an agent restart never restarts the desktop" bash -c "! grep -qx ezil-agent.service <(dep ezil-desktop.service Requires)"
 check "the target pulls the desktop in" grep -q "^Wants=.*ezil-desktop.service" "$S/ezil-host.target"
 check "the AMI runs the desktop in relay mode (no inbound rule: TURN only)" grep -q 'iceMode: "relay"' "$HA/ami/build-host-ami.sh"
-check "cloudflared requires the edge: no verifier, no tunnel (fail closed)" bash -c "grep -qx ezil-edge.service <(dep ezil-cloudflared.service Requires) && grep -qx ezil-edge.service <(dep ezil-cloudflared.service After)"
+# cloudflared's only ingress target is the edge (127.0.0.1:edgePort): with no edge running the
+# origin refuses the connection (502), never an unverified request. It wants and is ordered
+# after the edge, but does not Require= it, so an edge or agent restart never reaches it.
+check "cloudflared wants the edge and starts after it, without Requires= (incident da062ae8)" bash -c "grep -qx ezil-edge.service <(dep ezil-cloudflared.service Wants) && grep -qx ezil-edge.service <(dep ezil-cloudflared.service After) && ! grep -qx ezil-edge.service <(dep ezil-cloudflared.service Requires)"
 check "AMI: enabling the host target really connects it to boot (static is refused)" bash -c "
 root='$T/ami-enable'
 rm -rf \"\$root\"
@@ -32,7 +35,7 @@ cp '$S'/* \"\$root/etc/systemd/system/\"
 systemctl --root=\"\$root\" enable ezil-host.target &&
 [ \"\$(systemctl --root=\"\$root\" is-enabled ezil-host.target)\" = enabled ]
 "
-check "no unit uses Wants= for the boot chain (Wants would not fail closed)" bash -c "! grep -l '^Wants=ezil-' '$S'/*.service"
+check "the only Wants= between ezil units are cloudflared->edge and edge->agent; the boot chain fails closed (Requires=)" bash -c "[ \"\$(grep -H '^Wants=.*ezil-' '$S'/*.service | sed 's|.*/||' | sort | tr '\n' ' ')\" = 'ezil-cloudflared.service:Wants=ezil-edge.service ezil-edge.service:Wants=ezil-agent.service ' ]"
 check "every service runs the agent with the baked config" bash -c "for f in '$S'/*.service; do grep -q '^Environment=EZIL_HOST_CONFIG=/etc/ezil-host/agent.json' \$f || exit 1; done"
 mkdir -p "$T/units/opt/ezil-host/bin"; cp "$S"/* "$T/units/"
 out="$(cd "$T/units" && SYSTEMD_UNIT_PATH="$T/units:" systemd-analyze verify --man=no ./ezil-*.service ./ezil-host.target 2>&1 | grep -v -E 'is not executable|No such file|ezil-host-agent' )"
@@ -75,6 +78,12 @@ check "AMI: each pin names an exact version" bash -c "grep -cE '^  \"[a-z0-9.-]+
 check "AMI: pinned packages held; refuses a non-noble base" bash -c "grep -q 'apt-mark hold' '$AMI' && grep -q 'VERSION_CODENAME:-}\" = noble' '$AMI'"
 check "AMI: cloud-init seed/cache from the build instance cleaned; user data not acted on" bash -c "grep -q 'cloud-init clean --logs --seed' '$AMI' && grep -q 'allow_userdata: false' '$AMI'"
 check "AMI: container DNS listener configured on the veth host address" grep -q 'DNSStubListenerExtra=10.200.0.1' "$AMI"
+check "AMI: updates applied at build from the pins' archive point; no periodic apt jobs or unattended-upgrades on a host" bash -c "
+grep -qx 'apt-get upgrade -y -q \"\${SNAP\[@\]}\" .*' '$AMI' &&
+grep -qx 'systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service' '$AMI' &&
+grep -q 'APT::Periodic::Unattended-Upgrade \"0\"' '$AMI' && grep -qx 'export NEEDRESTART_SUSPEND=1' '$AMI'"
+check "AMI: needrestart never restarts an ezil-* unit" grep -qx '\$nrconf{override_rc}->{qr(^ezil-)} = 0;' "$AMI"
+check "AMI: the canary console is on in the baked config (the agent default stays off)" bash -c "grep -q 'iceMode: \"relay\", canaryConsole: true}' '$AMI' && PYTHONPATH='$HA/lib' python3 -c 'from ezil_host import config; assert config.DEFAULTS[\"canaryConsole\"] is False'"
 check "agent default scrubs every cloud-init user-data copy (incl. obj.pkl)" py "
 from ezil_host import config
 c=config.DEFAULTS['userDataCopies']
@@ -113,4 +122,31 @@ check "units: the desktop restarts on exit except on a refusal (exit 2); the age
 check "desktop step (relay mode): applied or ice_missing, desktop last in the relay boot order, no credential printed" pyunit test_ice.DesktopStep
 check "edge: real edge + real agent socket (ephemeral ports): 401 forwards nothing, strip, no smuggling, framing, WS, presence, control" pyunit test_edge.EdgeE2E
 check "edge folder op (per-tab Code folder continuity): shared walk vectors, no symlink followed (root, middle, leaf, raced), signed digest, framing and body refusals, rel never echoed or logged" pyunit test_folder
+# A restart of the edge or the agent never restarts the tunnel or the edge (incident da062ae8:
+# Requires= carried a needrestart restart of the ezil-* units on to cloudflared). Real systemd,
+# the shipped [Unit] lines: tag-prefixed runtime copies whose ExecStart sleeps, enroll a stand-in.
+UP="${TAG}-u"; RT=/run/systemd/system
+units_down() {
+    systemctl stop "$UP"-ezil-{cloudflared,edge,agent,enroll}.service >/dev/null 2>&1
+    rm -f "$RT/$UP"-ezil-{cloudflared,edge,agent,enroll}.service; systemctl daemon-reload >/dev/null 2>&1; }
+mainpid() { systemctl show -p MainPID --value "$UP-$1.service"; }
+if [ -d /run/systemd/system ] && [ "$(ps -p 1 -o comm=)" = systemd ]; then
+    trap units_down EXIT
+    printf '[Unit]\nDescription=%s enroll stand-in\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\n' "$UP" > "$RT/$UP-ezil-enroll.service"
+    for u in ezil-agent ezil-edge ezil-cloudflared; do
+        { sed -n '/^\[Unit\]/,/^\[Service\]/{/^\[Service\]/!p}' "$S/$u.service" | sed -E "/^(Requires|Wants|After|BindsTo|PartOf|Requisite)=/ s/(^|[= ])ezil-/\1$UP-ezil-/g"
+          printf '[Service]\nType=simple\nExecStart=/bin/sleep infinity\n'; } > "$RT/$UP-$u.service"
+    done
+    systemctl daemon-reload && systemctl start "$UP-ezil-cloudflared.service"
+    CF0="$(mainpid ezil-cloudflared)"; ED0="$(mainpid ezil-edge)"
+    check "real systemd: starting cloudflared pulls in the edge and the agent" bash -c "[ '$CF0' -gt 0 ] && [ '$ED0' -gt 0 ] && [ \$(systemctl show -p MainPID --value '$UP-ezil-agent.service') -gt 0 ]"
+    systemctl restart "$UP-ezil-edge.service"
+    check "real systemd: restarting the edge keeps cloudflared's PID" bash -c "[ '$CF0' -gt 0 ] && [ \"\$(systemctl show -p MainPID --value '$UP-ezil-cloudflared.service')\" = '$CF0' ]"
+    ED1="$(mainpid ezil-edge)"
+    systemctl restart "$UP-ezil-agent.service"
+    check "real systemd: restarting the agent keeps the edge's and cloudflared's PIDs" bash -c "[ '$ED1' -gt 0 ] && [ \"\$(systemctl show -p MainPID --value '$UP-ezil-edge.service')\" = '$ED1' ] && [ \"\$(systemctl show -p MainPID --value '$UP-ezil-cloudflared.service')\" = '$CF0' ]"
+    units_down; trap - EXIT
+else
+    fail "real systemd: unit restart propagation (needs systemd as PID 1)"
+fi
 summary "units + pure functions"
