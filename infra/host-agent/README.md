@@ -94,10 +94,11 @@ of `stub_servers.py`; block devices, IMDS and runc are mocked. The mutation runn
 uses throwaway copies and names the regression for each removed guard. The full
 privileged `test/run-all.sh` also includes pool tests through `test-units.sh`.
 
-## Canary serial diagnostics (default off)
+## Canary serial diagnostics (agent default off; on in the AMI)
 
-Set `canaryConsole: true` in the baked `/etc/ezil-host/agent.json` for a canary.
-Only JSON boolean true enables it. Every record is a single `EZIL-CANARY `-prefixed
+The agent default is off. The AMI bakes `canaryConsole: true` into `/etc/ezil-host/agent.json`
+(`build-host-ami.sh`), so every image host writes these records; the warm pool's own desktop
+never does (`pool.warm_config`). Only JSON boolean true enables it. Every record is a single `EZIL-CANARY `-prefixed
 JSON line, at most 512 bytes. The destination is `/dev/ttyS0`, EC2 Linux's first
 serial port; `/dev/console` can instead follow a VGA kernel-console selection.
 The writer uses a nonblocking open/write, creates no device/file, and drops console
@@ -123,6 +124,13 @@ Records:
 - `stop`: each desktop stop outcome, including systemd/teardown without enrollment;
   an agent shutdown additionally reports its worst outcome and whether quiesce
   steps succeeded. Repeated stop calls (including restarts) can report `absent`.
+- `unit_stop`: why `ezil-cloudflared`, `ezil-edge` or `ezil-agent` ended, and `tokenKept`
+  (whether the tunnel token file still exists; it is never read). `source` is `process`
+  (the supervisor's exit reason `sigterm`/`fence`/`token_epoch_mismatch`/`error`, or the
+  edge's and agent's `stopped`/`error`), `refusal` (the cli's exit 2, its code from a closed
+  list, else `other`) or `systemd` (`ExecStopPost`: `SERVICE_RESULT`, `EXIT_CODE`,
+  `EXIT_STATUS`, `systemctl is-system-running` and uptime, which also covers SIGKILL and an
+  OOM kill). Enums, booleans and integers only.
 
 Prepare the sentinel with public test data and the history marker in an offline or
 boot fixture before comparing stops/cold boots. Probes never create or repair them.
@@ -160,7 +168,11 @@ migration head.
 ## Boot order (systemd, `systemd/`)
 
 Each unit `Requires=` and is `After=` its predecessor, so a failed step stops everything
-below it. Every step after the guard also refuses unless two things hold:
+below it. Two exceptions: `ezil-cloudflared` only `Wants=` the edge and `ezil-edge` only
+`Wants=` the agent (both still `Requires=` enrollment and start `After=` them). `Requires=`
+also carries an explicit restart on to the dependent unit, and a restart of the agent must
+never restart the tunnel (incident da062ae8). With no edge running, cloudflared's only
+ingress target refuses the connection: the origin answers 502, never an unverified request. Every step after the guard also refuses unless two things hold:
 - the guard's run stamp matches this lease's (generation, epoch);
 - the data volume is still mounted from **the lease's device**, and the upper resolves
   to it (`findmnt -T`).
@@ -180,8 +192,14 @@ root disk.
 | 7 | `ezil-cloudflared` | Run cloudflared with the token in the **environment**, and restart it with backoff | token missing, or bound to another epoch |
 | 8 | `ezil-agent` | Control socket (presence/stop/fence, HMAC + epoch + timestamp), idle predicate, quiesce, shutdown. A failed poweroff is retried with backoff (alternating with `systemctl poweroff --force`) until accepted; `Restart=on-failure`, and a restarted agent resumes a begun shutdown (`runDir/shutdown-pending`) | |
 
-**Fence.** A `fence` op, a stop, a token from another epoch, or SIGTERM stops cloudflared
-and **wipes** the token.
+**Fence.** A `fence` op, a stop, or a token from another epoch stops cloudflared and
+**wipes** the token. SIGTERM wipes it only while the host is stopping (`runDir/stopping`,
+`runDir/shutdown-pending` or the fence file, or `systemctl is-system-running` says
+`stopping`). A plain SIGTERM (a unit stop or restart), an exception, or an unreadable system
+state keeps it, and the restarted supervisor reconnects with it. The agent fences before
+every poweroff, so a kept token never outlives its epoch on a running host. In incident
+da062ae8 a restart wiped it, and the restarted unit refused (`tunnel_token_missing`, exit 2,
+never restarted) while the instance kept running.
 
 **Idle (#183 predicate).**
 1. No gateway presence for 600 s.
@@ -526,8 +544,20 @@ from the build instance role through IMDSv2, and disables its token cache. Its t
 Docker configuration/cache directory is removed on success and failure. No registry login
 or build role is attached to runtime hosts.
 
-It bakes in no secrets: `agent.json` holds only the enrollment URL. It was **not run** here
-(no cloud calls); `test-units.sh` checks it statically.
+**Updates are baked, never applied on a host.** After the pins are held, `apt-get upgrade`
+runs from the same archive point (`UBUNTU_SNAPSHOT` when set). The image then masks
+`apt-daily{,-upgrade}.{timer,service}` and `unattended-upgrades.service`, zeroes
+`APT::Periodic`, and tells needrestart never to restart an `ezil-*` unit
+(`/etc/needrestart/conf.d/90-ezil-host.conf`). A warm pool host can wait for hours, and the
+apt jobs it held then ran at claim (incident da062ae8, most likely trigger): an upgraded
+libexpat1, which every `python3` maps, made needrestart restart the `ezil-*` units. Security
+updates therefore reach hosts only through a new image. The build itself runs with
+`NEEDRESTART_SUSPEND=1`. Note: `imagebuilder-component.yaml` passes no `UBUNTU_SNAPSHOT`, so a
+pipeline bake upgrades from the live archive.
+
+It bakes in no secrets: `agent.json` holds the enrollment URL and non-secret settings
+(`networkMode`, `iceMode`, `canaryConsole`). It was **not run** here (no cloud calls);
+`test-units.sh` checks it statically.
 
 ## Tests
 
@@ -629,6 +659,10 @@ directory, and it counts as killed only if the named check fails.
 | M57 | flush compares only one of generation/epoch, or no stamp check | `test-units`: another lease's stamp is `stale` and stops no desktop |
 | M58 | flush without the dict check | `test-units`: a non-object stamp is `stale`, not an agent crash |
 | M59 | `busy_load` returns silently | `test-units`: `idle stop blocked: busy_load load1=…` logged |
+| M60 | tunnel: every exit wipes the token (SIGTERM too) | `test-enroll-tunnel`: a unit restart keeps the token |
+| M61 | tunnel: `runDir/stopping` ignored on SIGTERM | `test-enroll-tunnel`: stopping + SIGTERM wipes |
+| M62 | cloudflared `Wants=` → `Requires=` the edge | `test-units`: real systemd, restarting the edge keeps cloudflared's PID |
+| M63 | edge `Wants=` → `Requires=` the agent | `test-units`: real systemd, restarting the agent keeps the edge's PID |
 
 `test/test_history_stop.py` (run by `test-units`) is unprivileged. Its history tests drive
 **real interactive bash shells on ptys**. There is a control showing that a plain shell

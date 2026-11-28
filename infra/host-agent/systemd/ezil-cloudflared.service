@@ -1,10 +1,17 @@
 [Unit]
 Description=EZiL: cloudflared supervisor (per-epoch tunnel; fence stops it and wipes the token)
-Requires=ezil-enroll.service ezil-edge.service
+Requires=ezil-enroll.service
+# Wants=, not Requires=: Requires= carries an explicit stop or restart of a dependency on to
+# this unit (systemd.unit(5)). In incident da062ae8, needrestart most likely restarted the
+# ezil-* units after a library upgrade; the restart reached this unit, SIGTERM wiped the token,
+# and the tunnel never came back. Without a running edge, cloudflared's only ingress target
+# refuses the connection: the origin answers 502, never an unverified request.
+Wants=ezil-edge.service
 After=ezil-enroll.service ezil-edge.service
 # A crashed supervisor is restarted, at most 20 starts per 10 minutes. A fence exits 0, which
 # on-failure never restarts; exit 2 is a refusal (runDir/stopping, or the token a fence wiped)
 # and is never restarted either, so a restart never undoes a stop or revives a fenced tunnel.
+# A plain stop or restart (SIGTERM) keeps the token, so the next start reconnects (tunnel.py).
 StartLimitIntervalSec=600
 StartLimitBurst=20
 [Service]
@@ -16,3 +23,5 @@ TimeoutStopSec=30
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2
+# Canary unit_stop (opt-in; '-': it never fails the unit or changes a restart decision).
+ExecStopPost=-/opt/ezil-host/bin/ezil-host-agent canary-unit-stopped cloudflared

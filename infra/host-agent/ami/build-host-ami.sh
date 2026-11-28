@@ -23,6 +23,9 @@ source "$AGENT_SRC/ami/lower-inputs.sh"
 validate_lower_inputs || { echo 'invalid current/previous immutable lower pair' >&2; exit 1; }
 [[ "$ENROLL_URL" == https://* ]] || { echo "ENROLL_URL must be https" >&2; exit 1; }
 export DEBIAN_FRONTEND=noninteractive
+# needrestart never restarts a service on the build instance (the Image Builder agent runs this
+# script); the image boots fresh, so no process outlives a replaced library.
+export NEEDRESTART_SUSPEND=1
 
 # 1. host packages, PINNED (Ubuntu 24.04 "noble"). The defaults are the exact versions the
 #    I4 tests ran against. A pin that is no longer in the archive FAILS the build: bump it
@@ -47,6 +50,21 @@ apt-get install -y -q --no-install-recommends "${SNAP[@]}" "${PINS[@]}"
 apt-mark hold runc python3 util-linux e2fsprogs apparmor jq iproute2 iptables nvme-cli >/dev/null
 dpkg-query -W runc python3 util-linux e2fsprogs apparmor jq iproute2 iptables nvme-cli | tee /etc/ezil-host-packages.txt
 
+# 1b. updates are applied HERE, from the same archive point as the pins (UBUNTU_SNAPSHOT when
+#     set; held pins stay as pinned), never on a running host. A pool host waits warm for
+#     hours: in incident da062ae8 the apt jobs held over that wait most likely ran at claim,
+#     unattended-upgrades replaced libexpat1 (every python3 maps it), and needrestart
+#     restarted the ezil-* units. So: no periodic apt jobs, no unattended-upgrades, and
+#     needrestart never restarts an ezil-* unit (the desktop included).
+apt-get upgrade -y -q "${SNAP[@]}" -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold
+systemctl mask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service unattended-upgrades.service
+printf 'APT::Periodic::Update-Package-Lists "0";\nAPT::Periodic::Unattended-Upgrade "0";\n' > /etc/apt/apt.conf.d/20auto-upgrades
+install -d -m 0755 /etc/needrestart/conf.d
+cat > /etc/needrestart/conf.d/90-ezil-host.conf <<'NR'
+# EZiL host: never restart an ezil-* unit after a library upgrade (a restart can end a session).
+$nrconf{override_rc}->{qr(^ezil-)} = 0;
+NR
+
 # 2. cloudflared, pinned and checksum-verified
 tmp="$(mktemp -d)"
 curl -fsSL -o "$tmp/cloudflared" \
@@ -66,7 +84,8 @@ install -m 0644 "$AGENT_SRC/security/apparmor-ezil-desktop" /etc/apparmor.d/ezil
 apparmor_parser -r -W /etc/apparmor.d/ezil-desktop
 install -m 0644 "$AGENT_SRC"/systemd/* /etc/systemd/system/
 # iceMode relay: no inbound rule, so the streamed desktop needs the Worker's TURN relay config
-jq -n --arg u "$ENROLL_URL" '{enrollUrl: $u, networkMode: "veth-nat", iceMode: "relay"}' > /etc/ezil-host/agent.json
+# canaryConsole: bounded EZIL-CANARY records on ttyS0, projected fields only (README "Canary serial diagnostics")
+jq -n --arg u "$ENROLL_URL" '{enrollUrl: $u, networkMode: "veth-nat", iceMode: "relay", canaryConsole: true}' > /etc/ezil-host/agent.json
 install -d -m 0700 /var/lib/ezil-host
 
 # 4. desktop image rootfs by digest -> lower; record lowerImageDigest

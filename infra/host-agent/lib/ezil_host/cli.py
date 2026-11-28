@@ -89,6 +89,27 @@ def refuse_while_stopping(cfg, name):
         raise Refused("desktop_export_quiesced", "a reverse-move export holds the desktop down")
 
 
+def token_kept(cfg):
+    """Whether the tunnel token file exists (never read): canary unit_stop's tokenKept."""
+    return os.path.exists(os.path.join(cfg.stateDir, enrollmod.TOKEN_FILE))
+
+
+def _reported_exit(cfg, unit, run, result):
+    """Run a long-lived step; report its return (stopped) or crash (error) as a canary
+    unit_stop. A refusal is reported by main(); a signal death only by ExecStopPost."""
+    reason = "error"
+    try:
+        run()
+        reason = "stopped"
+        return result
+    except Refused:
+        reason = None
+        raise
+    finally:
+        if reason is not None:
+            canary.unit_stop(cfg, unit, "process", reason, token_kept=token_kept(cfg))
+
+
 def step(cfg, name, detach=False):
     if name == "lease":
         l = enrollmod.fetch_lease(cfg)
@@ -135,18 +156,17 @@ def step(cfg, name, detach=False):
         return enroll_or_reuse(cfg, lease)
     if name == "cloudflared":
         refuse_while_stopping(cfg, name)
-        reason, restarts = tunnel.supervise(cfg, lease)
+        reason, restarts = tunnel.supervise(cfg, lease)   # reports its own canary unit_stop
         return f"cloudflared supervisor exit: {reason} restarts={restarts}"
     if name == "agent":
-        agentmod.Agent(cfg, lease).run()
-        return "agent stopped"
+        return _reported_exit(cfg, name, lambda: agentmod.Agent(cfg, lease).run(), "agent stopped")
     if name == "edge":
         refuse_while_stopping(cfg, name)
         from . import edge as edgemod      # gateway contract GW-2/GW-3: cloudflared's only target
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
-        edgemod.Edge(cfg, lease, edgemod.load_key(cfg)).serve(stop)
-        return "edge stopped"
+        return _reported_exit(cfg, name, lambda: edgemod.Edge(cfg, lease, edgemod.load_key(cfg)).serve(stop),
+                              "edge stopped")
     raise SystemExit(f"unknown step {name}")
 
 
@@ -174,6 +194,13 @@ def main(argv=None):
             return attest.main(cfg, argv[1:])  # read-only clone measurement; no lease or enrollment
         if cmd == "canary-desktop-started":
             canary.desktop_started(cfg)       # ExecStartPost; no lease or enrollment read
+            return 0
+        if cmd == "canary-unit-stopped":
+            # ExecStopPost (cloudflared, edge, agent): no lease or enrollment read; never fails the unit.
+            if canary.enabled(cfg):
+                service = {k: os.environ.get(k) for k in ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS")}
+                canary.unit_stop(cfg, argv[1] if len(argv) > 1 else None, "systemd", token_kept=token_kept(cfg),
+                                 system_state=tunnel.system_state(), service=service)
             return 0
         if cmd == "boot-chain":
             order = boot_order(cfg)
@@ -219,6 +246,8 @@ def main(argv=None):
         print(step(cfg, cmd, detach="--detach" in argv), flush=True)
         return 0
     except Refused as e:
+        if cmd in canary.UNITS:
+            canary.unit_stop(cfg, cmd, "refusal", e.code, token_kept=token_kept(cfg))
         print(f"REFUSE {e}", flush=True)
         return 2
 

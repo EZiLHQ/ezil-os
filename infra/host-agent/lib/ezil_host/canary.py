@@ -150,6 +150,58 @@ def desktop_started(cfg, wait_seconds=10):
     _emit(cfg, "desktop", {"result": result})
 
 
+# unit_stop: why a long-lived unit (cloudflared, edge, agent) ended, and whether the tunnel
+# token survived. Every field is a closed enum, a bool or an integer; nothing is copied through.
+UNITS = ("cloudflared", "edge", "agent")
+UNIT_SOURCES = ("process", "refusal", "systemd")
+UNIT_REASONS = (
+    "sigterm", "fence", "token_epoch_mismatch", "stopped", "error",        # the process's own exit
+    "cloudflared_stopping", "edge_stopping", "tunnel_token_missing",       # cli refusals (exit 2)
+    "edge_control_key_invalid", "maintenance_only", "guard_not_passed", "guard_stamp_stale",
+    "volume_device_missing", "volume_device_not_block", "volume_is_root_device", "data_not_mounted",
+    "data_mount_wrong_device", "fs_uuid_mismatch", "upper_not_on_data_volume", "rebase_failed",
+    "host_digest_mismatch")
+SERVICE_RESULTS = ("success", "protocol", "timeout", "exit-code", "signal", "core-dump", "watchdog",
+                   "start-limit-hit", "resources", "oom-kill")
+EXIT_CODES = ("exited", "killed", "dumped")
+EXIT_SIGNALS = ("HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2",
+                "PIPE", "ALRM", "TERM", "XCPU", "XFSZ", "SYS")
+SYSTEM_STATES = ("initializing", "starting", "running", "degraded", "maintenance", "stopping", "offline")
+
+
+def _exit_status(value):
+    if type(value) is str and value.isdigit() and len(value) <= 3 and int(value) <= 255:
+        return int(value)
+    return _choice(value, EXIT_SIGNALS, None)
+
+
+def _uptime(path="/proc/uptime"):
+    try:
+        with open(path, encoding="ascii") as f:
+            return _integer(int(float(f.read(64).split()[0])))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def unit_stop(cfg, unit, source, reason=None, token_kept=None, system_state=None, service=None):
+    """source process: the step's own exit (reason); refusal: the cli's exit 2 (reason = the
+    refusal code, or other); systemd: ExecStopPost, from systemd's SERVICE_RESULT, EXIT_CODE
+    and EXIT_STATUS (`service`), which also covers SIGKILL and an OOM kill."""
+    if not enabled(cfg):
+        return
+    fields = {"unit": _choice(unit, UNITS), "source": _choice(source, UNIT_SOURCES),
+              "reason": None if reason is None else _choice(reason, UNIT_REASONS, "other"),
+              "tokenKept": token_kept if type(token_kept) is bool else None}
+    if source == "systemd":
+        service = service if isinstance(service, dict) else {}
+        fields.update(serviceResult=_choice(service.get("SERVICE_RESULT"), SERVICE_RESULTS, None),
+                      exitCode=_choice(service.get("EXIT_CODE"), EXIT_CODES, None),
+                      exitStatus=_exit_status(service.get("EXIT_STATUS")),
+                      systemState=_choice(system_state, SYSTEM_STATES),
+                      uptime=_uptime())
+    _emit(cfg, "unit_stop", fields)
+
+
 def stopped(cfg, outcome, source="desktop", quiesce_ok=None):
     if not enabled(cfg):
         return

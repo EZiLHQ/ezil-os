@@ -84,11 +84,25 @@ rm -f "$H/run/fence"
 jq '.leaseEpoch=1' "$T/tunnel.bak" > "$H/state/tunnel.json"; chmod 600 "$H/state/tunnel.json"; : > "$H/stub/cf.log"
 agent e cloudflared > "$H/run/cf2.out" 2>&1
 check "token bound to another epoch: cloudflared never started, token wiped" bash -c "[ ! -s '$H/stub/cf.log' ] && [ ! -e '$H/state/tunnel.json' ] && grep -q token_epoch_mismatch '$H/run/cf2.out'"
-# SIGTERM (unit stop / shutdown) also wipes
+# A plain SIGTERM (a unit stop or restart: needrestart after a library upgrade, incident
+# da062ae8) keeps the token, and the restarted supervisor reconnects with the same token.
+# SIGTERM while the agent is stopping this host (runDir/stopping, shutdown-pending) wipes it.
+cf_up() { # cf_up <out>: start the supervisor, wait for the stub's start line
+    : > "$H/stub/cf.log"; env "$(host_env e)" "$AGENT" cloudflared > "$H/run/$1" 2>&1 & CFP=$!
+    for i in $(seq 1 40); do grep -q '^start' "$H/stub/cf.log" && break; sleep 0.1; done; }
+TOKSHA="$(jq -j .token "$T/tunnel.bak" | sha256sum | cut -c1-16)"
 cp "$T/tunnel.bak" "$H/state/tunnel.json"; chmod 600 "$H/state/tunnel.json"
-env "$(host_env e)" "$AGENT" cloudflared > "$H/run/cf3.out" 2>&1 & CFP=$!
-sleep 1.5; kill -TERM $CFP; wait $CFP
-check "SIGTERM: cloudflared stopped and token wiped" bash -c "[ ! -e '$H/state/tunnel.json' ] && grep -q 'stopped (sigterm)' '$H/run/cf3.out'"
+cf_up cf3.out; kill -TERM $CFP; wait $CFP
+check "SIGTERM (unit restart): cloudflared stopped, token kept" bash -c "[ -e '$H/state/tunnel.json' ] && grep -q 'stopped (sigterm); token wiped=False' '$H/run/cf3.out'"
+check "SIGTERM (unit restart): the kept token is unchanged and still 0600" bash -c "cmp -s '$T/tunnel.bak' '$H/state/tunnel.json' && [ \$(stat -c %a '$H/state/tunnel.json') = 600 ]"
+cf_up cf4.out
+check "SIGTERM (unit restart): the restarted supervisor reconnects with the same token" \
+    bash -c "kill -0 $CFP && grep -q 'token_env=yes .*token_sha=$TOKSHA' '$H/stub/cf.log'"
+touch "$H/run/stopping"; kill -TERM $CFP; wait $CFP; rm -f "$H/run/stopping"
+check "stopping + SIGTERM: cloudflared stopped and token wiped" bash -c "[ ! -e '$H/state/tunnel.json' ] && grep -q 'stopped (sigterm); token wiped=True' '$H/run/cf4.out'"
+cp "$T/tunnel.bak" "$H/state/tunnel.json"; chmod 600 "$H/state/tunnel.json"
+cf_up cf5.out; touch "$H/run/shutdown-pending"; kill -TERM $CFP; wait $CFP; rm -f "$H/run/shutdown-pending"
+check "shutdown-pending + SIGTERM: token wiped" bash -c "[ ! -e '$H/state/tunnel.json' ] && grep -q 'stopped (sigterm); token wiped=True' '$H/run/cf5.out'"
 
 # --- control channel: authentication
 env "$(host_env e)" "$AGENT" agent > "$H/run/agent.out" 2>&1 & echo $! > "$H/run/agent.pid"   # $! must be the agent itself, not a subshell
