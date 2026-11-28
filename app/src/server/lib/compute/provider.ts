@@ -52,6 +52,12 @@ export interface EnsureOptions {
      * never defaulted.
      */
     codeFolder?: { v: 1; path: string };
+    /**
+     * Incident da062ae8 (FIX-DESIGN §1b): the server's replacement of a host whose tunnel was lost asks for a COLD
+     * boot rather than another warm pool spare (a long-warm spare is the suspected trigger). AWS only; only the
+     * replacement driver sets it, never a browser ask. Omitted, never defaulted.
+     */
+    preferColdHost?: true;
 }
 
 /**
@@ -87,8 +93,11 @@ export interface RestartResult {
     error?: string;
 }
 
-/** Why a computer is being stopped. Only the reaper path exists today. */
-export type StopReason = 'idle_reap' | 'user' | 'cap' | 'lease_expired';
+/**
+ * Why a computer is being stopped. `host_tunnel_lost` (incident da062ae8): the Worker judged this epoch's tunnel lost
+ * while EC2 still runs the host, so the server stops it (both disks kept, as for `user`) to boot a replacement.
+ */
+export type StopReason = 'idle_reap' | 'user' | 'cap' | 'lease_expired' | 'host_tunnel_lost';
 
 /**
  * `ok` is true ONLY when the provider confirmed the computer is no longer

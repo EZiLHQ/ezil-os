@@ -55,7 +55,11 @@ import { readPlacement } from '@/server/lib/compute/placement';
 import { POOL_RELEASE_RECOVERY_PREFIX, releaseHealOf } from '@/server/lib/compute/release-heal';
 import type { ComputeProvider } from '@/server/lib/compute/provider';
 import type { BillingDeps } from '@/server/billing/ports';
-import { restartWholeComputer, switchComputerConfiguration, type TransitionDeps, type RouteOptions } from './compute-dispatch';
+import {
+    hostLostRequestId, hostReplacementAnswer, replaceLostAwsHost, restartWholeComputer, stopCooldownAnswer, switchComputerConfiguration,
+    type TransitionDeps, type RouteOptions,
+} from './compute-dispatch';
+import { PgDialect } from 'drizzle-orm/pg-core';
 
 const U = '11111111-1111-4111-8111-111111111111';
 const C = 'abcdefab-abcd-4abc-8abc-abcdefabcdef';
@@ -109,13 +113,13 @@ function harness(row: Record<string, unknown> = {}, script: { ensure?: 'ok' | 'c
     })] });
     const p = () => fake.placements[0]!;
     let clock = Date.parse('2026-10-28T10:00:00.000Z');
-    const calls = { stop: 0, ensure: 0, leases: 0, status: 0, leasedSizes: [] as string[] };
+    const calls = { stop: 0, ensure: 0, leases: 0, status: 0, leasedSizes: [] as string[], stopReasons: [] as unknown[], ensureOpts: [] as Record<string, unknown>[] };
     /** Per status look: the resolved transition reason and the stored size preference at that moment. */
     const observed = { reasons: [] as (string | null)[], preferences: [] as (string | null)[] };
     const provider = (options: RouteOptions): ComputeProvider => ({
         kind: 'aws-ec2',
-        async stop() {
-            calls.stop++;
+        async stop(_ctx, _c, reason) {
+            calls.stop++; calls.stopReasons.push(reason);
             if (p().state === 'STOPPED') return { ok: true, terminated: false, outcome: 'already_stopped' };
             if (p().state !== 'RUNNING') return { ok: false, terminated: false, outcome: `placement_${String(p().state).toLowerCase()}` };
             p().state = 'DRAINING';
@@ -139,8 +143,8 @@ function harness(row: Record<string, unknown> = {}, script: { ensure?: 'ok' | 'c
             observed.preferences.push(h.preference);
             return { ok: !['UNCONFIRMED', 'RECOVERING'].includes(String(p().state)), placementState: p().state, ...(heal ? { releaseHeal: heal } : {}) } as never;
         },
-        async ensure() {
-            calls.ensure++;
+        async ensure(_ctx, _c, opts) {
+            calls.ensure++; calls.ensureOpts.push({ ...opts });
             // Like aws-ec2 `ensure`: an in-flight placement first applies its lifecycle receipt.
             if (p().state !== 'STOPPED') {
                 const next: Record<string, string> = { LEASED: 'STARTING', STARTING: 'MOUNTING', MOUNTING: 'RUNNING' };
@@ -474,5 +478,132 @@ describe('restartComputer: the whole computer, on the same size', () => {
         const s = harness({ owner_user_id: '33333333-3333-4333-8333-333333333333' });
         expect(await restartWholeComputer(s.fake.db, computer, { requestId: 'restart-0001' }, s.deps)).toEqual({ ok: false, reason: 'foreign_computer' });
         expect(h.writes).toBe(0);
+    });
+});
+
+// Incident da062ae8 (FIX-DESIGN §1b): the Worker judged epoch 7's tunnel lost while EC2 still runs the host.
+describe('da062ae8: a lost tunnel replaces the host once per epoch (stopped for its own reason, disks kept, woken cold)', () => {
+    const lost = { generation: 3, leaseEpoch: 7 };
+    const ec2 = (state: string | null) => vi.fn(async () => (state === null ? null : { state }));
+    const record = (over: Partial<ComputerTransition> = {}): ComputerTransition => ({ v: 1, transitionId: '55555555-5555-4555-8555-555555555555',
+        requestId: hostLostRequestId(7), kind: 'restart', computerId: C, userId: U, current: 'std-2', target: 'std-2', phase: 'failed',
+        reason: 'stop_timeout', fromGeneration: 3, fromLeaseEpoch: 7, requestedAt: '2026-10-28T09:50:00.000Z', stoppingAt: '2026-10-28T09:50:00.000Z',
+        wakingAt: null, endedAt: '2026-10-28T09:54:00.000Z', ...over });
+
+    it('RUNNING, no job, EC2 running: one restart named for the epoch; the stop says host_tunnel_lost; every wake asks for a cold host', async () => {
+        const s = harness();
+        const describe = ec2('running');
+        expect(await replaceLostAwsHost(s.fake.db, computer, lost, { ...s.deps, describe })).toBe('started');
+        expect(describe).toHaveBeenCalledExactlyOnceWith('ap-south-1', 'i-1');
+        expect(s.stored()).toMatchObject({ kind: 'restart', requestId: 'host-lost-e7', phase: 'requested', fromGeneration: 3, fromLeaseEpoch: 7,
+            current: 'std-2', target: 'std-2' });
+        // A second ask about the same epoch while it runs is the same replacement, never a second one.
+        expect(await replaceLostAwsHost(s.fake.db, computer, lost, { ...s.deps, describe })).toBe('in_flight');
+        expect(h.writes).toBe(1);
+        await s.run();
+        expect(s.calls.stopReasons).toEqual(['host_tunnel_lost']);
+        expect(s.calls.ensureOpts.length).toBeGreaterThan(0);
+        for (const opts of s.calls.ensureOpts) expect(opts.preferColdHost).toBe(true);
+        expect(s.p()).toMatchObject({ state: 'RUNNING', instance_type: 'm6i.large', generation: 4, lease_epoch: 8, volume_id: 'vol-1' });
+        expect(s.stored()).toMatchObject({ requestId: 'host-lost-e7', phase: 'done' });
+        // The replaced epoch can never be replaced again.
+        expect(await replaceLostAwsHost(s.fake.db, computer, lost, { ...s.deps, describe })).toBe('epoch_moved');
+    });
+
+    it('a user restart (positive control) stops as user and wakes with no cold preference', async () => {
+        const s = harness();
+        await restartWholeComputer(s.fake.db, computer, { requestId: 'restart-0001' }, s.deps);
+        await s.run();
+        expect(s.calls.stopReasons).toEqual(['user']);
+        for (const opts of s.calls.ensureOpts) expect(opts).not.toHaveProperty('preferColdHost');
+    });
+
+    it('at most one per epoch: a finished replacement of this epoch (failed or done) is never repeated', async () => {
+        for (const phase of ['failed', 'done'] as const) {
+            const s = harness();
+            h.metadata = { transition: record({ phase }) }; h.writes = 0;
+            expect(await replaceLostAwsHost(s.fake.db, computer, lost, { ...s.deps, describe: ec2('running') })).toBe('already_replaced');
+            await s.run();
+            expect(h.writes).toBe(0);
+            expect(s.calls.stop).toBe(0);
+        }
+    });
+
+    it('two windows seeing the same loss at once start ONE replacement', async () => {
+        const s = harness();
+        const outcomes = await Promise.all([1, 2, 3].map(() => replaceLostAwsHost(s.fake.db, computer, lost, { ...s.deps, describe: ec2('running') })));
+        expect(outcomes.filter(o => o === 'started')).toHaveLength(1);
+        expect(outcomes.filter(o => o !== 'started').every(o => o === 'in_flight')).toBe(true);
+        await s.run();
+        expect(s.calls.stop).toBe(1);
+        expect(s.calls.leases).toBe(1);
+    });
+
+    it.each([
+        ['EC2 says stopped (the guest-stop reconcile owns it)', {}, ec2('stopped'), 'ec2_not_running'],
+        ['EC2 says terminated (the lost-instance reconcile owns it)', {}, ec2('terminated'), 'ec2_not_running'],
+        ['EC2 cannot say', {}, ec2(null), 'ec2_unknown'],
+        ['the describe fails', {}, vi.fn(async () => { throw new Error('throttled'); }), 'ec2_unknown'],
+        ['a lifecycle job is pending', { lifecycle_job_id: '33333333-3333-4333-8333-333333333333', lifecycle_digest: 'd'.repeat(64) }, ec2('running'), 'lifecycle_pending'],
+        ['an enrollment is pending', { enroll_nonce_hash: 'e'.repeat(64) }, ec2('running'), 'lifecycle_pending'],
+        ['the epoch already moved', { lease_epoch: 8 }, ec2('running'), 'epoch_moved'],
+        ['the placement is not RUNNING', { state: 'DRAINING' }, ec2('running'), 'not_running'],
+    ] as const)('%s: nothing is stopped or written (%s)', async (_label, row, describe, outcome) => {
+        const s = harness(row as Record<string, unknown>);
+        expect(await replaceLostAwsHost(s.fake.db, computer, lost, { ...s.deps, describe })).toBe(outcome);
+        await s.run();
+        expect(h.writes).toBe(0);
+        expect(s.calls.stop).toBe(0);
+    });
+
+    it('another transition in flight, or a billing gate that would refuse the wake: no stop', async () => {
+        const busy = harness();
+        await switchComputerConfiguration(busy.fake.db, computer, { size: 'cmp-4', requestId: 'click-000001' }, busy.deps);
+        expect(await replaceLostAwsHost(busy.fake.db, computer, lost, { ...busy.deps, describe: ec2('running') })).toBe('transition_busy');
+        const gated = harness();
+        h.metadata = {}; h.writes = 0; h.gate = { allowed: false, reason: 'fair_use_paused' };
+        expect(await replaceLostAwsHost(gated.fake.db, computer, lost, { ...gated.deps, describe: ec2('running') })).toBe('not_entitled');
+        await gated.run();
+        expect(h.writes).toBe(0);
+        expect(gated.calls.stop).toBe(0);
+    });
+
+    it('every outcome is one bounded aws-host-replace line (computer8, epoch, outcome)', async () => {
+        const info = vi.mocked(console.info);
+        const s = harness();
+        await replaceLostAwsHost(s.fake.db, computer, lost, { ...s.deps, describe: ec2('stopped') });
+        const lines = info.mock.calls.map(c => String(c[0])).filter(l => l.includes('"event":"aws-host-replace"')).map(l => JSON.parse(l) as Record<string, unknown>);
+        expect(lines).toEqual([{ event: 'aws-host-replace', computer8: 'abcdefab', generation: 3, leaseEpoch: 7, outcome: 'ec2_not_running' }]);
+    });
+
+    describe('while the replacement is in flight the routes answer it, and the stop hold never holds it', () => {
+        const inFlight = (over: Partial<ComputerTransition> = {}) => record({ phase: 'waking', reason: null, wakingAt: new Date(Date.now() - 5_000).toISOString(),
+            stoppingAt: new Date(Date.now() - 60_000).toISOString(), requestedAt: new Date(Date.now() - 61_000).toISOString(), endedAt: null, ...over });
+        /** The fake placement DB plus the last run's end (`ezil_compute_usage`), 0.23 s ago. */
+        const withLastStop = (s: ReturnType<typeof harness>) => ({ ...s.fake.db, execute: async (query: Parameters<typeof s.fake.db.execute>[0]) =>
+            new PgDialect().sqlToQuery(query).sql.includes('placement:usage-last-stop') ? [{ stopped_at: new Date(Date.now() - 230) }] : s.fake.db.execute(query) });
+
+        it('STOPPED mid-replacement: sandbox_starting with the launch budget, never computer_stopped', async () => {
+            const s = harness({ state: 'STOPPED' });
+            h.metadata = { transition: inFlight() };
+            expect(await hostReplacementAnswer(s.fake.db, computer)).toEqual({ ok: false, error: 'host_replacing', errorCode: 'sandbox_starting',
+                retryable: true, provider: 'cloudflare-guacamole', computeProvider: 'aws-ec2', reason: 'sandbox_starting:host_replacing', computeLaunching: true });
+            expect(await stopCooldownAnswer(withLastStop(s), computer)).toBeNull();
+        });
+
+        it('positive controls: a user restart, a finished replacement, or no transition keeps the 60 s hold and answers nothing here', async () => {
+            for (const transition of [inFlight({ requestId: 'restart-0001' }), record({ phase: 'done' }), undefined]) {
+                const s = harness({ state: 'STOPPED' });
+                h.metadata = transition ? { transition } : {};
+                expect(await hostReplacementAnswer(s.fake.db, computer)).toBeNull();
+                expect(await stopCooldownAnswer(withLastStop(s), computer)).toMatchObject({ errorCode: 'computer_stopped' });
+            }
+        });
+
+        it('RUNNING (the lost epoch before its stop, or the new one after) adds no answer', async () => {
+            const s = harness();
+            h.metadata = { transition: inFlight({ phase: 'requested', stoppingAt: null, wakingAt: null }) };
+            expect(await hostReplacementAnswer(s.fake.db, computer)).toBeNull();
+        });
     });
 });
