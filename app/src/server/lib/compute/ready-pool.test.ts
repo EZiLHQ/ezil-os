@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { PlacementDb, PlacementExecutor } from './placement';
-import { leasePoolHost, markPoolHost, planPool, POOL_POLICY, publishPoolClaim, readPoolClaim, readPoolDemand,
+import { leasePoolHost, markPoolHost, planPool, POOL_MAX_SPARE_AGE_HOURS, POOL_MAX_SPARE_AGE_MS, POOL_POLICY, publishPoolClaim, readPoolClaim, readPoolDemand,
     recordPoolEnrollment, recordPoolReady, readPoolReadinessDiagnostics, retireRefusedPoolLease, type PoolClass, type PoolDemand, type PoolHostState } from './ready-pool';
 
 const NOW = new Date('2026-10-23T12:00:00.123Z');
@@ -234,12 +234,20 @@ describe('P8 API boundaries and SQL guards (offline structural checks)', () => {
         for (const fragment of ["state = 'ready'", "health = 'healthy'", 'instance_id IS NOT NULL', 'editor_ready_at IS NOT NULL',
             'editor_ready_at <=', 'ready_at IS NOT NULL', 'ready_at <=', "enrolled_at >", "interval '10 minutes'", 'enrolled_at <=',
             'generation > 0', 'generation <=', 'leased_computer_id IS NULL', 'leased_at IS NULL', 'leased_generation IS NULL', 'lease_token IS NULL',
-            'region =', 'zone_id =', 'instance_type =', 'ORDER BY pool_priority DESC, ready_at ASC, id ASC', 'FOR UPDATE SKIP LOCKED LIMIT 1'])
+            'region =', 'zone_id =', 'instance_type =', 'ORDER BY pool_priority DESC, ready_at DESC, id ASC', 'FOR UPDATE SKIP LOCKED LIMIT 1'])
             expect(query.sql).toContain(fragment);
+        expect(query.sql).not.toContain('ready_at ASC');
         expect(query.sql).toMatch(/enrolled_at > \$\d+::timestamptz - interval '10 minutes'/);
         expect(query.sql).toMatch(/enrolled_at <= \$\d+::timestamptz/);
+        // Incident da062ae8 (FIX-DESIGN §1a): a spare older than POOL_MAX_SPARE_AGE_HOURS is never leased.
+        expect(query.sql).toMatch(/AND ready_at > \$10::timestamptz/);
         expect(query.params).toEqual(['computer', NOW.toISOString(), 2, NOW.toISOString(), c.region, c.zoneId, c.instanceType,
-            NOW.toISOString(), NOW.toISOString(), NOW.toISOString(), NOW.toISOString(), Number.MAX_SAFE_INTEGER]);
+            NOW.toISOString(), NOW.toISOString(), new Date(NOW.getTime() - 4 * 3_600_000).toISOString(),
+            NOW.toISOString(), NOW.toISOString(), Number.MAX_SAFE_INTEGER]);
+    });
+    it('the maximum spare age is a named four-hour constant', () => {
+        expect(POOL_MAX_SPARE_AGE_HOURS).toBe(4);
+        expect(POOL_MAX_SPARE_AGE_MS).toBe(4 * 60 * 60_000);
     });
     it('enrollment and ready writes keep identity, state, lease and freshness predicates', async () => {
         const { db, queries } = capture();
@@ -293,6 +301,19 @@ describe('readPoolDemand', () => {
         const cutoffs = [...spares.matchAll(/\$(\d+)::timestamptz AND enrolled_at < \$(\d+)/g)][0]!.slice(1).map(n => params[Number(n) - 1]);
         expect(cutoffs).toEqual([ago(6).toISOString(), ago(5).toISOString()]);
         expect(text).toContain("json_build_object('poolHostId', id, 'createdAt', created_at, 'enrolledAt', enrolled_at)");
+    });
+    it('da062ae8: a spare past the maximum age is neither a ready spare nor leasable, and planPool retires it as unusable', async () => {
+        const { db, queries } = capture([{ ...aggregate, idle_ready: [{ poolHostId: 'old', readyAt: ago(5 * 60).toISOString(), obsolete: false, unusable: true }] }]);
+        const d = await readPoolDemand(db, c, NOW);
+        expect(d.idleReady).toEqual([{ poolHostId: 'old', readyAt: ago(5 * 60), unusable: true }]);
+        // The same bound cutoff gates every usableReady use: spares, ready and the idle list's `unusable` flag.
+        const { sql: text, params } = queries[0]!;
+        const cutoffs = [...text.matchAll(/AND ready_at > \$(\d+)::timestamptz/g)].map(m => params[Number(m[1]) - 1]);
+        expect(cutoffs).toEqual(Array(3).fill(ago(4 * 60).toISOString()));
+        const room = { regionVcpuCap: 40, vcpuInUse: 0 };
+        expect(planPool(c, { ...d, ...room, spares: 0, ready: 0 }, NOW)).toMatchObject({ retire: ['old'], provision: 2 });
+        // Positive control: a spare inside the age is not retired when the class still needs it.
+        expect(planPool(c, { ...d, ...room, spares: 1, ready: 1, idleReady: [{ poolHostId: 'young', readyAt: ago(60) }] }, NOW).retire).toEqual([]);
     });
     it('queries authoritative tables and guarded demand windows without counting polls or duplicate joins', async () => {
         const { db, queries } = capture([aggregate]); await readPoolDemand(db, c, NOW);
