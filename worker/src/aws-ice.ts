@@ -34,6 +34,7 @@ import {
   awsOriginHostname,
   decodeControlKey,
   signGatewayHeader,
+  type AwsOriginReason,
   type AwsTunnelRecord,
   type FetchLike,
 } from './aws-origin';
@@ -170,15 +171,33 @@ export async function sha256Hex(text: string): Promise<string> {
 
 function originFor(record: AwsTunnelRecord, zone: string): { host: string; key: Uint8Array } {
   const key = decodeControlKey(record.controlKey);
-  if (!key) throw new RelayFailure('aws_origin_unavailable');
+  if (!key) throw new RelayFailure('aws_origin_unavailable', 502, 'control_key_invalid' satisfies AwsOriginReason);
   let host: string;
   try {
     host = awsOriginHostname(record.sandboxId, record.generation, record.leaseEpoch, zone);
   } catch {
-    throw new RelayFailure('aws_origin_unavailable');
+    throw new RelayFailure('aws_origin_unavailable', 502, 'origin_unroutable' satisfies AwsOriginReason);
   }
   return { host, key };
 }
+
+/**
+ * The closed `reason` beside 503 `aws_desktop_unreachable`: which step of the status read or config push failed. The HTTP
+ * status names only a few well-known values (530: Cloudflare reached no connector; 502/503: the host's edge or agent;
+ * 401/403: the gw1 check), so the set stays closed. Never the exception's text, which may hold the URL.
+ */
+export type AwsDesktopUnreachableReason =
+  | 'status_transport' | 'status_unreadable' | 'status_invalid' | 'push_transport'
+  | 'status_http_401' | 'status_http_403' | 'status_http_404' | 'status_http_502' | 'status_http_503' | 'status_http_504'
+  | 'status_http_530' | 'status_http_4xx' | 'status_http_5xx' | 'status_http_other';
+const STATUS_HTTP_REASONS: Partial<Record<number, AwsDesktopUnreachableReason>> = {
+  401: 'status_http_401', 403: 'status_http_403', 404: 'status_http_404', 502: 'status_http_502',
+  503: 'status_http_503', 504: 'status_http_504', 530: 'status_http_530',
+};
+export function desktopStatusHttpReason(status: number): AwsDesktopUnreachableReason {
+  return STATUS_HTTP_REASONS[status] ?? (status >= 500 && status <= 599 ? 'status_http_5xx' : status >= 400 && status <= 499 ? 'status_http_4xx' : 'status_http_other');
+}
+const unreachable = (reason: AwsDesktopUnreachableReason) => new RelayFailure('aws_desktop_unreachable', 503, reason);
 
 /** GW-5 `ice`: push the config; the body's sha256 is in the signed path. */
 export async function pushAwsDesktopConfig(
@@ -240,17 +259,18 @@ export async function readAwsDesktopStatus(
     res = await fetchFn(`https://${host}${DESKTOP_STATUS_PATH}`, { method: 'GET', headers: { [AWS_GATEWAY_HEADER]: header },
       redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
   } catch {
-    throw new RelayFailure('aws_desktop_unreachable', 503);
+    // Never logged or kept: the exception may hold the URL.
+    throw unreachable('status_transport');
   }
-  if (!res.ok) throw new RelayFailure('aws_desktop_unreachable', 503);
+  if (!res.ok) throw unreachable(desktopStatusHttpReason(res.status));
   let d: Record<string, unknown>;
   try {
     d = (await res.json()) as Record<string, unknown>;
   } catch {
-    throw new RelayFailure('aws_desktop_unreachable', 503);
+    throw unreachable('status_unreadable');
   }
   if (d.ok !== true || typeof d.configured !== 'boolean' || typeof d.desktop !== 'string' || typeof d.ice !== 'string') {
-    throw new RelayFailure('aws_desktop_unreachable', 503);
+    throw unreachable('status_invalid');
   }
   const exp = d.expiresAt;
   return {
@@ -411,7 +431,7 @@ async function pushDesktopConfig(p: AwsDesktopParams, status: AwsDesktopStatus):
     res = await pushAwsDesktopConfig(p.record, p.zone, config, bounded, Math.floor(p.nowMs() / 1000));
   } catch (error) {
     if (error instanceof RelayFailure) throw error;
-    throw new RelayFailure('aws_desktop_unreachable', 503);
+    throw unreachable('push_transport');
   }
   let body: Record<string, unknown> = {};
   try {

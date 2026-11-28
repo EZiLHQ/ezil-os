@@ -7,6 +7,7 @@
  * dispatcher. Shipped with the hook in gw-index-hook.patch.
  */
 import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
+import { readFileSync } from 'node:fs';
 
 mock.module('cloudflare:workers', () => ({
   DurableObject: class {},
@@ -17,7 +18,7 @@ mock.module('cloudflare:workers', () => ({
 }));
 
 import vectors from './aws-gateway.vectors.json';
-import { decodeControlKey, verifyGatewayHeader, type FetchLike } from './aws-origin';
+import { AWS_TUNNEL_LOST_AFTER_MS, decodeControlKey, verifyGatewayHeader, type FetchLike } from './aws-origin';
 import { AwsTunnelRegistry, verifyAwsTunnelOrigin, type TunnelStorage } from './aws-tunnels';
 import { deriveNekoCredentials, hmacSha256Hex, PREVIEW_TOKEN_PAYLOAD, mintPreviewCookie, mintPreviewTokenV2, type PreviewTokenV2Claims } from './hmac';
 import { deriveAiProxyToken } from './ai-proxy';
@@ -255,7 +256,7 @@ describe('AWS routing enabled: tunnel → preview → bootstrap → signed origi
     for (let i = 0; i < 2; i++) {
       const response = await worker.fetch(new Request(`https://aws-8443-${SID}-aws.ezil.work/vscode`, { headers: { cookie } }), e);
       expect(response.status).toBe(mode === 'matching' ? 200 : 502);
-      if (mode !== 'matching') expect(await response.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' });
+      if (mode !== 'matching') expect(await response.json()).toEqual({ ok: false, error: 'aws_origin_unavailable', reason: 'record_unavailable' });
     }
     expect(checks).toBe(1);
     expect(forwarded).toBe(mode === 'matching' ? 2 : 0);
@@ -599,7 +600,7 @@ describe('AWS desktop relay through the hook (aws-ice)', () => {
     const host = installAwsHost();
     for (const res of await awsControls(e)) {
       expect(res.status).toBe(502);
-      expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' });
+      expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable', reason: 'record_unavailable' });
     }
     expect(rec.opened).toEqual([]);
     expect(host.paths).toEqual([]);
@@ -612,7 +613,7 @@ describe('AWS desktop relay through the hook (aws-ice)', () => {
     const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied' });
     for (const res of await awsControls(e, claims({ leaseEpoch: 3 }))) {
       expect(res.status).toBe(502);
-      expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' });
+      expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable', reason: 'epoch_mismatch' });
     }
     expect(rec.opened).toEqual([]);
     expect(host.paths).toEqual([]);
@@ -720,6 +721,66 @@ describe('AWS Code surface through the hook', () => {
       log.mockRestore();
     }
     expect(host.bad).toEqual([]);
+  });
+});
+
+// Incident da062ae8: the host's tunnel died about 20 s after a pool claim (needrestart restarted the supervisor, whose
+// SIGTERM wiped the token); every open then answered a transient code until the idle stop.
+describe('AWS tunnel loss through the hook', () => {
+  it('a verified connector that vanishes: connector_lost at once, then the final 503 aws_tunnel_lost after 45 s', async () => {
+    const t0 = 1_800_000_000_000;
+    const now = spyOn(Date, 'now').mockReturnValue(t0);
+    const logs: string[] = [];
+    const spies = (['log', 'info', 'warn', 'error'] as const).map((m) => spyOn(console, m).mockImplementation((...a: unknown[]) => {
+      logs.push(a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' '));
+    }));
+    try {
+      let origins = ['13.200.1.2'];
+      const tunnelFetch: FetchLike = async (url, init) => (init.method === 'GET' && url.endsWith('/connections')
+        ? Response.json({ success: true, result: [{ conns: origins.map((origin_ip) => ({ origin_ip })) }] }) : cfApiFetch(url));
+      const e = env({ AWS_ROUTING_ENABLED: '1' }, tunnelFetch);
+      expect((await worker.fetch(await signed('POST', '/internal/aws/tunnels', tunnelBody), e)).status).toBe(200);
+      const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied' });
+      const ask = async (c = claims()) => {
+        const r = await worker.fetch(await signed('POST', '/sandbox/preview', previewBody, c), e);
+        return [r.status, await r.json()];
+      };
+      expect((await ask())[0]).toBe(200);
+      // The tunnel goes: Cloudflare lists no connector and answers its hostname with 530.
+      origins = [];
+      const hostFetch = globalThis.fetch;
+      const originHost = `c-${SID}-g1-e2.${ORIGIN_ZONE}`;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => (new URL(String(input)).hostname === originHost
+        ? new Response(`error code: 1033 ${originHost}`, { status: 530 }) : hostFetch(input, init))) as typeof fetch;
+      now.mockReturnValue(t0 + 20_000);
+      // Still inside the 60 s verification: the status read fails, the connector is rechecked at once.
+      expect(await ask()).toEqual([503, { ok: false, error: 'aws_desktop_unreachable', reason: 'connector_lost' }]);
+      now.mockReturnValue(t0 + 20_000 + AWS_TUNNEL_LOST_AFTER_MS - 1);
+      expect(await ask()).toEqual([502, { ok: false, error: 'aws_origin_unavailable', reason: 'connector_lost' }]);
+      now.mockReturnValue(t0 + 20_000 + AWS_TUNNEL_LOST_AFTER_MS);
+      expect(await ask()).toEqual([503, { ok: false, error: 'aws_tunnel_lost' }]);
+      // Another epoch's claims are never told this one is lost.
+      expect(await ask(claims({ leaseEpoch: 3 }))).toEqual([502, { ok: false, error: 'aws_origin_unavailable', reason: 'epoch_mismatch' }]);
+      // Each step logged its code (the preview line) and the registry its event; never a URL or the host's answer.
+      expect(logs.some((l) => l.includes('[aws-tunnels] connector_lost'))).toBe(true);
+      expect(logs.some((l) => l.includes('aws_tunnel_lost'))).toBe(true);
+      for (const l of logs) for (const secret of [originHost, '1033', vectors.controlKeyBase64, '13.200.1.2']) expect(l).not.toContain(secret);
+      // The connector comes back (same host, same epoch): open.
+      origins = ['13.200.1.2'];
+      globalThis.fetch = hostFetch;
+      expect((await ask())[0]).toBe(200);
+      expect(host.bad).toEqual([]);
+    } finally {
+      now.mockRestore();
+      for (const s of spies) s.mockRestore();
+    }
+  });
+
+  it('aws_tunnel_lost is a public code (otherwise index json() would answer internal_error)', () => {
+    const source = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+    const list = /const PUBLIC_ERROR_CODES = \[([\s\S]*?)\] as const;/.exec(source)![1]!;
+    const codes = new Set([...list.matchAll(/'([^']+)'/g)].map((m) => m[1]));
+    expect(['aws_tunnel_lost', 'aws_origin_unavailable', 'aws_desktop_unreachable', 'tunnel_origin_mismatch'].filter((c) => !codes.has(c))).toEqual([]);
   });
 });
 

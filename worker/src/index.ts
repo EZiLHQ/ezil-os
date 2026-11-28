@@ -74,8 +74,8 @@ import { assertAcceptanceScope, parseAcceptanceFault, activeAcceptanceFault, fai
 import { getSandbox, proxyToSandbox, type Sandbox, type SandboxEnv } from '@cloudflare/sandbox';
 // AWS computers (GATEWAY-CONTRACT-v1). All logic lives in these two modules; this file only
 // dispatches to them, behind AWS_ROUTING_ENABLED (default off). See ./aws-origin.ts.
-import { awsPreviewSurface, awsRoutingEnabled, handleAwsBrowserHost, handleAwsPreview, parseAwsBrowserHost, resolveAwsOriginZone, type AwsTunnelRecord } from './aws-origin';
-import { AwsTunnelRegistry, lookupAwsTunnel, lookupAwsTunnelForBrowser, routeAwsTunnels, verifyAwsTunnelOrigin, REGISTRY_PATHS, type RegistryFor } from './aws-tunnels';
+import { awsPreviewSurface, awsRoutingEnabled, handleAwsBrowserHost, handleAwsPreview, parseAwsBrowserHost, resolveAwsOriginZone, type AwsOriginReason, type AwsTunnelRecord } from './aws-origin';
+import { AwsTunnelRegistry, lookupAwsTunnel, lookupAwsTunnelForBrowser, readAwsConnectorState, routeAwsTunnels, verifyAwsTunnelOrigin, REGISTRY_PATHS, type RegistryFor } from './aws-tunnels';
 // The streamed desktop's TURN relay on an AWS host (no inbound rule): config push + in-place renewal.
 import { awsCodeServerAnswers, awsRelayRefresh, awsScreenDesktop, ensureAwsDesktop, ensureAwsDesktopConfig, type RelayMint, type ScreenDesktop } from './aws-ice';
 // Not exported from here: workerd treats every named export of the entry module as a handler.
@@ -821,7 +821,7 @@ const PUBLIC_ERROR_CODES = [
   'ai_credential_storage_failed', 'ai_proxy_not_configured', 'already_exists', 'already_imported',
   'already_migrated',
   'aws_desktop_config_refused', 'aws_desktop_failed', 'aws_desktop_starting', 'aws_desktop_unreachable',
-  'aws_origin_starting', 'aws_origin_unavailable', 'aws_preview_auth_required', 'aws_routing_disabled',
+  'aws_origin_starting', 'aws_origin_unavailable', 'aws_preview_auth_required', 'aws_routing_disabled', 'aws_tunnel_lost',
   'bad_request', 'body_too_large', 'browser_response_too_large', 'browser_sidecar_disabled',
   'browser_sidecar_unreachable', 'browser_verb_method_mismatch', 'browser_verb_missing',
   'browser_verb_not_allowed', 'capture_failed', 'chunk_mismatch', 'chunk_unavailable', 'commit_in_progress',
@@ -4674,7 +4674,8 @@ async function awsControlTarget(env: Env, request: Request, name: string, prefix
     // opening, and so waking, a Cloudflare Sandbox of the same name.
     if (!record || !zone || record.computerId !== v2c.computerId || record.sandboxId !== v2c.sandboxId
       || record.generation !== v2c.generation || record.leaseEpoch !== v2c.leaseEpoch) {
-      return json({ ok: false, error: 'aws_origin_unavailable' }, 502);
+      const reason: AwsOriginReason = !registry ? 'routing_disabled' : !zone ? 'zone_unconfigured' : !record ? 'record_unavailable' : 'epoch_mismatch';
+      return json({ ok: false, error: 'aws_origin_unavailable', reason }, 502);
     }
   } else if (!record || !zone) {
     return null;
@@ -4695,7 +4696,7 @@ function awsDesktopAiConfig(env: Env, record: AwsTunnelRecord) {
       method: 'POST', body: JSON.stringify({ generation: record.generation, leaseEpoch: record.leaseEpoch, bootId }),
     }));
     const { nonce } = await res.json() as { nonce: string | null };
-    if (!res.ok || !nonce) throw new RelayFailure('aws_origin_unavailable');
+    if (!res.ok || !nonce) throw new RelayFailure('aws_origin_unavailable', 502, 'ai_nonce_refused' satisfies AwsOriginReason);
     const previewZone = resolvePreviewZoneRoot(env.SANDBOX_PREVIEW_ZONE_ROOT);
     return { baseUrl: `https://aws-${CODE_PREVIEW_PORT}-${record.sandboxId}-aws.${previewZone}/ai/v1`,
       proxyToken: await deriveAiProxyToken(secret, record.sandboxId, nonce) };
@@ -4715,7 +4716,7 @@ function awsRestartPush(env: Env, record: AwsTunnelRecord) {
     }));
     if (res.status === 409) return null;
     const { at } = await res.json() as { at?: unknown };
-    if (!res.ok || typeof at !== 'number') throw new RelayFailure('aws_origin_unavailable');
+    if (!res.ok || typeof at !== 'number') throw new RelayFailure('aws_origin_unavailable', 502, 'restart_push_failed' satisfies AwsOriginReason);
     return at;
   };
 }
@@ -5113,7 +5114,7 @@ async function handlePreview(
         const awsFetch = (input: string, init: RequestInit) => fetch(input, init);
         // The desktop's TURN relay and config: per-epoch config push, then in-place renewal (./aws-ice).
         const desktop = async (record: AwsTunnelRecord) => {
-          if (!zone) throw new RelayFailure('aws_origin_unavailable');
+          if (!zone) throw new RelayFailure('aws_origin_unavailable', 502, 'zone_unconfigured' satisfies AwsOriginReason);
           return { record, zone, fetch: awsFetch, nowMs: Date.now,
             aiConfig: awsDesktopAiConfig(env, record), restartPush: awsRestartPush(env, record),
             neko: await deriveNekoCredentials(env, record.sandboxId), mint: awsRelayMint(env) };
@@ -5124,6 +5125,8 @@ async function handlePreview(
           zoneRoot: resolvePreviewZoneRoot(env.SANDBOX_PREVIEW_ZONE_ROOT),
           lookup: (sid) => lookupAwsTunnel(registry, sid),
           verifyOrigin: (sid) => verifyAwsTunnelOrigin(registry, sid),
+          // After a refusal: why, and whether this epoch's verified connector is lost (503 aws_tunnel_lost).
+          connectorState: (sid) => readAwsConnectorState(registry, sid),
           ensureDesktop: async (record) => ensureAwsDesktop(await desktop(record)),
           // Code and the hosted app wait for the applied desktop config, never the desktop's relay (aws-origin.ts).
           surface: awsPreviewSurface(body.surface),

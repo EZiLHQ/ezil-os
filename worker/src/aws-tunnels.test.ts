@@ -5,7 +5,8 @@
  */
 import { describe, expect, it, spyOn } from 'bun:test';
 import vectors from './aws-gateway.vectors.json';
-import { handleAwsBrowserHost, handleAwsPreview, type AwsTunnelRecord, type FetchLike } from './aws-origin';
+import { AWS_CONNECTOR_RECHECK_MS, AWS_TUNNEL_LOST_AFTER_MS, handleAwsBrowserHost, handleAwsPreview, type AwsTunnelRecord, type FetchLike } from './aws-origin';
+import { RelayFailure } from './relay-refresh';
 import { mintPreviewCookie, type PreviewTokenV2Claims } from './hmac';
 import {
   AwsTunnelRegistry,
@@ -14,6 +15,7 @@ import {
   isPublicIpv4,
   lookupAwsTunnel,
   lookupAwsTunnelForBrowser,
+  readAwsConnectorState,
   verifyAwsTunnelOrigin,
   routeAwsTunnels,
   TunnelApiError,
@@ -736,7 +738,7 @@ describe('browser lookup origin verification', () => {
     f.state.disconnected = failure === 'error';
     const response = await f.browser();
     expect(response.status).toBe(502);
-    expect(await response.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' });
+    expect(await response.json()).toEqual({ ok: false, error: 'aws_origin_unavailable', reason: 'record_unavailable' });
     expect(await f.getForBrowser()).toBeNull();
     expect(f.storage.map.get('tunnel')).toEqual(created);
     expect(f.storage.map.has('fenced_epoch')).toBe(false);
@@ -765,7 +767,7 @@ describe('browser lookup origin verification', () => {
       f.state.origins = [a, b];
       const response = await f.browser();
       expect(response.status).toBe(502);
-      expect(await response.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' });
+      expect(await response.json()).toEqual({ ok: false, error: 'aws_origin_unavailable', reason: 'record_unavailable' });
       expect(f.storage.map.has('tunnel')).toBe(false);
       expect(f.storage.map.get('fenced_epoch')).toBe(2);
       expect(await f.getForBrowser()).toBeNull();
@@ -845,6 +847,186 @@ describe('browser lookup origin verification', () => {
     expect(storage.map.has('tunnel')).toBe(false);
     expect(storage.map.get('fenced_epoch')).toBe(2);
     expect(calls).toEqual(['list tun-1', 'deleteDns dns-1', 'deleteTunnel tun-1']);
+  });
+});
+
+// Incident da062ae8: a pool host's connector vanished after it verified (its token was wiped on a needrestart SIGTERM),
+// and the open answered the transient 502 until the idle stop. The registry now records the loss, rechecks a failed
+// open past the TTL, and keeps a tombstone of why a record was destroyed.
+describe('connector loss, forced recheck and tombstones', () => {
+  const subject = { computerId: CID, generation: 1, leaseEpoch: 2 };
+  async function verified(over: Partial<CloudflareTunnelApi> = {}) {
+    const s = memStorage(); const f = fakeApi(over);
+    const clock = { now: 1_000_000 };
+    const svc = createAwsTunnelService({ api: f.api, storage: s, zone: ZONE, nowMs: () => clock.now });
+    expect((await svc.create(claims(), body())).status).toBe(200);
+    expect(await svc.verifyOrigin()).toBe('verified');
+    const lists = () => f.calls.filter((c) => c === 'list tun-1').length;
+    return { s, f, clock, svc, lists, rec: () => s.map.get('tunnel') as AwsTunnelRecord };
+  }
+
+  it('a VERIFIED connector found gone is stamped once (first time kept), is never fresh, and clears when it verifies again', async () => {
+    const t = await verified();
+    t.clock.now += 60_000;
+    t.f.api.listConnectorOrigins = async () => [];
+    const lost = await captureConsole(() => t.svc.get());
+    expect(lost.result).toBeNull();
+    expect(t.rec().connectorLostAt).toBe(1_060_000);
+    expect(t.rec().originVerified).toBe(true);
+    expect(lost.warn).toEqual([['[aws-tunnels] connector_lost', subject]]);
+    for (const secret of [vectors.controlKeyBase64, '13.200.1.2', ZONE, 'tun-1']) expect(lost.text).not.toContain(secret);
+    t.clock.now += 5_000;
+    const again = await captureConsole(() => t.svc.get());
+    expect(again.result).toBeNull();
+    expect(t.rec().connectorLostAt).toBe(1_060_000);
+    expect(again.warn).toEqual([]);
+    // Back from the instance's address: verified, stamp gone, one line.
+    t.f.api.listConnectorOrigins = async () => ['13.200.1.2'];
+    const back = await captureConsole(() => t.svc.get());
+    expect(back.result?.originVerifiedAt).toBe(1_065_000);
+    expect(t.rec().connectorLostAt).toBeUndefined();
+    expect(JSON.parse(back.text)[0]).toEqual([['[aws-tunnels] connector_restored', { ...subject, lostForMs: 5_000 }]]);
+  });
+
+  it('a failed list never stamps; an unverified (booting) record never stamps', async () => {
+    const t = await verified();
+    t.clock.now += 60_000;
+    t.f.api.listConnectorOrigins = async () => { throw new TunnelApiError('cf_api_503'); };
+    expect(await t.svc.get()).toBeNull();
+    expect(t.rec().connectorLostAt).toBeUndefined();
+    const s = memStorage(); const f = fakeApi({ listConnectorOrigins: async () => [] });
+    const svc = createAwsTunnelService({ api: f.api, storage: s, zone: ZONE });
+    await svc.create(claims(), body());
+    expect(await svc.verifyOrigin()).toBe('not_connected');
+    expect(await svc.connectorState()).toEqual({ live: { ...subject, check: 'empty' } });
+    expect((s.map.get('tunnel') as AwsTunnelRecord).connectorLostAt).toBeUndefined();
+  });
+
+  it('connectorState rechecks past the 60 s TTL at once, reuses a list under 10 s old, and reports how long it has been lost', async () => {
+    const t = await verified();
+    expect(t.lists()).toBe(1);
+    // Still fresh (verified 1 ms ago for the TTL), but the host's status did not answer: list now, not in a minute.
+    t.clock.now += 1;
+    t.f.api.listConnectorOrigins = async (id) => { t.f.calls.push(`list ${id}`); return []; };
+    expect(await t.svc.connectorState()).toEqual({ live: { ...subject, check: 'verified' } }); // the 1 ms-old list
+    expect(t.lists()).toBe(1);
+    t.clock.now += AWS_CONNECTOR_RECHECK_MS;
+    expect(await t.svc.connectorState()).toEqual({ live: { ...subject, check: 'empty', lostForMs: 0 } });
+    expect(t.lists()).toBe(2);
+    const lostAt = t.rec().connectorLostAt!;
+    // The lookup the open made first lists; the account right after reuses that list.
+    t.clock.now = lostAt + AWS_TUNNEL_LOST_AFTER_MS;
+    expect(await t.svc.get()).toBeNull();
+    expect(await t.svc.connectorState()).toEqual({ live: { ...subject, check: 'empty', lostForMs: AWS_TUNNEL_LOST_AFTER_MS } });
+    expect(t.lists()).toBe(3);
+    // A list that failed is reported as such (never lost), and is not reused as an empty one.
+    t.clock.now += AWS_CONNECTOR_RECHECK_MS;
+    t.f.api.listConnectorOrigins = async (id) => { t.f.calls.push(`list ${id}`); throw new TunnelApiError('cf_api_transport'); };
+    expect(await t.svc.connectorState()).toEqual({ live: { ...subject, check: 'error', lostForMs: 55_000 } });
+    expect(t.lists()).toBe(4);
+  });
+
+  it('tombstones: the app\'s removal and a foreign connector, each written with the fence before teardown; the next epoch\'s create writes none', async () => {
+    // app_remove, even when the teardown fails.
+    for (const fails of [false, true]) {
+      const t = await verified();
+      if (fails) t.f.api.deleteTunnel = async () => { throw new TunnelApiError('cf_api_403'); };
+      const removed = await captureConsole(() => t.svc.remove(claims(), JSON.stringify(subject)));
+      expect(removed.result.status).toBe(fails ? 502 : 200);
+      expect(t.s.map.get('destroyed')).toEqual({ cause: 'app_remove', ...subject, at: 1_000_000 });
+      expect(t.s.map.get('fenced_epoch')).toBe(2);
+      expect(JSON.parse(removed.text)[0]).toEqual([['[aws-tunnels] tunnel_destroyed', { cause: 'app_remove', ...subject }]]);
+      expect(await t.svc.connectorState()).toEqual({ live: null, destroyed: { cause: 'app_remove', ...subject } });
+    }
+    // mismatch_destroy, from any check (here the forced one), even when the teardown fails.
+    for (const fails of [false, true]) {
+      const t = await verified();
+      t.f.api.listConnectorOrigins = async () => ['13.200.1.2', '203.0.113.9'];
+      if (fails) t.f.api.deleteDnsRecord = async () => { throw new TunnelApiError('cf_api_403'); };
+      t.clock.now += AWS_CONNECTOR_RECHECK_MS;
+      const state = await captureConsole(() => t.svc.connectorState());
+      expect(state.result).toEqual({ live: null, destroyed: { cause: 'mismatch_destroy', ...subject } });
+      expect(t.s.map.get('destroyed')).toEqual({ cause: 'mismatch_destroy', ...subject, at: 1_010_000 });
+      for (const secret of [vectors.controlKeyBase64, '13.200.1.2', '203.0.113.9', ZONE]) expect(state.text).not.toContain(secret);
+    }
+    // The fence-first replacement by the next epoch: no tombstone, the new record answers.
+    const t = await verified();
+    expect((await t.svc.create(claims({ leaseEpoch: 3 }), body({ leaseEpoch: 3 }))).status).toBe(200);
+    expect(t.s.map.has('destroyed')).toBe(false);
+    expect((await t.svc.connectorState()).destroyed).toBeUndefined();
+  });
+
+  it('round trip through the real registry object and the open: verified, lost, 45 s, final, restored', async () => {
+    const storage = memStorage();
+    const state = { now: 5_000_000, origins: ['13.200.1.2'] as string[], apiDown: false };
+    let lists = 0;
+    const apiFetch: FetchLike = async (url, init) => {
+      const path = new URL(url).pathname.replace('/client/v4', '');
+      if (init.method === 'GET' && path.endsWith('/connections')) {
+        lists++;
+        if (state.apiDown) return new Response('{}', { status: 503 });
+        return Response.json({ success: true, result: [{ conns: state.origins.map((origin_ip) => ({ origin_ip })) }] });
+      }
+      const result = path.endsWith('/token') ? 'tunnel-token-0123456789' : init.method === 'GET' ? [] : { id: path.endsWith('/dns_records') ? 'did' : 'tid' };
+      return Response.json({ success: true, result });
+    };
+    const registry = new AwsTunnelRegistry({ storage }, {
+      AWS_TUNNEL_CF_ACCOUNT_ID: 'acct', AWS_TUNNEL_CF_ZONE_ID: 'zone', AWS_TUNNEL_CF_API_TOKEN: 'test-token',
+      AWS_ORIGIN_ZONE: ZONE, AWS_ORIGIN_ZONE_ALLOWLIST: ZONE,
+    }, apiFetch, undefined, () => state.now);
+    const registryFor = () => registry;
+    expect((await routeAwsTunnels('POST', claims(), body(), registryFor)).status).toBe(200);
+    let statusFails = false;
+    const open = async (c = claims()) => {
+      const res = await handleAwsPreview(c, {
+        zone: ZONE, zoneRoot: 'preview.example.org', secrets: ['round-trip-secret'], nowMs: () => state.now,
+        lookup: (sid) => lookupAwsTunnel(registryFor, sid),
+        verifyOrigin: (sid) => verifyAwsTunnelOrigin(registryFor, sid),
+        connectorState: (sid) => readAwsConnectorState(registryFor, sid),
+        ensureDesktop: async () => {
+          if (statusFails) throw new RelayFailure('aws_desktop_unreachable', 503, 'status_http_530');
+          return { state: 'ready', relay: { runtimeId: 'c'.repeat(32), expiresAt: state.now + 600_000 } };
+        },
+      });
+      const json = (await res.json()) as Record<string, unknown>;
+      return [res.status, json.ok === true ? 'ok' : `${json.error}${json.reason ? `:${json.reason}` : ''}`];
+    };
+    expect(await open()).toEqual([200, 'ok']);
+    // The host's tunnel dies 20 s later; the verification is still fresh, so the open reaches the status read.
+    state.now += 20_000;
+    state.origins = [];
+    statusFails = true;
+    expect(await open()).toEqual([503, 'aws_desktop_unreachable:connector_lost']);
+    const lostAt = state.now;
+    expect((storage.map.get('tunnel') as AwsTunnelRecord).connectorLostAt).toBe(lostAt);
+    // Never fresh again until it verifies: the lookup lists, finds nothing, and the open says why.
+    state.now += 3_000;
+    expect(await open()).toEqual([502, 'aws_origin_unavailable:connector_lost']);
+    state.now = lostAt + AWS_TUNNEL_LOST_AFTER_MS - 1;
+    expect(await open()).toEqual([502, 'aws_origin_unavailable:connector_lost']);
+    // A Cloudflare API outage is never a lost tunnel.
+    state.now = lostAt + AWS_TUNNEL_LOST_AFTER_MS;
+    state.apiDown = true;
+    expect(await open()).toEqual([502, 'aws_origin_unavailable:connector_check_failed']);
+    state.apiDown = false;
+    state.now += AWS_CONNECTOR_RECHECK_MS;
+    expect(await open()).toEqual([503, 'aws_tunnel_lost']);
+    expect(await open()).toEqual([503, 'aws_tunnel_lost']);
+    // Claims of another epoch are never told this one is lost.
+    expect(await open(claims({ leaseEpoch: 3 }))).toEqual([502, 'aws_origin_unavailable:epoch_mismatch']);
+    // The connector comes back: open again.
+    state.origins = ['13.200.1.2'];
+    statusFails = false;
+    expect(await open()).toEqual([200, 'ok']);
+    expect((storage.map.get('tunnel') as AwsTunnelRecord).connectorLostAt).toBeUndefined();
+    // At most one connector list per open, and none while the verification is fresh.
+    const before = lists;
+    state.now += 1_000;
+    expect(await open()).toEqual([200, 'ok']);
+    expect(lists).toBe(before);
+    // The app removes it: the next open says so.
+    expect((await routeAwsTunnels('DELETE', claims(), JSON.stringify({ computerId: CID, generation: 1, leaseEpoch: 2 }), registryFor)).status).toBe(200);
+    expect(await open()).toEqual([502, 'aws_origin_unavailable:app_remove']);
   });
 });
 

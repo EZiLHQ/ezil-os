@@ -94,11 +94,11 @@ describe('unavailable AWS Code origin', () => {
     for (const req of [await authed('/', { 'sec-fetch-dest': 'empty', accept: '*/*' }), await authed('/api'), await authed('/asset.js'),
       await authed('/', { 'sec-fetch-dest': 'iframe' }, 'POST'), await authed('/', { upgrade: 'websocket', 'sec-fetch-dest': 'iframe' })]) {
       const h = setup(), res = (await handleAwsBrowserHost(req, new URL(req.url), h.d))!;
-      expect(res.status).toBe(502); expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' }); expect(h.counts()[1]).toBe(0);
+      expect(res.status).toBe(502); expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable', reason: 'record_unavailable' }); expect(h.counts()[1]).toBe(0);
     }
     const other = new Request(base.replace('aws-8443-', 'aws-3002-') + '/', { headers: { 'sec-fetch-dest': 'iframe', cookie: `ezil_preview=${await mintPreviewCookie(secret, sid)}` } });
     const h = setup(), res = (await handleAwsBrowserHost(other, new URL(other.url), h.d))!;
-    expect(res.status).toBe(502); expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' });
+    expect(res.status).toBe(502); expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable', reason: 'record_unavailable' });
   });
   it("a gateway 502/503/504 for the document becomes the recovery document; code-server's own answers and assets pass through", async () => {
     for (const status of [502, 503, 504]) {
@@ -129,7 +129,10 @@ describe('unavailable AWS Code origin', () => {
     await expectRecovery((await handleAwsBrowserHost(doc, new URL(doc.url), h.d))!, h.counts(), 0);
     const asset = await authed('/asset.js');
     const res = (await handleAwsBrowserHost(asset, new URL(asset.url), h.d))!;
-    expect(res.status).toBe(502); expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' });
+    // The thrown text (which may hold the origin URL) is never reflected: only the closed reason.
+    const text = await res.text();
+    expect(res.status).toBe(502); expect(JSON.parse(text)).toEqual({ ok: false, error: 'aws_origin_unavailable', reason: 'origin_fetch_failed' });
+    expect(text).not.toContain('DO_NOT_REFLECT'); expect(text).not.toContain('secret.origin.invalid');
   });
   it('the 502 document reflects nothing from the request and links only the fixed trusted OS origin', async () => {
     const req = request('/?parentOrigin=https://attacker.invalid', { 'sec-fetch-dest': 'iframe', referer: 'https://attacker.invalid/', host: 'attacker.invalid' });

@@ -8,6 +8,7 @@ import { describe, expect, it } from 'bun:test';
 import vectors from './aws-gateway.vectors.json';
 import {
   AWS_EDGE_PORTS,
+  AWS_TUNNEL_LOST_AFTER_MS,
   awsBrowserUrl,
   AWS_GATEWAY_HEADER,
   awsOriginHostname,
@@ -22,10 +23,12 @@ import {
   sendAwsControl,
   signGatewayHeader,
   verifyGatewayHeader,
+  type AwsConnectorState,
   type AwsTunnelRecord,
   type FetchLike,
 } from './aws-origin';
 import { mintPreviewBootstrapToken, mintPreviewCookie, type PreviewTokenV2Claims } from './hmac';
+import { RelayFailure } from './relay-refresh';
 
 const KEY = decodeControlKey(vectors.controlKeyBase64)!;
 const SECRET = 'aws-origin-test-secret';
@@ -172,8 +175,12 @@ describe('proxyToAwsOrigin', () => {
   it('a port outside the edge set or a bad control key fails closed without fetching', async () => {
     const f = captureFetch();
     const req = new Request(`https://x/`);
-    expect((await proxyToAwsOrigin(req, new URL(req.url), record(), ZONE, 9223, f.fetch, 1)).status).toBe(502);
-    expect((await proxyToAwsOrigin(req, new URL(req.url), record({ controlKey: 'bad' }), ZONE, 8181, f.fetch, 1)).status).toBe(502);
+    const port = await proxyToAwsOrigin(req, new URL(req.url), record(), ZONE, 9223, f.fetch, 1);
+    expect([port.status, await port.json()]).toEqual([502, { ok: false, error: 'aws_origin_unavailable', reason: 'port_not_allowed' }]);
+    const key = await proxyToAwsOrigin(req, new URL(req.url), record({ controlKey: 'bad' }), ZONE, 8181, f.fetch, 1);
+    expect([key.status, await key.json()]).toEqual([502, { ok: false, error: 'aws_origin_unavailable', reason: 'control_key_invalid' }]);
+    const unroutable = await proxyToAwsOrigin(req, new URL(req.url), record({ sandboxId: 'Bad' }), ZONE, 8181, f.fetch, 1);
+    expect([unroutable.status, await unroutable.json()]).toEqual([502, { ok: false, error: 'aws_origin_unavailable', reason: 'origin_unroutable' }]);
     expect(f.calls.length).toBe(0);
   });
 });
@@ -234,13 +241,14 @@ describe('handleAwsBrowserHost', () => {
     expect((await call('/', d, { headers: { cookie: `ezil_preview=${other}` } }))!.status).toBe(401);
     expect(f.calls.length).toBe(0);
   });
-  it('valid cookie but no record, a record for another sandbox, or an unverified origin: 502', async () => {
+  it('valid cookie but no record, a record for another sandbox, or an unverified origin: 502 with its reason', async () => {
     const cookie = `ezil_preview=${await mintPreviewCookie(SECRET, SID)}`;
-    for (const lookup of [async () => null, async () => record({ sandboxId: 'guac-x-y' }), async () => record({ originVerified: false })]) {
+    for (const [lookup, reason] of [[async () => null, 'record_unavailable'], [async () => record({ sandboxId: 'guac-x-y' }), 'record_unavailable'],
+      [async () => record({ originVerified: false }), 'origin_unverified'], [async () => record({ connectorLostAt: Date.now() }), 'origin_unverified']] as const) {
       const { f, d } = deps({ lookup });
       const res = (await call('/', d, { headers: { cookie } }))!;
       expect(res.status).toBe(502);
-      expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable' });
+      expect(await res.json()).toEqual({ ok: false, error: 'aws_origin_unavailable', reason });
       expect(f.calls.length).toBe(0);
     }
   });
@@ -342,6 +350,111 @@ describe('handleAwsPreview', () => {
   });
   it('no secret: 401', async () => {
     expect((await handleAwsPreview(claims(), deps({ secrets: [] }))).status).toBe(401);
+  });
+
+  // Incident da062ae8: a verified connector that vanished kept the open answering the transient 502 until the idle
+  // stop. Every refusal now names its reason, and one lost for AWS_TUNNEL_LOST_AFTER_MS is a final 503 aws_tunnel_lost.
+  describe('connector loss and refusal reasons (incident da062ae8)', () => {
+    const answer = async (res: Response) => [res.status, await res.json()] as const;
+    const refused = (reason: string) => [502, { ok: false, error: 'aws_origin_unavailable', reason }] as const;
+    const LOST = [503, { ok: false, error: 'aws_tunnel_lost' }] as const;
+    const live = (over: Partial<NonNullable<AwsConnectorState['live']>> = {}): AwsConnectorState =>
+      ({ live: { computerId: CID, generation: 1, leaseEpoch: 2, check: 'empty', lostForMs: 0, ...over } });
+    const asked = (state: AwsConnectorState | null | Error) => {
+      const calls: string[] = [];
+      return { calls, connectorState: async (sid: string) => { calls.push(sid); if (state instanceof Error) throw state; return state; } };
+    };
+
+    it('each guard says which: provider, zone, sandbox, epoch', async () => {
+      expect(await answer(await handleAwsPreview(claims({ provider: 'cloudflare' }), deps()))).toEqual(refused('provider_not_aws'));
+      expect(await answer(await handleAwsPreview(claims(), deps({ zone: null })))).toEqual(refused('zone_unconfigured'));
+      expect(await answer(await handleAwsPreview(claims(), deps({ zoneRoot: '' })))).toEqual(refused('zone_unconfigured'));
+      expect(await answer(await handleAwsPreview(claims({ sandboxId: 'Guac-X' }), deps()))).toEqual(refused('sandbox_unroutable'));
+      for (const c of [claims({ leaseEpoch: 3 }), claims({ generation: 2 }), claims({ computerId: '1b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b' })]) {
+        const s = asked(live());
+        expect(await answer(await handleAwsPreview(c, deps({ connectorState: s.connectorState })))).toEqual(refused('epoch_mismatch'));
+        expect(s.calls).toEqual([]); // a record of another epoch answers for itself: no recheck
+      }
+    });
+
+    it('no record: lost only after 45 s of a fresh EMPTY list for this epoch; before that the transient 502 connector_lost', async () => {
+      expect(AWS_TUNNEL_LOST_AFTER_MS).toBe(45_000);
+      for (const [lostForMs, expected] of [[0, refused('connector_lost')], [44_999, refused('connector_lost')], [45_000, LOST], [600_000, LOST]] as const) {
+        const s = asked(live({ lostForMs }));
+        expect(await answer(await handleAwsPreview(claims(), deps({ lookup: async () => null, connectorState: s.connectorState })))).toEqual(expected);
+        expect(s.calls).toEqual([SID]);
+      }
+    });
+
+    it('never lost on anything but this epoch\'s fresh empty list: API error, verified, never verified, other epoch, tombstones', async () => {
+      const cases: Array<[AwsConnectorState | null | Error, ReturnType<typeof refused>]> = [
+        // A Cloudflare API failure proves nothing, however long ago the loss was recorded.
+        [live({ check: 'error', lostForMs: 600_000 }), refused('connector_check_failed')],
+        // The connector came back between the lookup and the account.
+        [live({ check: 'verified', lostForMs: undefined }), refused('record_unavailable')],
+        // A first boot whose connector never verified is starting, never lost.
+        [live({ lostForMs: undefined }), refused('origin_unverified')],
+        // Another epoch's record, lost or not.
+        [live({ leaseEpoch: 3, lostForMs: 600_000 }), refused('epoch_mismatch')],
+        // This epoch's tombstone, whatever record came after it.
+        [{ live: null, destroyed: { cause: 'app_remove', computerId: CID, generation: 1, leaseEpoch: 2 } }, refused('app_remove')],
+        [{ live: live({ leaseEpoch: 3 }).live, destroyed: { cause: 'mismatch_destroy', computerId: CID, generation: 1, leaseEpoch: 2 } }, refused('mismatch_destroy')],
+        // Another epoch's tombstone, or nothing at all.
+        [{ live: null, destroyed: { cause: 'app_remove', computerId: CID, generation: 1, leaseEpoch: 1 } }, refused('record_missing')],
+        [{ live: null }, refused('record_missing')],
+        // No account (the registry did not answer, or threw): no detail, never lost.
+        [null, refused('record_unavailable')],
+        [new Error('https://secret.origin.invalid/?token=DO_NOT_REFLECT'), refused('record_unavailable')],
+      ];
+      for (const [state, expected] of cases) {
+        const s = asked(state);
+        const res = await handleAwsPreview(claims(), deps({ lookup: async () => null, connectorState: s.connectorState }));
+        const text = await res.text();
+        expect([res.status, JSON.parse(text)]).toEqual(expected as never);
+        expect(text).not.toContain('DO_NOT_REFLECT');
+      }
+      // Without the dependency (older wiring): today's refusal, with its reason.
+      expect(await answer(await handleAwsPreview(claims(), deps({ lookup: async () => null })))).toEqual(refused('record_unavailable'));
+    });
+
+    it('the host\'s status not answering behind a fresh verification rechecks the connector at once', async () => {
+      const unreachable = (reason: string) => async () => { throw new RelayFailure('aws_desktop_unreachable', 503, reason); };
+      for (const surface of ['desktop', 'code'] as const) {
+        const prepare = surface === 'desktop' ? 'ensureDesktop' : 'ensureConfig';
+        const go = (state: AwsConnectorState | null) => {
+          const s = asked(state);
+          return { s, res: handleAwsPreview(claims(), deps({ surface, codeAnswers: async () => true, connectorState: s.connectorState,
+            [prepare]: unreachable('status_http_530') })) };
+        };
+        // The connector is there: the host's own reason stays.
+        let r = go(live({ check: 'verified', lostForMs: undefined }));
+        expect(await answer(await r.res)).toEqual([503, { ok: false, error: 'aws_desktop_unreachable', reason: 'status_http_530' }]);
+        expect(r.s.calls).toEqual([SID]);
+        // Gone (the registry just recorded it): the same transient code, now with the cause.
+        r = go(live({ lostForMs: 0 }));
+        expect(await answer(await r.res)).toEqual([503, { ok: false, error: 'aws_desktop_unreachable', reason: 'connector_lost' }]);
+        // Gone for 45 s: final.
+        r = go(live({ lostForMs: 45_000 }));
+        expect(await answer(await r.res)).toEqual(LOST);
+        // The API did not answer: the host's reason is replaced by that, never lost.
+        r = go(live({ check: 'error', lostForMs: 45_000 }));
+        expect(await answer(await r.res)).toEqual([503, { ok: false, error: 'aws_desktop_unreachable', reason: 'connector_check_failed' }]);
+        // No account: unchanged.
+        r = go(null);
+        expect(await answer(await r.res)).toEqual([503, { ok: false, error: 'aws_desktop_unreachable', reason: 'status_http_530' }]);
+      }
+    });
+
+    it('other desktop failures never consult the registry and keep their code', async () => {
+      const s = asked(live({ lostForMs: 600_000 }));
+      const res = await handleAwsPreview(claims(), deps({ connectorState: s.connectorState,
+        ensureDesktop: async () => { throw new RelayFailure('aws_desktop_failed', 502); } }));
+      expect(await answer(res)).toEqual([502, { ok: false, error: 'aws_desktop_failed' }]);
+      const origin = await handleAwsPreview(claims(), deps({ connectorState: s.connectorState,
+        ensureDesktop: async () => { throw new RelayFailure('aws_origin_unavailable', 502, 'ai_nonce_refused'); } }));
+      expect(await answer(origin)).toEqual(refused('ai_nonce_refused'));
+      expect(s.calls).toEqual([]);
+    });
   });
 
   // ── Per-tab folder continuity (./code-folder.ts): Code only, a code never a path ──
