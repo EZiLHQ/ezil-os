@@ -28,7 +28,7 @@ vi.mock('@/server/lib/cloudflare-guacamole-provider', async original => ({
 }));
 vi.mock('@/server/lib/ai-credential', () => ({ syncAiCredential: sync }));
 vi.mock('@/server/lib/compute/aws-preview', () => ({
-    requestAwsPreview: preview, prepareAwsPoolSession: prepare, waitForAwsPreviewPlacement: async () => false,
+    requestAwsPreview: preview, prepareAwsPoolSession: prepare, waitForAwsPreviewPlacement: async () => false, awsPreviewTunnelLost: () => undefined,
 }));
 vi.mock('@/server/api/routers/compute-dispatch', async original => ({
     ...await original<Record<string, unknown>>(),

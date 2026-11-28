@@ -5,8 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { deriveGuacamoleSandboxId } from '@/server/lib/cloudflare-guacamole-provider';
 import {
-    AWS_BROWSER_ROUTE_TOKEN, AWS_DESKTOP_STARTING_REASONS, AWS_PREPARING_REASONS, awsPreviewRefusal, prepareAwsPoolSession, requestAwsPreview,
-    waitForAwsPreviewPlacement, type AwsPreviewOptions,
+    AWS_BROWSER_ROUTE_TOKEN, AWS_DESKTOP_STARTING_REASONS, AWS_PREPARING_REASONS, AWS_TUNNEL_LOST, awsPreviewRefusal, awsPreviewTunnelLost,
+    prepareAwsPoolSession, requestAwsPreview, waitForAwsPreviewPlacement, type AwsPreviewOptions,
 } from './aws-preview';
 import { createFakePlacementDb, placementRow } from './fake-placement-db.test-support';
 import { ENROLLMENT_FAILED, ENROLLMENT_PENDING } from './placement';
@@ -779,5 +779,58 @@ describe('TRACE-PLAN Phase 0: the session trace on the Worker call', () => {
         expect(plain!.get('x-ezil-trace')).toBeNull();
         // The v2 token signs method, path and body only: the same claims either way.
         expect(traced!.get('x-ezil-auth')).toBe(plain!.get('x-ezil-auth'));
+    });
+});
+
+// Incident da062ae8 (FIX-DESIGN §1b): the Worker's `503 aws_tunnel_lost` (connector gone past cloudflared's backoff).
+describe('da062ae8: the Worker judged the tunnel lost', () => {
+    const lost = (status = 503) => Response.json({ ok: false, error: 'aws_tunnel_lost', reason: 'LEAK', detail: 'LEAK' }, { status });
+    const replacing = { ok: false, error: 'sandbox_starting', errorCode: 'sandbox_starting', reason: 'sandbox_starting:host_replacing', computeLaunching: true };
+    it('the same RUNNING epoch: starting(host_replacing) with the launch budget, tagged with that epoch for the router', async () => {
+        expect(AWS_TUNNEL_LOST).toBe('aws_tunnel_lost');
+        fetchMock.mockResolvedValue(lost());
+        const out = await setup().open(config, 'test-secret', { ...options, surface: 'code' });
+        expect(out).toEqual(replacing);
+        expect(awsPreviewRefusal(out)).toEqual({ reason: 'aws_tunnel_lost', status: 503, lost: { generation: 7, leaseEpoch: 11 } });
+        expect(awsPreviewTunnelLost(out)).toEqual({ generation: 7, leaseEpoch: 11 });
+    });
+    it('never for pool relay preparation, and never at another status: today\'s unavailable answer', async () => {
+        fetchMock.mockImplementation(async () => lost());
+        const { fake } = setup([row({ state: 'MOUNTING', last_error: 'pool_session_pending', enroll_nonce_hash: null, enroll_consumed_hash: 'c'.repeat(64),
+            instance_id: 'i-1', volume_id: 'vol-1', lifecycle_job_id: '33333333-3333-4333-8333-333333333333', lifecycle_digest: 'd'.repeat(64) })]);
+        const prepared = await requestAwsPreview(fake.db, { userId, computerId }, options, config, 'test-secret', 'corr', process.env, true);
+        expect(prepared).toEqual(failure);
+        expect(awsPreviewRefusal(prepared)).toEqual({ reason: 'worker_status_503', status: 503 });
+        await expect(prepareAwsPoolSession(fake.db, { userId, computerId }, options, config, 'test-secret', 'corr')).resolves.toBeUndefined();
+        for (const status of [502, 500, 409]) {
+            fetchMock.mockResolvedValueOnce(lost(status));
+            const out = await setup().open();
+            expect(out).toEqual(failure);
+            expect(awsPreviewTunnelLost(out)).toBeUndefined();
+        }
+    });
+    it('a lifecycle job, a pending enrollment or a moved epoch seen on the re-read: never a replacement', async () => {
+        const cases: [Record<string, unknown>, string][] = [
+            [{ lifecycle_job_id: '33333333-3333-4333-8333-333333333333', lifecycle_digest: 'd'.repeat(64) }, 'lifecycle_pending'],
+            [{ enroll_nonce_hash: 'e'.repeat(64) }, 'enrollment_pending'],
+            [{ lease_epoch: 12 }, 'epoch_moved'],
+            [{ state: 'DRAINING' }, 'placement_not_running'],
+        ];
+        for (const [change, reason] of cases) {
+            const { fake, open } = setup();
+            fetchMock.mockImplementationOnce(async () => { Object.assign(fake.placements[0]!, change); return lost(); });
+            const out = await open();
+            expect(awsPreviewTunnelLost(out)).toBeUndefined();
+            expect(awsPreviewRefusal(out)?.reason).toBe(reason);
+        }
+    });
+    it('Workers that never send it are unchanged: the old transient codes stay plain starting answers', async () => {
+        for (const [status, error] of [[503, 'aws_desktop_unreachable'], [502, 'aws_origin_unavailable']] as const) {
+            fetchMock.mockResolvedValueOnce(Response.json({ ok: false, error }, { status }));
+            const out = await setup().open();
+            expect(out).toEqual(waking);
+            expect(out).not.toHaveProperty('computeLaunching');
+            expect(awsPreviewTunnelLost(out)).toBeUndefined();
+        }
     });
 });

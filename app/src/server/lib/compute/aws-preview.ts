@@ -69,7 +69,16 @@ const WORKER_STARTING = {
 } as const;
 type WorkerStartingCode = typeof WORKER_STARTING[keyof typeof WORKER_STARTING][number];
 type StartingReason = 'placement_opening' | 'pool_session_pending' | 'enrollment_pending' | 'lifecycle_pending'
-    | 'transport_failed' | 'epoch_moved' | WorkerStartingCode;
+    | 'transport_failed' | 'epoch_moved' | 'host_replacing' | WorkerStartingCode;
+
+/**
+ * Incident da062ae8 (FIX-DESIGN §1b): the Worker's verdict that this epoch's tunnel connector has been gone for longer
+ * than cloudflared's own reconnect backoff (`503 aws_tunnel_lost`). Unlike `aws_desktop_unreachable` and
+ * `aws_origin_unavailable`, which stay transient exactly as before (a Worker that predates this code never sends it),
+ * this one means waiting cannot help: the host stopped its own tunnel. The answer is `starting('host_replacing')` and
+ * the router starts the one replacement this epoch may have (`replaceLostAwsHost`, compute-dispatch.ts).
+ */
+export const AWS_TUNNEL_LOST = 'aws_tunnel_lost';
 
 /**
  * Round 6 (R3-2/R3-8): why an answer was not ok — one bounded code (a category below or an allow-listed
@@ -81,13 +90,21 @@ export interface AwsPreviewRefusal {
     reason: string; status: number | null;
     /** Round 6: the Worker's `aws_desktop_starting` reason, only when it is one of AWS_DESKTOP_STARTING_REASONS. */
     detail?: AwsDesktopStartingReason;
+    /** da062ae8: the epoch whose tunnel the Worker judged lost (`aws_tunnel_lost` only), as re-read after its answer. */
+    lost?: { generation: number; leaseEpoch: number };
 }
 const refusals = new WeakMap<object, AwsPreviewRefusal>();
-const tagged = <T extends object>(answer: T, reason: string, status: number | null, detail?: AwsDesktopStartingReason): T => {
-    refusals.set(answer, detail ? { reason, status, detail } : { reason, status }); return answer;
+const tagged = <T extends object>(answer: T, reason: string, status: number | null, detail?: AwsDesktopStartingReason,
+    lost?: AwsPreviewRefusal['lost']): T => {
+    refusals.set(answer, { reason, status, ...(detail ? { detail } : {}), ...(lost ? { lost } : {}) }); return answer;
 };
 /** The reason `requestAwsPreview` refused with; undefined for an ok answer or any other object. */
 export const awsPreviewRefusal = (answer: object): AwsPreviewRefusal | undefined => refusals.get(answer);
+/** The lost epoch when this answer is the Worker's `aws_tunnel_lost` about the current epoch; undefined otherwise. */
+export const awsPreviewTunnelLost = (answer: object): AwsPreviewRefusal['lost'] => {
+    const refusal = refusals.get(answer);
+    return refusal?.reason === AWS_TUNNEL_LOST ? refusal.lost : undefined;
+};
 
 /** A refusal value (#239). `reason` is optional on the type: a test double or an older caller may omit it. */
 type AwsPreviewRefusalAnswer = { ok: false; error: string; errorCode: string; reason?: string };
@@ -116,6 +133,17 @@ const starting = (reason: StartingReason, status: number | null = null, detail?:
         // Seam C: additive, and only for the preparing reasons (absent otherwise), like `computeLaunching`.
         ...(detail && AWS_PREPARING_REASONS.includes(detail) ? { computePreparing: true as const } : {}),
     }, reason, status, detail);
+
+/**
+ * da062ae8: the answer to the ask that found the tunnel lost. `sandbox_starting` (the shell keeps waiting, never a
+ * terminal desktop code) with the deployed shell's existing launch budget (`computeLaunching`: a replacement host
+ * boot, session.js LAUNCH_DEADLINE_MS), and a wire reason that says so. Tagged with the lost epoch for the router.
+ */
+const hostReplacing = (lost: { generation: number; leaseEpoch: number }, status: number) =>
+    tagged<AwsPreviewRefusalAnswer & { computeLaunching: true }>({
+        ok: false as const, error: 'sandbox_starting', errorCode: 'sandbox_starting',
+        reason: 'sandbox_starting:host_replacing', computeLaunching: true as const,
+    }, AWS_TUNNEL_LOST, status, undefined, lost);
 
 /** Seam A: a terminal desktop answer, as its own shell code (never `aws_preview_unavailable`'s one silent re-ask). */
 const desktopRefused = (code: WorkerTerminalCode, status: number) =>
@@ -179,6 +207,13 @@ function workerTerminal(status: number, data: unknown): WorkerTerminalCode | nul
     const parsed = z.object({ ok: z.literal(false).optional(), error: z.string() }).safeParse(data);
     if (!parsed.success || !Object.hasOwn(WORKER_TERMINAL, parsed.data.error)) return null;
     return parsed.data.error as WorkerTerminalCode;
+}
+
+/** da062ae8: the Worker's `503 aws_tunnel_lost` verdict (503 only; any other status keeps today's classification). */
+function workerTunnelLost(status: number, data: unknown): boolean {
+    if (status !== 503) return false;
+    const parsed = z.object({ ok: z.literal(false).optional(), error: z.string() }).safeParse(data);
+    return parsed.success && parsed.data.error === AWS_TUNNEL_LOST;
 }
 
 /** The Worker's transient code (from `WORKER_STARTING` only), or null. */
@@ -289,7 +324,9 @@ export async function requestAwsPreview(
         const data: unknown = await response.json();
         const retryable = workerStarting(response.status, data);
         const terminal = retryable ? null : workerTerminal(response.status, data);
-        if (response.status !== 200 && !retryable && !terminal) {
+        // da062ae8: never for pool relay preparation, which keeps today's answer (no user surface, no replacement).
+        const tunnelLost = !retryable && !terminal && !preparePool && workerTunnelLost(response.status, data);
+        if (response.status !== 200 && !retryable && !terminal && !tunnelLost) {
             return unavailable(`worker_status_${response.status}`, response.status,
                 (data as { error?: unknown } | null)?.error as string | undefined);
         }
@@ -303,6 +340,9 @@ export async function requestAwsPreview(
         if (current.generation !== placement.generation || current.leaseEpoch !== placement.leaseEpoch) return starting('epoch_moved', response.status);
         // A terminal answer about this same epoch (one about a replaced epoch re-asks above).
         if (terminal) return desktopRefused(terminal, response.status);
+        // da062ae8: the same epoch, still RUNNING with no lifecycle job or pending enrollment (the re-read above): the
+        // router may replace the host. Whether EC2 still runs it is checked there, before anything is stopped.
+        if (tunnelLost) return hostReplacing({ generation: current.generation, leaseEpoch: current.leaseEpoch }, response.status);
         if (retryable) return starting(retryable, response.status, retryable === 'aws_desktop_starting' ? workerStartingReason(data) : undefined);
         failureReason = 'parse_failed';
         // Allowlist the response, including only public relay metadata.

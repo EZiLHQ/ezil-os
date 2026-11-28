@@ -57,7 +57,7 @@ import {
 } from '@/server/lib/compute/placement';
 import type { AwsComputeStatus, AwsProviderDeps } from '@/server/lib/compute/aws-ec2';
 import type { ReleaseHeal } from '@/server/lib/compute/release-heal';
-import type { ComputeCtx, ComputeProvider, ComputeStatus, ComputerRef, EnsureResult, StopResult } from '@/server/lib/compute/provider';
+import type { ComputeCtx, ComputeProvider, ComputeStatus, ComputerRef, EnsureResult, StopReason, StopResult } from '@/server/lib/compute/provider';
 import { resolveComputeProvider, selectComputeProvider } from '@/server/lib/compute/select';
 import { migrationStartingAnswer } from '@/server/lib/compute/provider-migrate-placement';
 import { COMPUTER_MOVE_NEEDS_ATTENTION, COMPUTER_MOVING } from '@/server/lib/compute/provider-reverse-placement';
@@ -243,10 +243,122 @@ export async function stopCooldownAnswer(db: PlacementExecutor, computer: Comput
         if (!ended) return null;
         const age = now - ended.getTime();
         if (!(age > -STOP_COOLDOWN_MS && age < STOP_COOLDOWN_MS)) return null;
+        // da062ae8: the server's own lost-tunnel stop is not the owner's. Its replacement is in flight, so this one
+        // reason is never held (the routes answer `hostReplacementAnswer` first; this is the belt to its braces).
+        // An unreadable transition keeps the hold: only a replacement this read confirms is exempt.
+        if (await hostReplacementInFlight(db, computer, record, new Date(now)).catch(() => false)) return null;
     } catch {
         return null;
     }
     return computerStoppedAnswer();
+}
+
+// ── Incident da062ae8 (FIX-DESIGN §1b): replace a host whose tunnel the Worker judged lost ─────────────────────────
+
+/**
+ * The replacement is a whole-computer restart transition (the same durable `metadata.transition` record, CAS and
+ * driver as `restartWholeComputer`) whose request id names the lost lease epoch. That id is what makes it at most one
+ * replacement per epoch, and what the routes and the stop hold recognise. `[A-Za-z0-9_-]{8,64}`: no colon.
+ */
+export const HOST_LOST_REQUEST_PREFIX = 'host-lost-e';
+export const hostLostRequestId = (leaseEpoch: number) => `${HOST_LOST_REQUEST_PREFIX}${leaseEpoch}`;
+export const isHostLostTransition = (t: Pick<ComputerTransition, 'kind' | 'requestId'> | null | undefined) =>
+    !!t && t.kind === 'restart' && t.requestId.startsWith(HOST_LOST_REQUEST_PREFIX);
+
+export type HostReplaceOutcome = 'started' | 'in_flight' | 'already_replaced' | 'unavailable' | 'foreign_computer'
+    | 'not_running' | 'epoch_moved' | 'lifecycle_pending' | 'transition_busy' | 'ec2_unknown' | 'ec2_not_running'
+    | 'size_unknown' | 'not_entitled' | 'conflict';
+
+async function hostReplacementInFlight(db: PlacementExecutor, computer: ComputerRef, p: Placement | null, now: Date): Promise<boolean> {
+    const meta = await readComputerMeta(db, computer);
+    return !!meta?.transition && isHostLostTransition(meta.transition)
+        && TRANSITION_IN_FLIGHT.includes(resolveTransition(meta.transition, p, now).phase);
+}
+
+/**
+ * What every AWS ask (desktop, app, Code) answers while this computer's lost-tunnel replacement is in flight, before
+ * the stop hold and before any ensure: the server's driver owns the stop and the cold wake, so an ask must neither be
+ * held as `computer_stopped` nor wake the computer itself onto a warm spare. `sandbox_starting` with the deployed
+ * shell's launch budget (`computeLaunching`). A RUNNING placement adds no read; any failure answers null (the
+ * existing path, unchanged).
+ */
+export async function hostReplacementAnswer(db: PlacementExecutor, computer: ComputerRef, now: Date = new Date()) {
+    try {
+        const { record } = await readPlacement(db, computer.computerId, computer.userId);
+        if (record?.provider !== 'aws-ec2' || record.state === 'RUNNING') return null;
+        if (!await hostReplacementInFlight(db, computer, record, now)) return null;
+    } catch {
+        return null;
+    }
+    return hostReplacingAnswer();
+}
+
+export function hostReplacingAnswer() {
+    return { ok: false as const, error: 'host_replacing', errorCode: 'sandbox_starting', retryable: true,
+        provider: 'cloudflare-guacamole' as const, computeProvider: 'aws-ec2' as const,
+        reason: 'sandbox_starting:host_replacing', computeLaunching: true as const };
+}
+
+function logHostReplace(computer: ComputerRef, lost: { generation: number; leaseEpoch: number }, outcome: HostReplaceOutcome): HostReplaceOutcome {
+    try {
+        console.info(JSON.stringify(stampTrace({ event: 'aws-host-replace', computer8: computer8(computer),
+            generation: lost.generation, leaseEpoch: lost.leaseEpoch, outcome })));
+    } catch { /* a log line never changes the outcome */ }
+    return outcome;
+}
+
+/**
+ * The Worker answered `aws_tunnel_lost` for `lost` (its epoch, re-read after the answer). Replace the host once:
+ * only when the placement is still that epoch, RUNNING, with no lifecycle job or pending enrollment, no other
+ * transition in flight, no replacement of this epoch before, and EC2 says the instance is `running` (a stopped or
+ * terminated instance belongs to the existing guest-stop and lost-instance reconcile). Then a restart transition with
+ * the host-lost request id: the driver stops it (`host_tunnel_lost`, both disks kept) and wakes it cold on the same
+ * size. Every check is a value; nothing here throws into the asking route.
+ */
+export async function replaceLostAwsHost(db: PlacementDb, computer: ComputerRef, lost: { generation: number; leaseEpoch: number },
+    deps: TransitionDeps & { describe?: (region: string, instanceId: string) => Promise<{ state: string } | null> } = {}): Promise<HostReplaceOutcome> {
+    const outcome = (o: HostReplaceOutcome) => logHostReplace(computer, lost, o);
+    try {
+        const env = deps.env ?? process.env, now = (deps.now ?? (() => new Date()))();
+        if (!isPlacementReadEnabled(env) || !isAwsComputersEnabled(env)) return outcome('unavailable');
+        let p: Placement | null;
+        try { p = (await readPlacement(db, computer.computerId, computer.userId)).record; }
+        catch (error) { if (error instanceof PlacementOwnerError) return outcome('foreign_computer'); throw error; }
+        if (!p || p.provider !== 'aws-ec2' || p.state !== 'RUNNING') return outcome('not_running');
+        if (p.generation !== lost.generation || p.leaseEpoch !== lost.leaseEpoch) return outcome('epoch_moved');
+        if (p.lifecycleJobId || p.lifecycleDigest || p.enrollNonceHash) return outcome('lifecycle_pending');
+        const meta = await readComputerMeta(db, computer);
+        if (!meta) return outcome('foreign_computer');
+        const stored = meta.transition;
+        if (stored && TRANSITION_IN_FLIGHT.includes(resolveTransition(stored, p, now).phase)) {
+            return outcome(isHostLostTransition(stored) && stored.requestId === hostLostRequestId(p.leaseEpoch) ? 'in_flight' : 'transition_busy');
+        }
+        if (stored?.requestId === hostLostRequestId(p.leaseEpoch)) return outcome('already_replaced');
+        if (!p.region || !p.instanceId) return outcome('ec2_unknown');
+        const describe = deps.describe ?? defaultAwsCollaborators(env).describer?.describeForEnrollment;
+        let view: { state: string } | null;
+        try { view = describe ? await describe(p.region, p.instanceId) : null; } catch { view = null; }
+        if (!view) return outcome('ec2_unknown');
+        if (view.state !== 'running') return outcome('ec2_not_running');
+        const size = meteredSizeForInstanceType(p.instanceType);
+        if (!isAwsSize(size)) return outcome('size_unknown');
+        const billing = deps.billing ? deps.billing() : await defaultBilling();
+        const gate = await gateComputerStart({ deps: billing, ...computer, kind: 'aws-ec2', instanceType: p.instanceType, now: billing.now() });
+        // Never stop a host the owner could not then restart: a gate refusal keeps today's behaviour.
+        if (!gate.allowed) return outcome('not_entitled');
+        const t = await startTransition(db, computer, 'restart', p, size, size, hostLostRequestId(p.leaseEpoch), deps);
+        if (t === 'conflict') {
+            const again = await readComputerMeta(db, computer);
+            return outcome(again?.transition?.requestId === hostLostRequestId(p.leaseEpoch) ? 'in_flight' : 'conflict');
+        }
+        console.info(JSON.stringify(stampTrace({ event: 'compute-transition', computer8: computer8(computer), kind: 'restart', phase: 'requested',
+            reason: 'host_tunnel_lost', current: size, target: size })));
+        runDriver(db, computer, t, deps);
+        return outcome('started');
+    } catch {
+        console.warn('[compute.host-replace] unavailable');
+        return outcome('unavailable');
+    }
 }
 
 /**
@@ -368,12 +480,14 @@ export async function confirmAwsStop(
     provider: ComputeProvider,
     ctx: ComputeCtx,
     computer: ComputerRef,
-    opts: { budgetMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number } = {},
+    opts: { budgetMs?: number; pollMs?: number; sleep?: (ms: number) => Promise<void>; now?: () => number;
+        /** Why (da062ae8: `host_tunnel_lost` for the lost-tunnel replacement). Every AWS stop keeps both disks. */
+        reason?: StopReason } = {},
 ): Promise<StopResult> {
     const now = opts.now ?? Date.now;
     const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
     const deadline = now() + (opts.budgetMs ?? AWS_SHELL_STOP_BUDGET_MS);
-    const first = await provider.stop(ctx, computer, 'user');
+    const first = await provider.stop(ctx, computer, opts.reason ?? 'user');
     if (first.ok) return { ok: true, terminated: false, outcome: 'not_running' };
     let healing = false;
     if (first.outcome === 'placement_unconfirmed' || first.outcome === 'placement_recovering') {
@@ -543,9 +657,11 @@ export async function driveTransition(db: PlacementDb, computer: ComputerRef, t:
         const routed = await (deps.routeComputer ?? routeComputer)(db, computer, route);
         if (routed.kind !== 'aws-ec2') return fail('placement_missing');
         if (current.phase === 'requested' && !await advance('stopping', { stoppingAt: clock().toISOString() })) return current;
+        // da062ae8: the lost-tunnel replacement stops for its own reason and wakes cold (never another warm spare).
+        const hostLost = isHostLostTransition(t);
         if (current.phase === 'stopping') {
             const stopped = await confirmAwsStop(routed.provider, ctx, computer, { budgetMs: deps.stop?.budgetMs ?? TRANSITION_STOP_TIMEOUT_MS,
-                pollMs: deps.stop?.pollMs, sleep, now: () => clock().getTime() });
+                pollMs: deps.stop?.pollMs, sleep, now: () => clock().getTime(), ...(hostLost ? { reason: 'host_tunnel_lost' as const } : {}) });
             if (!stopped.ok) return fail(stopFailureReason(stopped.outcome));
             if (!await advance('waking', { wakingAt: clock().toISOString() })) return current;
         }
@@ -563,7 +679,8 @@ export async function driveTransition(db: PlacementDb, computer: ComputerRef, t:
                 await (deps.preparePool ?? defaultPreparePool)(db, computer, ctx.correlationId).catch(() => undefined);
             }
             if (p && p.state !== 'RUNNING') {
-                const woke = await routed.provider.ensure(ctx, computer, { sessionId: computer.computerId, desktopMode: 'neko' });
+                const woke = await routed.provider.ensure(ctx, computer, { sessionId: computer.computerId, desktopMode: 'neko',
+                    ...(hostLost ? { preferColdHost: true as const } : {}) });
                 if (!woke.ok && !woke.retryable) return fail(woke.errorCode === 'capacity_unavailable' ? 'capacity_unavailable' : woke.errorCode.slice(0, 64));
             } else await routed.provider.status(ctx, computer);
             await sleep(Math.max(0, Math.min(deps.wake?.pollMs ?? TRANSITION_POLL_MS, deadline - clock().getTime())));

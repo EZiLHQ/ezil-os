@@ -35,7 +35,7 @@ vi.mock('@/server/lib/cloudflare-guacamole-provider', async original => ({
 }));
 vi.mock('@/server/lib/ai-credential', () => ({ syncAiCredential: sync }));
 vi.mock('@/server/lib/compute/aws-preview', () => ({
-    requestAwsPreview: vi.fn(), prepareAwsPoolSession: vi.fn(async () => {}), waitForAwsPreviewPlacement: async () => false,
+    requestAwsPreview: vi.fn(), prepareAwsPoolSession: vi.fn(async () => {}), waitForAwsPreviewPlacement: async () => false, awsPreviewTunnelLost: () => undefined,
 }));
 vi.mock('@/server/lib/compute/placement', async original => ({
     ...await original<Record<string, unknown>>(), readPlacement: read, readLastUsageStop: lastStop,
