@@ -7,7 +7,7 @@
 // share leaves gate evidence in telemetry's local mirror for a feedback report.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {openWithAssignmentConsent} from './shell.js';
+import {confirmAssignmentFolder,openWithAssignmentConsent} from './shell.js';
 import {recentEvents} from '../telemetry.js';
 
 const id='2d5fd5d2-ad3e-47ea-9a95-60eb51bce32a';
@@ -77,7 +77,7 @@ function installMedia(t){
 /** One OS tab on os-staging with the gate armed. `control[action]` answers the assignment-video route; preflight is eligible. */
 // `saveCeilingMs`: short, so a failing test's unfinished save (module state) cannot stall the next test for minutes.
 // `muted`: the shared track starts muted (Chrome may present no frame yet when the picker closes).
-function harness(t,{prepare,control={},video,media=false,settleMs=40,saveCeilingMs=3000,frameMs,muted=false}={}){
+function harness(t,{prepare,control={},video,media=false,settleMs=40,saveCeilingMs=3000,frameMs,muted=false,editorIdleMs,editorLimitMs}={}){
     const calls=[],elements=[];
     if(media)installMedia(t);
     t.mock.method(globalThis,'fetch',async(url,options)=>{
@@ -119,7 +119,7 @@ function harness(t,{prepare,control={},video,media=false,settleMs=40,saveCeiling
     win.top=win;win.parent=win;Object.assign(globalThis,{window:win,document:doc});
     let opened=0;
     const gate=openWithAssignmentConsent({project:{repoUrl:repo},actor:()=>'owner',computerId:'fixture',body:new Element(),
-        park(){},open(){opened++;},prepare,settleMs,saveCeilingMs,...frameMs&&{frameMs}});
+        park(){},open(){opened++;},prepare,settleMs,saveCeilingMs,...frameMs&&{frameMs},...editorIdleMs&&{editorIdleMs},...editorLimitMs&&{editorLimitMs}});
     const buttons=()=>elements.filter(e=>e.tag==='button'&&e.textContent===SHARE);
     return {gate,calls,tracks,opened:()=>opened,panel:()=>elements.find(e=>e.tag==='section'),
         title:()=>elements.filter(e=>e.tag==='h2').at(-1)?.textContent,
@@ -565,5 +565,63 @@ test('an editor receipt received while muted unlocks only after capture resumes'
         track.unmute();
         await waitFor(()=>!h.gate.locked());
         assert.equal(h.opened(),1);
+    }finally{await h.gate.close();}
+});
+
+// ---- D6: the editor wait in the OS tab's own gate ---------------------------------------------------------------
+test('D6: while Code reports the computer starting the gate says so and keeps waiting; with no progress it releases with a reason', async t=>{
+    const h=harness(t,{prepare:async()=>checkout,media:true,control:recorded(),editorIdleMs:150,editorLimitMs:5000});
+    try{
+        const since=recentEvents().length;
+        await h.share();
+        await waitFor(()=>h.opened()===1,3000);
+        for(const end=Date.now()+300;Date.now()<end;){h.gate.progress({ok:false,errorCode:'sandbox_starting',reason:'sandbox_starting:host_replacing'});await tick(30);}
+        assert.equal(h.title(),'Opening assigned editor');
+        assert.equal(h.status(),'EZiL OS is starting a fresh computer for your assignment. Your editor opens as soon as it is ready.');
+        for(const end=Date.now()+300;Date.now()<end;){h.gate.progress({ok:false,errorCode:'sandbox_starting'});await tick(30);}
+        assert.equal(h.status(),'Your computer is still starting. Your editor opens as soon as it is ready.');
+        assert.equal(h.calls.filter(c=>c==='checkpoint').length,0,'still waiting after four idle bounds: the open was moving');
+        await waitFor(()=>gateEvents(since).some(e=>e.site==='ezil-os:assignment#open'),2000);
+        const failed=gateEvents(since).find(e=>e.site==='ezil-os:assignment#open');
+        assert.deepEqual([failed.code,failed.reason],['assigned_checkout_unverified','editor_no_progress']);
+        // The footage so far is checkpointed as a lost connection, and the share's end names the same reason.
+        await waitFor(()=>h.calls.filter(c=>c==='checkpoint').length===1,3000);
+        await waitFor(()=>gateEvents(since).some(e=>e.site==='ezil-os:assignment#finish'),3000);
+        const ended=gateEvents(since).findLast(e=>e.site==='ezil-os:assignment#finish');
+        assert.deepEqual([ended.code,ended.reason],['assigned_checkout_unverified','editor_no_progress']);
+        assert.equal(h.gate.access(),null,'the phase is released: no further mint');
+    }finally{await h.gate.close();}
+});
+test('D6: the outer limit ends the wait even while progress keeps coming', async t=>{
+    const h=harness(t,{prepare:async()=>checkout,media:true,control:recorded(),editorIdleMs:120,editorLimitMs:400});
+    try{
+        const since=recentEvents().length;
+        await h.share();
+        await waitFor(()=>h.opened()===1,3000);
+        for(const end=Date.now()+1500;!gateEvents(since).some(e=>e.site==='ezil-os:assignment#open')&&Date.now()<end;){
+            h.gate.progress({ok:false,errorCode:'sandbox_starting'});await tick(25);}
+        assert.equal(gateEvents(since).find(e=>e.site==='ezil-os:assignment#open')?.reason,'editor_wait_limit');
+    }finally{await h.gate.close();}
+});
+test('an editor on another folder fails the OS tab\'s open with the reason editor_folder_mismatch', async t=>{
+    const h=harness(t,{prepare:async()=>checkout,media:true,control:recorded()});
+    try{
+        const since=recentEvents().length;
+        await h.share();
+        await waitFor(()=>h.opened()===1,3000);
+        confirmAssignmentFolder({repoUrl:repo},null,{isConnected:true},'https://code.example/?folder=%2Fworkspace','/root');
+        await waitFor(()=>gateEvents(since).some(e=>e.site==='ezil-os:assignment#open'),2000);
+        const failed=gateEvents(since).find(e=>e.site==='ezil-os:assignment#open');
+        assert.deepEqual([failed.code,failed.reason],['assigned_checkout_unverified','editor_folder_mismatch']);
+    }finally{await h.gate.close();}
+});
+test('a checkout proof the OS tab cannot verify fails with the reason checkout_proof_invalid', async t=>{
+    const h=harness(t,{prepare:async()=>({...checkout,repository:{...checkout.repository,checkoutFolder:'/elsewhere'}})});
+    try{
+        const since=recentEvents().length;
+        await h.share();
+        await waitFor(()=>gateEvents(since).some(e=>e.site==='ezil-os:assignment#prepare'),2000);
+        const failed=gateEvents(since).find(e=>e.site==='ezil-os:assignment#prepare');
+        assert.deepEqual([failed.code,failed.reason],['assigned_checkout_unverified','checkout_proof_invalid']);
     }finally{await h.gate.close();}
 });

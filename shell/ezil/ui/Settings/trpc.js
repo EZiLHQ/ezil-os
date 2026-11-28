@@ -1,5 +1,6 @@
 import { isNative } from '../../native-runtime.js';
 import { nativeSettingsRequest } from './native-adapter.js';
+import { traceFetch } from '../../session-trace.js';
 // trpc.js — EZiL-authored. Not Puter code.
 //
 // A same-origin, NON-batched caller against the app's EXISTING tRPC endpoint
@@ -68,7 +69,7 @@ async function send (path, { method, input }) {
     try {
         // Supabase's session lives in a cookie; same-origin credentials is
         // the whole auth story, exactly as in `ezil/session.js`'s `request()`.
-        res = await fetch(url, { method, credentials: 'same-origin', headers, body });
+        res = await traceFetch(url, { method, credentials: 'same-origin', headers, body });
     } catch {
         return { ok: false, code: 'NETWORK', message: 'Could not reach the server.' };
     }

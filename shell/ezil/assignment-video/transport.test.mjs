@@ -3,8 +3,12 @@ import { createHash, webcrypto } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-const source = await readFile(new URL('./transport.js', import.meta.url),'utf8');
-const {createAssignmentVideoTransport} = await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+const dataUrl = text => 'data:text/javascript;base64,'+Buffer.from(text).toString('base64');
+// transport.js imports '../session-trace.js', which imports './trace.js'; a data: module cannot resolve either.
+const traceUrl = dataUrl(await readFile(new URL('../trace.js', import.meta.url),'utf8'));
+const sessionTraceUrl = dataUrl((await readFile(new URL('../session-trace.js', import.meta.url),'utf8')).replace("from './trace.js'", `from '${traceUrl}'`));
+const source = (await readFile(new URL('./transport.js', import.meta.url),'utf8')).replace("from '../session-trace.js'", `from '${sessionTraceUrl}'`);
+const {createAssignmentVideoTransport} = await import(dataUrl(source));
 if (!globalThis.crypto) Object.defineProperty(globalThis, 'crypto', {value:webcrypto});
 Object.defineProperty(globalThis,'location',{configurable:true,value:new URL('https://os-staging.ezil.work')});
 const attemptId='00000000-0000-4000-8000-000000000001', recordingId='00000000-0000-4000-8000-000000000002';

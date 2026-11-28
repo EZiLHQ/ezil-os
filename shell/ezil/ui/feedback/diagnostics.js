@@ -22,6 +22,15 @@ export function event_diagnostics_accepted () {
     return globalThis.window?.__EZIL_BOOT__?.desktopState?.ui?.feedbackEventDiagnostics === true;
 }
 
+/**
+ * Does THIS server's feedback schema accept `tracePhases[].errorCode` (a phase's failure code in its own field, e.g.
+ * `{code: 'mint_cancelled', errorCode: 'cancelled'}`)? Read fresh every call; absent means no. An older server parses
+ * each phase strictly as `{code, tMs}` and would 400 the whole report on the extra key.
+ */
+export function trace_phase_codes_accepted () {
+    return globalThis.window?.__EZIL_BOOT__?.desktopState?.ui?.feedbackTracePhaseCodes === true;
+}
+
 export function app_failure_diagnostics_accepted () {
     return globalThis.window?.__EZIL_BOOT__?.desktopState?.ui?.feedbackAppFailures === true;
 }
@@ -81,7 +90,8 @@ export function build_diagnostics (appContext) {
             if (typeof connection.saveData === 'boolean') network.saveData = connection.saveData;
             result.session.network = network;
         }
-        result.tracePhases = trace?.phases ?? [];
+        const codes = trace_phase_codes_accepted();
+        result.tracePhases = (trace?.phases ?? []).map(({ code, tMs, errorCode }) => ({ code, tMs, ...(codes && errorCode ? { errorCode } : {}) }));
         if (trace?.app) result.traceApp = trace.app;
     }
     const version = globalThis.ezil?.version;

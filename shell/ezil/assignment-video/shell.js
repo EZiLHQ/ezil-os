@@ -8,7 +8,9 @@ import telemetry from '../telemetry.js';
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const canonical=/^https:\/\/github\.ezil\.work\/default\/u-[0-9a-f]{16}-a-([0-9a-f-]{36})\.git$/;
 const initialEntry=globalThis.location?.href;
-const failure=code=>Object.assign(new Error(code),{code});
+// `reason`: why, in the bounded shape of `../failure-diagnostics.js` (`isFailureReason`). Every
+// `assigned_checkout_unverified` names one, so a report can tell its producers apart.
+const failure=(code,reason)=>Object.assign(new Error(code),{code},reason?{reason}:{});
 let current;
 /**
  * How long a stop holds the gate on "Checking saved assignment footage…" before it hands the consent screen back. It
@@ -35,6 +37,38 @@ const EDITOR_READY_TRANSIENT=['media_unavailable','recording_unavailable','assig
 const EDITOR_READY_TRIES=4;
 /** How long an unpaused share waits for its editor to be re-verified before it offers to reconnect it. */
 export const RECONNECT_OFFER_MS=15000;
+/**
+ * The wait for the assigned editor once the first frame is confirmed (founder D6: no fixed give-up while the computer is
+ * still coming up). It is counted from the latest sign that the open is moving: the open itself, every answer in which
+ * the server says the computer is still starting (or its host is being replaced), the editor's address, and the
+ * server's confirmation of its frame (`progress`, from `../apps/code.js`). `EDITOR_IDLE_MS` with no such sign, or
+ * `EDITOR_WAIT_LIMIT_MS` in all, ends the wait as `assigned_checkout_unverified` with the reason `editor_no_progress` or
+ * `editor_wait_limit`, and the phase is released as a lost connection. No `editor-ready` was sent, so nothing here
+ * started assignment time, and the footage so far is kept.
+ * The limit is the Code loader's own ten-minute ceiling (`../session.js` LAUNCH_DEADLINE_MS), so it never ends a wait
+ * the Code window is still showing as a start. Universe's frame bounds its own `unlock` request separately.
+ */
+export const EDITOR_IDLE_MS=80000;
+export const EDITOR_WAIT_LIMIT_MS=600000;
+/** The server's starting answer for a computer whose host is being replaced (`reason` `host_replacing`, alone or as a segment). */
+const hostReplacing=res=>typeof res?.reason==='string' && res.reason.split(':').includes('host_replacing');
+/**
+ * One editor wait (`EDITOR_IDLE_MS`, `EDITOR_WAIT_LIMIT_MS`): `expire(reason)` once nothing has moved for `idleMs`, or
+ * `limitMs` after it began. `moved()` notes progress; `stop()` ends it.
+ */
+function editorWait(expire,{idleMs,limitMs}) {
+    const began=Date.now();
+    let last=began, timer=null, done=false;
+    const check=()=>{
+        clearTimeout(timer);
+        if(done)return;
+        const now=Date.now(), idleAt=last+idleMs, limitAt=began+limitMs;
+        if(now>=limitAt || now>=idleAt){done=true;expire(now>=limitAt?'editor_wait_limit':'editor_no_progress');return;}
+        timer=setTimeout(check,Math.min(idleAt,limitAt)-now);
+    };
+    check();
+    return {moved(){if(!done){last=Date.now();check();}},stop(){done=true;clearTimeout(timer);}};
+}
 /**
  * The stopped share whose footage is still being saved (`{item,done}`), in any gate of this document. A new share sends
  * no begin until it is done: the broker holds one capture lease per attempt and OS session, so a new phase would refuse
@@ -272,7 +306,7 @@ export function stageDiagnostics(attemptId, {subtle=globalThis.crypto?.subtle, l
  * eligibility and the clock outlive every share: stopping, a pause or a failure never needs a new document.
  */
 function openEmbeddedAssignment({attemptId, repo, computerId, actor, transport, win, host, clockLiveMs, clockIdleMs,
-    watchMs=EMBED_WATCH_MS, silentMs=EMBED_SILENT_MS, ...hooks}) {
+    watchMs=EMBED_WATCH_MS, silentMs=EMBED_SILENT_MS, editorIdleMs=EDITOR_IDLE_MS, editorLimitMs=EDITOR_WAIT_LIMIT_MS, ...hooks}) {
     const owner=actor(), name=repo.split('/').at(-1).slice(0,-4);
     // `surface`: the open Code window's own hooks (`body`, `park`, `open`, `prepare`), null while that window is closed.
     // `shown`: the message the gate last locked with (`offered`: its one button), drawn again in the next window; null
@@ -465,7 +499,7 @@ function openEmbeddedAssignment({attemptId, repo, computerId, actor, transport, 
             const sealed=result?.assignmentOpen, meta=result?.repository;
             if(result?.ok!==true || result.codePreviewUrl || result.url || sealed?.attemptId!==attemptId || !/^[A-Za-z0-9_-]{48,1700}$/.test(sealed.proof)
                 || !meta?.id || typeof meta.workspaceFolder!=='string' || meta.checkoutFolder!==meta.workspaceFolder+'/'+name)
-                throw failure('assigned_checkout_unverified');
+                throw failure('assigned_checkout_unverified','checkout_proof_invalid');
             item.meta=meta;item.proof=sealed.proof;item.stage='begin';
             item.transport=(transport??createAssignmentVideoTransport)({attemptId,repoOpenProof:item.proof,captureSessionId:item.id,consentVersion:4,
                 onClock:report=>syncMedia(item,report),paused:()=>countdown.state()==='paused',
@@ -614,11 +648,14 @@ function openEmbeddedAssignment({attemptId, repo, computerId, actor, transport, 
             item.stage='open';item.allowMint=true;
             let pending;
             const editor=new Promise((resolve,reject)=>{item.editor=pending={resolve,reject};});
-            const timer=setTimeout(()=>pending.reject(failure('assigned_checkout_unverified')),80000);
+            // Not one fixed give-up (D6): the Code window's open says while it is still moving (`progress`); meanwhile
+            // its own loader is what the person sees.
+            const wait=pending.wait=editorWait(reason=>pending.reject(failure('assigned_checkout_unverified',reason)),
+                {idleMs:editorIdleMs,limitMs:editorLimitMs});
             let clock;
             // No Code window open: the document is asked for one, and `attach` opens the editor in it.
             try{if(surface)surface.open();else summon();clock=await editor;}
-            finally{clearTimeout(timer);if(item.editor===pending)item.editor=null;}
+            finally{wait.stop();if(item.editor===pending)item.editor=null;}
             check(item);
             // The seed's start stays the media anchor. Under a managed preparation the work clock has just started and
             // the broker may have moved the media cutoff, so its latest valid statement for this capture is preferred.
@@ -711,7 +748,7 @@ function openEmbeddedAssignment({attemptId, repo, computerId, actor, transport, 
         const item=active;
         if(!item?.allowMint || !item.editor || !live(item) || !frame.isConnected)return;
         const url=new URL(frameUrl), folders=[item.meta.workspaceFolder,item.meta.checkoutFolder];
-        if(!folders.includes(actualRoot) || !folders.includes(url.searchParams.get('folder'))){item.editor.reject(failure('assigned_checkout_unverified'));return;}
+        if(!folders.includes(actualRoot) || !folders.includes(url.searchParams.get('folder'))){item.editor.reject(failure('assigned_checkout_unverified','editor_folder_mismatch'));return;}
         if(workbench!==managed)return;
         void editorReady(item,frame);
     }
@@ -767,6 +804,8 @@ function openEmbeddedAssignment({attemptId, repo, computerId, actor, transport, 
         const item=active;if(!item?.editor || item.editor.again)return;
         item.editor.reject(Object.assign(failure(res?.errorCode||'unknown'),{reason:res?.reason,correlationId:res?.correlationId}));
     }
+    /** Code's open is still moving (a starting answer, its editor's address, its confirmed frame): the editor wait goes on. */
+    function progressOpen(){active?.editor?.wait?.moved();}
     /**
      * The editor of a Code window opened again under this live, already released capture. Its mint is a `reopen` of
      * the same receipt and capture (`access`), and it stays parked under the window's loader until `confirm` verifies
@@ -832,7 +871,7 @@ function openEmbeddedAssignment({attemptId, repo, computerId, actor, transport, 
     function pageHide(){if(active?.grant)active.transport.checkpointOnExit('connection_lost');void close();}
     // `requiresWorkbench`: Universe signed a managed preparation, so the Code window asks its editor for the mounted
     // workbench and reports it through `confirm(…, true)`. Only this gate has it; without the flag nothing is asked.
-    const gate={repo,locked:()=>locked,confirm,close,fail:failOpen,requiresWorkbench:()=>managed,detach,attach,holds,windowless:()=>!closing && !surface,
+    const gate={repo,locked:()=>locked,confirm,close,fail:failOpen,progress:progressOpen,requiresWorkbench:()=>managed,detach,attach,holds,windowless:()=>!closing && !surface,
         // `open` until this capture's editor is first released; every mint after that (the Code window opened again, at
         // any age of the capture) is `reopen`, with the ORIGINAL receipt and capture. No new checkout is prepared for it.
         access:()=>active?.allowMint && live(active)
@@ -876,7 +915,7 @@ export function assignedProject({computerId, actor, win=globalThis.window}={}) {
 
 export function openWithAssignmentConsent({project, computerId, actor, open, body, park, prepare, computerInfo, wake, summon, transport, settleMs=STOP_SETTLE_MS,
     saveCeilingMs=STOP_SAVE_CEILING_MS, frameMs=FRESH_FRAME_MS, clockLiveMs=CLOCK_LIVE_MS, clockIdleMs=CLOCK_IDLE_MS, reconnectMs=RECONNECT_OFFER_MS,
-    embedWatchMs=EMBED_WATCH_MS, embedSilentMs=EMBED_SILENT_MS}) {
+    embedWatchMs=EMBED_WATCH_MS, embedSilentMs=EMBED_SILENT_MS, editorIdleMs=EDITOR_IDLE_MS, editorLimitMs=EDITOR_WAIT_LIMIT_MS}) {
     const win=globalThis.window, repo=project?.repoUrl;
     // An assignment this document holds with no Code window: this launch takes it back when it is for that repository,
     // person and computer. Any other Code launch ends its phase, as relaunching its window for another project did.
@@ -893,7 +932,7 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
     const host=attemptId?embeddedWorkHost(win):null;
     if(host && mine){mine.attach({open,body,park,prepare,computerInfo,wake,summon});return mine;}
     if(host)return openEmbeddedAssignment({attemptId,repo,computerId,actor,open,body,park,prepare,computerInfo,wake,summon,transport,win,host,clockLiveMs,clockIdleMs,
-        watchMs:embedWatchMs,silentMs:embedSilentMs});
+        watchMs:embedWatchMs,silentMs:embedSilentMs,editorIdleMs,editorLimitMs});
 
     const owner=actor(), ui=buildGate(body);
     // `shown`: the ended share whose result the gate is showing; a late save result refreshes only its own screen.
@@ -991,7 +1030,7 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
         const paused=countdown.state()==='paused';
         if(paused&&!item.gated){
             item.gated=true;item.reverified=false;
-            clearTimeout(item.editorTimeout);clearTimeout(item.reconnect);
+            item.editorWait?.stop();clearTimeout(item.reconnect);
             item.recorder?.hold(countdown.serverPausedAt());
             showIndicator('paused');
             lockedView('Assignment time paused',
@@ -1036,7 +1075,7 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
         clearPause(item);
         showIndicator('recording');
         if(item.editorFrame?.isConnected)revealEditor(item);
-        else if(item.editorFrame)void finish(item,'connection_lost',{cause:'assigned_checkout_unverified',
+        else if(item.editorFrame)void finish(item,'connection_lost',{cause:'assigned_checkout_unverified',failureReason:'editor_frame_lost',
             message:causeMessage('assigned_checkout_unverified',null,item)});
         else ui.set('Opening assigned editor','Recording is active. Checking your workspace…');
     }
@@ -1120,7 +1159,7 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
             const proof=result?.assignmentOpen, meta=result?.repository, name=repo.split('/').at(-1).slice(0,-4);
             if(result.ok!==true||result.codePreviewUrl||result.url||proof?.attemptId!==attemptId||!/^[A-Za-z0-9_-]{48,1700}$/.test(proof.proof)
                 ||!meta?.id||typeof meta.workspaceFolder!=='string'||meta.checkoutFolder!==meta.workspaceFolder+'/'+name)
-                throw failure('assigned_checkout_unverified');
+                throw failure('assigned_checkout_unverified','checkout_proof_invalid');
             item.meta=meta;item.proof=proof.proof;
             // An earlier share's last footage is still being saved: its phase must be checkpointed before this one begins.
             // Waited here, before any transport exists, so a stop meanwhile is still a share that never reached Universe.
@@ -1207,15 +1246,17 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
             item.stage='open';
             item.allowMint=true;showIndicator('recording');
             const editor=new Promise((resolve,reject)=>{item.editor={resolve,reject};});
-            item.editorTimeout=setTimeout(()=>item.editor?.reject(failure('assigned_checkout_unverified')),80000);
+            // Not one fixed give-up (D6): it goes on while Code's open is still moving (`progress`), with the gate saying so.
+            item.editorWait=editorWait(reason=>item.editor?.reject(failure('assigned_checkout_unverified',reason)),
+                {idleMs:editorIdleMs,limitMs:editorLimitMs});
             open();await editor;
         }catch(error){
             if(activity!==item||item.ended)return;
             const cause=error.code||error.message||'unknown';
             report(item.stage,error.name==='NotAllowedError'?'not_allowed':cause,item,{reason:error.reason,correlationId:error.correlationId});
             const identity=cause==='identity_refresh_required'||cause==='IDENTITY_REFRESH_REQUIRED';
-            void finish(item,'connection_lost',{message:causeMessage(cause,error,item),signIn:identity,cause});
-        }finally{clearTimeout(item.editorTimeout);item.editor=null;}
+            void finish(item,'connection_lost',{message:causeMessage(cause,error,item),signIn:identity,cause,failureReason:error.reason});
+        }finally{item.editorWait?.stop();item.editor=null;}
     }
     function confirmed(frame,frameUrl,actualRoot){
         const item=activity;
@@ -1223,8 +1264,9 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
         if(!item?.allowMint||!(item.editor||item.gated)||!sameTab(item)||!frame.isConnected)return;
         const url=new URL(frameUrl), folders=[item.meta.workspaceFolder,item.meta.checkoutFolder];
         if(!folders.includes(actualRoot)||!folders.includes(url.searchParams.get('folder'))){
-            if(item.editor)item.editor.reject(failure('assigned_checkout_unverified'));
-            else void finish(item,'connection_lost',{cause:'assigned_checkout_unverified',message:causeMessage('assigned_checkout_unverified',null,item)});
+            if(item.editor)item.editor.reject(failure('assigned_checkout_unverified','editor_folder_mismatch'));
+            else void finish(item,'connection_lost',{cause:'assigned_checkout_unverified',failureReason:'editor_folder_mismatch',
+                message:causeMessage('assigned_checkout_unverified',null,item)});
             return;
         }
         item.editorFrame=frame;
@@ -1279,7 +1321,7 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
     function settled(item,reason,saved,cause,late=false){
         // `cause` tells a participant's stop from a self-fault; the detail says how far the share got. `late`: the gate
         // was handed back before the footage finished saving.
-        report('finish',cause,item,{outcome:DELIBERATE.includes(cause)?'skipped':'error',
+        report('finish',cause,item,{outcome:DELIBERATE.includes(cause)?'skipped':'error',reason:item.failureReason,
             detail:'stage:'+item.stage+';reason:'+reason+';began:'+(item.transport?1:0)+';accepted:'+(item.accepted?1:0)
                 +';saved:'+(saved?1:0)+';late:'+(late?1:0)});
         // A late result refreshes only its own screen: never a newer share, or the screen of one that ended since.
@@ -1314,11 +1356,11 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
      * (no begin sent) is released at once; otherwise the gate is handed back within `settleMs` while `save` finishes
      * the footage in the background, and the screen is refreshed with its result.
      */
-    function finish(item,reason='sharing_stopped',{at:effectiveAt=null,message,signIn=false,cause=reason}={}){
+    function finish(item,reason='sharing_stopped',{at:effectiveAt=null,message,signIn=false,cause=reason,failureReason}={}){
         if(activity!==item)return Promise.resolve();
         if(item.ending)return item.ending;
-        item.ended=true;item.allowMint=false;item.message=message;item.signIn=signIn;
-        clearInterval(item.watch);clearTimeout(item.deadline);clearTimeout(item.editorTimeout);
+        item.ended=true;item.allowMint=false;item.message=message;item.signIn=signIn;item.failureReason=failureReason;
+        clearInterval(item.watch);clearTimeout(item.deadline);item.editorWait?.stop();
         // Ended first, so the aborted mint's `cancelled` lands in start()'s silent return.
         item.prepareCtl?.abort();
         item.captureCtl.abort();
@@ -1371,7 +1413,18 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
         const item=activity;if(!item?.editor)return;
         item.editor.reject(Object.assign(failure(res?.errorCode||'unknown'),{reason:res?.reason,correlationId:res?.correlationId}));
     }
-    const gate={repo,locked:()=>locked,confirm:confirmed,close,fail:failOpen,
+    /**
+     * Code's open is still moving (`apps/code.js`): the editor wait goes on, and while the server says the computer is
+     * starting the gate says so instead of a stale "checking" line.
+     */
+    function progressOpen(res){
+        const item=activity;if(!item?.editor || !item.editorWait || !samePhase(item))return;
+        item.editorWait.moved();
+        if(res?.errorCode==='sandbox_starting' && !item.gated && locked)ui.set('Opening assigned editor',hostReplacing(res)
+            ?'EZiL OS is starting a fresh computer for your assignment. Your editor opens as soon as it is ready.'
+            :'Your computer is still starting. Your editor opens as soon as it is ready.');
+    }
+    const gate={repo,locked:()=>locked,confirm:confirmed,close,fail:failOpen,progress:progressOpen,
         access:()=>activity?.allowMint&&mintSource(activity)?{attemptId,phase:'open',repoOpenProof:activity.proof,captureSessionId:activity.id}:null};
     current=gate;
     if(!attemptId||!isOwner()||win!==win.top){

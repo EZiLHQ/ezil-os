@@ -1,7 +1,8 @@
 import { validateInferenceTrace } from '../../../app/src/server/ai-traces/contract.js';
+import { traceFetch } from '../session-trace.js';
 
 // Memory only, separate from feedback consent, errors and billing. No import-time listeners.
-export function create_ai_trace_collector ({ fetchImpl = (...args) => fetch(...args), now = () => Date.now(), timer = setTimeout, cancelTimer = clearTimeout } = {}) {
+export function create_ai_trace_collector ({ fetchImpl = (...args) => traceFetch(...args), now = () => Date.now(), timer = setTimeout, cancelTimer = clearTimeout } = {}) {
     const registrations = new WeakMap();
     const rates = new WeakMap();
     const active = new Set();

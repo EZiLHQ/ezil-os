@@ -143,6 +143,7 @@ import { selectRuntimeAdapter, watchNativeSurface, editorFailureCopy } from '../
 import session, { DESKTOP_BOOT_TIMEOUT_MS } from '../session.js';
 import telemetry from '../telemetry.js';
 import { failureFields } from '../failure-diagnostics.js';
+import { traceFetch } from '../session-trace.js';
 import { HEARTBEAT_INTERVAL_MS, isPresent, shouldHeartbeat } from '../activity-heartbeat.js';
 import { watchRuntimeOnReturn } from '../runtime-recheck.js';
 import { attachFolderBridge, createFolderNotice, detachFolderBridge, editorDocumentUrl, folderAskFor, forgetFolder, tagFolderMint } from './code-folder.js';
@@ -476,7 +477,7 @@ const CODE_UNREACHABLE_COPY = {
  * @returns {Promise<{ok: true, url: string, expiresAt?: number, repository?: string|null, repositoryFolder?: string|null}
  *                  | {ok: false, errorCode: string, message?: string}>}
  */
-async function mintCodePreviewUrl (computerId, signal, project = null, folder = null, assignment) {
+async function mintCodePreviewUrl (computerId, signal, project = null, folder = null, assignment, onAnswer) {
     if ( ! computerId ) {
         return { ok: false, errorCode: 'bad_request', message: 'No computer to preview.' };
     }
@@ -492,7 +493,13 @@ async function mintCodePreviewUrl (computerId, signal, project = null, folder = 
     // asking after its window closed (Stop closes it first) and re-provisioned the
     // computer 0.23 s after the stop. `signal` is the window's, aborted on close;
     // Stop also reaches it through `session.cancelComputerOpens`.
-    return session.cancellableWake(computerId, 'codePreviewUrl', (s) => mintCodePreviewUrlOnce(computerId, s, project, folder, assignment), { signal });
+    // `onAnswer` hears every answer the loop gets (an assignment's editor wait listens for "still starting"); it never
+    // changes one.
+    return session.cancellableWake(computerId, 'codePreviewUrl', async (s) => {
+        const res = await mintCodePreviewUrlOnce(computerId, s, project, folder, assignment);
+        try { onAnswer?.(res); } catch { /* a listener never breaks the open */ }
+        return res;
+    }, { signal });
 }
 
 /** The request's signal: its timeout and, when given, the loop's cancel. */
@@ -516,7 +523,7 @@ async function mintCodePreviewUrlOnce (computerId, cancel, project, folder = nul
 
     let res;
     try {
-        res = await fetch(endpoint, {
+        res = await traceFetch(endpoint, {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
@@ -551,8 +558,14 @@ async function mintCodePreviewUrlOnce (computerId, cancel, project, folder = nul
     // Lane O2: a refused project open, as an HTTP error or an `ok:false` answer. Read first, so a 403/409 refusal is
     // never flattened into `unknown`.
     const refusal = project ? projectRefusalOf(data) : null;
-    if ( refusal ) return { ok: false, errorCode: refusal,
-        ...failureFields({ reason: data?.refusalReason, correlationId: data?.correlationId }) };
+    if ( refusal ) {
+        // The server's reason and log-line id, wherever it put them (an `{ok:false}` answer, or a route error's body).
+        const fields = failureFields({ reason: data?.refusalReason ?? data?.error?.reason,
+            correlationId: data?.correlationId ?? data?.error?.correlationId });
+        // Every `assigned_checkout_unverified` says why: the route's 409 carries no reason of its own today.
+        if ( refusal === 'assigned_checkout_unverified' && ! fields.reason ) fields.reason = 'server_refused';
+        return { ok: false, errorCode: refusal, ...fields };
+    }
 
     if ( ! res.ok ) {
         const code = data?.error?.code;
@@ -581,7 +594,7 @@ async function mintCodePreviewUrlOnce (computerId, cancel, project, folder = nul
     if ( data?.ok !== true ) return session.pendingOrRefused(data);
     if (assignment?.phase === 'prepare') {
         if (data.codePreviewUrl || data.url || !data.assignmentOpen || !data.repository)
-            return {ok:false,errorCode:'assigned_checkout_unverified'};
+            return {ok:false,errorCode:'assigned_checkout_unverified',reason:'prepare_answer_invalid'};
         return {ok:true,assignmentOpen:data.assignmentOpen,repository:data.repository};
     }
     if ( typeof data.codePreviewUrl !== 'string' || data.codePreviewUrl === '' ) {
@@ -1099,7 +1112,13 @@ export async function openCodeWindow (ctx = {}) {
         mint_ctl?.abort();
         mint_ctl = new AbortController();
         const asked = project;
-        const res = await (nativeSurface ? nativeSurface.open(ctx.previewPort) : mintCodePreviewUrl(computer.id, mint_ctl.signal, asked, wanted_folder, assignment));
+        // An assignment's editor wait goes on while this open is still moving (D6): every "still starting" answer, the
+        // minted address and the confirmed frame are told to the gate that asked for this open, and to no later one.
+        const open_gate = assignment ? assignmentGate : null;
+        const moving = (res) => { if ( open_gate && open_gate === assignmentGate && ! disposed && my_attempt === attempt ) open_gate.progress?.(res); };
+        const res = await (nativeSurface ? nativeSurface.open(ctx.previewPort)
+            : mintCodePreviewUrl(computer.id, mint_ctl.signal, asked, wanted_folder, assignment,
+                open_gate ? (answer) => { if ( answer?.ok !== true && answer?.errorCode === 'sandbox_starting' ) moving(answer); } : undefined));
 
         if ( disposed || my_attempt !== attempt ) return;
         stop_timers();
@@ -1147,8 +1166,12 @@ export async function openCodeWindow (ctx = {}) {
                 return;
             }
             console.error(`[${PHASE}] code-preview mint failed after ${Math.round(performance.now() - t0)}ms: ${res.errorCode}`);
+            // A cancelled mint (this window's own stop, Stop, or a new share's checkout taking the mint over) is not a
+            // failure of the open: it is recorded apart, as skipped, so a report can tell a cancel from a give-up.
+            const cancelled = res.errorCode === 'cancelled';
             telemetry.capture({
                 eventClass: 'api_failure', site: 'ezil-os:apps/code#mint', code: res.errorCode,
+                ...(cancelled ? { outcome: 'skipped' } : {}),
                 durationMs: performance.now() - t0,
                 // FEEDBACK-DIAG: into the local mirror only (`diagnostics.js`).
                 reason: res.reason, serverCorrelationId: res.correlationId,
@@ -1163,9 +1186,9 @@ export async function openCodeWindow (ctx = {}) {
             const shown = timed_out ? code_timeout(failed) : failed;
             generic_timeout = timed_out && ! shown.copy ? failed : null;
             progress.render(shown);
-            // Terminal: the mint failed for real.
-            trace.step('mint_error');
-            trace.end('error');
+            // Terminal: the mint failed for real, or was cancelled. The code rides in its own field, never in the phase.
+            trace.step(cancelled ? 'mint_cancelled' : 'mint_error', { errorCode: res.errorCode });
+            trace.end(cancelled ? 'skipped' : 'error');
             return;
         }
 
@@ -1185,6 +1208,7 @@ export async function openCodeWindow (ctx = {}) {
 
         console.info(`[${PHASE}] mint resolved in ${Math.round(performance.now() - t0)}ms`);
         trace.step('mint_ok');
+        moving(res);
         repository_folder = asked ? (res.repositoryFolder ?? null) : null;
         assignment_open = res.assignmentOpen;
         if ( asked ) {
@@ -1248,11 +1272,14 @@ export async function openCodeWindow (ctx = {}) {
             origin: new URL(code_preview_url).origin, open: ctx.openBilling,
         });
         trace.step('frame_nav');
-        settle_frame(my_attempt);
+        settle_frame(my_attempt, moving);
     }
 
-    /** Confirm Code's HTTP route, recovering transient startup failures before the deadline. */
-    function settle_frame (my_attempt) {
+    /**
+     * Confirm Code's HTTP route, recovering transient startup failures before the deadline. `confirmed`: told once the
+     * server confirms the frame (an assignment's editor wait, D6).
+     */
+    function settle_frame (my_attempt, confirmed) {
         let settled = false;
         let in_flight = false;
         let asks = 0;
@@ -1343,6 +1370,7 @@ export async function openCodeWindow (ctx = {}) {
                     if ( link_folder_problem ) { folder_notice.fallback(link_folder_problem, null); link_folder_problem = null; }
                 }
                 console.info(`[${PHASE}] code frame confirmed by the server`);
+                confirmed?.({ ok: true });
                 // Terminal: a confirmed frame IS the whole verdict for this
                 // window — there is no separate display gate here.
                 trace.step('confirm_ok');
@@ -1836,7 +1864,7 @@ export async function openCodeWindow (ctx = {}) {
             async computerInfo() {
                 const path = desktop_state.endpoints?.system;
                 if (path !== '/api/shell/system') return null;
-                const response = await fetch(path + '?' + new URLSearchParams({computerId:computer.id, assignmentSession:'1'}), {
+                const response = await traceFetch(path + '?' + new URLSearchParams({computerId:computer.id, assignmentSession:'1'}), {
                     cache:'no-store', credentials:'same-origin', redirect:'error', signal:AbortSignal.timeout(7000),
                 });
                 if (!response.ok) return null;

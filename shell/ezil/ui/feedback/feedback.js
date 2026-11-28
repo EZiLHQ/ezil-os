@@ -6,6 +6,7 @@ import { scan } from './secret-scan.js';
 import { encode_under_limit, open_redact_editor } from './redact-editor.js';
 import { uploaded_image_canvas } from './image-file.js';
 import { currentComputer } from '../../session.js';
+import { traceFetch } from '../../session-trace.js';
 import { assignmentWorkDesktop } from '../../assignment-video/work-protocol.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -213,7 +214,7 @@ async function post (body, expectedAccount = null) {
     // Base64 and JSON are ASCII: the length is the byte count, give or take a non-ASCII description.
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, send_deadline_ms(body.length));
     try {
-        const response = await fetch(endpoint(), { method: 'POST', credentials: 'same-origin',
+        const response = await traceFetch(endpoint(), { method: 'POST', credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json', ...(expectedAccount ? { 'X-EZiL-Feedback-Account': expectedAccount } : {}) }, body, signal: controller.signal });
         if ( response.status !== 200 && response.status !== 201 ) {
             let error; try { error = (await response.json())?.error; } catch { /* status remains definitive */ }
@@ -252,7 +253,7 @@ async function send_report (body, stagedUploads, account, progress) {
             progress?.(`Uploading screenshot ${index + 1} of ${images.length}…`);
             const url = new URL(endpoint(), window.location.href);
             url.searchParams.set('crid', sent.clientRequestId);
-            const response = await fetch(url.pathname + url.search, { method: 'PUT', credentials: 'same-origin',
+            const response = await traceFetch(url.pathname + url.search, { method: 'PUT', credentials: 'same-origin',
                 headers: { 'Content-Type': image.contentType, 'X-EZiL-Feedback-Account': account }, body: bytes, signal: controller.signal });
             if (response.status !== 200 && response.status !== 201) {
                 let error; try { error = (await response.json())?.error; } catch { /* fixed status still applies */ }
@@ -1140,7 +1141,7 @@ export async function list_my_reports () {
     if ( ! feedback_enabled() ) return [];
     const data = await within_reports_deadline(async signal => {
         let response;
-        try { response = await fetch(endpoint(), { method: 'GET', credentials: 'same-origin', signal }); }
+        try { response = await traceFetch(endpoint(), { method: 'GET', credentials: 'same-origin', signal }); }
         catch { throw new Error('Could not load your reports. Try again.'); }
         if ( ! response.ok ) throw new Error('Could not load your reports. Try again.');
         try { return await response.json(); } catch { throw new Error('Could not load your reports. Try again.'); }
@@ -1155,7 +1156,7 @@ export async function delete_my_report (_id) {
     const route = endpoint();
     return within_reports_deadline(async signal => {
         try {
-            const response = await fetch(`${route}${route.includes('?') ? '&' : '?'}id=${encodeURIComponent(_id)}`,
+            const response = await traceFetch(`${route}${route.includes('?') ? '&' : '?'}id=${encodeURIComponent(_id)}`,
                 { method: 'DELETE', credentials: 'same-origin', signal });
             return response.status === 204;
         } catch { return false; }

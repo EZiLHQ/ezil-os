@@ -71,6 +71,7 @@
 // why the dependency runs this direction and not the other.
 import { newEventId, ambientCorrelationId } from './trace.js';
 import { isCorrelationId, isFailureReason } from './failure-diagnostics.js';
+import { traceFetch } from './session-trace.js';
 
 function bootPayload () {
     const raw = typeof window === 'undefined' ? null : window.__EZIL_BOOT__;
@@ -478,7 +479,7 @@ function send (url, body) {
         const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
             ? AbortSignal.timeout(SEND_TIMEOUT_MS)
             : undefined;
-        fetch(url, {
+        traceFetch(url, {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
