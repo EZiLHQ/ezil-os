@@ -15,7 +15,7 @@ import { describe, expect, it } from 'vitest';
 
 import * as schema from '@/server/db/schema';
 import { fingerprint } from './fingerprint';
-import { ingestBatch, type IngestDb } from './ingest';
+import { ingestBatch, resetTraceColumnProbeForTests, TRACE_COLUMN_RECHECK_MS, type IngestDb } from './ingest';
 import type { ParsedTelemetryEventInput } from './schema';
 
 interface Statement {
@@ -239,5 +239,29 @@ describe('ingestBatch: statement shape and order', () => {
         for (const s of statements) {
             expect(JSON.stringify(s.params)).not.toMatch(/secret_token/);
         }
+    });
+});
+
+describe('ingestBatch: TRACE-PLAN Phase 0 trace_id is never in the events INSERT', () => {
+    const TRACE = 'aaaaaaaa-1111-4222-8333-444444444444';
+    it('a traced event with the column absent: one probe, no UPDATE, and the INSERT column list has no trace_id', async () => {
+        resetTraceColumnProbeForTests();
+        const { db, statements } = makeTestDb();
+        const result = await ingestBatch(db, [event({ sessionTrace: TRACE })], USER_HASH);
+        expect(result.inserted).toBe(1);
+        const eventsInsert = statements.find((s) => /insert into "ezil_error_events"/i.test(s.sql))!;
+        expect(eventsInsert.sql).not.toMatch(/trace/i);
+        expect(statements.filter((s) => /to_regclass\('ezil_error_events'\)/.test(s.sql))).toHaveLength(1);
+        expect(statements.some((s) => /update ezil_error_events/i.test(s.sql))).toBe(false);
+        // A negative probe is cached (rechecked only after TRACE_COLUMN_RECHECK_MS): the next batch does not probe again.
+        await ingestBatch(db, [event({ eventId: '550e8400-e29b-41d4-a716-446655440001', sessionTrace: TRACE })], USER_HASH);
+        expect(statements.filter((s) => /to_regclass\('ezil_error_events'\)/.test(s.sql))).toHaveLength(1);
+        expect(TRACE_COLUMN_RECHECK_MS).toBe(300_000);
+    });
+    it('an untraced batch never probes', async () => {
+        resetTraceColumnProbeForTests();
+        const { db, statements } = makeTestDb();
+        await ingestBatch(db, [event()], USER_HASH);
+        expect(statements.some((s) => /pg_attribute/.test(s.sql))).toBe(false);
     });
 });

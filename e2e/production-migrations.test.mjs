@@ -803,3 +803,16 @@ test('AI request traces 0025 is an inventoried snapshot, never automatic product
   assert.doesNotMatch(applySQL(loaded), /CREATE TABLE public.ezil_ai_request_traces/);
   assert.equal(loaded.manifest.initialCatalog.sourceDigest, 'e884a81df52d591799e97b1ca59685fa7a70449d91de414c777866f5a26438f5');
 });
+
+test('error-event trace id 0042 is an additive inventoried snapshot, never automatic production SQL', async () => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const loaded = await validate(root);
+  const path = 'app/drizzle/0042_error_event_trace_id.sql';
+  assert.equal(loaded.manifest.sources.find(row => row.path === path)?.kind, 'snapshot');
+  assert.equal(loaded.files.get(path)?.sha256, hash(await readFile(join(root, path))));
+  assert.equal(loaded.manifest.migrations.some(row => row.path === path), false);
+  assert.doesNotMatch(applySQL(loaded), /trace_id/);
+  // Additive by the shared grammar: one nullable column and one plain index on the existing table.
+  assert.doesNotThrow(() => additiveSQL(loaded.files.get(path).sql, loaded.manifest.schemas));
+  assert.equal(loaded.manifest.initialCatalog.sourceDigest, 'e884a81df52d591799e97b1ca59685fa7a70449d91de414c777866f5a26438f5');
+});

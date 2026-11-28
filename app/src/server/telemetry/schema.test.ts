@@ -198,3 +198,29 @@ describe('the browser-fix contract §8 rows survive ingest validation', () => {
         expect(stripped).toBeUndefined();
     });
 });
+
+describe('telemetryEventInputSchema: sessionTrace (TRACE-PLAN Phase 0)', () => {
+    const TRACE = 'aaaaaaaa-1111-4222-8333-444444444444';
+    it('keeps a lowercase UUIDv4 trace', () => {
+        const result = telemetryEventInputSchema.safeParse(validEvent({ sessionTrace: TRACE }));
+        expect(result.success && result.data.sessionTrace).toBe(TRACE);
+    });
+    it('drops any other trace value but KEEPS the event (never repaired)', () => {
+        for (const bad of [TRACE.toUpperCase(), 'aaaaaaaa-1111-1222-8333-444444444444', 'nope', 42, null, { a: 1 }]) {
+            const result = telemetryEventInputSchema.safeParse(validEvent({ sessionTrace: bad }));
+            expect(result.success).toBe(true);
+            expect(result.success && result.data.sessionTrace).toBeUndefined();
+        }
+    });
+    it('an absent trace is absent, and the strict contract still rejects other unknown keys', () => {
+        const result = telemetryEventInputSchema.safeParse(validEvent());
+        expect(result.success && 'sessionTrace' in result.data).toBe(false);
+        expect(telemetryEventInputSchema.safeParse(validEvent({ sessionTrace: TRACE, traceId: TRACE })).success).toBe(false);
+    });
+    it('a batch keeps the traced and untraced events alike', () => {
+        const batch = parseTelemetryBatch({ schemaVersion: 1, events: [validEvent({ sessionTrace: 'bad' }),
+            validEvent({ eventId: '550e8400-e29b-41d4-a716-446655440001', sessionTrace: TRACE })] });
+        expect(batch.events.map(e => e.sessionTrace)).toEqual([undefined, TRACE]);
+        expect(batch.droppedInvalid).toBe(0);
+    });
+});

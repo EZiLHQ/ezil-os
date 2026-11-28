@@ -35,6 +35,7 @@ import { isRateLimited } from './rate-limit';
 import { shouldShedLoad, type RowEstimateDb } from './load-shed';
 import { ingestBatch, type IngestDb } from './ingest';
 import { TELEMETRY_LIMITS } from './types';
+import { readTraceHeader } from '../lib/trace-context';
 
 export const TELEMETRY_ACCEPTED_RESPONSE = (): Response =>
     new Response(null, { status: 202, headers: { 'cache-control': 'no-store' } });
@@ -110,9 +111,11 @@ export async function handleTelemetryPost(req: Request, deps: TelemetryHandlerDe
         if (isRateLimited(userHash)) return ACCEPTED();
         if (shouldShedLoad(ctx.db)) return ACCEPTED();
 
+        // TRACE-PLAN Phase 0: read now, inside the request; the ingest runs after the response.
+        const requestTrace = readTraceHeader(req.headers);
         deps.schedule(async () => {
             try {
-                await ingestBatch(ctx.db, batch.events, userHash);
+                await ingestBatch(ctx.db, batch.events, userHash, requestTrace ? { requestTrace } : {});
             } catch (err) {
                 // The one place this route is allowed to be noisy: server logs,
                 // never the response. Matches the shell's own console.error
