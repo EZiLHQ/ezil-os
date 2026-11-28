@@ -475,4 +475,14 @@ describe('restartComputer: the whole computer, on the same size', () => {
         expect(await restartWholeComputer(s.fake.db, computer, { requestId: 'restart-0001' }, s.deps)).toEqual({ ok: false, reason: 'foreign_computer' });
         expect(h.writes).toBe(0);
     });
+    it('TRACE-PLAN Phase 0: every compute-transition line names the computer by its first eight characters only', async () => {
+        const info = vi.mocked(console.info);
+        const s = harness();
+        await restartWholeComputer(s.fake.db, computer, { requestId: 'restart-0001' }, s.deps);
+        await s.run();
+        const lines = info.mock.calls.map(c => String(c[0])).filter(l => l.includes('"event":"compute-transition"')).map(l => JSON.parse(l) as Record<string, unknown>);
+        expect(lines.map(l => l.phase)).toEqual(['requested', 'done']);
+        for (const line of lines) expect(line.computer8).toBe('abcdefab');
+        expect(info.mock.calls.map(c => String(c[0])).join('\n')).not.toContain(C);
+    });
 });

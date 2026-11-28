@@ -1,6 +1,7 @@
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `GET /api/shell/system?computerId=…` — what Settings → System may say about
@@ -17,7 +18,7 @@ import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/sh
  *   -> 200 { ok: true, info }
  *   -> 4xx/5xx via `shellErrorResponse` (NOT_FOUND for a computer that is not the caller's)
  */
-export async function GET(req: Request) {
+async function handleGET(req: Request) {
     try {
         const headers = new Headers(req.headers);
         headers.set('x-trpc-source', 'shell-http');
@@ -33,3 +34,6 @@ export async function GET(req: Request) {
         return shellErrorResponse(err, 'GET /api/shell/system');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const GET = traced(handleGET);

@@ -8,6 +8,7 @@ import { shellJson, shellUnauthenticated } from '@/server/shell/http';
 import { expectedRepositoryURL } from '@/server/git/assignment-repository-name';
 import { assignmentRepositoryAttempt } from '@/utils/assignment-work-auth';
 import { isCrossOriginWrite } from '@/utils/request-origin';
+import { traced } from '@/server/lib/trace-context';
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
@@ -25,7 +26,7 @@ function category(code: string): 'identity' | 'checkout' | 'phase' | 'media' | '
     return 'other';
 }
 
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     let diagnostic: {event:string;attemptTag:string} | undefined;
     const finish = (response: Response, code?: string) => {
         if (diagnostic) console.info(JSON.stringify({...diagnostic,status:response.status,
@@ -72,3 +73,6 @@ export async function POST(req: Request) {
             : finish(fail('media_unavailable',503),'media_unavailable');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const POST = traced(handlePOST);

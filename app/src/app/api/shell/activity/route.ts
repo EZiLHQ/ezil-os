@@ -1,6 +1,7 @@
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `/api/shell/activity` — the container-billing fix's heartbeat transport.
@@ -33,7 +34,7 @@ async function shellCaller(req: Request) {
     return { ctx, caller: appRouter.createCaller(ctx) };
 }
 
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         // Authenticate BEFORE parsing the body — same order as every sibling
         // shell route, so an unauthenticated caller learns exactly one thing.
@@ -64,3 +65,6 @@ export async function POST(req: Request) {
         return shellErrorResponse(err, 'POST /api/shell/activity');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const POST = traced(handlePOST);

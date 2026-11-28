@@ -11,6 +11,7 @@ import { controlTargetFor } from '@/server/lib/compute/aws-control-auth';
 import { PlacementOwnerError, type PlacementExecutor } from '@/server/lib/compute/placement';
 import { requestRepoOpen } from '@/server/lib/compute/repo-open';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { traced } from '@/server/lib/trace-context';
 
 export const maxDuration = 70;
 // The runtime stages/verifies the public CLI (up to 20 s), then requires at least 20 s for the operation.
@@ -19,7 +20,7 @@ const refuse = (code: string, message: string, status: number) => shellJson({ er
 const refreshIdentity = () => refuse('IDENTITY_REFRESH_REQUIRED', 'Reopen this repository to confirm your EZiL ID for Git.', 409);
 
 /** Renew only an existing checkout on a running computer. Never mints a Code URL or starts a computer. */
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         const headers = new Headers(req.headers);
         headers.set('x-trpc-source', 'shell-http');
@@ -79,3 +80,6 @@ export async function POST(req: Request) {
         return shellJson({ ok: true, scope: packet.git.scope, expiresAt: packet.git.expiresAt });
     } catch (error) { return shellErrorResponse(error, 'POST /api/shell/code-git-access'); }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const POST = traced(handlePOST);

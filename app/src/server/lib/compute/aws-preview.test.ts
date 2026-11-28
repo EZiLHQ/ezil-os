@@ -10,6 +10,7 @@ import {
 } from './aws-preview';
 import { createFakePlacementDb, placementRow } from './fake-placement-db.test-support';
 import { ENROLLMENT_FAILED, ENROLLMENT_PENDING } from './placement';
+import { runWithTrace } from '../trace-context';
 
 const NOW = Date.parse('2026-10-14T12:00:00Z');
 const userId = '11111111-1111-4111-8111-111111111111';
@@ -761,5 +762,22 @@ describe('AWS preview Worker answers (seam A)', () => {
         expect(ice).toContain("throw new RelayFailure('aws_desktop_failed', 502)");
         const origin = readFileSync(path.resolve(__dirname, '../../../../../worker/src/aws-origin.ts'), 'utf8');
         expect(origin).toContain("return json({ ok: false, error: 'aws_desktop_starting', reason: 'code_starting' }, 503);");
+    });
+});
+
+describe('TRACE-PLAN Phase 0: the session trace on the Worker call', () => {
+    const TRACE = 'aaaaaaaa-1111-4222-8333-444444444444';
+    it('rides x-ezil-trace inside a trace, beside (never instead of) the request correlation id, outside the signature', async () => {
+        const { open } = setup();
+        fetchMock.mockImplementation(async () => Response.json(ready()));
+        await expect(runWithTrace(TRACE, () => open())).resolves.toMatchObject({ ok: true, correlationId: 'corr' });
+        await expect(open()).resolves.toMatchObject({ ok: true });
+        const [traced, plain] = fetchMock.mock.calls.map(([, init]) => new Headers(init!.headers));
+        expect(traced!.get('x-ezil-trace')).toBe(TRACE);
+        expect(traced!.get('x-correlation-id')).toBe('corr');
+        expect(traced!.get('x-request-id')).toBeNull();
+        expect(plain!.get('x-ezil-trace')).toBeNull();
+        // The v2 token signs method, path and body only: the same claims either way.
+        expect(traced!.get('x-ezil-auth')).toBe(plain!.get('x-ezil-auth'));
     });
 });

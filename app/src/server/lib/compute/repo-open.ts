@@ -16,6 +16,7 @@
  */
 
 import { CORRELATION_HEADER } from '../cloudflare-guacamole-provider';
+import { traceHeaders } from '../trace-context';
 import { mintPreviewTokenV2, PREVIEW_TOKEN_V2_HEADER } from './preview-token-v2';
 import type { ControlTarget } from './aws-control-auth';
 import type { ComputerRef } from './provider';
@@ -177,7 +178,7 @@ export async function requestRepoOpen(
         const response = await (deps.fetch ?? fetch)(endpoint, {
             method: 'POST', body, redirect: 'error', cache: 'no-store', signal: activeSignal,
             headers: { 'content-type': 'application/json', [PREVIEW_TOKEN_V2_HEADER]: token,
-                ...(deps.correlationId ? { [CORRELATION_HEADER]: deps.correlationId } : {}) },
+                ...(deps.correlationId ? { [CORRELATION_HEADER]: deps.correlationId } : {}), ...traceHeaders() },
         });
         const text = await response.text();
         let value: { ok?: unknown; folder?: unknown; head?: unknown; checkoutFolder?: unknown; assignmentPreload?: unknown; status?: unknown; error?: unknown; errorCode?: unknown; diagnosticReason?: unknown } = {};

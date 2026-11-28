@@ -9,6 +9,7 @@ import { isPoolMode, lifecycleExecutionArn, LifecycleReceiptSchema, startLifecyc
 import { assertNoImageReservation, readCanaryComputer, readPlacement, writeLivePoolRecovery, writeParkedStopReservation,
     type Placement, type PlacementExecutor } from './placement';
 import { recordComputeMeter } from '@/server/billing/v2/compute-meter-observation';
+import { deleteTunnelLogged } from './aws-tunnel-delete';
 
 /**
  * Park a failed pool release: a failed `release` whose host is already (gracefully) STOPPED with the data volume still attached is
@@ -291,7 +292,7 @@ export async function reconcileParkedStop(deps: ParkDeps, p: Placement, d: Lifec
     if (evidence.hostStoppedAt.toISOString() !== saved.hostStoppedAt) return fail('host_changed');
     if (!boundedTime(evidence.hostStoppedAt, new Date(saved.sourceStartedAt), now)) return fail('stop_time_invalid');
     if (deps.tunnels) {
-        const fenced = await deps.tunnels.deleteTunnel({ userId: p.ownerUserId }, { computerId: p.computerId,
+        const fenced = await deleteTunnelLogged(deps.tunnels, 'failed_release_park', { userId: p.ownerUserId }, { computerId: p.computerId,
             sandboxId: awsSandboxId(p.ownerUserId, p.computerId), generation: p.generation, leaseEpoch: p.leaseEpoch }).catch(() => ({ ok: false }));
         if (!fenced.ok) return true;
     }

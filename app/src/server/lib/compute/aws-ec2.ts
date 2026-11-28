@@ -72,6 +72,7 @@ import { plusPlanIds, tierForEntitlement, type EntitlementRecord } from './tier'
 import { requestAwsRestart } from './aws-restart';
 import { poolPriorityForEntitlement } from './select';
 import { releaseHealOf } from './release-heal';
+import { stampTrace } from '../trace-context';
 
 export const AWS_DISABLED = 'aws_disabled';
 
@@ -229,7 +230,7 @@ const notReady = (errorCode: string, retryable = false, error = errorCode): Ensu
  * release_failed, pool_type, volume_check, no_spare, capacity, volume_attached, grant_pending), or the refusal. No id beyond 8 chars.
  */
 function logAwsOpen(computerId: string, path: 'warm' | 'cold' | 'wait' | 'none', reason: string): void {
-    console.info(JSON.stringify({ event: 'aws-open', computer: computerId.slice(0, 8), path, reason }));
+    console.info(JSON.stringify(stampTrace({ event: 'aws-open', computer: computerId.slice(0, 8), path, reason })));
 }
 /** RETRY-118: this open's capacity attempt expired. Not retryable automatically; only an explicit user Retry resets it. */
 const attemptExpired = (capacityAttemptId: string): EnsureResult =>

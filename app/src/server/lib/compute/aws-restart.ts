@@ -4,6 +4,7 @@ import { isAwsComputersEnabled, type Env } from './aws-config';
 import { readPlacement, type PlacementExecutor, type PlacementState } from './placement';
 import { mintPreviewTokenV2, PREVIEW_TOKEN_V2_HEADER } from './preview-token-v2';
 import type { ComputerRef, RestartResult } from './provider';
+import { traceHeaders } from '../trace-context';
 
 /**
  * Round 3: distinct desktop-restart outcomes (`outcome`/`error` = `restart_<code>`), never one
@@ -70,7 +71,7 @@ export async function requestAwsRestart(db: PlacementExecutor, computer: Compute
             const response = await fetch(url.toString(), {
                 method, ...(body ? { body } : {}), redirect: 'error', cache: 'no-store',
                 signal: AbortSignal.timeout(Math.min(15_000, remaining)),
-                headers: { 'content-type': 'application/json', [PREVIEW_TOKEN_V2_HEADER]: token },
+                headers: { 'content-type': 'application/json', [PREVIEW_TOKEN_V2_HEADER]: token, ...traceHeaders() },
             });
             status = response.status;
             readCode = 'response_invalid';
