@@ -1,7 +1,8 @@
 import { buildNekoIceEnv, type IceServerEntry } from './desktop-mode';
 
 export interface RelayState { runtimeId: string; expiresAt: number }
-export type RelayResult = ({ ok: true } & RelayState) | { ok: false; error: string; status: number };
+/** `reason`: a closed code saying which step failed (an AWS host's `aws_desktop_unreachable`, `aws_origin_unavailable`); never text. */
+export type RelayResult = ({ ok: true } & RelayState) | { ok: false; error: string; status: number; reason?: string };
 // Keep queue time and TCP work within the existing 30-second forwarding budget.
 export const RELAY_OPERATION_DEADLINE_MS = 27_000;
 /**
@@ -24,14 +25,15 @@ export function remainingRelayBudget(requestedAt: number, now = Date.now()): num
 // Serialize failures inside the object, while their type is still available.
 export function relayFailureResult(error: unknown): Extract<RelayResult, { ok: false }> {
   return error instanceof RelayFailure
-    ? { ok: false, error: error.code, status: error.status }
+    ? { ok: false, error: error.code, status: error.status, ...(error.reason ? { reason: error.reason } : {}) }
     : { ok: false, error: 'relay_refresh_failed', status: 502 };
 }
 interface RelayContainer {
   containerFetch(url: string, init?: RequestInit, port?: number): Promise<Response>;
 }
 export class RelayFailure extends Error {
-  constructor(public readonly code: string, public readonly status = 502) { super(code); }
+  /** `reason`: optional closed code for the failing step (a constant, never a message, URL or exception). */
+  constructor(public readonly code: string, public readonly status = 502, public readonly reason?: string) { super(code); }
 }
 export function readRelayState(raw: unknown): RelayState {
   const value = raw as Partial<RelayState> | null;

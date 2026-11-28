@@ -259,6 +259,52 @@ describe('push and status (GW-5): signed, digest in the signed path', () => {
   });
 });
 
+// Incident da062ae8: every aws_origin_unavailable / aws_desktop_unreachable says which step failed, in a closed
+// `reason`; never the exception's text (which may hold the origin URL and its query).
+describe('closed reasons on every origin / status failure', () => {
+  const URLISH = 'https://c-secret.origin.invalid/__ezil/control/desktop?token=DO_NOT_KEEP';
+  const failure = async (p: Promise<unknown>) => {
+    const err = await p.then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(RelayFailure);
+    const f = err as RelayFailure;
+    expect(`${f.message} ${f.code} ${f.reason} ${JSON.stringify(f)}`).not.toContain('DO_NOT_KEEP');
+    return [f.code, f.status, f.reason];
+  };
+  it('the record: a control key that does not decode, an origin that cannot be named', async () => {
+    const h = fakeHost();
+    const c = buildAwsDesktopConfig(cloudflareServers(), NOW + 600_000, NEKO, NOW);
+    expect(await failure(pushAwsDesktopConfig(record({ controlKey: 'nope' }), ZONE, c, h.fetch, NOW / 1000)))
+      .toEqual(['aws_origin_unavailable', 502, 'control_key_invalid']);
+    expect(await failure(readAwsDesktopStatus(record({ sandboxId: 'Bad' }), ZONE, h.fetch, NOW / 1000)))
+      .toEqual(['aws_origin_unavailable', 502, 'origin_unroutable']);
+    expect(h.calls).toEqual([]);
+  });
+  it('the status read: transport, HTTP status (closed buckets), unreadable and invalid answers', async () => {
+    const thrown: FetchLike = async () => { throw new TypeError(`fetch failed: ${URLISH}`); };
+    expect(await failure(readAwsDesktopStatus(record(), ZONE, thrown, NOW / 1000))).toEqual(['aws_desktop_unreachable', 503, 'status_transport']);
+    for (const [status, reason] of [[530, 'status_http_530'], [502, 'status_http_502'], [503, 'status_http_503'], [401, 'status_http_401'],
+      [403, 'status_http_403'], [404, 'status_http_404'], [504, 'status_http_504'], [500, 'status_http_5xx'], [418, 'status_http_4xx'],
+      [302, 'status_http_other']] as const) {
+      const answered: FetchLike = async () => new Response(`{"error":"${URLISH}"}`, { status });
+      expect(await failure(readAwsDesktopStatus(record(), ZONE, answered, NOW / 1000))).toEqual(['aws_desktop_unreachable', 503, reason]);
+    }
+    const unreadable: FetchLike = async () => new Response(`<html>${URLISH}</html>`, { status: 200 });
+    expect(await failure(readAwsDesktopStatus(record(), ZONE, unreadable, NOW / 1000))).toEqual(['aws_desktop_unreachable', 503, 'status_unreadable']);
+    const invalid: FetchLike = async () => new Response('{"ok":true}', { status: 200 });
+    expect(await failure(readAwsDesktopStatus(record(), ZONE, invalid, NOW / 1000))).toEqual(['aws_desktop_unreachable', 503, 'status_invalid']);
+  });
+  it('the config push: a push whose answer never came is push_transport (and keeps its claim, as before)', async () => {
+    const h = fakeHost({ desktop: 'absent' });
+    const m = mintOk();
+    const dropPush: FetchLike = async (url, init) => {
+      if (url.includes('/__ezil/control/ice/')) throw new TypeError(`fetch failed: ${URLISH}`);
+      return h.fetch(url, init);
+    };
+    expect(await failure(ensureAwsDesktopConfig({ record: record(), zone: ZONE, fetch: dropPush, nowMs: () => NOW, neko: NEKO, mint: m.mint })))
+      .toEqual(['aws_desktop_unreachable', 503, 'push_transport']);
+  });
+});
+
 describe('renewal through the gateway (relayOperation unchanged)', () => {
   it('the transport signs /__p/8181/<path> and refuses any other port or host', async () => {
     const h = fakeHost();

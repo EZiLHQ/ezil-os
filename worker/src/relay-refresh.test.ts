@@ -33,6 +33,11 @@ describe('relay refresh failure handling', () => {
     expect(result).toEqual({ok:false,error:'relay_busy',status:409});
     expect(relayFailureResult(new Error('private credentials'))).toEqual({ok:false,error:'relay_refresh_failed',status:502});
   });
+  it('carries a failure\'s closed reason across RPC only when it has one', () => {
+    const result = JSON.parse(JSON.stringify(relayFailureResult(new RelayFailure('aws_desktop_unreachable', 503, 'status_http_530'))));
+    expect(result).toEqual({ok:false,error:'aws_desktop_unreachable',status:503,reason:'status_http_530'});
+    expect(Object.keys(relayFailureResult(new RelayFailure('relay_busy', 409)))).not.toContain('reason');
+  });
   it('metadata rejects missing runtime identity and invalid expiry', () => {
     for (const value of [null, {}, { runtimeId, expiresAt: 0 }, { runtimeId: 'invalid', expiresAt: 1 }]) expect(() => readRelayState(value)).toThrow('relay_metadata_invalid');
   });

@@ -61,6 +61,14 @@ export const AWS_EDGE_PORT_DEFAULT = 18080;
 export const AWS_PREVIEW_TTL_MS = PREVIEW_COOKIE_TTL_S * 1000;
 /** Maximum age of a successful connector-origin check. */
 export const AWS_ORIGIN_VERIFY_TTL_MS = 60_000;
+/**
+ * How long a VERIFIED connector may stay gone before an open answers 503 `aws_tunnel_lost` (final for this epoch) instead
+ * of the transient 502 `aws_origin_unavailable`. Above cloudflared's own reconnect backoff (`max_backoff` 30 s), so a
+ * connector that drops and redials is never called lost.
+ */
+export const AWS_TUNNEL_LOST_AFTER_MS = 45_000;
+/** A failed open re-lists the connector past the verification TTL, at most this often per tunnel (aws-tunnels.ts). */
+export const AWS_CONNECTOR_RECHECK_MS = 10_000;
 
 const COMPUTER_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 /** `deriveSandboxId` output for a lowercase user and computer id; anything else is unroutable (DNS is case-folding). */
@@ -102,13 +110,60 @@ export interface AwsTunnelRecord {
   restartPushBootId?: string;
   restartPushExpiresAt?: number;
   restartPushAt?: number;
+  /**
+   * When (ms) a successful connector list first came back EMPTY for this verified record; cleared when the connector
+   * verifies again (aws-tunnels.ts). A record with it is never fresh; past AWS_TUNNEL_LOST_AFTER_MS the open answers
+   * 503 `aws_tunnel_lost` (`handleAwsPreview`).
+   */
+  connectorLostAt?: number;
 }
 
+/** Verified within the TTL, and no connector loss recorded since. */
 export function isAwsOriginFresh(record: AwsTunnelRecord, nowMs: number): boolean {
   return record.originVerified && typeof record.originVerifiedAt === 'number'
     && record.originVerifiedAt <= nowMs
-    && nowMs - record.originVerifiedAt < AWS_ORIGIN_VERIFY_TTL_MS;
+    && nowMs - record.originVerifiedAt < AWS_ORIGIN_VERIFY_TTL_MS
+    && record.connectorLostAt === undefined;
 }
+
+/** What one connector list found: only the instance's address, none, another address, or no API answer. */
+export type AwsConnectorCheck = 'verified' | 'empty' | 'mismatch' | 'error';
+/** Why the registry destroyed a record: the app's removal, or a connector from another address. */
+export type AwsTunnelDestroyCause = 'app_remove' | 'mismatch_destroy';
+
+/**
+ * The registry's account of one sandbox for a failed open (aws-tunnels.ts `connectorState`). Ids and closed codes only:
+ * never the control key, a hostname, an address or a tunnel id.
+ */
+export interface AwsConnectorState {
+  /** The newest unfenced record, with a connector check at most AWS_CONNECTOR_RECHECK_MS old; null when there is none. */
+  live: {
+    computerId: string; generation: number; leaseEpoch: number; check: AwsConnectorCheck;
+    /** How long ago, on the registry's clock, this verified record's connector was first found gone. */
+    lostForMs?: number;
+  } | null;
+  /** The last record a removal or a foreign connector destroyed (its tombstone). */
+  destroyed?: { cause: AwsTunnelDestroyCause; computerId: string; generation: number; leaseEpoch: number };
+}
+
+/**
+ * The closed `reason` beside a 502 `aws_origin_unavailable`, or beside a 503 `aws_desktop_unreachable` whose connector
+ * check explains it. The app reads only `error`; the preview's log line carries `error:reason`. Never a URL, a token, a
+ * hostname or an exception's text.
+ */
+export type AwsOriginReason =
+  | 'provider_not_aws' | 'zone_unconfigured' | 'sandbox_unroutable'
+  // The registry: no usable record and no detail asked; none at all; one naming another computer, generation or epoch.
+  | 'record_unavailable' | 'record_missing' | 'epoch_mismatch'
+  // The connector: not verified within the TTL; this epoch's VERIFIED connector gone (under AWS_TUNNEL_LOST_AFTER_MS);
+  // the Cloudflare connector list did not answer.
+  | 'origin_unverified' | 'connector_lost' | 'connector_check_failed'
+  // The record's tombstone: removed by the app, or destroyed on a connector from another address.
+  | AwsTunnelDestroyCause
+  // Building or sending the forward.
+  | 'control_key_invalid' | 'origin_unroutable' | 'port_not_allowed' | 'origin_fetch_failed'
+  // index.ts: the control routes' registry, this boot's Chat nonce, the restart-push compare-and-set.
+  | 'routing_disabled' | 'ai_nonce_refused' | 'restart_push_failed';
 
 export interface GatewayBinding {
   computerId: string;
@@ -263,7 +318,9 @@ function json(body: unknown, status = 200, headers: Record<string, string> = {})
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 }
 
-const unavailable = (): Response => json({ ok: false, error: 'aws_origin_unavailable' }, 502);
+const unavailable = (reason: AwsOriginReason): Response => json({ ok: false, error: 'aws_origin_unavailable', reason }, 502);
+/** This epoch's verified connector has been gone for AWS_TUNNEL_LOST_AFTER_MS: retrying cannot bring it back. */
+const tunnelLost = (): Response => json({ ok: false, error: 'aws_tunnel_lost' }, 503);
 
 /**
  * A forwarded answer that came from the path to the origin rather than from code-server: GW-1 answers 502 with
@@ -309,7 +366,8 @@ export async function proxyToAwsOrigin(
   nowSeconds: number,
 ): Promise<Response> {
   const key = decodeControlKey(record.controlKey);
-  if (!key || !AWS_EDGE_PORTS.includes(port)) return unavailable();
+  if (!key) return unavailable('control_key_invalid');
+  if (!AWS_EDGE_PORTS.includes(port)) return unavailable('port_not_allowed');
   let host: string;
   let signed: string;
   const method = request.method.toUpperCase();
@@ -318,7 +376,7 @@ export async function proxyToAwsOrigin(
     host = awsOriginHostname(record.sandboxId, record.generation, record.leaseEpoch, zone);
     signed = await signGatewayHeader(key, record, method, originPath, nowSeconds);
   } catch {
-    return unavailable();
+    return unavailable('origin_unroutable');
   }
   const headers = new Headers(request.headers);
   headers.delete(AWS_GATEWAY_HEADER);
@@ -426,10 +484,12 @@ export async function handleAwsBrowserHost(request: Request, url: URL, deps: Aws
   // epoch (a placement change, an idle stop), or an origin that does not answer behind it, gets the recovery
   // document (`./code-auth-recovery.ts` codeOriginRecovery), which the shell turns into a checked state.
   // Everything else (fetch, assets, WebSockets, other ports) keeps the 502 JSON.
-  const originDown = (): Response => (port === CODE_PREVIEW_PORT ? codeOriginRecovery(request, deps.codeShellOrigins) : null) ?? unavailable();
-  if (!deps.zone) return originDown();
+  const originDown = (reason: AwsOriginReason): Response =>
+    (port === CODE_PREVIEW_PORT ? codeOriginRecovery(request, deps.codeShellOrigins) : null) ?? unavailable(reason);
+  if (!deps.zone) return originDown('zone_unconfigured');
   const record = await deps.lookup(sandboxId);
-  if (!record || record.sandboxId !== sandboxId || !isAwsOriginFresh(record, deps.nowMs())) return originDown();
+  if (!record || record.sandboxId !== sandboxId) return originDown('record_unavailable');
+  if (!isAwsOriginFresh(record, deps.nowMs())) return originDown('origin_unverified');
   if (port === AWS_DESKTOP_PORT && request.method === 'GET') {
     // Reuse CF's usr/pwd/embed auto-connect, but keep the real password
     // out of browser URLs, history and client-side WebSocket diagnostics.
@@ -457,7 +517,7 @@ export async function handleAwsBrowserHost(request: Request, url: URL, deps: Aws
         return await proxyToAwsOrigin(request, upstream, record, deps.zone, port, deps.fetch, Math.floor(deps.nowMs() / 1000));
       } catch {
         // A fetch exception may contain its URL: never propagate or log it.
-        return unavailable();
+        return unavailable('origin_fetch_failed');
       }
     }
   }
@@ -466,7 +526,7 @@ export async function handleAwsBrowserHost(request: Request, url: URL, deps: Aws
     answered = await proxyToAwsOrigin(request, url, record, deps.zone, port, deps.fetch, Math.floor(deps.nowMs() / 1000));
   } catch {
     // A fetch exception may contain its URL: never propagate or log it. The document gets the recovery UI.
-    return originDown();
+    return originDown('origin_fetch_failed');
   }
   if (port === CODE_PREVIEW_PORT && isWorkbenchDocumentRequest(request.method, url.pathname, request.headers.get('upgrade'))) {
     if (isOriginGatewayFailure(answered.status)) {
@@ -499,6 +559,12 @@ export interface AwsPreviewDeps {
   /** GW-1's connector check; the registry caches successful checks for a bounded TTL. */
   verifyOrigin: (sandboxId: string) => Promise<'verified' | 'mismatch' | 'not_connected'>;
   /**
+   * After a refusal (no usable record, or the host's status not answering): the registry's account of this sandbox
+   * (aws-tunnels.ts `connectorState`), with a connector check that ignores the verification TTL. Absent or failing: the
+   * refusal keeps its code with no connector detail.
+   */
+  connectorState?: (sandboxId: string) => Promise<AwsConnectorState | null>;
+  /**
    * The desktop's WebRTC relay (`./aws-ice` `ensureAwsDesktop`), once the origin is verified:
    * pushes the per-epoch relay config while the host needs one, renews it in place on a warm
    * open. `starting` answers 503 `aws_desktop_starting` (the client's wake loop retries).
@@ -528,17 +594,19 @@ export interface AwsPreviewDeps {
  */
 export async function handleAwsPreview(claims: PreviewTokenV2Claims, deps: AwsPreviewDeps): Promise<Response> {
   const secrets = deps.secrets.filter((s) => s && s.trim());
-  if (claims.provider !== 'aws-ec2' || !deps.zone || !deps.zoneRoot || !isRoutableSandboxId(claims.sandboxId)) return unavailable();
+  if (claims.provider !== 'aws-ec2') return unavailable('provider_not_aws');
+  if (!deps.zone || !deps.zoneRoot) return unavailable('zone_unconfigured');
+  if (!isRoutableSandboxId(claims.sandboxId)) return unavailable('sandbox_unroutable');
   if (secrets.length === 0) return json({ ok: false, error: 'hmac_secret_not_configured' }, 401);
   const record = await deps.lookup(claims.sandboxId);
-  if (
-    !record ||
-    record.computerId !== claims.computerId ||
-    record.sandboxId !== claims.sandboxId ||
-    record.generation !== claims.generation ||
-    record.leaseEpoch !== claims.leaseEpoch
-  ) {
-    return unavailable();
+  if (record && (record.sandboxId !== claims.sandboxId || !sameEpoch(record, claims))) return unavailable('epoch_mismatch');
+  if (!record) {
+    // Absent, fenced, or this epoch's VERIFIED connector is gone (the registry's lookup answers null for that once the
+    // check lapses, which is where a lost tunnel used to spin until the idle stop): say which, and past
+    // AWS_TUNNEL_LOST_AFTER_MS answer the final `aws_tunnel_lost`.
+    const finding = await connectorFinding(claims, deps);
+    if (finding === 'lost') return tunnelLost();
+    return unavailable(finding === null || finding === 'present' ? 'record_unavailable' : finding);
   }
   if (!isAwsOriginFresh(record, deps.nowMs())) {
     const verdict = await deps.verifyOrigin(claims.sandboxId);
@@ -558,8 +626,7 @@ export async function handleAwsPreview(claims: PreviewTokenV2Claims, deps: AwsPr
     try {
       readiness = await deps.ensureConfig(record);
     } catch (error) {
-      const failure = relayFailureResult(error);
-      return json({ ok: false, error: failure.error }, failure.status);
+      return desktopFailure(error, claims, deps);
     }
     if (readiness.state === 'starting') return json({ ok: false, error: 'aws_desktop_starting', reason: readiness.reason }, 503);
     // Applied: the container runs. The hosted app's dev server is the user's (one that is absent
@@ -573,8 +640,7 @@ export async function handleAwsPreview(claims: PreviewTokenV2Claims, deps: AwsPr
       readiness = await deps.ensureDesktop(record);
     } catch (error) {
       // Codes only: a relay failure never carries a credential (relay-refresh.ts).
-      const failure = relayFailureResult(error);
-      return json({ ok: false, error: failure.error }, failure.status);
+      return desktopFailure(error, claims, deps);
     }
     if (readiness.state === 'starting') return json({ ok: false, error: 'aws_desktop_starting', reason: readiness.reason }, 503);
     relay = readiness.relay;
@@ -614,6 +680,48 @@ export async function handleAwsPreview(claims: PreviewTokenV2Claims, deps: AwsPr
     // Like Cloudflare: the relay state the client renews from, and only WHETHER a relay is wired.
     ...(relay ? { relay, turnRelay: true } : {}),
   });
+}
+
+/** Same computer, generation and lease epoch as the claims. */
+function sameEpoch(a: { computerId: string; generation: number; leaseEpoch: number }, c: PreviewTokenV2Claims): boolean {
+  return a.computerId === c.computerId && a.generation === c.generation && a.leaseEpoch === c.leaseEpoch;
+}
+
+/**
+ * Why this epoch has no usable tunnel, from the registry (`connectorState`): `lost` once its verified connector has been
+ * gone for AWS_TUNNEL_LOST_AFTER_MS on a fresh EMPTY list (a Cloudflare API failure never counts), `present` when the
+ * connector verifies, else one closed reason. Null when the registry gives no account.
+ */
+async function connectorFinding(claims: PreviewTokenV2Claims, deps: AwsPreviewDeps): Promise<AwsOriginReason | 'lost' | 'present' | null> {
+  const state = deps.connectorState ? await deps.connectorState(claims.sandboxId).catch(() => null) : null;
+  if (!state) return null;
+  const { live, destroyed } = state;
+  if (live && sameEpoch(live, claims)) {
+    if (live.check === 'verified') return 'present';
+    if (live.check === 'error') return 'connector_check_failed';
+    if (live.check === 'mismatch') return 'mismatch_destroy';
+    if (live.lostForMs === undefined) return 'origin_unverified';
+    return live.lostForMs >= AWS_TUNNEL_LOST_AFTER_MS ? 'lost' : 'connector_lost';
+  }
+  if (destroyed && sameEpoch(destroyed, claims)) return destroyed.cause;
+  return live ? 'epoch_mismatch' : 'record_missing';
+}
+
+/**
+ * A failed desktop step's answer: its code, and its closed reason when it has one. When the host's status read (or
+ * config push) did not answer, the connector is checked again at once, past the verification TTL (`connectorState`):
+ * a connector that is gone becomes this answer's reason, and the final `aws_tunnel_lost` once it has been gone for
+ * AWS_TUNNEL_LOST_AFTER_MS, rather than a minute of `aws_desktop_unreachable` behind a still-fresh verification.
+ */
+async function desktopFailure(error: unknown, claims: PreviewTokenV2Claims, deps: AwsPreviewDeps): Promise<Response> {
+  const failure = relayFailureResult(error);
+  let reason = failure.reason;
+  if (failure.error === 'aws_desktop_unreachable') {
+    const finding = await connectorFinding(claims, deps);
+    if (finding === 'lost') return tunnelLost();
+    if (finding !== null && finding !== 'present') reason = finding;
+  }
+  return json({ ok: false, error: failure.error, ...(reason ? { reason } : {}) }, failure.status);
 }
 
 /**

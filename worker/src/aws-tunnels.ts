@@ -14,8 +14,11 @@
  * returned exactly once, to the create call. A failed create, fence or removal logs one
  * bounded `[aws-tunnels] <event>` line (the failing leg and the client's `cf_api_*` code)
  * and returns that code as `detail`, so a refused Cloudflare token is visible in the logs.
+ * A verified connector found gone (`connector_lost`), found again (`connector_restored`) and
+ * a record destroyed with a cause (`tunnel_destroyed`) each log one line of ids and codes.
  */
 import {
+  AWS_CONNECTOR_RECHECK_MS,
   AWS_EDGE_PORT_DEFAULT,
   awsOriginHostname,
   decodeControlKey,
@@ -23,6 +26,9 @@ import {
   isAwsOriginFresh,
   isRoutableSandboxId,
   resolveAwsOriginZone,
+  type AwsConnectorCheck,
+  type AwsConnectorState,
+  type AwsTunnelDestroyCause,
   type AwsTunnelRecord,
   type FetchLike,
 } from './aws-origin';
@@ -139,6 +145,13 @@ export interface TunnelStorage {
 const RECORD_KEY = 'tunnel';
 const FENCE_KEY = 'fenced_epoch';
 /**
+ * The last record a removal (`app_remove`) or a connector from another address (`mismatch_destroy`) destroyed, written
+ * with its fence before any teardown, so a later open can say which (aws-origin.ts `handleAwsPreview`). The fence-first
+ * replacement by the next epoch's create writes none: that epoch's own record answers for it. Ids only.
+ */
+const TOMBSTONE_KEY = 'destroyed';
+interface Tombstone { cause: AwsTunnelDestroyCause; computerId: string; generation: number; leaseEpoch: number; at: number }
+/**
  * Written BEFORE a create's first Cloudflare call and deleted once the record is stored. The
  * tunnel name and hostname are deterministic for (sandbox, generation, epoch), so a retry, a
  * removal or the next epoch can find by NAME whatever a create left behind when its response
@@ -188,6 +201,7 @@ export function tunnelErrorCode(err: unknown): string {
 }
 
 type LogSubject = { computerId: string; generation: number; leaseEpoch: number };
+const logSubject = (r: LogSubject): LogSubject => ({ computerId: r.computerId, generation: r.generation, leaseEpoch: r.leaseEpoch });
 
 /**
  * One bounded line, e.g. `[aws-tunnels] create_failed { leg: 'create', code: 'cf_api_403', computerId, generation, leaseEpoch }`.
@@ -287,6 +301,9 @@ export function createAwsTunnelService(deps: AwsTunnelServiceDeps) {
   const now = deps.nowMs ?? Date.now;
   // Per-object, per-tunnel backoff for browser requests before first verification.
   let browserCheckFailure: { tunnelId: string; lastCheckFailedAt: number } | null = null;
+  // The last connector list (any caller), so a failed open's recheck (`connectorState`) lists at most once per
+  // AWS_CONNECTOR_RECHECK_MS per tunnel: the same API token serves every computer's tunnel creates.
+  let lastCheck: { tunnelId: string; at: number; check: AwsConnectorCheck } | null = null;
 
   async function fencedEpoch(): Promise<number> {
     return (await deps.storage.get<number>(FENCE_KEY)) ?? 0;
@@ -302,9 +319,14 @@ export function createAwsTunnelService(deps: AwsTunnelServiceDeps) {
     return rec && rec.leaseEpoch > await fencedEpoch() ? rec : null;
   }
 
-  /** Persist the fence before teardown; retain it after removing the tunnel record. */
-  async function destroy(api: CloudflareTunnelApi, rec: AwsTunnelRecord): Promise<void> {
+  /** Persist the fence (and, with a cause, the tombstone) before teardown; retain both after removing the tunnel record. */
+  async function destroy(api: CloudflareTunnelApi, rec: AwsTunnelRecord, cause?: AwsTunnelDestroyCause): Promise<void> {
     await fenceThrough(rec.leaseEpoch);
+    if (cause) {
+      const subject = logSubject(rec);
+      await deps.storage.put<Tombstone>(TOMBSTONE_KEY, { cause, ...subject, at: now() });
+      console.log('[aws-tunnels] tunnel_destroyed', { cause, ...subject });
+    }
     await api.deleteDnsRecord(rec.dnsRecordId);
     await api.deleteTunnel(rec.tunnelId);
     await deps.storage.delete(RECORD_KEY);
@@ -351,20 +373,37 @@ export function createAwsTunnelService(deps: AwsTunnelServiceDeps) {
     }
   }
 
+  /**
+   * List the connector now and act on it: only the instance's address verifies (and clears a recorded loss); another
+   * address destroys the record; an EMPTY list for a VERIFIED record records when its connector was first found gone
+   * (`connectorLostAt`, kept until it verifies again). A failed list proves nothing either way and changes nothing.
+   */
+  async function checkConnector(api: CloudflareTunnelApi, rec: AwsTunnelRecord): Promise<AwsConnectorCheck> {
+    const checkedAt = now();
+    const origins = await api.listConnectorOrigins(rec.tunnelId).catch(() => null);
+    const check: AwsConnectorCheck = !origins ? 'error' : origins.length === 0 ? 'empty'
+      : origins.every((ip) => ip === rec.publicIp) ? 'verified' : 'mismatch';
+    lastCheck = { tunnelId: rec.tunnelId, at: checkedAt, check };
+    // The record holds the control key, AI nonce, address and hostname: only its ids reach the log.
+    const subject = logSubject(rec);
+    if (check === 'verified') {
+      const { connectorLostAt, ...kept } = rec;
+      await deps.storage.put(RECORD_KEY, { ...kept, originVerified: true, originVerifiedAt: checkedAt });
+      if (connectorLostAt !== undefined) console.log('[aws-tunnels] connector_restored', { ...subject, lostForMs: checkedAt - connectorLostAt });
+    } else if (check === 'mismatch') {
+      await destroy(api, rec, 'mismatch_destroy').catch((err: unknown) => logTunnelFailure('origin_fence_failed', 'fence', tunnelErrorCode(err), subject));
+    } else if (check === 'empty' && rec.originVerified && rec.connectorLostAt === undefined) {
+      await deps.storage.put(RECORD_KEY, { ...rec, connectorLostAt: checkedAt });
+      console.warn('[aws-tunnels] connector_lost', subject);
+    }
+    return check;
+  }
+
   async function verifyOrigin(rec: AwsTunnelRecord): Promise<'verified' | 'mismatch' | 'not_connected'> {
     if (!deps.api) return 'not_connected';
-    const checkedAt = now();
-    if (isAwsOriginFresh(rec, checkedAt)) return 'verified';
-    const origins = await deps.api.listConnectorOrigins(rec.tunnelId).catch(() => null);
-    if (!origins || origins.length === 0) return 'not_connected';
-    if (origins.every((ip) => ip === rec.publicIp)) {
-      await deps.storage.put(RECORD_KEY, { ...rec, originVerified: true, originVerifiedAt: checkedAt });
-      return 'verified';
-    }
-    // The record holds the control key, AI nonce, address and hostname: only its ids reach the log.
-    const subject = { computerId: rec.computerId, generation: rec.generation, leaseEpoch: rec.leaseEpoch };
-    await destroy(deps.api, rec).catch((err: unknown) => logTunnelFailure('origin_fence_failed', 'fence', tunnelErrorCode(err), subject));
-    return 'mismatch';
+    if (isAwsOriginFresh(rec, now())) return 'verified';
+    const check = await checkConnector(deps.api, rec);
+    return check === 'verified' || check === 'mismatch' ? check : 'not_connected';
   }
 
   return {
@@ -529,7 +568,7 @@ export function createAwsTunnelService(deps: AwsTunnelServiceDeps) {
         const cleanable = pending && pending.computerId === body.computerId && pending.leaseEpoch <= body.leaseEpoch;
         if (!existing && !cleanable) return { status: 200, body: { deleted: false } };
         if (!deps.api) return fail(503, 'tunnel_api_not_configured');
-        if (existing) await destroy(deps.api, existing);
+        if (existing) await destroy(deps.api, existing, 'app_remove');
         leg = 'cleanup';
         if (cleanable) await cleanupPending(deps.api, pending);
       } catch (err) {
@@ -542,6 +581,33 @@ export function createAwsTunnelService(deps: AwsTunnelServiceDeps) {
     verifyOrigin: (): Promise<'verified' | 'mismatch' | 'not_connected'> => serial(async () => {
       const rec = await liveRecord();
       return rec ? verifyOrigin(rec) : 'not_connected';
+    }),
+
+    /**
+     * Internal Worker RPC, for a FAILED open only (aws-origin.ts `handleAwsPreview`): this sandbox's account. The live
+     * record's connector is listed again past the verification TTL (the host's status not answering behind a fresh
+     * verification is how a lost connector first shows), reusing any list under AWS_CONNECTOR_RECHECK_MS old for the
+     * same tunnel. Ids and closed codes only.
+     */
+    connectorState: (): Promise<AwsConnectorState> => serial(async () => {
+      const before = await liveRecord();
+      let check: AwsConnectorCheck = 'error';
+      if (before && deps.api) {
+        const at = now();
+        const recent = lastCheck !== null && lastCheck.tunnelId === before.tunnelId && lastCheck.at <= at
+          && at - lastCheck.at < AWS_CONNECTOR_RECHECK_MS;
+        check = recent ? lastCheck!.check : await checkConnector(deps.api, before);
+      }
+      const rec = await liveRecord();
+      const tomb = (await deps.storage.get<Tombstone>(TOMBSTONE_KEY)) ?? null;
+      const at = now();
+      return {
+        live: rec ? {
+          ...logSubject(rec), check,
+          ...(rec.connectorLostAt === undefined ? {} : { lostForMs: Math.max(0, at - rec.connectorLostAt) }),
+        } : null,
+        ...(tomb ? { destroyed: { cause: tomb.cause, ...logSubject(tomb) } } : {}),
+      };
     }),
   };
 }
@@ -556,7 +622,7 @@ export interface AwsTunnelEnv {
 }
 
 /** Internal protocol between the Worker and its registry object (never exposed to clients). */
-export const REGISTRY_PATHS = { create: '/create', remove: '/remove', get: '/get', getForBrowser: '/get-for-browser', verifyOrigin: '/verify-origin', aiNonce: '/ai-nonce', restartPush: '/restart-push' } as const;
+export const REGISTRY_PATHS = { create: '/create', remove: '/remove', get: '/get', getForBrowser: '/get-for-browser', verifyOrigin: '/verify-origin', aiNonce: '/ai-nonce', restartPush: '/restart-push', connectorState: '/connector-state' } as const;
 
 /**
  * One per sandbox (`idFromName(sandboxId)`). Classic Durable Object `fetch` interface, so
@@ -608,6 +674,9 @@ export class AwsTunnelRegistry {
     if (request.method === 'POST' && path === REGISTRY_PATHS.verifyOrigin) {
       return new Response(JSON.stringify({ verdict: await this.service.verifyOrigin() }), { headers: { 'content-type': 'application/json' } });
     }
+    if (request.method === 'POST' && path === REGISTRY_PATHS.connectorState) {
+      return new Response(JSON.stringify({ state: await this.service.connectorState() }), { headers: { 'content-type': 'application/json' } });
+    }
     if (request.method === 'POST' && (path === REGISTRY_PATHS.create || path === REGISTRY_PATHS.remove)) {
       let envelope: { claims?: PreviewTokenV2Claims; body?: string };
       try {
@@ -658,6 +727,15 @@ async function lookupRecord(registryFor: RegistryFor, sandboxId: string, path: s
   if (!res.ok) return null;
   const { record } = (await res.json()) as { record: AwsTunnelRecord | null };
   return record && record.sandboxId === sandboxId ? record : null;
+}
+
+/** A failed open's account of this sandbox (the registry's `connectorState`); null when the registry does not answer. */
+export async function readAwsConnectorState(registryFor: RegistryFor, sandboxId: string): Promise<AwsConnectorState | null> {
+  if (!isRoutableSandboxId(sandboxId)) return null;
+  const res = await registryFor(sandboxId).fetch(new Request(`https://aws-tunnels${REGISTRY_PATHS.connectorState}`, { method: 'POST' }));
+  if (!res.ok) return null;
+  const { state } = (await res.json()) as { state?: AwsConnectorState | null };
+  return state ?? null;
 }
 
 export async function verifyAwsTunnelOrigin(registryFor: RegistryFor, sandboxId: string): Promise<'verified' | 'mismatch' | 'not_connected'> {
