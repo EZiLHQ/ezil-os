@@ -23,11 +23,11 @@ export const maxDuration = 45;
 /** The OAuth-client slot of every control row and idempotency key this endpoint writes: Universe staging, never ''. */
 const CLIENT_ID = PRESENTER_ISSUER;
 
-async function receiver(path: string, body: unknown, expected: string, principal: { userId: string; clientId: string },
+async function receiver(signal: AbortSignal, path: string, body: unknown, expected: string, principal: { userId: string; clientId: string },
     handle: (request: Request, verify: (headers: Headers, input: string, procedure: string) => Promise<typeof principal | null>) => Promise<Response>,
 ): Promise<ReceiverReply> {
     const request = new Request(BROWSER_STAGING_OS + path, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal,
     });
     // The presenter was verified by this route; the receiver's own procedure must be exactly the one this op names.
     const response = await handle(request, async (_headers, _input, procedure) => (procedure === expected ? principal : null));
@@ -75,9 +75,9 @@ export async function POST(request: Request): Promise<Response> {
                     const caller = createCaller(ctx) as unknown as Record<string, Record<string, (input?: unknown) => Promise<unknown>>>;
                     return caller[scope]![name]!(input);
                 },
-                browserOpen: (computerId, input) => receiver(`/api/mcp/browser-sessions/${computerId}/open-url`, input,
+                browserOpen: (computerId, input) => receiver(request.signal, `/api/mcp/browser-sessions/${computerId}/open-url`, input,
                     BROWSER_OPEN_PROCEDURE, principal, stagingBrowserOpen),
-                browserObserve: (computerId, input) => receiver(`/api/mcp/browser-sessions/${computerId}/observe`, input,
+                browserObserve: (computerId, input) => receiver(request.signal, `/api/mcp/browser-sessions/${computerId}/observe`, input,
                     BROWSER_OBSERVE_PROCEDURE, principal, stagingBrowserObserve),
             };
         },

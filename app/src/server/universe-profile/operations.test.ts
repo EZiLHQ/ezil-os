@@ -67,7 +67,7 @@ describe('Universe profile operations', () => {
         const idle = deps({ 'agentSession.models': { catalog: 'unavailable', observedAt: 'x', models: [],
             reason: 'No editor is connected on this computer, so EZiL OS cannot list the models this account may use.' } });
         expect((await runOperation('editor.status', { computerId: COMPUTER }, null, idle.value)).body).toMatchObject({
-            editor: 'not_connected', ready: false, nextAction: { kind: 'open_code', url: `https://os-staging.ezil.work/app/code?computer=${COMPUTER}` } });
+            editor: 'not_connected', ready: false, nextAction: { kind: 'open_code', setting: 'ezil.chatBridge.enabled', url: `https://os-staging.ezil.work/app/code?computer=${COMPUTER}` } });
         // A connected editor whose catalog is stale or attests no model: not ready, but reopening Code is not the fix.
         for (const reason of ['The editor on this computer has not reported its models recently, so EZiL OS cannot list them.',
             'The editor lists the models its picker offers, including ones configured for every account, and does not report which of them …']) {
@@ -102,17 +102,22 @@ describe('Universe profile operations', () => {
     });
 
     it('maps the procedures\' own refusals and never invents success', async () => {
-        for (const [code, status] of [['NOT_FOUND', 404], ['CONFLICT', 409], ['BAD_REQUEST', 400], ['UNAUTHORIZED', 501], ['INTERNAL_SERVER_ERROR', 503]] as const) {
+        for (const [code, status, retryable] of [['NOT_FOUND', 404, false], ['CONFLICT', 409, false], ['BAD_REQUEST', 400, false],
+            ['UNAUTHORIZED', 501, false], ['FORBIDDEN', 403, false], ['INTERNAL_SERVER_ERROR', 503, true], ['TIMEOUT', 503, true],
+            ['UNPROCESSABLE_CONTENT', 500, false]] as const) {
             const { value } = deps({ 'agentSession.send': trpcError(code) });
-            await expect(runOperation('editor.chat.send', { sessionId: SESSION, text: 'hi' }, KEY, value)).rejects.toMatchObject({ status });
+            await expect(runOperation('editor.chat.send', { sessionId: SESSION, text: 'hi' }, KEY, value)).rejects.toMatchObject({ status, retryable });
         }
+        const limit = deps({ 'computer.getOrCreateDefault': Object.assign(new Error('computer_limit_reached'), { code: 'FORBIDDEN' }) });
+        await expect(runOperation('computer.ensure', {}, KEY, limit.value))
+            .rejects.toMatchObject({ status: 403, code: 'refused', retryable: false, reason: 'computer_limit_reached' });
     });
 
     it('opens the browser through the existing receiver with the key as its run id, and passes its refusals through', async () => {
         const { value } = deps({});
         expect(await runOperation('browser.navigate', { computerId: COMPUTER, url: 'https://universe-staging.ezil.work/builder/profile-builder' }, KEY, value))
             .toEqual({ status: 200, body: { status: 'opened', url: 'https://universe-staging.ezil.work/builder/profile-builder', title: 'Profile', httpStatus: 200 } });
-        expect(value.browserOpen).toHaveBeenCalledWith(COMPUTER, { requestId: KEY, url: 'https://universe-staging.ezil.work/builder/profile-builder', timeoutMs: 15_000 });
+        expect(value.browserOpen).toHaveBeenCalledWith(COMPUTER, { requestId: KEY, url: 'https://universe-staging.ezil.work/builder/profile-builder', timeoutMs: 7_000 });
         const denied = deps({}, { browserOpen: async () => ({ status: 403, body: { ok: false, runId: KEY, error: 'destination_denied', stage: 'destination', retryable: false } }) });
         expect(await runOperation('browser.navigate', { computerId: COMPUTER, url: 'https://evil.example' }, KEY, denied.value))
             .toEqual({ status: 403, body: { error: { code: 'destination_denied', retryable: false } } });

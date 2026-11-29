@@ -42,11 +42,14 @@ export interface OperationReply { status: number; body: unknown }
 
 const FINAL_OPERATION = new Set(['completed', 'finished_unverified', 'failed', 'rejected', 'refused_allowance', 'expired', 'cancelled', 'uncertain']);
 export const MAX_RESULT_TEXT = 8_000;
+/** Navigation budget, so open + Worker hop stay inside Universe's 10 s client timeout. */
+export const BROWSER_OPEN_TIMEOUT_MS = 7_000;
 /** The start of `agentSession.models`' answer when no editor holds a live lease (control-store.ts GAP_NO_EDITOR). */
 export const NO_EDITOR_ANSWER = 'No editor is connected on this computer';
 
 export class OperationError extends Error {
-    constructor(readonly status: number, readonly code: string, readonly retryable = false) {
+    /** `reason`: the procedure's own short refusal code (e.g. `computer_limit_reached`), never free text. */
+    constructor(readonly status: number, readonly code: string, readonly retryable = false, readonly reason: string | null = null) {
         super(code);
     }
 }
@@ -58,15 +61,19 @@ const ok = (body: unknown): OperationReply => ({ status: 200, body });
 
 /** The tRPC error codes the procedures throw, onto the contract's error codes. */
 export function procedureFailure(error: unknown): OperationError {
-    const code = record(error).code;
+    const { code, message } = record(error);
+    const reason = typeof message === 'string' && /^[a-z_]{1,64}$/.test(message) ? message : null;
     switch (code) {
         case 'NOT_FOUND': return new OperationError(404, 'not_found');
-        case 'BAD_REQUEST': return new OperationError(400, 'invalid_input');
+        case 'BAD_REQUEST': return new OperationError(400, 'invalid_input', false, reason);
         case 'CONFLICT': return new OperationError(409, 'idempotency_conflict');
-        // A procedure behind a staging switch that is off (editor sessions, computer start).
-        case 'UNAUTHORIZED': case 'FORBIDDEN': return new OperationError(501, 'op_unavailable');
+        // The delegated context always carries a user, so UNAUTHORIZED here is a staging switch that is off.
+        case 'UNAUTHORIZED': return new OperationError(501, 'op_unavailable');
+        // A definite refusal (e.g. computer_limit_reached): final, never retried as an outage.
+        case 'FORBIDDEN': case 'PRECONDITION_FAILED': case 'PAYMENT_REQUIRED': return new OperationError(403, 'refused', false, reason);
         case 'TOO_MANY_REQUESTS': return new OperationError(429, 'rate_limited', true);
-        default: return new OperationError(503, 'unavailable', true);
+        case 'INTERNAL_SERVER_ERROR': case 'TIMEOUT': case 'CLIENT_CLOSED_REQUEST': return new OperationError(503, 'unavailable', true);
+        default: return new OperationError(500, 'failed');
     }
 }
 
@@ -122,8 +129,10 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             const connected = ready || !(reason ?? NO_EDITOR_ANSWER).startsWith(NO_EDITOR_ANSWER);
             return ok({
                 computerId: input.computerId, editor: connected ? 'connected' : 'not_connected', ready, reason, observedAt: text(catalog.observedAt),
+                // The bridge is a one-time, owner-only Code setting (default off; docs/UNATTENDED-CODE.md): OS cannot and
+                // does not set it. Opening Code alone connects nothing while it is off.
                 nextAction: connected ? null : {
-                    kind: 'open_code',
+                    kind: 'open_code', setting: 'ezil.chatBridge.enabled',
                     url: `${deps.osOrigin}/app/code?computer=${encodeURIComponent(String(input.computerId))}`,
                 },
             });
@@ -151,7 +160,7 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({ sessionId: String(input.sessionId), status: text(row.status), closed: row.status === 'closed', reason: text(row.reason) });
         }
         case 'browser.navigate':
-            return receiverReply(await deps.browserOpen(String(input.computerId), { requestId: key, url: String(input.url), timeoutMs: 15_000 }),
+            return receiverReply(await deps.browserOpen(String(input.computerId), { requestId: key, url: String(input.url), timeoutMs: BROWSER_OPEN_TIMEOUT_MS }),
                 body => ({ status: 'opened', url: text(body.finalUrl), title: text(body.title), httpStatus: body.httpStatus ?? null }));
         case 'browser.observe':
             return receiverReply(await deps.browserObserve(String(input.computerId),

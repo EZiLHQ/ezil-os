@@ -39,7 +39,8 @@ export async function handleProfileTools(request: Request, deps: EndpointDeps): 
         });
         return Response.json(result.body, { status: result.status, headers: { 'cache-control': 'no-store', 'x-request-id': requestId } });
     };
-    const fail = (status: number, code: string, retryable = false) => reply({ status, body: { error: { code, retryable } } }, code);
+    const fail = (status: number, code: string, retryable = false, reason: string | null = null) =>
+        reply({ status, body: { error: { code, retryable, ...(reason ? { reason } : {}) } } }, code);
 
     if (!deps.enabled) return fail(404, 'not_found');
     const url = new URL(request.url);
@@ -81,7 +82,7 @@ export async function handleProfileTools(request: Request, deps: EndpointDeps): 
         const result = await runOperation(name, input.data as Record<string, unknown>, key, deps.operations(userId, presented.jti));
         return reply(result, result.status === 200 ? 'ok' : 'refused');
     } catch (error) {
-        if (error instanceof OperationError) return fail(error.status, error.code, error.retryable);
+        if (error instanceof OperationError) return fail(error.status, error.code, error.retryable, error.reason);
         return fail(503, 'unavailable', true);
     }
 }
