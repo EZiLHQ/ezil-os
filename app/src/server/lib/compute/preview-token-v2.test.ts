@@ -87,6 +87,11 @@ describe('adapter wire: the Worker verifier accepts what the app sends', () => {
         provider: 'cloudflare', store: '', generation: 0, leaseEpoch: 0,
     };
 
+    it('a Profile Builder wake carries the same admitted generation even on the legacy adapter', async () => {
+        await v1.ensure(ctx, computer, { sessionId: computer.computerId, desktopMode: 'neko' }, 'complete', 1);
+        expect(await verifyCaptured(wire[0]!)).toMatchObject({ ok: true, claims: { ...expectedClaims, generation: 1 } });
+    });
+
     it('ensure: v2 header verifies over the exact body, which carries no token', async () => {
         await v2.ensure(ctx, computer, { sessionId: '33333333-3333-4333-8333-333333333333', desktopMode: 'neko' });
         const [w] = wire;

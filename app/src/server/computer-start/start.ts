@@ -38,6 +38,8 @@ export interface StartRoute {
 }
 
 export type BootOutcome = { state: 'running' } | { state: 'starting' } | { state: 'failed'; reason: string };
+export type ProfileEditorAdmission = { allowed: true; generation?: 0 | 1; reason?: 'aws_static_editor_targets_only' } | { allowed: false; reason: string };
+export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind']) => Promise<ProfileEditorAdmission>;
 export type GateOutcome = { allowed: true } | { allowed: false; reason: string };
 
 export interface StartPort {
@@ -46,7 +48,7 @@ export interface StartPort {
     /** The billing/allowance gate for this route, exactly as an open applies it. */
     gate(route: StartRoute): Promise<GateOutcome>;
     /** Ensure the computer is running, and meter it when it is ready. Never returns a URL. */
-    boot(route: StartRoute): Promise<BootOutcome>;
+    boot(route: StartRoute, profileEditorGeneration?: 0 | 1): Promise<BootOutcome>;
     /** Meter the original CF wake only after the durable operation's observation claim is acquired. */
     recordReady?(): Promise<BootOutcome>;
 }
@@ -74,7 +76,7 @@ async function readStart(db: SqlExecutor, id: string): Promise<StartRow> {
 }
 
 export async function startComputer(db: SessionDb, port: StartPort, caller: ControlCaller,
-    input: { computerId: string; idempotencyKey: string }): Promise<StartRow> {
+    input: { computerId: string; idempotencyKey: string }, prepareProfileEditor?: PrepareProfileEditor): Promise<StartRow> {
     const inputDigest = createHash('sha256').update(JSON.stringify({ computerId: input.computerId.toLowerCase() })).digest('hex');
     const recorded = await db.transaction(async (tx) => {
         const replay = await replayControl(tx, caller, PROCEDURE_OF.start, input.idempotencyKey, inputDigest);
@@ -91,6 +93,8 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
     const id = String(recorded.row.id);
 
     let pinned: StartRoute;
+    let editorReason: string | null = null;
+    let editorGeneration: 0 | 1 | undefined;
     try {
         const route = await port.route(false);
         if (route.moving) return await finish(db, id, 'failed', 'computer_move_in_progress');
@@ -103,6 +107,12 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
         if (pinned.kind !== route.kind || pinned.instanceType !== route.instanceType || pinned.moving) {
             return await finish(db, id, 'failed', 'route_changed');
         }
+        if (prepareProfileEditor) {
+            const editor = await prepareProfileEditor(input.computerId, pinned.kind);
+            if (!editor.allowed) return await finish(db, id, 'failed', codeOf(editor.reason, 'editor_admission_unavailable'));
+            editorReason = editor.reason ?? null;
+            editorGeneration = editor.generation;
+        }
     } catch (error) {
         // Nothing was booted yet. Record it, and answer it as a value (the caller's retry would only repeat it).
         console.error('[computer.start] refused before boot', { computerId: input.computerId, error: error instanceof Error ? error.name : 'error' });
@@ -112,7 +122,7 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
         // The accepted row precedes the single provider dispatch. If this process disappears, the sweep only
         // observes the admitted computer. A same-key retry never initiates another wake.
         const accepted = await finish(db, id, 'starting', CLOUDFLARE_WAKE_DISPATCHED);
-        const completion = port.boot(pinned).then(outcome => settleCloudflareStart(db, id, () =>
+        const completion = port.boot(pinned, editorGeneration).then(outcome => settleCloudflareStart(db, id, () =>
             outcome.state === 'running' && port.recordReady ? port.recordReady() : Promise.resolve(outcome)));
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
@@ -131,8 +141,8 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
         }
     }
     const booted = await port.boot(pinned);
-    if (booted.state === 'running') return finish(db, id, 'running', null);
-    if (booted.state === 'starting') return finish(db, id, 'starting', null);
+    if (booted.state === 'running') return finish(db, id, 'running', editorReason);
+    if (booted.state === 'starting') return finish(db, id, 'starting', editorReason);
     return finish(db, id, 'failed', codeOf(booted.reason, 'start_failed'));
 }
 

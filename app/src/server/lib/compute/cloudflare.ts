@@ -64,8 +64,8 @@ export function createCloudflareComputeProvider(overrides: Partial<CloudflareCom
      * guessed 'r2' would lock every S3-pinned computer out (the Worker refuses
      * a store claim that differs from the computer's sticky store).
      */
-    const authOf = (c: ComputerRef): WorkerAuth =>
-        deps.useTokenV2()
+    const authOf = (c: ComputerRef, profileEditorGeneration?: 0 | 1): WorkerAuth =>
+        (profileEditorGeneration !== undefined || deps.useTokenV2())
             ? {
                 kind: 'v2',
                 claims: {
@@ -74,7 +74,7 @@ export function createCloudflareComputeProvider(overrides: Partial<CloudflareCom
                     userId: c.userId,
                     provider: 'cloudflare',
                     store: '',
-                    generation: 0,
+                    generation: profileEditorGeneration ?? 0,
                     leaseEpoch: 0,
                 },
             }
@@ -87,7 +87,7 @@ export function createCloudflareComputeProvider(overrides: Partial<CloudflareCom
         kind: 'cloudflare' as const,
 
         /** `POST /sandbox/preview`. The body key order matches the pre-seam router. */
-        ensure: (ctx: ComputeCtx, c: ComputerRef, opts: EnsureOptions, wakeAnswer?: 'progress' | 'complete') =>
+        ensure: (ctx: ComputeCtx, c: ComputerRef, opts: EnsureOptions, wakeAnswer?: 'progress' | 'complete', profileEditorGeneration?: 0 | 1) =>
             requestGuacamolePreview(
                 deps.resolveConfig(),
                 deps.readHmacSecret(),
@@ -101,7 +101,7 @@ export function createCloudflareComputeProvider(overrides: Partial<CloudflareCom
                     ...(opts.codeFolder ? { codeFolder: { v: 1 as const, path: opts.codeFolder.path } } : {}),
                 },
                 ctx.correlationId,
-                authOf(c),
+                authOf(c, profileEditorGeneration),
                 wakeAnswer,
             ),
 

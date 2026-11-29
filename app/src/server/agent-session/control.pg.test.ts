@@ -212,6 +212,27 @@ describe.skipIf(!URL_)('EZiL MCP session controls on Postgres', () => {
             expect(stored).toMatchObject({ user_id: alice, client_id: CLIENT, proc: 'computer.start', kind: 'start', status: 'running', computer_id: ids.a1 });
         });
 
+        it('waits for billing and the pin before first-party editor admission; a warm owner handoff never boots or replays', async () => {
+            const { startComputer } = await import('@/server/computer-start/start');
+            const prepare = vi.fn(async () => {
+                calls.push('editor-admission');
+                return { allowed: false as const, reason: 'editor_owner_restart_required' };
+            });
+            const run = (key: string) => startComputer(h.db as never, h.port as StartPort, { userId: alice, clientId: 'profile-staging' },
+                { computerId: ids.a1, idempotencyKey: key }, prepare);
+            port.gate = { allowed: false, reason: 'no_plan' };
+            expect((await run(randomUUID())).status).toBe('refused_allowance');
+            expect(calls).toEqual(['route:false', 'gate']);
+            resetPort();
+            const key = randomUUID();
+            const first = await run(key);
+            expect(first).toMatchObject({ status: 'failed', reason: 'editor_owner_restart_required' });
+            expect(calls).toEqual(['route:false', 'gate', 'route:true', 'editor-admission']);
+            calls.length = 0;
+            expect(await run(key)).toEqual(first);
+            expect(calls).toEqual([]);
+        });
+
         it('is idempotent: a retry returns the original row and runs nothing, whatever has changed since', async () => {
             const key = randomUUID();
             const first = await data<Start>(await start({ computerId: ids.a1, idempotencyKey: key }));

@@ -288,7 +288,7 @@ export const computerRouter = createTRPCRouter({
             // Loaded on use: the port pulls in billing and the providers, which validate the server env at import.
             const { startPort } = await import('@/server/computer-start/port');
             return startComputer(ctx.db as unknown as SessionDb, startPort(ctx.db, { userId: ctx.user.id, computerId: input.computerId }),
-                { userId: ctx.user.id, clientId: clientOf(ctx) }, input);
+                { userId: ctx.user.id, clientId: clientOf(ctx) }, input, ctx.prepareProfileEditor);
         })),
 
     /**
