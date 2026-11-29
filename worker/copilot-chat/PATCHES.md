@@ -577,7 +577,11 @@ which reads the same setting.
     are present;
   - the command id does not occur yet.
 - **Operations.** There is a fixed set: `hello`, `claim`, `sessions`, `submit`, `cancel`, `command`
-  and `read`, plus, in protocol 2, `models`, `create` and `setModel`. Requests and results are plain JSON,
+  and `read`, plus, in protocol 2, `models`, `create` and `setModel`. A workbench advertising
+  `closeSession: true` in `hello` also accepts `close` with a session URI, owner fence, command ID and
+  delivery deadline. It resolves the native chat editor across groups, including inactive tabs. It leaves panel
+  chats, active requests, drafts and pending edit confirmations alone. A `closed` receipt requires removal
+  of the target tab and its widget. History stays available in Code. Requests and results are plain JSON,
   and the caller never supplies a command name. `hello` also answers `unattended: true` in the computer's
   private headless workbench (`docs/UNATTENDED-CODE.md`; read from the window's own user agent), so the
   extension syncs as that window and OS lets a window a person opens take precedence.
