@@ -19,6 +19,7 @@ function deps(answers: Record<string, unknown>, overrides: Partial<OperationDeps
     const value: OperationDeps = {
         call, osOrigin: 'https://os-staging.ezil.work',
         browserOpen: vi.fn(async () => ({ status: 200, body: { ok: true, runId: KEY, finalUrl: 'https://universe-staging.ezil.work/builder/profile-builder', title: 'Profile', httpStatus: 200, elapsedMs: 10 } })),
+        browserProfileOpen: vi.fn(async () => ({ status: 200, body: { ok: true, browserSessionId: 'a'.repeat(43), expiresAt: '2026-11-29T16:00:00.000Z', observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' } })),
         browserObserve: vi.fn(async () => ({ status: 200, body: { ok: true, browserSessionId: 'a'.repeat(43), expiresAt: '2026-11-29T16:00:00.000Z', observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' } })),
         ...overrides,
     };
@@ -113,11 +114,33 @@ describe('Universe profile operations', () => {
             .rejects.toMatchObject({ status: 403, code: 'refused', retryable: false, reason: 'computer_limit_reached' });
     });
 
-    it('opens the browser through the existing receiver with the key as its run id, and passes its refusals through', async () => {
+    it('opens the fixed Profile Builder in the desktop tab and returns its scoped observation handle', async () => {
         const { value } = deps({});
-        expect(await runOperation('browser.navigate', { computerId: COMPUTER, url: 'https://universe-staging.ezil.work/builder/profile-builder' }, KEY, value))
-            .toEqual({ status: 200, body: { status: 'opened', url: 'https://universe-staging.ezil.work/builder/profile-builder', title: 'Profile', httpStatus: 200 } });
-        expect(value.browserOpen).toHaveBeenCalledWith(COMPUTER, { requestId: KEY, url: 'https://universe-staging.ezil.work/builder/profile-builder', timeoutMs: 7_000 });
+        const url = 'https://universe-staging.ezil.work/builder/profile-builder';
+        for (const target of [url, url + '/']) {
+            expect(await runOperation('browser.navigate', { computerId: COMPUTER, url: target }, KEY, value))
+                .toEqual({ status: 200, body: { status: 'opened', url, title: null, browserSessionId: 'a'.repeat(43),
+                    expiresAt: '2026-11-29T16:00:00.000Z', observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' } });
+        }
+        expect(value.browserProfileOpen).toHaveBeenCalledWith(COMPUTER, { action: { kind: 'open_profile_builder' }, requestId: KEY });
+        expect(value.browserOpen).not.toHaveBeenCalled();
+        const signIn = deps({}, { browserProfileOpen: async () => ({ status: 200, body: {
+            ok: true, observed: 'interactive_sign_in_required', profileHeadingVisible: false, browserSessionId: 'b'.repeat(43),
+            expiresAt: '2026-11-29T16:00:00.000Z', url: 'secret', title: 'private',
+        } }) });
+        expect((await runOperation('browser.navigate', { computerId: COMPUTER, url }, KEY, signIn.value)).body)
+            .toMatchObject({ status: 'opened', url: null, title: null, observed: 'interactive_sign_in_required', universeIdentity: 'unverified' });
+    });
+    it('uses the existing isolated browser receiver for every other URL and preserves its refusals', async () => {
+        const { value } = deps({});
+        for (const url of ['https://universe-staging.ezil.work/builder/profile-builder?q=x',
+            'https://universe-staging.ezil.work/other', 'https://example.com/']) {
+            const out = await runOperation('browser.navigate', { computerId: COMPUTER, url }, KEY, value);
+            expect(out.body).toMatchObject({ status: 'opened', mode: 'isolated', httpStatus: 200 });
+            expect(out.body).not.toHaveProperty('browserSessionId');
+            expect(value.browserOpen).toHaveBeenCalledWith(COMPUTER, { requestId: KEY, url, timeoutMs: 7_000 });
+        }
+        expect(value.browserProfileOpen).not.toHaveBeenCalled();
         const denied = deps({}, { browserOpen: async () => ({ status: 403, body: { ok: false, runId: KEY, error: 'destination_denied', stage: 'destination', retryable: false } }) });
         expect(await runOperation('browser.navigate', { computerId: COMPUTER, url: 'https://evil.example' }, KEY, denied.value))
             .toEqual({ status: 403, body: { error: { code: 'destination_denied', retryable: false } } });

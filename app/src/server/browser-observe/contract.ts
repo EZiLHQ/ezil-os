@@ -6,6 +6,15 @@ export const BROWSER_OBSERVE_PATH = /^\/api\/mcp\/browser-sessions\/([a-f0-9]{8}
 export const BROWSER_STAGING_MCP = 'https://connect-staging.ezil.work';
 export const BROWSER_STAGING_OS = 'https://os-staging.ezil.work';
 export const BROWSER_STAGING_WORKER = 'https://api-desktop-staging.ezil.work';
+export const PROFILE_BROWSER_ORIGIN = 'https://universe-staging.ezil.work';
+export const PROFILE_BROWSER_URL = PROFILE_BROWSER_ORIGIN + '/builder/profile-builder';
+export const PROFILE_BROWSER_PROCEDURE = 'universeProfile.openBrowser';
+/** Accepted only from the already verified Profile Builder presenter, outside the external MCP schema. */
+export const profileBrowserRequest = z.object({
+    action: z.object({ kind: z.literal('open_profile_builder') }).strict(),
+    requestId: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/),
+}).strict();
+export type ProfileBrowserRequest = z.infer<typeof profileBrowserRequest>;
 const sessionId = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
 export const browserObserveRequest = z.object({ browserSessionId: sessionId.optional() }).strict();

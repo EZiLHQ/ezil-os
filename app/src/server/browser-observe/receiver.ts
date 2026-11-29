@@ -2,7 +2,8 @@ import {
     BROWSER_OBSERVE_PATH, BROWSER_OBSERVE_PROCEDURE, BROWSER_OBSERVE_SCOPE,
     BROWSER_CONTROL_PROCEDURE, BROWSER_CONTROL_SCOPE, BROWSER_PAGE_PROCEDURE, BROWSER_PAGE_SCOPE,
     BROWSER_UI_REQUEST_MAX_BYTES, browserSessionRequest, browserObserveSuccess, browserRuntimeFailure,
-    browserUiSuccess, browserUiFailure, type BrowserSessionRequest, type BrowserUiRequest,
+    browserUiSuccess, browserUiFailure, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_PROCEDURE, profileBrowserRequest,
+    type BrowserSessionRequest, type BrowserUiRequest, type ProfileBrowserRequest,
 } from './contract';
 
 type Principal = { userId: string; clientId: string };
@@ -10,9 +11,11 @@ type BrowserTarget = { sandboxId: string; binding: string };
 type Dependencies = {
     enabled: boolean;
     controlEnabled?: boolean;
+    /** Set exclusively by the in-process first-party presenter adapter. Its request schema is disjoint from MCP. */
+    profileOpen?: boolean;
     verify: (headers: Headers, input: string, procedure: string, scope: string) => Promise<Principal | null>;
     target: (principal: Principal, computerId: string) => Promise<BrowserTarget | null>;
-    observe: (principal: Principal, computerId: string, target: BrowserTarget, input: BrowserSessionRequest) => Promise<unknown>;
+    observe: (principal: Principal, computerId: string, target: BrowserTarget, input: BrowserSessionRequest | ProfileBrowserRequest) => Promise<unknown>;
     now: () => number;
 };
 
@@ -49,7 +52,7 @@ function fail(error: string, status: number) {
 }
 
 export async function handleBrowserObserve(request: Request, deps: Dependencies): Promise<Response> {
-    if (!deps.enabled && !deps.controlEnabled) return fail('browser_unavailable', 404);
+    if (!deps.enabled && !deps.controlEnabled && !deps.profileOpen) return fail('browser_unavailable', 404);
     const url = new URL(request.url);
     const computerId = BROWSER_OBSERVE_PATH.exec(url.pathname)?.[1];
     if (request.method !== 'POST' || url.search !== '' || !computerId || request.headers.get('content-type') !== 'application/json') {
@@ -58,38 +61,40 @@ export async function handleBrowserObserve(request: Request, deps: Dependencies)
     let raw, input;
     try {
         raw = await readSmallBody(request, BROWSER_UI_REQUEST_MAX_BYTES);
-        input = browserSessionRequest.parse(JSON.parse(raw));
+        input = (deps.profileOpen ? profileBrowserRequest : browserSessionRequest).parse(JSON.parse(raw));
         if (!('action' in input) && Buffer.byteLength(raw, 'utf8') > 1024) {
             return fail('browser_invalid_request', 400);
         }
     } catch {
         return fail('browser_invalid_request', 400);
     }
-    const ui = 'action' in input ? input as BrowserUiRequest : null;
+    const ui = 'action' in input ? input as BrowserUiRequest | ProfileBrowserRequest : null;
     const modern = ui !== null;
     const mutate = ui !== null && ui.action.kind !== 'read';
-    if (modern ? !deps.controlEnabled : !deps.enabled) return fail('browser_unavailable', 404);
-    const [transcript, procedure, scope] = mutate
-        ? ['EZIL-BROWSER-CONTROL/1', BROWSER_CONTROL_PROCEDURE, BROWSER_CONTROL_SCOPE]
-        : modern
-            ? ['EZIL-BROWSER-PAGE/1', BROWSER_PAGE_PROCEDURE, BROWSER_PAGE_SCOPE]
-            : ['EZIL-BROWSER-OBSERVE/1', BROWSER_OBSERVE_PROCEDURE, BROWSER_OBSERVE_SCOPE];
+    if (!deps.profileOpen && (modern ? !deps.controlEnabled : !deps.enabled)) return fail('browser_unavailable', 404);
+    const [transcript, procedure, scope] = deps.profileOpen
+        ? ['EZIL-UNIVERSE-PROFILE-BROWSER/1', PROFILE_BROWSER_PROCEDURE, '']
+        : mutate
+            ? ['EZIL-BROWSER-CONTROL/1', BROWSER_CONTROL_PROCEDURE, BROWSER_CONTROL_SCOPE]
+            : modern
+                ? ['EZIL-BROWSER-PAGE/1', BROWSER_PAGE_PROCEDURE, BROWSER_PAGE_SCOPE]
+                : ['EZIL-BROWSER-OBSERVE/1', BROWSER_OBSERVE_PROCEDURE, BROWSER_OBSERVE_SCOPE];
     let dispatched = false;
     try {
         const principal = await deps.verify(request.headers,
             [transcript, 'POST', url.pathname, raw].join('\n'), procedure!, scope!);
-        if (!principal) return fail('browser_unauthorized', 401);
+        if (!principal || (deps.profileOpen && principal.clientId !== PROFILE_BROWSER_ORIGIN)) return fail('browser_unauthorized', 401);
         const target = await deps.target(principal, computerId);
         if (!target) return fail('browser_not_found', 404);
         dispatched = true;
         const output = await deps.observe(principal, computerId, target, input);
         // The frame exists only on a deliberate viewer read, never a mutation result.
-        const success = (modern ? browserUiSuccess : browserObserveSuccess).safeParse(output);
+        const success = (modern && !deps.profileOpen ? browserUiSuccess : browserObserveSuccess).safeParse(output);
         if (success.success) {
             const value = success.data;
             const expires = Date.parse(value.expiresAt);
             if (expires <= deps.now() || expires > deps.now() + 125_000
-                || (input.browserSessionId !== undefined && value.browserSessionId !== input.browserSessionId)
+                || ('browserSessionId' in input && input.browserSessionId !== undefined && value.browserSessionId !== input.browserSessionId)
                 || (value.observed === 'interactive_sign_in_required' && value.profileHeadingVisible)
                 || ('viewerFrame' in value && value.viewerFrame !== null
                     && (ui?.action.kind !== 'read' || ui.action.includeFrame !== true))) {

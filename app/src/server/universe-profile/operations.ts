@@ -7,6 +7,7 @@
  * Free of `@/server/db` and `@/env`: the procedure caller and the browser receivers are injected (./dispatch.ts).
  */
 import { z } from 'zod';
+import { PROFILE_BROWSER_URL, type ProfileBrowserRequest } from '../browser-observe/contract';
 
 const uuid = z.string().uuid();
 
@@ -33,6 +34,7 @@ export interface ReceiverReply { status: number; body: unknown }
 export interface OperationDeps {
     call: ProcedureCall;
     browserOpen: (computerId: string, input: { requestId: string; url: string; timeoutMs: number }) => Promise<ReceiverReply>;
+    browserProfileOpen: (computerId: string, input: ProfileBrowserRequest) => Promise<ReceiverReply>;
     browserObserve: (computerId: string, input: { browserSessionId?: string }) => Promise<ReceiverReply>;
     /** This OS's own origin, for the readiness hand-off link. */
     osOrigin: string;
@@ -165,8 +167,18 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({ sessionId: String(input.sessionId), status: text(row.status), closed: row.status === 'closed', reason: text(row.reason) });
         }
         case 'browser.navigate':
+            if (input.url === PROFILE_BROWSER_URL || input.url === PROFILE_BROWSER_URL + '/') {
+                return receiverReply(await deps.browserProfileOpen(String(input.computerId), {
+                    action: { kind: 'open_profile_builder' }, requestId: key,
+                }), body => ({
+                    status: 'opened', url: body.observed === 'profile_builder' ? PROFILE_BROWSER_URL : null, title: null,
+                    browserSessionId: text(body.browserSessionId), expiresAt: text(body.expiresAt),
+                    observed: text(body.observed), profileHeadingVisible: body.profileHeadingVisible === true,
+                    universeIdentity: 'unverified',
+                }));
+            }
             return receiverReply(await deps.browserOpen(String(input.computerId), { requestId: key, url: String(input.url), timeoutMs: BROWSER_OPEN_TIMEOUT_MS }),
-                body => ({ status: 'opened', url: text(body.finalUrl), title: text(body.title), httpStatus: body.httpStatus ?? null }));
+                body => ({ status: 'opened', mode: 'isolated', url: text(body.finalUrl), title: text(body.title), httpStatus: body.httpStatus ?? null }));
         case 'browser.observe':
             return receiverReply(await deps.browserObserve(String(input.computerId),
                 input.browserSessionId === undefined ? {} : { browserSessionId: String(input.browserSessionId) }),

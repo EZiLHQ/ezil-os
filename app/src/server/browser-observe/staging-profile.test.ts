@@ -1,0 +1,62 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { verifyPreviewTokenV2 } from '../../../../worker/src/hmac';
+import { BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, PROFILE_BROWSER_ORIGIN } from './contract';
+import { stagingBrowserObserve, stagingProfileBrowserOpen } from './staging';
+
+const mocks = vi.hoisted(() => ({ target: vi.fn() }));
+vi.mock('./target', () => ({ resolveCloudflareBrowserTarget: mocks.target }));
+
+const computerId = '11111111-1111-4111-8111-111111111111';
+const principal = { userId: '22222222-2222-4222-8222-222222222222', clientId: PROFILE_BROWSER_ORIGIN };
+const target = { sandboxId: 'guac-2222222222224222-1111111111114111', binding: 'a'.repeat(64) };
+const input = { action: { kind: 'open_profile_builder' }, requestId: '33333333-3333-4333-8333-333333333333' };
+const fetcher = vi.fn<typeof fetch>();
+const verify = vi.fn(async () => principal);
+const request = () => new Request(BROWSER_STAGING_OS + '/api/mcp/browser-sessions/' + computerId + '/observe', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input),
+});
+
+beforeEach(() => {
+    vi.stubEnv('EZIL_DELEGATION_ISSUER', BROWSER_STAGING_MCP);
+    vi.stubEnv('EZIL_DELEGATION_AUDIENCE', BROWSER_STAGING_OS);
+    vi.stubEnv('CLOUDFLARE_GUACAMOLE_WORKER_URL', BROWSER_STAGING_WORKER);
+    vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-secret');
+    vi.stubEnv('EZIL_DELEGATED_BROWSER_OPEN_URL', 'enabled');
+    vi.stubEnv('EZIL_BROWSER_TEST_ALLOWED_ORIGINS', PROFILE_BROWSER_ORIGIN);
+    vi.stubEnv('EZIL_DELEGATED_BROWSER_CONTROL', 'enabled');
+    vi.stubEnv('EZIL_DELEGATED_BROWSER_OBSERVE', 'enabled');
+    mocks.target.mockReset().mockResolvedValue(target);
+    verify.mockClear();
+    vi.stubGlobal('fetch', fetcher.mockReset());
+});
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+
+describe('staging first-party desktop browser dispatch', () => {
+    it('signs exactly the fixed action, user, computer, path and placement, independent of MCP read/control', async () => {
+        expect((await stagingBrowserObserve(request(), verify)).status).toBe(400);
+        expect(verify).not.toHaveBeenCalled();
+        vi.stubEnv('EZIL_DELEGATED_BROWSER_CONTROL', 'disabled');
+        vi.stubEnv('EZIL_DELEGATED_BROWSER_OBSERVE', 'disabled');
+        fetcher.mockResolvedValueOnce(Response.json({ ok: true, browserSessionId: 'a'.repeat(43),
+            observed: 'interactive_sign_in_required', profileHeadingVisible: false,
+            expiresAt: new Date(Date.now() + 120_000).toISOString(), universeIdentity: 'unverified' }));
+        expect((await stagingProfileBrowserOpen(request(), verify)).status).toBe(200);
+        const [url, init] = fetcher.mock.calls[0]!;
+        const path = '/sandbox/' + target.sandboxId + '/browser-observe';
+        expect(String(url)).toBe(BROWSER_STAGING_WORKER + path);
+        expect(mocks.target.mock.calls).toEqual(Array(2).fill([principal, computerId, 'ezil-browser-observe-v1']));
+        expect(JSON.parse(String(init!.body))).toEqual({ binding: target.binding, ...input });
+        expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), 'test-secret', {
+            method: 'POST', path, body: String(init!.body),
+        })).toMatchObject({ ok: true, claims: { sandboxId: target.sandboxId, userId: principal.userId, computerId, provider: 'cloudflare' } });
+    });
+    it.each([
+        ['EZIL_DELEGATED_BROWSER_OPEN_URL', 'disabled'], ['EZIL_DELEGATION_AUDIENCE', 'https://os.ezil.work'],
+        ['EZIL_BROWSER_TEST_ALLOWED_ORIGINS', PROFILE_BROWSER_ORIGIN + '.example'],
+        ['CLOUDFLARE_GUACAMOLE_WORKER_URL', BROWSER_STAGING_WORKER + '.example'],
+    ])('refuses the private dispatch when %s differs', async (key, value) => {
+        vi.stubEnv(key, value);
+        expect((await stagingProfileBrowserOpen(request(), verify)).status).toBe(404);
+        expect(fetcher).not.toHaveBeenCalled();
+    });
+});

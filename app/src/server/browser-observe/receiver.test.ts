@@ -130,3 +130,37 @@ describe('delegated Browser UI session on the existing route', () => {
             .toEqual({ ok: false, error: 'browser_action_uncertain' });
     });
 });
+
+describe('first-party Profile Builder desktop opener', () => {
+    const open = { action: { kind: 'open_profile_builder' }, requestId };
+    const raw = JSON.stringify(open);
+    const builder = { ...principal, clientId: 'https://universe-staging.ezil.work' };
+    it('retains the public scopes and rejects the private request on every MCP route', async () => {
+        const d = { ...deps(), controlEnabled: true };
+        expect((await handleBrowserObserve(request(raw), d)).status).toBe(400);
+        expect(d.verify).not.toHaveBeenCalled();
+        expect(d.observe).not.toHaveBeenCalled();
+    });
+    it('requires the first-party principal, strict wire shape and the same owned placement', async () => {
+        const d = { ...deps(), profileOpen: true, enabled: false };
+        for (const invalid of [{}, { ...open, action: { ...open.action, url: 'https://example.com/' } },
+            { ...open, browserSessionId }, { ...open, requestId: 'invalid' }]) {
+            expect((await handleBrowserObserve(request(JSON.stringify(invalid)), d)).status).toBe(400);
+        }
+        expect(d.verify).not.toHaveBeenCalled();
+        expect((await handleBrowserObserve(request(raw), d)).status).toBe(401);
+        expect(d.target).not.toHaveBeenCalled();
+        d.verify.mockResolvedValue(builder);
+        const response = await handleBrowserObserve(request(raw), d);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual(safe);
+        expect(d.verify).toHaveBeenCalledWith(expect.any(Headers), 'EZIL-UNIVERSE-PROFILE-BROWSER/1\nPOST\n' + path + '\n' + raw, 'universeProfile.openBrowser', '');
+        expect(d.target.mock.calls).toEqual([[builder, computer], [builder, computer]]);
+        expect(d.observe).toHaveBeenCalledWith(builder, computer, target, open);
+        d.target.mockResolvedValueOnce(target).mockResolvedValueOnce(null);
+        expect((await handleBrowserObserve(request(raw), d)).status).toBe(409);
+        d.observe.mockResolvedValueOnce(modern);
+        const uncertain = await handleBrowserObserve(request(raw), d);
+        expect(await uncertain.json()).toEqual({ ok: false, error: 'browser_action_uncertain' });
+    });
+});

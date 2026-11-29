@@ -1,6 +1,7 @@
 import { mintPreviewTokenV2, PREVIEW_TOKEN_V2_HEADER } from '@/server/lib/compute/preview-token-v2';
 
-import { BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
+import { browserTestOrigins } from '../browser-open/contract';
+import { PROFILE_BROWSER_ORIGIN, BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
 import { handleBrowserObserve, readSmallBody } from './receiver';
 import { resolveCloudflareBrowserTarget } from './target';
 
@@ -11,14 +12,25 @@ type Verify = (headers: Headers, input: string, procedure: string, scope: string
  * EZiL MCP route (EZiL-Delegation) and the Universe Profile Builder endpoint (its verified presenter).
  */
 export function stagingBrowserObserve(request: Request, verify: Verify): Promise<Response> {
+    return stagingBrowserReceiver(request, verify, false);
+}
+
+/** Only the verified Universe presenter route calls this adapter; the external route always uses stagingBrowserObserve. */
+export function stagingProfileBrowserOpen(request: Request, verify: Verify): Promise<Response> {
+    return stagingBrowserReceiver(request, verify, true);
+}
+
+function stagingBrowserReceiver(request: Request, verify: Verify, profileOpen: boolean): Promise<Response> {
     const secret = process.env.CLOUDFLARE_GUACAMOLE_HMAC_SECRET?.trim();
     const stagingConfigured = process.env.EZIL_DELEGATION_ISSUER === BROWSER_STAGING_MCP
             && process.env.EZIL_DELEGATION_AUDIENCE === BROWSER_STAGING_OS
             && process.env.CLOUDFLARE_GUACAMOLE_WORKER_URL?.replace(/\/$/, '') === BROWSER_STAGING_WORKER
             && Boolean(secret);
     return handleBrowserObserve(request, {
-        enabled: stagingConfigured && process.env.EZIL_DELEGATED_BROWSER_OBSERVE === 'enabled',
-        controlEnabled: stagingConfigured && process.env.EZIL_DELEGATED_BROWSER_CONTROL === 'enabled',
+        profileOpen: profileOpen && stagingConfigured && process.env.EZIL_DELEGATED_BROWSER_OPEN_URL === 'enabled'
+            && browserTestOrigins(process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS).has(PROFILE_BROWSER_ORIGIN),
+        enabled: !profileOpen && stagingConfigured && process.env.EZIL_DELEGATED_BROWSER_OBSERVE === 'enabled',
+        controlEnabled: !profileOpen && stagingConfigured && process.env.EZIL_DELEGATED_BROWSER_CONTROL === 'enabled',
         now: Date.now,
         verify,
         target: (principal, computerId) => resolveCloudflareBrowserTarget(principal, computerId, 'ezil-browser-observe-v1'),
@@ -37,7 +49,7 @@ export function stagingBrowserObserve(request: Request, verify: Verify): Promise
                 void response.body?.cancel().catch(() => {});
                 return { ok: false, error: "browser_unavailable" };
             }
-            return JSON.parse(await readSmallBody(response, 'action' in input ? BROWSER_UI_RESULT_MAX_BYTES : 2048)) as unknown;
+            return JSON.parse(await readSmallBody(response, !profileOpen && 'action' in input ? BROWSER_UI_RESULT_MAX_BYTES : 2048)) as unknown;
         },
     });
 }

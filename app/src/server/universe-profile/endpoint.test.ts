@@ -18,7 +18,7 @@ function deps(overrides: Partial<EndpointDeps> = {}) {
         readBody: async (message) => new Uint8Array(await message.arrayBuffer()),
         verify: vi.fn(async (_h, _r, op) => ({ kind: 'accepted' as const, op, jti: 'j', subject: 'auth0|builder', verifiedEmail: null })),
         resolveAccount: vi.fn(async () => 'user-1'),
-        operations: vi.fn(() => ({ call, osOrigin: 'https://os-staging.ezil.work', browserOpen: vi.fn(), browserObserve: vi.fn() })),
+        operations: vi.fn(() => ({ call, osOrigin: 'https://os-staging.ezil.work', browserOpen: vi.fn(), browserProfileOpen: vi.fn(), browserObserve: vi.fn() })),
         audit: () => {},
         ...overrides,
     };

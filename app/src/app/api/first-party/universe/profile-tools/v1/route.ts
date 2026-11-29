@@ -7,9 +7,9 @@ import { consumeDelegationJti, findDelegatedAccount } from '@/server/api/delegat
 import { verifyRetainedIdTokenForAudience } from '@/server/auth/auth0';
 import { ensureMcpAuth0Account } from '@/server/auth/auth0-account';
 import { createAdminClient } from '@/server/auth/supabase-admin';
-import { BROWSER_OBSERVE_PROCEDURE, BROWSER_STAGING_OS } from '@/server/browser-observe/contract';
+import { BROWSER_OBSERVE_PROCEDURE, BROWSER_STAGING_OS, PROFILE_BROWSER_PROCEDURE } from '@/server/browser-observe/contract';
 import { readSmallBody } from '@/server/browser-observe/receiver';
-import { stagingBrowserObserve } from '@/server/browser-observe/staging';
+import { stagingBrowserObserve, stagingProfileBrowserOpen } from '@/server/browser-observe/staging';
 import { BROWSER_OPEN_PROCEDURE } from '@/server/browser-open/contract';
 import { stagingBrowserOpen } from '@/server/browser-open/staging';
 import { handleProfileTools, MAX_BODY_BYTES } from '@/server/universe-profile/endpoint';
@@ -81,6 +81,8 @@ export async function POST(request: Request): Promise<Response> {
                 },
                 browserOpen: (computerId, input) => receiver(request.signal, `/api/mcp/browser-sessions/${computerId}/open-url`, input,
                     BROWSER_OPEN_PROCEDURE, principal, stagingBrowserOpen),
+                browserProfileOpen: (computerId, input) => receiver(request.signal, `/api/mcp/browser-sessions/${computerId}/observe`, input,
+                    PROFILE_BROWSER_PROCEDURE, principal, stagingProfileBrowserOpen),
                 browserObserve: (computerId, input) => receiver(request.signal, `/api/mcp/browser-sessions/${computerId}/observe`, input,
                     BROWSER_OBSERVE_PROCEDURE, principal, stagingBrowserObserve),
             };
