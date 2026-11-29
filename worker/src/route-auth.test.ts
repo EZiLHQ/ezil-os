@@ -1724,7 +1724,7 @@ describe('delegated Browser observation Worker route', () => {
   }
   async function signed(input: Partial<PreviewTokenV2Claims> = {}, sent = body) {
     const token = await mintPreviewTokenV2(SECRET, { ...claims, ts: Date.now(), ...input }, { method: 'POST', path: pathname, body: sent });
-    return new Request(origin + pathname, { method: 'POST', body: sent, headers: { 'x-ezil-auth': token } });
+    return new Request(origin + pathname, { method: 'POST', body: sent, headers: { 'x-ezil-auth': token, 'content-type': 'application/json' } });
   }
 
   it('delivers the exact signed body to the already-running RPC only on staging', async () => {
@@ -1750,6 +1750,34 @@ describe('delegated Browser observation Worker route', () => {
     expect(calls.browserObservations).toEqual([{ body: modern, deadline: expect.any(Number), hasCapability: true }]);
     expect(calls.startProcess).toHaveLength(0);
     expect(calls.exposePort).toHaveLength(0);
+  });
+
+  it('opens only the fixed first-party destination with the signed owner binding and open gate', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    const input = {
+      binding: 'b'.repeat(64), requestId: '5da1234a-cfb1-42b1-9951-a2d98376927c', action: { kind: 'open_profile_builder' },
+    };
+    const fixedOrigin = 'https://universe-staging.ezil.work';
+    const env = {
+      ...environment(binding), SANDBOX_MCP_BROWSER_OBSERVE: 'off',
+      SANDBOX_MCP_BROWSER_OPEN: 'on', EZIL_BROWSER_TEST_ALLOWED_ORIGINS: fixedOrigin,
+    };
+    const send = async (value: unknown, config = env) => worker.fetch(await signed({}, JSON.stringify(value)), config);
+    for (const config of [
+      { ...env, SANDBOX_MCP_BROWSER_OPEN: 'off', SANDBOX_MCP_BROWSER_CONTROL: 'on' },
+      { ...env, EZIL_BROWSER_TEST_ALLOWED_ORIGINS: fixedOrigin + '.example' },
+    ]) expect((await send(input, config)).status).toBe(404);
+    expect((await send({ action: { kind: 'read' } })).status).toBe(404);
+    expect((await send({ binding: input.binding })).status).toBe(404);
+    for (const bad of [
+      { ...input, url: fixedOrigin }, { ...input, action: { ...input.action, url: fixedOrigin } },
+      { ...input, browserSessionId: 'a'.repeat(43) }, { ...input, binding: '' }, { ...input, requestId: 'bad' },
+    ]) expect((await send(bad)).status).toBe(400);
+    expect((await worker.fetch(await signed({ userId: '11111111-1111-4111-8111-111111111111' }, JSON.stringify(input)), env)).status).toBe(401);
+    expect(calls.browserObservations).toHaveLength(0);
+    expect((await send(input)).status).toBe(200);
+    expect(calls.browserObservations).toEqual([{ body: JSON.stringify(input), deadline: expect.any(Number), hasCapability: true }]);
+    expect(calls.startProcess).toHaveLength(0);
   });
 
   it('refuses legacy auth, unrelated owners, AWS, oversized input and a closed gate', async () => {
