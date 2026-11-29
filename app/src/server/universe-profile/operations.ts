@@ -42,6 +42,8 @@ export interface OperationReply { status: number; body: unknown }
 
 const FINAL_OPERATION = new Set(['completed', 'finished_unverified', 'failed', 'rejected', 'refused_allowance', 'expired', 'cancelled', 'uncertain']);
 export const MAX_RESULT_TEXT = 8_000;
+/** The start of `agentSession.models`' answer when no editor holds a live lease (control-store.ts GAP_NO_EDITOR). */
+export const NO_EDITOR_ANSWER = 'No editor is connected on this computer';
 const MAX_EVENT_PAGES = 5;
 
 export class OperationError extends Error {
@@ -117,20 +119,28 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({ computer: { id: String(computer.id), name: text(computer.name) }, created: out.created === true });
         }
         case 'computer.status': {
+            // Ownership and the RECORDED lifecycle stage only (computer.progress never probes or wakes the computer). A
+            // Cloudflare computer records none, so `stage` is `unavailable`: this is never proof the computer is running.
             const computer = await call(deps, 'computer.get', 'query', { id: input.computerId });
-            return ok({ computer: { id: String(computer.id), name: text(computer.name) } });
+            const progress = await call(deps, 'computer.progress', 'query', { computerId: input.computerId });
+            return ok({ computer: { id: String(computer.id), name: text(computer.name) }, stage: text(progress.stage) ?? 'unavailable' });
         }
         case 'computer.start': {
             const row = await call(deps, 'computer.start', 'mutation', { computerId: input.computerId, idempotencyKey: key });
             return ok({ computerId: String(row.computerId), status: text(row.status), reason: text(row.reason) });
         }
         case 'editor.status': {
-            // Ready only on the editor's own fresh, account-scoped report; a link is never readiness.
+            // Ready only on the editor's own fresh, account-scoped report; a link is never readiness. `agentSession.models`
+            // checks the live lease FIRST, so only its no-editor answer means nothing is connected: any other unavailable
+            // answer comes from a connected editor (protocol, missing/stale catalog, no attested model), where reopening
+            // Code is not the fix and no hand-off is offered.
             const catalog = await call(deps, 'agentSession.models', 'query', { computerId: input.computerId });
             const ready = catalog.catalog === 'available';
+            const reason = ready ? null : text(catalog.reason);
+            const connected = ready || !(reason ?? NO_EDITOR_ANSWER).startsWith(NO_EDITOR_ANSWER);
             return ok({
-                computerId: input.computerId, ready, reason: ready ? null : text(catalog.reason), observedAt: text(catalog.observedAt),
-                nextAction: ready ? null : {
+                computerId: input.computerId, editor: connected ? 'connected' : 'not_connected', ready, reason, observedAt: text(catalog.observedAt),
+                nextAction: connected ? null : {
                     kind: 'open_code',
                     url: `${deps.osOrigin}/app/code?computer=${encodeURIComponent(String(input.computerId))}`,
                 },

@@ -1,6 +1,8 @@
+import { readFileSync } from 'node:fs';
+
 import { describe, expect, it, vi } from 'vitest';
 
-import { MAX_RESULT_TEXT, OPERATIONS, runOperation, type OperationDeps } from './operations';
+import { MAX_RESULT_TEXT, NO_EDITOR_ANSWER, OPERATIONS, runOperation, type OperationDeps } from './operations';
 
 const COMPUTER = '00000000-0000-4000-8000-0000000000c1';
 const SESSION = '00000000-0000-4000-8000-0000000000s1'.replace('s', 'a');
@@ -39,6 +41,13 @@ describe('Universe profile operations', () => {
         expect(call).toHaveBeenCalledWith('computer.getOrCreateDefault', 'mutation', undefined);
     });
 
+    it('reads status from ownership and the recorded stage only, never a probe', async () => {
+        const { value, call } = deps({ 'computer.get': { id: COMPUTER, name: 'Computer' }, 'computer.progress': { stage: 'unavailable', percent: null } });
+        expect(await runOperation('computer.status', { computerId: COMPUTER }, null, value))
+            .toEqual({ status: 200, body: { computer: { id: COMPUTER, name: 'Computer' }, stage: 'unavailable' } });
+        expect(call.mock.calls.map(([procedure]) => procedure)).toEqual(['computer.get', 'computer.progress']);
+    });
+
     it('closes with agentSession.close and reports closed only on the editor\'s readback', async () => {
         const { value, call } = deps({ 'agentSession.close': { status: 'closed', reason: null } });
         expect(await runOperation('editor.chat.close', { sessionId: SESSION }, KEY, value)).toEqual({
@@ -53,10 +62,26 @@ describe('Universe profile operations', () => {
 
     it('reports editor readiness only from the editor\'s own report, with the normal next click otherwise', async () => {
         const ready = deps({ 'agentSession.models': { catalog: 'available', observedAt: '2026-11-29T15:00:00.000Z', models: [] } });
-        expect((await runOperation('editor.status', { computerId: COMPUTER }, null, ready.value)).body).toMatchObject({ ready: true, nextAction: null });
-        const idle = deps({ 'agentSession.models': { catalog: 'unavailable', reason: 'No editor is connected on this computer…', observedAt: 'x', models: [] } });
+        expect((await runOperation('editor.status', { computerId: COMPUTER }, null, ready.value)).body)
+            .toMatchObject({ editor: 'connected', ready: true, nextAction: null });
+        const idle = deps({ 'agentSession.models': { catalog: 'unavailable', observedAt: 'x', models: [],
+            reason: 'No editor is connected on this computer, so EZiL OS cannot list the models this account may use.' } });
         expect((await runOperation('editor.status', { computerId: COMPUTER }, null, idle.value)).body).toMatchObject({
-            ready: false, nextAction: { kind: 'open_code', url: `https://os-staging.ezil.work/app/code?computer=${COMPUTER}` } });
+            editor: 'not_connected', ready: false, nextAction: { kind: 'open_code', url: `https://os-staging.ezil.work/app/code?computer=${COMPUTER}` } });
+        // A connected editor whose catalog is stale or attests no model: not ready, but reopening Code is not the fix.
+        for (const reason of ['The editor on this computer has not reported its models recently, so EZiL OS cannot list them.',
+            'The editor lists the models its picker offers, including ones configured for every account, and does not report which of them …']) {
+            const connected = deps({ 'agentSession.models': { catalog: 'unavailable', reason, observedAt: 'x', models: [] } });
+            expect((await runOperation('editor.status', { computerId: COMPUTER }, null, connected.value)).body)
+                .toMatchObject({ editor: 'connected', ready: false, reason, nextAction: null });
+        }
+    });
+
+    it('keys "not connected" on control-store\'s exact no-editor answer', () => {
+        const source = readFileSync(new URL('../agent-session/control-store.ts', import.meta.url), 'utf8');
+        expect(source).toContain(`const GAP_NO_EDITOR = '${NO_EDITOR_ANSWER},`);
+        expect(source.indexOf('if (!info.live) return { ok: false, reason: GAP_NO_EDITOR }'))
+            .toBeLessThan(source.indexOf('if (info.protocol !== 2) return { ok: false, reason: GAP_PROTOCOL }'));
     });
 
     it('returns only the result text of that send in that session', async () => {

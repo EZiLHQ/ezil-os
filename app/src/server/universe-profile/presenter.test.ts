@@ -94,7 +94,7 @@ describe('Universe presenter', () => {
             ['unknown key', present(claims(), { ...header, kid: stranger.kid }, stranger.privateKey), 'unknown_key'],
             ['forged signature', present(claims(), header, stranger.privateKey), 'signature'],
             ['type', present(claims(), { ...header, typ: 'ezil-delegation+jwt' }), 'header'],
-            ['extra claim', present({ ...claims(), scope: 'everything' }), 'claims'],
+            ['extra claim', present({ ...claims(), scope: 'everything' } as ReturnType<typeof claims>), 'claims'],
             ['issuer', present(claims({ iss: 'https://connect-staging.ezil.work' })), 'issuer'],
             ['audience', present(claims({ aud: 'https://os.ezil.work' })), 'issuer'],
             ['identity issuer', present(claims({ idp_iss: 'https://btgq.supabase.co/auth/v1' })), 'issuer'],
