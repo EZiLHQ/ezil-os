@@ -46,7 +46,7 @@ import { pathToFileURL } from 'node:url';
 import { ERROR_CODES } from './contract.mjs';
 import { VERBS } from './verbs.mjs';
 import { redactDeep } from './redact.mjs';
-import { createMcpObservation, observationPayload, OBSERVE_PATH } from './mcp-observation.mjs';
+import { createMcpObservation, observationPayload, OBSERVE_PATH, UNIVERSE_STAGING_ORIGIN } from './mcp-observation.mjs';
 import { browserUiPayload } from './mcp-observation-payload.mjs';
 import { BROWSER_OPEN_PATH, CODE_BROWSER_OPEN_PATH, browserOpenFailure, createMcpBrowserOpen } from './mcp-browser-open.mjs';
 
@@ -77,6 +77,7 @@ export function createSidecarServer (surface, {
     browserOpen = createMcpBrowserOpen(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
     workerBrowserOpenToken = process.env.EZIL_WORKER_BROWSER_MCP_TOKEN,
     workerBrowserControl = process.env.EZIL_WORKER_BROWSER_CONTROL === 'on',
+    profileBuilderOpen = (process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS ?? '').split(/[\s,]+/u).includes(UNIVERSE_STAGING_ORIGIN),
     codeBrowserOpenToken = process.env.EZIL_CODE_BROWSER_MCP_TOKEN,
 } = {}) {
     const codeBinding = typeof codeBrowserOpenToken === 'string' && BOOT_CAPABILITY.test(codeBrowserOpenToken)
@@ -162,11 +163,13 @@ export function createSidecarServer (surface, {
         if (req.url === OBSERVE_PATH && method === 'POST') {
             let outcome = { ok: false, error: 'browser_invalid_request' };
             let modern = false;
+            let profile = false;
             try {
                 const raw = await readBody(req, 4096);
                 const input = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw));
                 modern = input !== null && typeof input === 'object' && Object.hasOwn(input, 'action');
-                if (modern && (!workerBrowserControl || !validBrowserOpenAuthorization(req.headers.authorization, workerBrowserOpenToken))) {
+                profile = modern && input.action?.kind === 'open_profile_builder';
+                if (modern && (!(profile ? profileBuilderOpen : workerBrowserControl) || !validBrowserOpenAuthorization(req.headers.authorization, workerBrowserOpenToken))) {
                     return respond(res, 401, { ok: false, error: 'browser_unavailable' }, 'browser-ui');
                 }
                 if (modern || raw.byteLength <= 1024) {
@@ -180,7 +183,8 @@ export function createSidecarServer (surface, {
                     }
                 }
             } catch { /* The closed error contains no input or provider data. */ }
-            return respond(res, 200, outcome, modern ? 'browser-ui' : 'observation');
+            if (profile && outcome?.ok === false) return respond(res, 200, outcome, 'browser-ui');
+            return respond(res, 200, outcome, modern && !profile ? 'browser-ui' : 'observation');
         }
 
         const handler = VERBS[key];
