@@ -294,15 +294,24 @@ describe.skipIf(!PG)('P8 ready pool on production Drizzle PostgreSQL', () => {
             expect(other?.poolHostId).toBe(uuid(2));
         });
     }, 5_000);
-    it('orders priority descending, then oldest ready time, then id; records requester priority', async () => {
+    it('orders priority descending, then NEWEST ready time (da062ae8), then id; records requester priority', async () => {
         await ready(1, ago(0.9)); await ready(2, ago(0.5)); await ready(3, ago(0.2)); await ready(4, ago(0.5));
         await db.execute(sql`UPDATE public.ezil_compute_pool_hosts SET pool_priority = 2 WHERE id <> ${uuid(1)}::uuid`);
-        expect((await lease(1, 2))?.poolHostId).toBe(uuid(2));
-        expect((await lease(2, 2))?.poolHostId).toBe(uuid(4));
-        expect((await lease(3, 2))?.poolHostId).toBe(uuid(3));
+        expect((await lease(1, 2))?.poolHostId).toBe(uuid(3));
+        expect((await lease(2, 2))?.poolHostId).toBe(uuid(2));
+        expect((await lease(3, 2))?.poolHostId).toBe(uuid(4));
         expect((await lease(4))?.poolHostId).toBe(uuid(1));
         const rows = await db.execute(sql`SELECT pool_priority FROM public.ezil_compute_pool_hosts WHERE id = ${uuid(2)}::uuid`) as { pool_priority: number }[];
         expect(rows[0]!.pool_priority).toBe(2);
+    });
+    it('da062ae8: a spare ready longer than POOL_MAX_SPARE_AGE_HOURS is never leased; one just inside it is', async () => {
+        await ready(1, ago(0.5));
+        const age = async (minutes: number) => db.execute(sql`UPDATE public.ezil_compute_pool_hosts
+            SET ready_at = ${ago(minutes).toISOString()}::timestamptz, editor_ready_at = ${ago(minutes).toISOString()}::timestamptz WHERE id = ${uuid(1)}::uuid`);
+        await age(4 * 60 + 1);
+        expect(await lease(1)).toBeNull();
+        await age(4 * 60 - 1);
+        expect((await lease(1))?.poolHostId).toBe(uuid(1));
     });
     it.each([
         "health = 'unknown'", "health = 'unhealthy'", 'editor_ready_at = NULL', 'ready_at = NULL', 'instance_id = NULL',
