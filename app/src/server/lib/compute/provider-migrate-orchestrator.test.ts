@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { advanceMigration, MigrationStepError, schedulePaidMigration, sweepMigrations, type MigrationDeps } from './provider-migrate-orchestrator';
+import { advanceMigration, describeMigrationError, MigrationStepError, schedulePaidMigration, sweepMigrations, type MigrationDeps } from './provider-migrate-orchestrator';
 import { reduceMigration, restoreLeaseFor, type MigrationState } from './provider-migrate';
 import { MigrationConflictError, type ComputeMigration } from './provider-migrate-store';
 import { buildAwsProvisionUserData } from './aws-ec2';
@@ -53,12 +53,18 @@ describe('migration orchestration', () => {
         await f.advance();
         expect(f.get().state).toBe('fenced');
         expect(flush).not.toHaveBeenCalled();
-        await f.advance();
-        expect(f.get().state).toBe('fenced');
-        expect(f.deps.head).not.toHaveBeenCalled();
-        await f.advance();
-        expect(f.get().state).toBe('exported');
-        expect(flush).toHaveBeenCalledTimes(2);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            await f.advance();
+            expect(f.get().state).toBe('fenced');
+            expect(f.deps.head).not.toHaveBeenCalled();
+            // Feedback 0360d246: a held move must say why it is held.
+            expect(warn).toHaveBeenCalledExactlyOnceWith('[compute.migration] waiting on assignment clock', { migrationId: G, state: 'fenced' });
+            await f.advance();
+            expect(f.get().state).toBe('exported');
+            expect(flush).toHaveBeenCalledTimes(2);
+            expect(warn).toHaveBeenCalledOnce();
+        } finally { warn.mockRestore(); }
     });
     it.each(['begin', 'export', 'provision', 'restore', 'flip', 'commit', 'stop'] as const)('compensates %s failure', async step => {
         const states = { begin: 'requested', export: 'fenced', provision: 'exported', restore: 'provisioning', flip: 'restored', commit: 'restored', stop: 'restored' } as const;
@@ -143,9 +149,40 @@ describe('bounded cron', () => {
         expect(await sweepMigrations({ claimStale, advance, now: () => time, startedAt: 0 })).toBe(3);
         expect(await sweepMigrations({ claimStale, advance, now: () => time, startedAt: 0 })).toBe(0); expect(claimStale).toHaveBeenCalledOnce();
     });
-    it('isolates failures and logs only the migration id', async () => {
-        const m = fixture().get(), log = vi.fn(), advance = vi.fn().mockRejectedValueOnce(new Error('secret')).mockResolvedValue(undefined);
-        expect(await sweepMigrations({ claimStale: async () => [m, m], advance, log })).toBe(2); expect(log).toHaveBeenCalledWith(m.id);
+    it('isolates failures and logs the migration id with a closed summary, never the message', async () => {
+        const m = fixture('fenced').get(), log = vi.fn(), advance = vi.fn().mockRejectedValueOnce(new Error('secret')).mockResolvedValue(undefined);
+        expect(await sweepMigrations({ claimStale: async () => [m, m], advance, log })).toBe(2);
+        expect(log).toHaveBeenCalledExactlyOnceWith(m.id, { state: 'fenced', error: 'Error' });
+        expect(JSON.stringify(log.mock.calls)).not.toContain('secret');
+    });
+    it('names a missing table (feedback 0360d246): the SQLSTATE of a driver-wrapped error, still no message', async () => {
+        const m = fixture('fenced').get(), log = vi.fn();
+        const wrapped = Object.assign(new Error('Failed query: SELECT c.* FROM public.ezil_assignment_migration_clock params: secret'),
+            { cause: Object.assign(new Error('relation "public.ezil_assignment_migration_clock" does not exist'), { code: '42P01' }) });
+        await sweepMigrations({ claimStale: async () => [m], advance: async () => { throw wrapped; }, log });
+        expect(log).toHaveBeenCalledExactlyOnceWith(m.id, { state: 'fenced', error: 'Error', code: '42P01' });
+        expect(JSON.stringify(log.mock.calls)).not.toMatch(/secret|relation|SELECT/);
+    });
+    it('inspects every claimed move before advancing it, and an inspection failure never blocks the move', async () => {
+        const m = fixture('fenced').get(), order: string[] = [];
+        const inspect = vi.fn(async () => { order.push('inspect'); throw new Error('telemetry down'); });
+        const advance = vi.fn(async () => { order.push('advance'); });
+        expect(await sweepMigrations({ claimStale: async () => [m], advance, inspect, now: () => 5, startedAt: 0 })).toBe(1);
+        expect(inspect).toHaveBeenCalledExactlyOnceWith(m, 5);
+        expect(order).toEqual(['inspect', 'advance']);
+    });
+});
+
+describe('describeMigrationError', () => {
+    it('keeps a step error\'s closed reason and retryability', () => {
+        expect(describeMigrationError(new MigrationStepError(false, 'generation_mismatch')))
+            .toEqual({ error: 'MigrationStepError', retryable: false, reason: 'generation_mismatch' });
+    });
+    it('drops anything that is not a SQLSTATE or a plain class name', () => {
+        expect(describeMigrationError(Object.assign(new Error('x'), { code: 'token=abc' }))).toEqual({ error: 'Error' });
+        const odd = new Error('x'); odd.name = 'Bearer abc.def';
+        expect(describeMigrationError(odd)).toEqual({ error: 'Error' });
+        expect(describeMigrationError('boom')).toEqual({ error: 'string' });
     });
 });
 describe('nonblocking scheduling', () => {

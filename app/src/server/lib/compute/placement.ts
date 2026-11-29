@@ -2165,7 +2165,9 @@ export function feedbackComputeContextQuery(userId: string, computerId: string, 
     return sql`/* feedback:server-context */ SELECT
         (SELECT jsonb_build_object('provider', p.provider, 'state', p.state) FROM ezil_computer_placements p
             WHERE p.computer_id = ${computerId}::uuid AND p.owner_user_id = ${userId}::uuid LIMIT 1) AS placement,
-        (SELECT jsonb_build_object('state', m.state, 'unreleased', ${feedbackUnreleased(sql`m`)}) FROM ezil_compute_migrations m
+        (SELECT jsonb_build_object('state', m.state, 'unreleased', ${feedbackUnreleased(sql`m`)},
+            'age', CASE WHEN now() - m.created_at < interval '15 minutes' THEN '<15m' WHEN now() - m.created_at < interval '1 hour' THEN '<1h'
+                WHEN now() - m.created_at < interval '1 day' THEN '<1d' ELSE '1d+' END) FROM ezil_compute_migrations m
             WHERE m.computer_id = ${computerId}::uuid AND m.user_id = ${userId}::uuid
             ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS migration,
         ${reverseTable ? sql`(SELECT jsonb_build_object('state', r.state) FROM ezil_compute_reverse_moves r

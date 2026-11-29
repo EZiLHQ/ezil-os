@@ -70,7 +70,11 @@ export async function advanceMigration(deps: MigrationDeps, migrationId: string)
             };
             const recovery = pendingRecovery(m);
             if (recovery) { await recover(recovery); return; }
-            if (m.state !== 'requested' && deps.assignmentClock && !await deps.assignmentClock.flush(m.id)) return;
+            if (m.state !== 'requested' && deps.assignmentClock && !await deps.assignmentClock.flush(m.id)) {
+                // The move deliberately waits for the assignment clock; say so, or a wait looks like nothing at all.
+                console.warn('[compute.migration] waiting on assignment clock', { migrationId: m.id, state: m.state });
+                return;
+            }
             let step: string = m.state;
             try {
                 switch (m.state) {
@@ -139,7 +143,10 @@ export async function sweepMigrations(input: {
     advance(id: string): Promise<void>;
     now?: () => number;
     startedAt?: number;
-    log?: (id: string) => void;
+    /** Never the raw error: only the move and `describeMigrationError`'s closed summary. */
+    log?: (id: string, failure: MigrationFailureSummary) => void;
+    /** Called for every claimed move, before it is advanced; never allowed to fail the sweep. */
+    inspect?: (m: ComputeMigration, nowMs: number) => Promise<unknown>;
 }): Promise<number> {
     const now = input.now ?? Date.now, startedAt = input.startedAt ?? now();
     if (now() - startedAt >= 40_000) return 0;
@@ -148,9 +155,30 @@ export async function sweepMigrations(input: {
     for (const m of migrations.slice(0, 10)) {
         if (now() - startedAt >= 40_000) break;
         launched++;
-        try { await input.advance(m.id); } catch { input.log?.(m.id); }
+        try { await input.inspect?.(m, now()); } catch { /* Observability never blocks a move. */ }
+        try { await input.advance(m.id); } catch (error) { input.log?.(m.id, { state: m.state, ...describeMigrationError(error) }); }
     }
     return launched;
+}
+
+export interface MigrationFailureSummary { state?: string; error: string; code?: string; reason?: string; retryable?: boolean }
+
+/**
+ * What the log may say about a failed step. Before feedback 0360d246 it said only the id, so a missing table looked like
+ * nothing for four days. Still never the message (it can carry a URL or a token): the error's class, the database's
+ * SQLSTATE (`42P01` = missing table) and a step error's own closed reason.
+ */
+export function describeMigrationError(error: unknown): MigrationFailureSummary {
+    const e = error as { code?: unknown; cause?: { code?: unknown } } | null;
+    const raw = typeof e?.code === 'string' ? e.code : typeof e?.cause?.code === 'string' ? e.cause.code : undefined;
+    const code = raw && /^[0-9A-Z]{5}$/.test(raw) ? raw : undefined;
+    return {
+        error: error instanceof MigrationStepError ? 'MigrationStepError'
+            : error instanceof MigrationConflictError ? 'MigrationConflictError'
+            : error instanceof Error ? (/^[A-Za-z]{1,40}$/.test(error.name) ? error.name : 'Error') : typeof error,
+        ...(code ? { code } : {}),
+        ...(error instanceof MigrationStepError ? { retryable: error.retryable, ...(error.reason ? { reason: error.reason } : {}) } : {}),
+    };
 }
 
 /** Called after the grant write. Neither import, scheduling nor migration failure escapes. */
@@ -187,9 +215,14 @@ export async function advanceStaleMigrations(startedAt = Date.now()): Promise<vo
                     if (Date.now() - startedAt >= 40_000) break;
                     await deps.exclusive(id, async () => { await clock.flush(id); });
                 }
-            } catch { console.warn('[compute.migration] assignment clock delivery pending'); }
+            } catch (error) { console.warn('[compute.migration] assignment clock delivery pending', describeMigrationError(error)); }
         }
+        const { reportMigrationStall } = await import('./migration-stall');
         await sweepMigrations({ claimStale: deps.store.claimStale, advance: id => advanceMigration(deps, id), startedAt,
-            log: id => console.warn('[compute.migration]', { migrationId: id }) });
-    } catch { /* Preserve the billing sweep if migration storage is unavailable. */ }
+            inspect: (m, nowMs) => reportMigrationStall(m, nowMs),
+            log: (id, failure) => console.error('[compute.migration] step failed', { migrationId: id, ...failure }) });
+    } catch (error) {
+        // Preserve the billing sweep if migration storage is unavailable, but never silently.
+        console.error('[compute.migration] sweep unavailable', describeMigrationError(error));
+    }
 }

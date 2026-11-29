@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { assignmentMigrationClock } from './assignment-migration-clock';
+import { assignmentMigrationClock, resetAssignmentClockReportsForTests } from './assignment-migration-clock';
 import type { PlacementExecutor } from './placement';
 import { workspaceIdentity } from '@/server/assignment-video/workspace-identity';
 import { deriveGuacamoleSandboxId } from '../cloudflare-guacamole-provider';
@@ -81,5 +81,45 @@ describe('the provider migration assignment clock outbox', () => {
         await expect(clock.flush(migration.migration_id)).resolves.toBe(true);
         expect(fetcher).not.toHaveBeenCalled();
         expect(assignmentMigrationClock(db, { ...env, UNIVERSE_PROJECT_REPO_ORIGIN: 'https://evil.example' }, fetcher)).toBeUndefined();
+    });
+});
+
+describe('feedback 0360d246: a clock that cannot deliver is never silent', () => {
+    const missing = () => Object.assign(new Error('Failed query'), { cause: Object.assign(new Error('relation does not exist'), { code: '42P01' }) });
+    it('a missing clock table (0034 never applied) lets the move proceed and says so once', async () => {
+        resetAssignmentClockReportsForTests();
+        const { execute, fetcher, clock } = fixture();
+        execute.mockRejectedValue(missing());
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            await expect(clock.flush(migration.migration_id)).resolves.toBe(true);
+            await expect(clock.pendingCompletions(10)).resolves.toEqual([]);
+            await expect(clock.flush(migration.migration_id)).resolves.toBe(true);
+            expect(fetcher).not.toHaveBeenCalled();
+            expect(error).toHaveBeenCalledExactlyOnceWith(
+                '[compute.migration] assignment clock table missing (migration 0034 not applied); clock delivery skipped');
+        } finally { error.mockRestore(); }
+    });
+    it('any other read failure still throws, so the sweep names it', async () => {
+        const { execute, clock } = fixture();
+        execute.mockRejectedValue(Object.assign(new Error('timeout'), { code: '57014' }));
+        await expect(clock.flush(migration.migration_id)).rejects.toMatchObject({ code: '57014' });
+        await expect(clock.pendingCompletions(10)).rejects.toMatchObject({ code: '57014' });
+    });
+    it('a refused or failed delivery is logged with its status, never the body or signature', async () => {
+        const { execute, fetcher, clock } = fixture();
+        execute.mockResolvedValue([migration] as never);
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            fetcher.mockResolvedValueOnce(new Response(null, { status: 401 }));
+            await expect(clock.flush(migration.migration_id)).resolves.toBe(false);
+            fetcher.mockRejectedValueOnce(new TypeError('fetch failed'));
+            await expect(clock.flush(migration.migration_id)).resolves.toBe(false);
+            expect(warn.mock.calls).toEqual([
+                ['[compute.migration] assignment clock delivery refused', { migrationId: migration.migration_id, event: 'paused', status: 401 }],
+                ['[compute.migration] assignment clock delivery failed', { migrationId: migration.migration_id, event: 'paused', error: 'TypeError' }],
+            ]);
+            expect(JSON.stringify(warn.mock.calls)).not.toContain(secret);
+        } finally { warn.mockRestore(); }
     });
 });

@@ -144,9 +144,21 @@ describe.skipIf(!PG)('feedback submission-time server context on PostgreSQL', ()
         const rows = await stored(name, me);
         expect((rows.at(-1)!.diagnostics as { serverContext: unknown }).serverContext).toMatchObject({
             outcome: 'captured',
-            selected: { provider: 'none', state: 'none', migration: { direction: 'cf_to_aws', state: 'provisioning', unreleasedReservation: true }, reverseMove: null },
+            selected: { provider: 'none', state: 'none', migration: { direction: 'cf_to_aws', state: 'provisioning', unreleasedReservation: true, age: '<15m' }, reverseMove: null },
             otherComputers: { awsPlacements: '1', unreleasedReservations: '1', activeDemands: '1' },
         });
+    });
+
+    it('feedback 0360d246: a move stuck for days reads as such, so the report explains itself', async () => {
+        const { name, db } = await world();
+        const me = randomUUID(), target = randomUUID();
+        await admin!.unsafe(`INSERT INTO ${name}.ezil_computers (id, user_id) VALUES ($1, $2)`, [target, me]);
+        await admin!.unsafe(`INSERT INTO ${name}.ezil_compute_migrations (user_id, computer_id, from_provider, to_provider, to_size, state, workspace_head, created_at)
+            VALUES ($1, $2, 'cloudflare', 'aws-ec2', 'standard', 'fenced', '{}'::jsonb, now() - interval '4 days')`, [me, target]);
+        expect((await ingestFeedback(db, me, input(target), NOW)).status).toBe(201);
+        const context = ((await stored(name, me)).at(-1)!.diagnostics as { serverContext: unknown }).serverContext;
+        expect(context).toMatchObject({ outcome: 'captured', selected: { migration: { direction: 'cf_to_aws', state: 'fenced', age: '1d+' } } });
+        expect(serverContextSchema.parse(context)).toMatchObject({ selected: { migration: { age: '1d+' } } });
     });
 
     it('production shape without the reverse-move table: everything else is still captured; the field is omitted', async () => {

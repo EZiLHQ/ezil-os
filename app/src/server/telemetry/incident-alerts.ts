@@ -42,7 +42,8 @@ export const ALERT_POLICY = {
     terminalMinUsers: 1,
     otherMinUsers: 3,
     /** Actionable on their own: a real failure code that one user is enough to act on. */
-    singleUserCodes: ['computer_rebase_required', ...TERMINAL_AI_CODES] as readonly string[],
+    /** `migration_stalled` (feedback 0360d246): one user's paid move stuck past 30 minutes is already an incident. */
+    singleUserCodes: ['computer_rebase_required', 'migration_stalled', ...TERMINAL_AI_CODES] as readonly string[],
     transientCodes: ['sandbox_starting'] as readonly string[],
     transientMinUsers: 3,
     transientMinSpanMs: 10 * MINUTE,
