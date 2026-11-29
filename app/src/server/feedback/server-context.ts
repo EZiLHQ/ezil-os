@@ -39,6 +39,8 @@ export const CONTEXT_REVERSE_STATES = [
     'requested', 'booting', 'exporting', 'copying', 'checking', 'flipping', 'committed', 'failed_reopened', 'failed_needs_operator',
 ] as const;
 export const CONTEXT_BUCKETS = ['0', '1', '2+'] as const;
+/** How long the selected move has run since it was requested (feedback 0360d246: a 4-day `fenced` move read as a fresh one). */
+export const CONTEXT_AGE_BUCKETS = ['<15m', '<1h', '<1d', '1d+'] as const;
 export const CONTEXT_OUTCOMES = ['captured', 'unavailable', 'timeout'] as const;
 
 /** One statement's whole budget. The reporter's advisory lock is held meanwhile, so it stays small. */
@@ -51,7 +53,8 @@ export interface FeedbackServerContext {
     selected?: {
         provider: typeof CONTEXT_PROVIDERS[number] | 'none' | 'other';
         state: typeof CONTEXT_PLACEMENT_STATES[number] | 'none' | 'other';
-        migration: { direction: 'cf_to_aws'; state: typeof CONTEXT_MIGRATION_STATES[number] | 'other'; unreleasedReservation: boolean } | null;
+        migration: { direction: 'cf_to_aws'; state: typeof CONTEXT_MIGRATION_STATES[number] | 'other'; unreleasedReservation: boolean;
+            age?: typeof CONTEXT_AGE_BUCKETS[number] | 'other' } | null;
         /** Absent where the deployment has no reverse-move table (production skips 0012). */
         reverseMove?: { direction: 'aws_to_cf'; state: typeof CONTEXT_REVERSE_STATES[number] | 'other' } | null;
     };
@@ -66,7 +69,8 @@ export const serverContextSchema = z.object({
     selected: z.object({
         provider: z.enum([...CONTEXT_PROVIDERS, 'none', 'other']),
         state: z.enum([...CONTEXT_PLACEMENT_STATES, 'none', 'other']),
-        migration: z.object({ direction: z.literal('cf_to_aws'), state: stateOf(CONTEXT_MIGRATION_STATES), unreleasedReservation: z.boolean() }).strict().nullable(),
+        migration: z.object({ direction: z.literal('cf_to_aws'), state: stateOf(CONTEXT_MIGRATION_STATES), unreleasedReservation: z.boolean(),
+            age: stateOf(CONTEXT_AGE_BUCKETS).optional() }).strict().nullable(),
         reverseMove: z.object({ direction: z.literal('aws_to_cf'), state: stateOf(CONTEXT_REVERSE_STATES) }).strict().nullable().optional(),
     }).strict().optional(),
     otherComputers: z.object({
@@ -95,7 +99,7 @@ function bucket(value: unknown): Bucket {
 function shape(row: Record<string, unknown> | undefined, capturedAt: string, reverseTable: boolean): FeedbackServerContext {
     if (!row) return { capturedAt, outcome: 'unavailable' };
     const placement = row.placement as { provider?: unknown; state?: unknown } | null;
-    const migration = row.migration as { state?: unknown; unreleased?: unknown } | null;
+    const migration = row.migration as { state?: unknown; unreleased?: unknown; age?: unknown } | null;
     const reverse = row.reverse as { state?: unknown } | null;
     return {
         capturedAt, outcome: 'captured',
@@ -103,7 +107,8 @@ function shape(row: Record<string, unknown> | undefined, capturedAt: string, rev
             provider: placement ? oneOf(CONTEXT_PROVIDERS, placement.provider) : 'none',
             state: placement ? oneOf(CONTEXT_PLACEMENT_STATES, placement.state) : 'none',
             migration: migration ? { direction: 'cf_to_aws', state: oneOf(CONTEXT_MIGRATION_STATES, migration.state),
-                unreleasedReservation: migration.unreleased === true } : null,
+                unreleasedReservation: migration.unreleased === true,
+                ...(migration.age === undefined ? {} : { age: oneOf(CONTEXT_AGE_BUCKETS, migration.age) }) } : null,
             // Omitted, not null, where the deployment has no reverse-move table: "none" would be a claim.
             ...(reverseTable ? { reverseMove: reverse ? { direction: 'aws_to_cf' as const, state: oneOf(CONTEXT_REVERSE_STATES, reverse.state) } : null } : {}),
         },
