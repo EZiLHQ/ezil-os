@@ -408,6 +408,7 @@ interface Env extends SandboxEnv {
   EZIL_OS_BRIDGE_URL?: string;
   /** Staging only. Comma-separated cloudflare:<uuid> and aws-ec2:<uuid> entries. */
   EZIL_EDITOR_BRIDGE_TARGETS?: string;
+  EZIL_PROFILE_EDITOR_ADMISSION?: string;
 }
 
 /**
@@ -699,6 +700,10 @@ import {
 } from './ai-proxy';
 import { deriveEditorBridgeToken, editorBridgeTargetAllowed, handleEditorBridgeRequest, isEditorBridgePath, resolveOsBridgeUrl, type EditorBridgeProvider } from './editor-bridge';
 
+import {
+  PROFILE_EDITOR_GRANT_KEY, PROFILE_EDITOR_PATH, PROFILE_EDITOR_TTL_MS, PROFILE_EDITOR_WORKER, profileEditorBinding,
+  profileEditorEnabled, sameProfileEditorBinding, type ProfileEditorAdmission, type ProfileEditorBinding, type ProfileEditorGrant,
+} from './profile-editor-admission';
 import { readAiAccountBalance } from './ai-account';
 import { captureEditorState } from './editor-state';
 import { CF_ADMISSION_ERROR, cfAdmissionRunningOnly, cfAdmissionResponse, isCfAdmissionError } from './cf-container-admission';
@@ -1019,7 +1024,8 @@ interface EzilWorkspacePersistRpc {
    * alive.
    */
   recordActivity(lastInputAgoMs: number): Promise<void>;
-  startAiDesktop(hostname: string, sandboxId: string, command: string, env: Record<string, string>, computerId?: string): Promise<string>;
+  startAiDesktop(hostname: string, sandboxId: string, command: string, env: Record<string, string>, computerId?: string, binding?: ProfileEditorBinding): Promise<string>;
+  grantProfileEditorAdmission(binding: ProfileEditorBinding, signedAt: number): Promise<ProfileEditorAdmission>;
   getAiProxyNonce(): Promise<string | null>;
   getRunningAiProxyNonce(): Promise<string | null>;
   getEditorBridgeNonce(): Promise<string | null>;
@@ -1049,6 +1055,7 @@ interface EzilWorkspacePersistRpc {
     explicitMode: DesktopMode | undefined,
     fallbackMode: DesktopMode,
     computerId?: string,
+    binding?: ProfileEditorBinding,
   ): Promise<RestartReport & { url?: string; appPreviewUrl?: string | null; codePreviewUrl?: string | null }>;
   /** `POST /sandbox/:name/repo-open` (`./repo-open.ts`). A running computer only; never starts one. */
   repoOpen(request: RepoOpenRequest, root: RepoOpenRoot, grantSubject?: string,
@@ -2211,6 +2218,7 @@ const EDITOR_BRIDGE_BOOT_KEY = 'editor-bridge-boot';
 
 interface EditorBridgeBoot {
   computerId: string;
+  binding?: ProfileEditorBinding;
   nonce: string;
 }
 
@@ -4020,12 +4028,14 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
   }
 
   /** Concurrent preview opens share a launcher and its nonce; teardown/restart use this same lock. */
-  async startAiDesktop(hostname: string, sandboxId: string, command: string, env: Record<string, string>, computerId?: string): Promise<string> {
-    return this.withRuntimeMutation(() => this.startAiDesktopUnlocked(hostname, sandboxId, command, env, computerId));
+  async startAiDesktop(hostname: string, sandboxId: string, command: string, env: Record<string, string>, computerId?: string,
+    binding?: ProfileEditorBinding): Promise<string> {
+    return this.withRuntimeMutation(() => this.startAiDesktopUnlocked(hostname, sandboxId, command, env, computerId, binding));
   }
 
   /** Restart already owns the lifecycle lock. Only RPC-safe process ids cross it. */
-  private async startAiDesktopUnlocked(hostname: string, sandboxId: string, command: string, env: Record<string, string>, computerId?: string): Promise<string> {
+  private async startAiDesktopUnlocked(hostname: string, sandboxId: string, command: string, env: Record<string, string>, computerId?: string,
+    binding?: ProfileEditorBinding): Promise<string> {
     if (await this.migrationStartBlocked()) throw new Error('migrating');
     if (this.containerIsRunning()) {
       const processes = await this.listProcesses();
@@ -4034,26 +4044,55 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
       const launcher = findDesktopLauncherProcess(Array.isArray(processes) ? processes.filter((p) => p.command === command) : []);
       if (launcher) return launcher.id;
     }
-    const aiEnv = await this.aiProxyBootEnv(hostname, sandboxId, computerId);
+    const aiEnv = await this.aiProxyBootEnv(hostname, sandboxId, computerId, binding);
     const browserEnv = await browserOpenBootEnv(this.env, sandboxId);
     const process = await this.startProcess(command, { env: { ...env, ...aiEnv, ...browserEnv } });
     return process.id;
   }
 
+  /** Metadata-only grant. Its lifetime starts at OS signature time; a replay cannot extend it. */
+  async grantProfileEditorAdmission(binding: ProfileEditorBinding, signedAt: number): Promise<ProfileEditorAdmission> {
+    if (!profileEditorEnabled(this.env) || !Number.isSafeInteger(signedAt)
+      || Math.abs(Date.now() - signedAt) > 60_000 || await this.migrationStartBlocked()) return { ok: false };
+    const expiresAt = signedAt + PROFILE_EDITOR_TTL_MS;
+    const storedExpiry = await this.ctx.storage.transaction(async tx => {
+      const prior = await tx.get<ProfileEditorGrant>(PROFILE_EDITOR_GRANT_KEY);
+      // Truncated sandbox names are routing hints, never proof two full identities are the same.
+      if (prior && (prior.userId !== binding.userId || prior.computerId !== binding.computerId)) return null;
+      if (prior && prior.expiresAt >= expiresAt) return sameProfileEditorBinding(prior, binding) ? prior.expiresAt : null;
+      await tx.put(PROFILE_EDITOR_GRANT_KEY, { ...binding, expiresAt } satisfies ProfileEditorGrant);
+      return expiresAt;
+    });
+    if (storedExpiry === null) return { ok: false };
+    const boot = await this.ctx.storage.get<EditorBridgeBoot>(EDITOR_BRIDGE_BOOT_KEY);
+    const configured = boot?.computerId === binding.computerId && boot?.nonce === await this.getAiProxyNonce()
+      && (!!editorBridgeOrigin(this.env, 'cloudflare', binding.computerId) || sameProfileEditorBinding(boot.binding, binding));
+    return { ok: true, expiresAt: storedExpiry, requiresRestart: this.containerIsRunning() && !configured };
+  }
+
+  private async profileEditorGrantActive(binding: ProfileEditorBinding | undefined): Promise<boolean> {
+    if (!binding || !profileEditorEnabled(this.env)) return false;
+    const grant = await this.ctx.storage.get<ProfileEditorGrant>(PROFILE_EDITOR_GRANT_KEY);
+    return !!grant && grant.expiresAt > Date.now() && sameProfileEditorBinding(grant, binding)
+      && !await this.migrationStartBlocked();
+  }
+
   /** Rotate only on the launch path, including restart; warm previews never call this. */
-  async aiProxyBootEnv(hostname: string, sandboxId: string, computerId?: string): Promise<Record<string, string>> {
+  async aiProxyBootEnv(hostname: string, sandboxId: string, computerId?: string, binding?: ProfileEditorBinding): Promise<Record<string, string>> {
     const nonce = crypto.randomUUID();
-    const editorEnabled = !!computerId && !!editorBridgeOrigin(this.env, 'cloudflare', computerId);
+    const bound = binding && binding.sandboxId === sandboxId && binding.computerId === computerId ? binding : undefined;
+    const editorEnabled = !!computerId && (!!editorBridgeOrigin(this.env, 'cloudflare', computerId) || await this.profileEditorGrantActive(bound));
     await this.ctx.storage.put(AI_PROXY_NONCE_STORAGE_KEY, nonce);
-    if (editorEnabled) {
-      await this.ctx.storage.put(EDITOR_BRIDGE_BOOT_KEY, { computerId, nonce } satisfies EditorBridgeBoot);
+    if (editorEnabled && computerId) {
+      await this.ctx.storage.put(EDITOR_BRIDGE_BOOT_KEY, { computerId, nonce, ...(bound ? { binding: bound } : {}) } satisfies EditorBridgeBoot);
     }
     return aiProxyBootEnv(this.env, hostname, sandboxId, nonce, editorEnabled);
   }
 
   async getEditorBridgeNonce(): Promise<string | null> {
     const boot = await this.ctx.storage.get<EditorBridgeBoot>(EDITOR_BRIDGE_BOOT_KEY);
-    if (!boot || !editorBridgeOrigin(this.env, 'cloudflare', boot.computerId)) return null;
+    if (!boot || (!editorBridgeOrigin(this.env, 'cloudflare', boot.computerId)
+      && !await this.profileEditorGrantActive(boot.binding))) return null;
     // A stale target record cannot authorize a different boot or a legacy restart.
     const currentNonce = await this.getAiProxyNonce();
     return boot.nonce === currentNonce ? currentNonce : null;
@@ -4459,6 +4498,7 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
     explicitMode: DesktopMode | undefined,
     fallbackMode: DesktopMode,
     computerId?: string,
+    binding?: ProfileEditorBinding,
   ): Promise<RestartReport & { url?: string; appPreviewUrl?: string | null; codePreviewUrl?: string | null }> {
     if (await this.migrationStartBlocked()) {
       return { ok: false, mode: explicitMode ?? fallbackMode, outcome: 'boot_failed',
@@ -4658,7 +4698,7 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
           workspaceRoot,
           this.env.EZIL_NEKO_CPU_DIAG_ENABLED,
           undefined,
-          (command, env) => this.startAiDesktopUnlocked(hostname, sandboxId, command, env, computerId),
+          (command, env) => this.startAiDesktopUnlocked(hostname, sandboxId, command, env, computerId, binding),
         );
         bootLog('restart', 'end', { status: 'ok' });
         const report = buildRestartReport({ mode, wasRunning, stopConfirmed: true, bootOk: true });
@@ -5290,7 +5330,7 @@ async function handlePreview(
         containerTelemetry = tail;
       },
       mode === 'neko' ? (command, launchEnv) => sandbox.startAiDesktop(
-        normalizeSandboxHostname(url.host, env.SANDBOX_PREVIEW_ZONE_ROOT), sandboxId, command, launchEnv, v2?.computerId,
+        normalizeSandboxHostname(url.host, env.SANDBOX_PREVIEW_ZONE_ROOT), sandboxId, command, launchEnv, v2?.computerId, profileEditorBinding(v2, sandboxId),
       ) : undefined,
     );
     const guacamoleUrl = mode === 'neko' ? exposedUrl : toGuacamoleUrl(exposedUrl, url.protocol);
@@ -5566,7 +5606,7 @@ async function handleStatus(env: Env, url: URL, sandboxName: string, requestedMo
  * the DO auto-detect whatever is actually running (or falls back to the env
  * default when nothing is).
  */
-async function handleRestart(env: Env, url: URL, sandboxName: string, requestedMode?: string, computerId?: string): Promise<Response> {
+async function handleRestart(env: Env, url: URL, sandboxName: string, requestedMode?: string, computerId?: string, binding?: ProfileEditorBinding): Promise<Response> {
   const modeResult = resolveDesktopMode(requestedMode, env.SANDBOX_DEFAULT_DESKTOP_MODE);
   if (!modeResult.ok) {
     return json({ ok: false, error: modeResult.error }, 400);
@@ -5580,6 +5620,7 @@ async function handleRestart(env: Env, url: URL, sandboxName: string, requestedM
       explicitMode,
       modeResult.mode,
       computerId,
+      ...(binding ? [binding] : []),
     );
     const status = report.error === 'migrating' ? 409 : report.ok ? 200 : report.outcome === 'unsupported_mode' ? 400 : 500;
     return json({ sandboxName, ...report }, status);
@@ -7464,7 +7505,7 @@ async function preauthorizeV2(request: Request, env: Env, url: URL): Promise<Res
   if (url.search !== '') return json({ ok: false, error: 'hmac_v2_query_not_allowed' }, 401);
   let body: Uint8Array;
   try {
-    const read = await readBoundedBody(request, V2_MAX_BODY_BYTES);
+    const read = await readBoundedBody(request, PROFILE_EDITOR_PATH.test(url.pathname) ? 256 : V2_MAX_BODY_BYTES);
     if (read === 'too_large') return json({ ok: false, error: 'request_too_large' }, 413);
     body = read;
   } catch {
@@ -7472,7 +7513,7 @@ async function preauthorizeV2(request: Request, env: Env, url: URL): Promise<Res
   }
   const isAccountRead = request.method === 'GET' && /^\/sandbox\/[^/]+\/ai-credential$/.test(url.pathname);
   // Only the OS's primary sandbox authority can read this owner's balance.
-  const secrets = isAccountRead ? [env.SANDBOX_HMAC_SECRET?.trim() ?? ''].filter(Boolean) : resolvePreviewSecrets(env);
+  const secrets = (isAccountRead || PROFILE_EDITOR_PATH.test(url.pathname)) ? [env.SANDBOX_HMAC_SECRET?.trim() ?? ''].filter(Boolean) : resolvePreviewSecrets(env);
   const verdict = await verifyPreviewTokenV2(token, secrets, {
     method: request.method.toUpperCase(),
     path: url.pathname,
@@ -8044,9 +8085,12 @@ async function handleEditorBridge(request: Request, env: Env, sandboxId: string,
   const osUrl = aws === undefined
     ? resolveOsBridgeUrl(env.EZIL_OS_BRIDGE_URL, env.EZIL_EDITOR_BRIDGE_ENVIRONMENT)
     : editorBridgeOrigin(env, 'aws-ec2', aws?.computerId);
-  const nonce = aws === undefined && osUrl && env.EZIL_EDITOR_BRIDGE_TARGETS
-    ? await openSandbox(env, sandboxId).getEditorBridgeNonce()
-    : aws?.aiProxyNonce ?? null;
+  let nonce = aws?.aiProxyNonce ?? null;
+  if (aws === undefined && osUrl && (env.EZIL_EDITOR_BRIDGE_TARGETS || profileEditorEnabled(env))) {
+    // An unauthenticated sync on an unadmitted code host must not affect container keepalive.
+    const sandbox = env.Sandbox.get(env.Sandbox.idFromName(sandboxId)) as unknown as Pick<EzilWorkspacePersistRpc, 'getEditorBridgeNonce'>;
+    nonce = await sandbox.getEditorBridgeNonce();
+  }
   return handleEditorBridgeRequest(request, {
     sandboxId,
     osUrl: aws === undefined && !nonce ? null : osUrl,
@@ -8367,6 +8411,32 @@ const worker = {
     if (method === 'POST' && repoGrantMatch) {
       // Refresh push access for a repository repo-open placed. v2-signed only; see `handleRepoGrant` / `./repo-grant.ts`.
       return handleRepoGrant(request, env, decodeURIComponent(repoGrantMatch[1]));
+    }
+
+    const admission = PROFILE_EDITOR_PATH.exec(path);
+    if (admission && method === 'POST') {
+      if (url.origin !== PROFILE_EDITOR_WORKER || !profileEditorEnabled(env)) return json({ ok: false }, 404);
+      const claims = verifiedV2Claims.get(request);
+      const target = admission[1]!;
+      const binding = profileEditorBinding(claims, target);
+      if (!claims || !binding) return json({ ok: false }, 403);
+      try {
+        const raw = await readBoundedBody(request, 256);
+        if (raw === 'too_large') return json({ ok: false }, 413);
+        const body: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw));
+        if (request.headers.get('content-type') !== 'application/json' || !body || typeof body !== 'object'
+          || Object.keys(body).length !== 1 || !('purpose' in body) || body.purpose !== 'universe-profile-editor-v1') {
+          return json({ ok: false }, 400);
+        }
+      } catch { return json({ ok: false }, 400); }
+      try {
+        if (await awsControlTarget(env, request, target, 'profile_editor')) return json({ ok: false }, 403);
+        // The SDK openSandbox configures keepalive. Record this grant without starting anything.
+        const sandbox = env.Sandbox.get(env.Sandbox.idFromName(target)) as unknown as Pick<EzilWorkspacePersistRpc, 'grantProfileEditorAdmission'>;
+        const result = await sandbox.grantProfileEditorAdmission(binding, claims.ts);
+        return result.ok ? json({ ok: true, expiresAt: result.expiresAt, requiresRestart: result.requiresRestart })
+          : json({ ok: false }, 403);
+      } catch { return json({ ok: false }, 503); }
     }
 
     const browserOpen = path.match(/^\/sandbox\/(guac-[a-z0-9]{16}-[a-z0-9]{16})\/browser-open-url$/);
@@ -8734,7 +8804,7 @@ const worker = {
       const claims = verifiedV2Claims.get(request);
       const computerId = claims?.provider === 'cloudflare' && deriveSandboxId(claims.userId, claims.computerId) === sandboxName
         ? claims.computerId : undefined;
-      return handleRestart(env, url, sandboxName, url.searchParams.get('desktopMode') ?? undefined, computerId);
+      return handleRestart(env, url, sandboxName, url.searchParams.get('desktopMode') ?? undefined, computerId, profileEditorBinding(claims, sandboxName));
     }
 
     if (method === 'POST' && path.startsWith('/project-files/')) {
