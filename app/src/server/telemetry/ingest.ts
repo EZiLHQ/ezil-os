@@ -112,7 +112,8 @@ export async function ingestBatch(
         // `sanitizeErrorMessage` before the wire (design §8.1) — defence in
         // depth against a producer bug, never trusting the client's word
         // that its own string was already safe.
-        const detail = e.detail !== undefined ? sanitizeErrorMessage(e.detail) : undefined;
+        // D1 privacy floor: an `action` event never stores free text, whatever the producer sent.
+        const detail = e.detail !== undefined && e.eventClass !== 'action' ? sanitizeErrorMessage(e.detail) : undefined;
         const fp = fingerprint({
             eventClass: e.eventClass,
             source: e.source,

@@ -224,3 +224,21 @@ describe('telemetryEventInputSchema: sessionTrace (TRACE-PLAN Phase 0)', () => {
         expect(batch.droppedInvalid).toBe(0);
     });
 });
+
+describe('the action class (founder decision D1): accepted before any producer sends it', () => {
+    it('validates as its own class; attrs narrow to app_id', () => {
+        const parsed = telemetryEventInputSchema.safeParse(validEvent({
+            eventClass: 'action', site: 'ezil-os:apps/code#mint', code: 'mint_cancelled', outcome: 'skipped',
+            attrs: { app_id: 'code', repo: 'secret-repo', status: 500 },
+        }));
+        expect(parsed.success).toBe(true);
+        expect(sanitizeAttrs('action', parsed.success ? parsed.data.attrs : undefined)).toEqual({ app_id: 'code' });
+        expect(parseTelemetryBatch({ schemaVersion: 1, events: [validEvent({ eventClass: 'action', code: 'share_screen', outcome: 'ok' })] }).events)
+            .toHaveLength(1);
+    });
+
+    it('keeps the closed code charset: free text is not an action', () => {
+        for (const code of ['Share screen', 'typed: hello', 'a'.repeat(65)])
+            expect(telemetryEventInputSchema.safeParse(validEvent({ eventClass: 'action', code })).success).toBe(false);
+    });
+});

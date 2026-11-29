@@ -35,7 +35,29 @@ import { isRateLimited } from './rate-limit';
 import { shouldShedLoad, type RowEstimateDb } from './load-shed';
 import { ingestBatch, type IngestDb } from './ingest';
 import { TELEMETRY_LIMITS } from './types';
-import { readTraceHeader } from '../lib/trace-context';
+import { parseTrace, readTraceHeader } from '../lib/trace-context';
+
+/**
+ * Incident da062ae8: `ezil_error_events` held no row for the reporter's computer, and nothing could say why. Every
+ * drop below is silent by design (the client must have nothing to branch on), so the server says it instead: one
+ * JSON line per POST, always on, naming the outcome. Bounded fields only: the outcome, event counts, how many were
+ * stored, and the session trace. Never the user, the body, a header or any event field.
+ */
+export type TelemetryIngestOutcome = 'unauthenticated' | 'too_large' | 'bad_json' | 'no_valid_events' | 'rate_limited'
+    | 'shed' | 'stored' | 'failed' | 'error';
+export function logTelemetryIngest(outcome: TelemetryIngestOutcome,
+    fields: { events?: number; invalid?: number; stored?: number; trace?: string } = {}): void {
+    try {
+        const line: Record<string, unknown> = { event: 'telemetry-ingest', outcome };
+        for (const key of ['events', 'invalid', 'stored'] as const) {
+            const value = fields[key];
+            if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) line[key] = value;
+        }
+        const trace = parseTrace(fields.trace);
+        if (trace) line.trace = trace;
+        console.info(JSON.stringify(line));
+    } catch { /* a log line never changes the response */ }
+}
 
 export const TELEMETRY_ACCEPTED_RESPONSE = (): Response =>
     new Response(null, { status: 202, headers: { 'cache-control': 'no-store' } });
@@ -87,45 +109,52 @@ async function readBoundedBody(req: Request, maxBytes: number): Promise<string |
 
 export async function handleTelemetryPost(req: Request, deps: TelemetryHandlerDeps): Promise<Response> {
     const ACCEPTED = TELEMETRY_ACCEPTED_RESPONSE;
+    // TRACE-PLAN Phase 0: read now, inside the request; the ingest runs after the response.
+    const requestTrace = readTraceHeader(req.headers);
+    const dropped = (outcome: TelemetryIngestOutcome, fields: { events?: number; invalid?: number } = {}) => {
+        logTelemetryIngest(outcome, { ...fields, trace: requestTrace });
+        return ACCEPTED();
+    };
     try {
         const ctx = await deps.getContext(req);
-        if (!ctx.user) return ACCEPTED();
+        if (!ctx.user) return dropped('unauthenticated');
 
         const rawBody = await readBoundedBody(req, TELEMETRY_LIMITS.MAX_BODY_BYTES);
-        if (rawBody === null) return ACCEPTED(); // over the byte cap — dropped, not rejected
+        if (rawBody === null) return dropped('too_large'); // over the byte cap — dropped, not rejected
 
         let parsedJson: unknown;
         try {
             parsedJson = rawBody ? JSON.parse(rawBody) : null;
         } catch {
-            return ACCEPTED();
+            return dropped('bad_json');
         }
 
         const batch = parseTelemetryBatch(parsedJson);
-        if (batch.events.length === 0) return ACCEPTED();
+        const counts = { events: batch.events.length, invalid: batch.droppedInvalid };
+        if (batch.events.length === 0) return dropped('no_valid_events', counts);
 
         // user_hash is derived HERE, server-side, from the authenticated
         // session — the client never sends one and is never trusted with one.
         const userHash = safeUserHash(ctx.user.id);
 
-        if (isRateLimited(userHash)) return ACCEPTED();
-        if (shouldShedLoad(ctx.db)) return ACCEPTED();
+        if (isRateLimited(userHash)) return dropped('rate_limited', counts);
+        if (shouldShedLoad(ctx.db)) return dropped('shed', counts);
 
-        // TRACE-PLAN Phase 0: read now, inside the request; the ingest runs after the response.
-        const requestTrace = readTraceHeader(req.headers);
         deps.schedule(async () => {
             try {
-                await ingestBatch(ctx.db, batch.events, userHash, requestTrace ? { requestTrace } : {});
+                const result = await ingestBatch(ctx.db, batch.events, userHash, requestTrace ? { requestTrace } : {});
+                logTelemetryIngest('stored', { ...counts, stored: result.inserted, trace: requestTrace });
             } catch (err) {
                 // The one place this route is allowed to be noisy: server logs,
                 // never the response. Matches the shell's own console.error
                 // discipline (kept ALONGSIDE telemetry, never replaced by it).
                 console.error('[telemetry] ingest failed', { m: String((err as Error)?.message ?? err) });
+                logTelemetryIngest('failed', { ...counts, trace: requestTrace });
             }
         });
 
         return ACCEPTED();
     } catch {
-        return ACCEPTED();
+        return dropped('error');
     }
 }

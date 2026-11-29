@@ -265,3 +265,20 @@ describe('ingestBatch: TRACE-PLAN Phase 0 trace_id is never in the events INSERT
         expect(statements.some((s) => /pg_attribute/.test(s.sql))).toBe(false);
     });
 });
+
+describe('ingestBatch: the action class never stores free text (D1 privacy floor)', () => {
+    it('drops detail for action events and keeps it, sanitized, for every other class', async () => {
+        const { db, statements } = makeTestDb();
+        await ingestBatch(db, [
+            event({ eventId: '550e8400-e29b-41d4-a716-446655440010', eventClass: 'action', code: 'share_screen', outcome: 'ok',
+                detail: 'typed hunter2 into /home/u/secret' }),
+            event({ eventId: '550e8400-e29b-41d4-a716-446655440011', detail: 'restart rejected at /home/user1/workspace/proj-1' }),
+        ], USER_HASH);
+        const insert = statements.find((s) => /insert into "ezil_error_events"/i.test(s.sql))!;
+        const flat = JSON.stringify(insert.params);
+        expect(flat).not.toMatch(/hunter2|secret/);
+        expect(flat).toContain('restart rejected at <path>');
+        const fingerprints = statements.find((s) => /"ezil_error_fingerprints"/.test(s.sql))!;
+        expect(JSON.stringify(fingerprints.params)).not.toMatch(/hunter2|secret/);
+    });
+});
