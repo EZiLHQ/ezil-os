@@ -130,13 +130,9 @@ export function isUniqueViolation(error: unknown): boolean {
     // the one carrying SQLSTATE, off `.cause`. Before that upgrade the driver
     // error arrived bare, so a top-level `code` check was sufficient.
     //
-    // This is not cosmetic. Both slot races depend on recognising 23505:
+    // This is not cosmetic. Explicit creation depends on recognising 23505:
     // `createComputerInLowestFreeSlot` reports `computer_limit_reached`
-    // instead of a raw 500, and `getOrCreateDefaultComputer` re-reads to
-    // return the WINNER's row rather than failing the loser. A bare check
-    // silently stops matching after the upgrade and both degrade into 500s
-    // under exactly the concurrency they exist to handle — caught only
-    // because those races have tests.
+    // instead of a raw 500 when a concurrent call takes the chosen slot.
     //
     // Bounded depth: a cause chain is short, and an unbounded walk on a
     // self-referential `cause` would hang.
@@ -223,9 +219,7 @@ export function pickDefaultComputer<T extends { slot: number; lastOpenedAt: Date
 /**
  * Insert one computer into the caller's lowest free slot.
  *
- * The single implementation of "make a computer", shared by
- * `computer.create` and `computer.getOrCreateDefault` so the cap and the
- * race handling below cannot drift between the two entry points.
+ * Explicit creation may allocate another slot for a user who already owns a computer.
  */
 export async function createComputerInLowestFreeSlot(
     db: ComputerCreateDb,
@@ -273,34 +267,7 @@ export type GetOrCreateDefaultComputerOutcome =
     | ({ ok: true } & GetOrCreateDefaultComputerResult)
     | { ok: false; reason: 'computer_limit_reached' | 'insert_returned_no_row' };
 
-/**
- * "Open my computer" — the operation the OS shell boots through.
- *
- * Returns the caller's LOWEST-slot live computer, creating one only if they
- * have none. Idempotent by construction: a user who already has a computer
- * gets it back after exactly ONE indexed read, and never a second row.
- *
- * ## The race
- *
- * Two tabs (or a page and its prefetch) can reach the empty-user path at the
- * same instant. Both read zero live computers, both pick slot 1, and the
- * partial unique index turns the loser's insert into SQLSTATE 23505 —
- * surfaced by `createComputerInLowestFreeSlot` as `computer_limit_reached`.
- *
- * For a get-or-create, that reason is not yet an answer: the loser's user is
- * not at the cap, they simply lost a slot to their own other tab. So the
- * loser RE-READS. If the winner's row is now visible — the overwhelmingly
- * common case — it is returned with `created: false`, which is exactly what
- * get-or-create promises: one row, both callers served, no duplicate and no
- * 500.
- *
- * The re-read is allowed to come back empty (the winner's row soft-deleted in
- * the microseconds between), and then there is nothing true left to return.
- * The cap reason stands and the router raises the same typed
- * `computer_limit_reached` FORBIDDEN that `create` raises. That is a
- * deliberate choice of the honest failure over an invented one: the caller
- * gets a typed, retryable refusal rather than a fabricated row or a 500.
- */
+/** Return the current default, or contend for slot one if there are no live computers. */
 export async function getOrCreateDefaultComputer(
     db: ComputerCreateDb,
     { userId, name }: { userId: string; name?: string },
@@ -310,19 +277,16 @@ export async function getOrCreateDefaultComputer(
         return { ok: true, computer: existing, created: false };
     }
 
-    const outcome = await createComputerInLowestFreeSlot(db, { userId, name });
-    if (outcome.ok) {
-        return { ok: true, computer: outcome.computer, created: true };
-    }
+    // Every first-time caller contends for the same slot. A new slot scan could see
+    // another caller's just-created default and incorrectly allocate a second computer.
+    const [created] = await db.insert(computers)
+        .values({ userId, slot: 1, name: name?.trim() || 'Computer' })
+        .onConflictDoNothing({ target: [computers.userId, computers.slot], where: isNull(computers.deletedAt) })
+        .returning();
+    if (created) return { ok: true, computer: created, created: true };
 
-    if (outcome.reason === 'computer_limit_reached') {
-        const winner = await findDefaultLiveComputer(db, userId);
-        if (winner) {
-            return { ok: true, computer: winner, created: false };
-        }
-    }
-
-    return outcome;
+    const winner = await findDefaultLiveComputer(db, userId);
+    return winner ? { ok: true, computer: winner, created: false } : { ok: false, reason: 'computer_limit_reached' };
 }
 
 export interface SoftDeleteComputerInput {
