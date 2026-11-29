@@ -68,7 +68,7 @@ test('the native Stop during a delayed private checkout cannot later start media
         park(){},open(){opened++;},prepare(){releasePreparing();return checkout;}});
     try{
         await new Promise(r=>setImmediate(r));
-        const button=elements.find(e=>e.textContent==='Share this OS tab and open assignment');
+        const button=elements.find(e=>e.textContent==='Share screen');
         assert.ok(button);button.onclick({isTrusted:false});await Promise.resolve();assert.deepEqual(requests,['preflight']);
         button.onclick({isTrusted:true});await preparing;
         track.listeners.ended();assert.equal(gate.locked(),true);
@@ -109,7 +109,7 @@ test('verified production placement gates the picker and ordinary Code is unaffe
             park(){},open(){opens++;},prepare(){prepares++;},computerInfo:async()=>({provider})});
         await new Promise(r=>setImmediate(r));
         assert.equal(texts.includes('Choose an assignment-ready computer'),!consent);
-        assert.equal(texts.includes('Share this OS tab and open assignment'),consent);assert.equal(gate.locked(),true);
+        assert.equal(texts.includes('Share screen'),consent);assert.equal(gate.locked(),true);
         assert.equal(opens,0);assert.equal(prepares,0);await gate.close();
     }
 });
@@ -204,13 +204,13 @@ test('only a confirmed old AWS session blocks consent; Stop and recheck retain t
         await new Promise(r=>setImmediate(r));
         assert.ok(texts.includes('Update this computer for your assignment'));
         assert.ok(texts.some(v=>v.includes('Save your work')&&v.includes('same computer')&&v.includes('Stopped')));
-        assert.ok(!texts.includes('Share this OS tab and open assignment'));
+        assert.ok(!texts.includes('Share screen'));
         info={provider:'aws-ec2',lifecycleState:'STOPPING'};
         check().onclick({isTrusted:true});await new Promise(r=>setImmediate(r));
-        assert.ok(texts.includes('Stopping your computer'));assert.ok(!texts.includes('Share this OS tab and open assignment'));
+        assert.ok(texts.includes('Stopping your computer'));assert.ok(!texts.includes('Share screen'));
         info={provider:'aws-ec2',lifecycleState:'STOPPED'};
         check().onclick({isTrusted:true});await new Promise(r=>setImmediate(r));
-        assert.ok(texts.includes('Share this OS tab and open assignment'));assert.ok(gate.locked());
+        assert.ok(texts.includes('Share screen'));assert.ok(gate.locked());
         assert.ok(requests.every(action=>['preflight','clock'].includes(action)));
     } finally {await gate.close();}
 });

@@ -115,7 +115,7 @@ try {
     page.on('pageerror',e=>errorDetails.push(e.message.slice(0,90)));
     await page.goto(origin+'/app/code?repo='+encodeURIComponent(repo)+'&assignment='+attemptId);
     await page.evaluate(()=>{window.ezil.boot();});
-    const share=page.getByRole('button',{name:'Share this OS tab and open assignment'});
+    const share=page.getByRole('button',{name:'Share screen',exact:true});
     const control=page.getByRole('group',{name:'Assignment recording'});
     const shown=state=>page.waitForFunction(s=>document.querySelector('.ezil-assignment-recording-status')?.getAttribute('data-state')===s,state);
     await share.waitFor(); await page.evaluate(title=>document.title=title,scope);
@@ -148,7 +148,9 @@ try {
     await control.getByRole('button',{name:'Stop sharing this assignment tab'}).click();
     await shown('stopped');
     // Accepted footage, saved before the checkpoint: the gate offers to resume.
-    await page.waitForFunction(()=>document.querySelector('.ezil-assignment-work-gate')?.textContent.includes('Sharing stopped. Share this OS tab again to resume.'));
+    await page.waitForFunction(()=>document.querySelector('.ezil-assignment-work-gate')?.textContent.includes('Sharing stopped. Select Share screen to resume.'));
+    // D7: the resume control is the same labelled button, found by its role and exact accessible name.
+    await share.waitFor(); assert.equal((await share.textContent()).trim(),'Share screen');
     assert.equal(checkpointed.reason,'sharing_stopped'); assert.equal(finalized,undefined);
     assert.equal(confirmedAtCheckpoint,recordings.length); assert.deepEqual([...confirmed].sort((a,b)=>a-b),recordings.map((_,i)=>i));
     const frames=[];

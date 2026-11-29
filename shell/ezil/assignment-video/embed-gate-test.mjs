@@ -618,7 +618,7 @@ test('production placement gates the port: an unverified or stopping computer is
     const gate=embeddedGate(w,{computerInfo:async()=>aws()});
     try{
         await settle(40);
-        assert.ok(w.shown('Choose an assignment-ready computer'));assert.equal(w.button('Share this OS tab and open assignment'),undefined);
+        assert.ok(w.shown('Choose an assignment-ready computer'));assert.equal(w.button('Share screen'),undefined);
     }finally{await gate.close();}
 });
 test('a retransmitted first frame gets the same phase acknowledgement once, with no new upload, and only for identical bytes',async t=>{

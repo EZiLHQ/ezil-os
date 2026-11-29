@@ -38,6 +38,11 @@ const EDITOR_READY_TRIES=4;
 /** How long an unpaused share waits for its editor to be re-verified before it offers to reconnect it. */
 export const RECONNECT_OFFER_MS=15000;
 /**
+ * The OS tab's one control that starts or resumes sharing (founder D7): a visible, labelled "Share screen" button whose
+ * accessible name is the same words, never an icon. The browser's picker still offers only this tab (`./current-tab.js`).
+ */
+export const SHARE_SCREEN='Share screen';
+/**
  * The wait for the assigned editor once the first frame is confirmed (founder D6: no fixed give-up while the computer is
  * still coming up). It is counted from the latest sign that the open is moving: the open itself, every answer in which
  * the server says the computer is still starting (or its host is being replaced), the editor's address, and the
@@ -103,20 +108,20 @@ function settle(promise,ms) {
 
 /** The gate's copy for a share that failed, chosen by its actual cause. Footage is claimed only once a segment was confirmed. */
 function causeMessage(cause,error,item) {
-    const again=item.accepted?' Accepted footage is preserved. Share this OS tab to resume.':' Share this OS tab again to open your assignment.';
+    const again=item.accepted?' Accepted footage is preserved. Select Share screen to resume.':' Select Share screen to open your assignment.';
     if(cause==='wrong_tab')return 'Select this EZiL OS tab. The other source was discarded.';
-    if(error?.name==='NotAllowedError')return 'Sharing was declined. Share this OS tab to open your editor.';
+    if(error?.name==='NotAllowedError')return 'Sharing was declined. Select Share screen to open your editor.';
     if(cause==='repo_open_unsupported_provider')return 'This computer does not support assignment recording. Select a Cloudflare computer you own in EZiL OS, then reopen the assignment.';
     if(cause==='assignment_aws_unverified')return 'This AWS computer is not verified for this assignment. Reopen it from Universe on the computer you started with, or select a Cloudflare computer you own.';
-    if(cause==='assigned_checkout_unverified')return 'The assigned checkout could not be verified.'+(item.accepted?' Accepted footage is preserved.':'')+' Share this tab to try again.';
+    if(cause==='assigned_checkout_unverified')return 'The assigned checkout could not be verified.'+(item.accepted?' Accepted footage is preserved.':'')+' Select Share screen to try again.';
     if(cause==='assignment_recording_required')return 'This assignment opens only in its own recorded EZiL OS tab. Open it again from Universe.';
     if(WAKING.includes(cause))return 'Your computer is still starting.'+again;
     if(UNREACHABLE.includes(cause))return 'EZiL OS could not reach Universe to verify your assignment.'+again;
     if(cause==='no_current_frame')return 'This tab stopped sending video to the recorder. Keep this EZiL OS tab in front while it is shared.'+again;
     if(/^billing_/.test(cause))return 'This computer could not start under your EZiL OS plan. Check Settings, then try again.'+again;
     if(/^capacity_/.test(cause))return 'No computer is available to start right now.'+again;
-    return item.accepted?'Recording was interrupted. Accepted footage is preserved. Share this OS tab to resume.'
-        :'Sharing was interrupted before recording started. Share this OS tab again to open your assignment.';
+    return item.accepted?'Recording was interrupted. Accepted footage is preserved. Select Share screen to resume.'
+        :'Sharing was interrupted before recording started. Select Share screen to open your assignment.';
 }
 
 export function assignmentIntent(href,repoUrl) {
@@ -134,9 +139,10 @@ function buildGate(body) {
     panel.className='ezil-assignment-work-gate';panel.setAttribute('aria-label','Assignment workspace');
     const card=document.createElement('div'),title=document.createElement('h2'),detail=document.createElement('p');
     detail.setAttribute('role','status');card.append(title,detail);panel.append(card);body.append(panel);
+    // `name`: the button's accessible name, when it is given one explicitly (the visible label is its name otherwise).
     return {set(heading,message){panel.hidden=false;title.textContent=heading;detail.textContent=message;},
-        action(label,fn){card.querySelector('button')?.remove();const el=document.createElement('button');el.type='button';
-            el.textContent=label;el.onclick=event=>{if(event.isTrusted)fn();};card.append(el);},
+        action(label,fn,{name}={}){card.querySelector('button')?.remove();const el=document.createElement('button');el.type='button';
+            el.textContent=label;if(name)el.setAttribute('aria-label',name);el.onclick=event=>{if(event.isTrusted)fn();};card.append(el);},
         clear(){card.querySelector('button')?.remove();},reveal(){panel.hidden=true;},remove(){panel.remove();}};
 }
 
@@ -1035,7 +1041,7 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
             showIndicator('paused');
             lockedView('Assignment time paused',
                 'Universe paused your assignment time and recording for a system upgrade. Keep this EZiL OS tab shared: your editor opens and recording resumes when it is available again. '
-                +'If sharing ends meanwhile, share this tab again to resume. Saved footage and your assignment attempt are kept.');
+                +'If sharing ends meanwhile, select Share screen to resume. Saved footage and your assignment attempt are kept.');
         }else if(paused&&item.gated)showIndicator('paused');
         else if(!paused&&item.gated)resumeGated(item);
     }
@@ -1082,7 +1088,7 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
     function displayConsent(message) {
         lockedView('Record this assignment tab',message || 'Share only this EZiL OS tab to open the assignment. The job creator can review saved work even if you do not submit.');
         if(message)ui.set('Record this assignment tab',message+' The job creator can review saved work even if you do not submit.');
-        ui.action('Share this OS tab and open assignment',share);
+        ui.action(SHARE_SCREEN,share,{name:SHARE_SCREEN});
     }
     function showSignIn(){
         lockedView('Sign in to EZiL OS','Return to this assignment after signing in.');
@@ -1313,9 +1319,9 @@ export function openWithAssignmentConsent({project, computerId, actor, open, bod
         shown=item;
         if(reason==='submitted'||reason==='timeout'){lockedView('Assignment closed',reason==='submitted'?'Assignment submitted. Recording ended.':'The assignment time has ended.');return;}
         if(item.signIn){showSignIn();return;}
-        const stopped=!item.accepted?'Sharing stopped. Share this OS tab again to open your assignment.'
-            :saved===null?'Sharing stopped. Your last footage is still uploading. Share this OS tab again to resume.'
-            :saved?'Sharing stopped. Share this OS tab again to resume.':'Sharing was interrupted. Your recording may contain a gap.';
+        const stopped=!item.accepted?'Sharing stopped. Select Share screen to open your assignment.'
+            :saved===null?'Sharing stopped. Your last footage is still uploading. Select Share screen to resume.'
+            :saved?'Sharing stopped. Select Share screen to resume.':'Sharing was interrupted. Your recording may contain a gap.';
         displayConsent(item.message||stopped);
     }
     function settled(item,reason,saved,cause,late=false){

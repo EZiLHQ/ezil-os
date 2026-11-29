@@ -7,14 +7,14 @@
 // share leaves gate evidence in telemetry's local mirror for a feedback report.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {confirmAssignmentFolder,openWithAssignmentConsent} from './shell.js';
+import {SHARE_SCREEN,confirmAssignmentFolder,openWithAssignmentConsent} from './shell.js';
 import {recentEvents} from '../telemetry.js';
 
 const id='2d5fd5d2-ad3e-47ea-9a95-60eb51bce32a';
 const recordingId='01111111-2222-4333-8444-555555555555';
 const repo='https://github.ezil.work/default/u-0123456789abcdef-a-'+id+'.git';
 const name=repo.split('/').at(-1).slice(0,-4);
-const SHARE='Share this OS tab and open assignment';
+const SHARE='Share screen';
 const CONSENT_TAIL=' The job creator can review saved work even if you do not submit.';
 const checkout={ok:true,repository:{id:'test',workspaceFolder:'/workspace',checkoutFolder:'/workspace/'+name},assignmentOpen:{attemptId:id,proof:'x'.repeat(60)}};
 const tick=(ms=0)=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -143,7 +143,7 @@ test('a stop during the computer wake releases the gate at once, aborts that pre
         h.stop();
         assert.equal(signals[0]?.aborted,true,'the stopped share cancels its own Code mint (and so its wake loop)');
         assert.equal(h.title(),'Record this assignment tab','consent is back synchronously, never "Checking saved assignment footage…"');
-        assert.equal(h.status(),'Sharing stopped. Share this OS tab again to open your assignment.'+CONSENT_TAIL);
+        assert.equal(h.status(),'Sharing stopped. Select Share screen to open your assignment.'+CONSENT_TAIL);
         assert.equal(h.buttons().length,offered+1,'the share button is offered again');
         assert.equal(h.gate.access(),null);assert.equal(h.gate.locked(),true);
         release(checkout);await tick(10);
@@ -186,7 +186,7 @@ test('a stop aborts a pending seed and checkpoints the begun phase without waiti
         assert.equal(h.title(),'Sharing stopped');
         await waitFor(()=>h.title()==='Record this assignment tab');
         assert.ok(Date.now()-stoppedAt<1000,'consent returns within the settle bound, not when the seed frame gives up');
-        assert.equal(h.status(),'Sharing stopped. Share this OS tab again to open your assignment.'+CONSENT_TAIL,
+        assert.equal(h.status(),'Sharing stopped. Select Share screen to open your assignment.'+CONSENT_TAIL,
             'no footage is claimed: no segment was confirmed');
         await waitFor(()=>h.calls.includes('checkpoint'));await tick(10);
         assert.equal(h.calls.filter(c=>c==='checkpoint').length,1);assert.equal(h.opened(),0);
@@ -284,6 +284,29 @@ test('a second share paints progress before playback and proves its own fresh fr
     }finally{playback?.();await h.gate.close();}
 });
 
+test('D7: the share and resume control is one labelled "Share screen" button, named by its own words', async t=>{
+    const h=harness(t,{prepare:async()=>checkout,media:true,control:recorded()});
+    const editorUrl='https://fixture.test/?'+new URLSearchParams({folder:checkout.repository.checkoutFolder});
+    const labelled=button=>button.tag==='button' && button.type==='button' && button.textContent==='Share screen' && button['aria-label']==='Share screen';
+    try{
+        assert.equal(SHARE_SCREEN,'Share screen');
+        await waitFor(()=>h.buttons().length===1);
+        const first=h.buttons()[0];
+        assert.ok(labelled(first),'visible words and the accessible name are the same: "Share screen", never an icon');
+        await recording(h);
+        h.gate.confirm(new Element(),editorUrl,checkout.repository.checkoutFolder);
+        await waitFor(()=>!h.gate.locked());
+        // Stopped from the corner control: the gate comes back with the same labelled button to resume.
+        h.stopFromControl();
+        await waitFor(()=>h.title()==='Record this assignment tab' && h.buttons().length===2);
+        const resume=h.buttons().at(-1);
+        assert.notEqual(resume,first,'a fresh button for the resume');
+        assert.ok(labelled(resume),'the resume control is the same labelled button');
+        assert.match(h.status(),/^Sharing stopped\. (Your last footage is still uploading\. )?Select Share screen to resume\./,'the copy names the button');
+        await waitFor(()=>h.calls.includes('checkpoint'),5000);
+    }finally{await h.gate.close();}
+});
+
 test('a stop confirms the in-flight and the final segment before the checkpoint, even when they outlast the screen bound', async t=>{
     // Review repro: an 11 s segment still uploading and the final one still to seal, on an uplink slower than settleMs.
     const h=harness(t,{prepare:async()=>checkout,media:true,control:recorded({put:sequence=>sequence>0?tick(300):undefined})});
@@ -296,14 +319,14 @@ test('a stop confirms the in-flight and the final segment before the checkpoint,
         assert.equal(h.title(),'Sharing stopped');
         await waitFor(()=>h.title()==='Record this assignment tab',1000);
         assert.equal(h.calls.includes('checkpoint'),false,'the screen is handed back; the footage is still saving');
-        assert.equal(h.status(),'Sharing stopped. Your last footage is still uploading. Share this OS tab again to resume.'+CONSENT_TAIL);
+        assert.equal(h.status(),'Sharing stopped. Your last footage is still uploading. Select Share screen to resume.'+CONSENT_TAIL);
         await waitFor(()=>h.calls.includes('checkpoint'),5000);await tick(50);
         const {calls}=h;
         assert.ok(index(calls,'confirm:1')<index(calls,'put:2'),'the in-flight segment is confirmed before the last one is sealed');
         assert.ok(index(calls,'confirm:2')<index(calls,'checkpoint'),'the last segment is confirmed before the checkpoint');
         assert.equal(calls.at(-1),'checkpoint','the transport is released only after the checkpoint');
         assert.equal(calls.filter(c=>c==='checkpoint').length,1);
-        assert.equal(h.status(),'Sharing stopped. Share this OS tab again to resume.'+CONSENT_TAIL,'the screen is refreshed once saved');
+        assert.equal(h.status(),'Sharing stopped. Select Share screen to resume.'+CONSENT_TAIL,'the screen is refreshed once saved');
         const finish=gateEvents(since).filter(e=>e.site==='ezil-os:assignment#finish');
         assert.equal(finish.length,1);
         assert.equal(finish[0].code,'track_ended');
@@ -329,7 +352,7 @@ test('a new share sends no begin until the stopped phase is checkpointed, and a 
         // Stopped while waiting, it never reached Universe: consent at once, and it never begins.
         h.stop();
         assert.equal(h.title(),'Record this assignment tab');
-        assert.equal(h.status(),'Sharing stopped. Share this OS tab again to open your assignment.'+CONSENT_TAIL);
+        assert.equal(h.status(),'Sharing stopped. Select Share screen to open your assignment.'+CONSENT_TAIL);
         // A third share waits too, then begins only after the first phase's confirm and checkpoint.
         await h.share();
         await waitFor(()=>h.status()==='Saving your earlier footage before recording resumes…',1000);
@@ -391,13 +414,13 @@ test('a stop while begin is still in flight releases the gate and checkpoints th
 
 test('a failed share names its real cause, claims no footage, and records where it failed', async t=>{
     for(const [code,expected] of [
-        ['sandbox_starting','Your computer is still starting. Share this OS tab again to open your assignment.'],
-        ['timeout','Your computer is still starting. Share this OS tab again to open your assignment.'],
-        ['assignment_open_unavailable','EZiL OS could not reach Universe to verify your assignment. Share this OS tab again to open your assignment.'],
-        ['assigned_checkout_unverified','The assigned checkout could not be verified. Share this tab to try again.'],
+        ['sandbox_starting','Your computer is still starting. Select Share screen to open your assignment.'],
+        ['timeout','Your computer is still starting. Select Share screen to open your assignment.'],
+        ['assignment_open_unavailable','EZiL OS could not reach Universe to verify your assignment. Select Share screen to open your assignment.'],
+        ['assigned_checkout_unverified','The assigned checkout could not be verified. Select Share screen to try again.'],
         ['assignment_recording_required','This assignment opens only in its own recorded EZiL OS tab. Open it again from Universe.'],
-        ['billing_concurrent_limit','This computer could not start under your EZiL OS plan. Check Settings, then try again. Share this OS tab again to open your assignment.'],
-        ['unknown','Sharing was interrupted before recording started. Share this OS tab again to open your assignment.'],
+        ['billing_concurrent_limit','This computer could not start under your EZiL OS plan. Check Settings, then try again. Select Share screen to open your assignment.'],
+        ['unknown','Sharing was interrupted before recording started. Select Share screen to open your assignment.'],
     ]){
         let prepares=0;
         const h=harness(t,{prepare:async()=>{prepares++;throw Object.assign(new Error('prepare_failed'),{code,reason:'sandbox_starting',correlationId:'srv_0123456789ab'});}});
@@ -493,7 +516,7 @@ test('a sustained mute fails within the fresh-frame bound, names the cause and c
         await waitFor(()=>h.title()==='Record this assignment tab'&&h.calls.includes('checkpoint'),3000);
         assert.ok(Date.now()-sharedAt<2500,'bounded by the fresh-frame wait');
         assert.equal(h.status(),'This tab stopped sending video to the recorder. Keep this EZiL OS tab in front while it is shared.'
-            +' Share this OS tab again to open your assignment.'+CONSENT_TAIL);
+            +' Select Share screen to open your assignment.'+CONSENT_TAIL);
         assert.equal(h.calls.includes('confirm:0'),false,'no seed frame was uploaded');
         assert.equal(h.opened(),0);assert.equal(h.tracks[0].readyState,'ended');
         const finish=gateEvents(since).filter(e=>e.site==='ezil-os:assignment#finish');
