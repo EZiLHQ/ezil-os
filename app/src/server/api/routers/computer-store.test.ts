@@ -430,7 +430,6 @@ describe('getOrCreateDefaultComputer', () => {
     it('creates slot 1 for a user with no computers, and says so with created: true', async () => {
         const { db, statements } = makeScriptedDb([
             [], // no live computer
-            [], // no live slots taken
             [computerRow(COMPUTER, 1)],
         ]);
 
@@ -447,8 +446,7 @@ describe('getOrCreateDefaultComputer', () => {
     it('THE RACE: the loser of a concurrent double-create returns the winner\'s row, not a duplicate and not a 500', async () => {
         const { db, statements } = makeScriptedDb([
             [], // read: no computer yet
-            [], // slot scan: nothing taken
-            uniqueViolation(), // the other tab inserted slot 1 first
+            [], // ON CONFLICT returned no row because the other tab inserted slot 1 first
             [computerRow(WINNER, 1)], // re-read: the winner's row is now visible
         ]);
 
@@ -468,7 +466,6 @@ describe('getOrCreateDefaultComputer', () => {
         const { db, statements } = makeScriptedDb([
             [],
             [],
-            uniqueViolation(),
             [], // re-read: still nothing (the winning row was soft-deleted meanwhile)
         ]);
 
@@ -482,18 +479,18 @@ describe('getOrCreateDefaultComputer', () => {
     });
 
     it('does not retry the insert after a lost race — the re-read is the whole recovery', async () => {
-        const { db, statements } = makeScriptedDb([[], [], uniqueViolation(), [computerRow(WINNER, 1)]]);
+        const { db, statements } = makeScriptedDb([[], [], [computerRow(WINNER, 1)]]);
 
         await getOrCreateDefaultComputer(db, { userId: USER });
 
         // A second insert attempt is how a race turns into two computers.
         expect(statements.filter(isInsert)).toHaveLength(1);
-        expect(statements).toHaveLength(4);
+        expect(statements).toHaveLength(3);
     });
 
     it('rethrows a non-unique-violation error instead of masking it as the cap', async () => {
         const boom = Object.assign(new Error('connection terminated'), { code: '08006' });
-        const { db } = makeScriptedDb([[], [], boom]);
+        const { db } = makeScriptedDb([[], boom]);
 
         // Cause-chain assertion — see the note on the create-path twin above.
         let thrown: unknown;
@@ -507,7 +504,7 @@ describe('getOrCreateDefaultComputer', () => {
     });
 
     it('issues no DELETE on any path', async () => {
-        const { db, statements } = makeScriptedDb([[], [], uniqueViolation(), [computerRow(WINNER, 1)]]);
+        const { db, statements } = makeScriptedDb([[], [], [computerRow(WINNER, 1)]]);
 
         await getOrCreateDefaultComputer(db, { userId: USER });
 
