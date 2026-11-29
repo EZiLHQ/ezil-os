@@ -35,6 +35,7 @@ import { mintPreviewTokenV2, PREVIEW_TOKEN_V2_HEADER, type WorkerAuth } from './
 import { cookieHeaderFor, getFollowingSameOriginCookies, storeSetCookies, type ProbeCookieJar } from './compute/aws-preview-cookies';
 import { readAwsBrowserZone } from './compute/aws-config';
 import { failureReason, leadingCode, workerBodyCode } from './failure-diagnostics';
+import { traceHeaders } from './trace-context';
 
 // ─── Correlation ──────────────────────────────────────────────────────────────
 
@@ -612,6 +613,7 @@ export async function requestGuacamolePreview(
             headers: {
                 'Content-Type': 'application/json',
                 [CORRELATION_HEADER]: correlationId,
+                ...traceHeaders(),
                 ...(auth.kind === 'v2' ? v2AuthHeader(hmacSecret, auth, 'POST', previewUrl, bodyText) : {}),
             },
             body: bodyText,
@@ -783,8 +785,8 @@ export async function requestGuacamoleSandboxTerminate(
         const res = await fetch(terminateUrl, {
             method: 'DELETE',
             headers: auth.kind === 'v2'
-                ? { ...v2AuthHeader(hmacSecret, auth, 'DELETE', terminateUrl, ''), [CORRELATION_HEADER]: correlationId }
-                : { Authorization: `Bearer ${mintSandboxPreviewToken(hmacSecret)}`, [CORRELATION_HEADER]: correlationId },
+                ? { ...v2AuthHeader(hmacSecret, auth, 'DELETE', terminateUrl, ''), [CORRELATION_HEADER]: correlationId, ...traceHeaders() }
+                : { Authorization: `Bearer ${mintSandboxPreviewToken(hmacSecret)}`, [CORRELATION_HEADER]: correlationId, ...traceHeaders() },
             signal: AbortSignal.timeout(SANDBOX_STOP_TIMEOUT_MS),
         });
 
@@ -930,6 +932,7 @@ export async function requestGuacamoleFocusApp(
                 ...controlAuthHeaders(hmacSecret, auth, 'POST', endpoint, focusBody),
                 'Content-Type': 'application/json',
                 [CORRELATION_HEADER]: correlationId,
+                ...traceHeaders(),
             },
             body: focusBody,
             // Generous against the measured 150-400ms round trip, and well
@@ -1042,11 +1045,13 @@ export async function requestGuacamoleActivity(
                     ...v2AuthHeader(hmacSecret, auth, 'POST', endpoint, activityBody),
                     'Content-Type': 'application/json',
                     [CORRELATION_HEADER]: correlationId,
+                    ...traceHeaders(),
                 }
                 : {
                     Authorization: `Bearer ${mintSandboxPreviewToken(hmacSecret)}`,
                     'Content-Type': 'application/json',
                     [CORRELATION_HEADER]: correlationId,
+                    ...traceHeaders(),
                 },
             body: activityBody,
             // A Durable Object storage write, not a container call — generous
@@ -1169,11 +1174,13 @@ export async function requestGuacamoleDesktopRestart(
                     ...v2AuthHeader(hmacSecret, auth, 'POST', endpoint, '{}'),
                     'Content-Type': 'application/json',
                     [CORRELATION_HEADER]: correlationId,
+                    ...traceHeaders(),
                 }
                 : {
                     Authorization: `Bearer ${mintSandboxPreviewToken(hmacSecret)}`,
                     'Content-Type': 'application/json',
                     [CORRELATION_HEADER]: correlationId,
+                    ...traceHeaders(),
                 },
             // No `desktopMode`: an omitted mode is what makes the Worker
             // AUTO-DETECT whatever is actually running (`handleRestart`'s
@@ -1260,7 +1267,7 @@ export async function getGuacamoleSandboxStatus(
     try {
         const res = await fetch(
             `${config.workerUrl.replace(/\/$/, '')}/sandbox/${encodeURIComponent(sandboxName)}/status`,
-            { headers: { [CORRELATION_HEADER]: correlationId }, signal: AbortSignal.timeout(10_000) },
+            { headers: { [CORRELATION_HEADER]: correlationId, ...traceHeaders() }, signal: AbortSignal.timeout(10_000) },
         );
         if (!res.ok) return { ok: false, error: `http_${res.status}` };
         return (await res.json()) as { ok: boolean; guacamoleRunning?: boolean; error?: string };
@@ -1284,6 +1291,7 @@ export async function getGuacamoleSandboxSystem(
             headers: {
                 ...controlAuthHeaders(hmacSecret, auth, 'GET', endpoint, ''),
                 [CORRELATION_HEADER]: newCorrelationId(),
+                ...traceHeaders(),
             },
             signal: AbortSignal.timeout(10_000),
             cache: 'no-store',
@@ -3019,6 +3027,7 @@ export async function readGuacamoleScreen(
                 ...controlAuthHeaders(hmacSecret, auth, 'GET', endpoint, ''),
                 Accept: 'application/json',
                 [CORRELATION_HEADER]: correlationId,
+                ...traceHeaders(),
             },
             signal: AbortSignal.timeout(8_000),
         });
@@ -3100,6 +3109,7 @@ export async function requestGuacamoleScreen(
                 ...controlAuthHeaders(hmacSecret, auth, 'POST', endpoint, screenBody),
                 'Content-Type': 'application/json',
                 [CORRELATION_HEADER]: correlationId,
+                ...traceHeaders(),
             },
             body: screenBody,
             // A mode set is a capture-pipeline restart inside the container.
@@ -3324,7 +3334,7 @@ export async function requestRelayRefresh(config: CloudflareGuacamoleConfig, hma
     try {
         const response = await fetch(endpoint, {
             method,
-            headers: { ...controlAuthHeaders(hmacSecret, auth, method, endpoint, relayBody), 'Content-Type': 'application/json', [CORRELATION_HEADER]: correlationId },
+            headers: { ...controlAuthHeaders(hmacSecret, auth, method, endpoint, relayBody), 'Content-Type': 'application/json', [CORRELATION_HEADER]: correlationId, ...traceHeaders() },
             ...(runtimeId ? { body: relayBody } : {}),
             signal: AbortSignal.timeout(30_000), cache: 'no-store',
         });
@@ -3418,6 +3428,7 @@ async function migrateRequest(name: string, action: string, body?: object, gener
                 ...controlAuthHeaders(secret, { kind: 'v1' }, method, endpoint, payload),
                 'Content-Type': 'application/json', 'Accept-Encoding': 'identity',
                 [CORRELATION_HEADER]: newCorrelationId(),
+                ...traceHeaders(),
             },
             ...(body === undefined ? {} : { body: payload }),
             signal: AbortSignal.timeout(migrateTimeoutMs(action)),

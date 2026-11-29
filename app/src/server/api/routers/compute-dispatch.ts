@@ -34,6 +34,7 @@ import type {
 import { deriveStanding, operatorAccessFor } from '@/server/billing/v3/standing';
 import { meteredSizeForInstanceType } from '@/server/lib/compute/aws-config';
 import { failureFields, failureReason, leadingCode } from '@/server/lib/failure-diagnostics';
+import { stampTrace } from '@/server/lib/trace-context';
 import { preflightSwitchCapacity, type SwitchCapacity } from '@/server/lib/compute/aws-pool-runtime';
 import { recordComputeTiming } from '@/server/lib/compute/aws-pool-timing';
 import {
@@ -298,13 +299,10 @@ export function hostReplacingAnswer() {
         reason: 'sandbox_starting:host_replacing', computeLaunching: true as const };
 }
 
-/** The log-line computer id convention: first 8 characters, lowercased (as `aws-preview` lines). */
-const computer8 = (computer: ComputerRef) => computer.computerId.toLowerCase().slice(0, 8);
-
 function logHostReplace(computer: ComputerRef, lost: { generation: number; leaseEpoch: number }, outcome: HostReplaceOutcome): HostReplaceOutcome {
     try {
-        console.info(JSON.stringify({ event: 'aws-host-replace', computer8: computer8(computer),
-            generation: lost.generation, leaseEpoch: lost.leaseEpoch, outcome }));
+        console.info(JSON.stringify(stampTrace({ event: 'aws-host-replace', computer8: computer8(computer),
+            generation: lost.generation, leaseEpoch: lost.leaseEpoch, outcome })));
     } catch { /* a log line never changes the outcome */ }
     return outcome;
 }
@@ -353,8 +351,8 @@ export async function replaceLostAwsHost(db: PlacementDb, computer: ComputerRef,
             const again = await readComputerMeta(db, computer);
             return outcome(again?.transition?.requestId === hostLostRequestId(p.leaseEpoch) ? 'in_flight' : 'conflict');
         }
-        console.info(JSON.stringify({ event: 'compute-transition', computer8: computer8(computer), kind: 'restart', phase: 'requested',
-            reason: 'host_tunnel_lost', current: size, target: size }));
+        console.info(JSON.stringify(stampTrace({ event: 'compute-transition', computer8: computer8(computer), kind: 'restart', phase: 'requested',
+            reason: 'host_tunnel_lost', current: size, target: size })));
         runDriver(db, computer, t, deps);
         return outcome('started');
     } catch {
@@ -422,13 +420,13 @@ export async function awsPreviewAnswer(result: EnsureResult, preview: () => Prom
 /**
  * FEEDBACK-DIAG: diagnostics for an AWS preview answer, applied by the router.
  *
- * Every not-ok answer gets an allowlisted `reason`. A REFUSAL (anything but
- * `sandbox_starting`) is also logged here with the request's correlation id
- * and carries that id, so a feedback report can be matched to this line.
- * `sandbox_starting` is progress the shell re-asks every ~1.5 s for up to ten
- * minutes: it is neither logged nor given an id, because an id no log line
- * holds cannot be grepped for and would only look like it could. Only codes
- * and the random request id are logged — never the computer, user, URL or body.
+ * Every not-ok answer gets an allowlisted `reason` and the request's correlation id. A REFUSAL (anything but
+ * `sandbox_starting`) is also logged here, so a feedback report can be matched to this line.
+ * `sandbox_starting` is progress the shell re-asks every ~1.5 s for up to ten minutes, so it gets no warning
+ * here. TRACE-PLAN Phase 0: it does carry its id now, because the router's one `aws-preview` JSON line for every
+ * non-ok answer (`awsAnswered`, cloudflare-guacamole.ts) logs that same id, so a report's last
+ * `serverCorrelationId` names a line that exists. Only codes and the random request id are logged — never the
+ * computer, user, URL or body.
  */
 export function withAwsFailureDiagnostics<T extends { ok: boolean; error?: unknown; errorCode?: unknown; reason?: unknown }>(
     answer: T, correlationId: string, label: string,
@@ -436,7 +434,7 @@ export function withAwsFailureDiagnostics<T extends { ok: boolean; error?: unkno
     if (answer.ok) return answer;
     const reason = failureReason(answer.reason) ?? failureReason(leadingCode(answer.error)) ?? failureReason(answer.errorCode);
     const waiting = answer.errorCode === 'sandbox_starting';
-    const fields = failureFields({ reason, correlationId: waiting ? undefined : correlationId });
+    const fields = failureFields({ reason, correlationId });
     if (!waiting) console.warn(`[${label}] aws preview refused`, fields);
     // Whatever `reason`/`correlationId` the answer already had is REPLACED by the
     // validated fields — a value that fails the allowlist must not ride along.
@@ -556,6 +554,8 @@ export type RestartComputerOutput =
     | { ok: false; reason: 'not_running' | 'busy' | 'switch_in_progress' | 'foreign_computer' | 'not_entitled' | 'aws_monthly_cap' | 'unavailable' };
 
 const TRANSITION_POLL_MS = 5_000;
+/** TRACE-PLAN Phase 0: the first eight characters of the computer id, as every other `aws-*` line logs it. */
+const computer8 = (computer: ComputerRef) => computer.computerId.toLowerCase().slice(0, 8);
 const BUSY_STATES: readonly PlacementState[] = ['PROVISIONING', 'LEASED', 'STARTING', 'MOUNTING', 'DRAINING', 'STOPPING', 'RECOVERING', 'RETIRING'];
 const isAwsSize = (size: unknown): size is AwsSizeCode => (AWS_SIZE_CODES as readonly unknown[]).includes(size);
 
@@ -604,8 +604,8 @@ async function finishTransition(db: PlacementExecutor, billing: BillingDeps, com
     const ended = await writeTransition(db, computer, { transitionId: t.transitionId, phase: t.phase },
         { ...t, phase: resolved.phase, reason: resolved.reason, endedAt: now.toISOString() });
     if (!ended) return;
-    console.info(JSON.stringify({ event: 'compute-transition', kind: t.kind, phase: resolved.phase, reason: resolved.reason,
-        current: t.current, target: t.target, ms: now.getTime() - Date.parse(t.requestedAt) }));
+    console.info(JSON.stringify(stampTrace({ event: 'compute-transition', computer8: computer8(computer), kind: t.kind, phase: resolved.phase, reason: resolved.reason,
+        current: t.current, target: t.target, ms: now.getTime() - Date.parse(t.requestedAt) })));
     // The switch phases as one durable row (telemetry ingestion): requested → stopping → waking → end.
     const at = (v: string | null) => v ? Date.parse(v) - Date.parse(t.requestedAt) : NaN;
     await recordComputeTiming(db, { site: 'compute.transition', code: `${t.kind}_${resolved.phase}`, outcome: resolved.phase === 'done' ? 'ok' : 'error',
@@ -749,7 +749,7 @@ export async function switchComputerConfiguration(db: PlacementDb, computer: Com
     if (aws?.state === 'RUNNING' && !migrating && target !== current) {
         const preflight = await (deps.preflight ?? preflightSwitchCapacity)(db, aws, SIZES[target].machine, env, now);
         if (!preflight.ok) {
-            console.info(JSON.stringify({ event: 'compute-transition', kind: 'switch', phase: 'refused', reason: preflight.reason, current, target }));
+            console.info(JSON.stringify(stampTrace({ event: 'compute-transition', computer8: computer8(computer), kind: 'switch', phase: 'refused', reason: preflight.reason, current, target })));
             // D11: the AWS monthly cap is a distinct, explainable refusal; egress caps stay an entitlement matter.
             return { ok: false, reason: preflight.reason === 'user_hours_cap' ? 'aws_monthly_cap'
                 : preflight.reason === 'user_egress_cap' ? 'not_entitled' : 'capacity_unavailable' };
@@ -763,7 +763,7 @@ export async function switchComputerConfiguration(db: PlacementDb, computer: Com
                 : { ok: false, reason: 'switch_in_progress' };
         }
         await billing.store.setSizePreference(computer.userId, target);
-        console.info(JSON.stringify({ event: 'compute-transition', kind: 'switch', phase: 'requested', current, target }));
+        console.info(JSON.stringify(stampTrace({ event: 'compute-transition', computer8: computer8(computer), kind: 'switch', phase: 'requested', current, target })));
         runDriver(db, computer, t, deps);
         return { ok: true, effective: 'switching', current, target, transitionId: t.transitionId };
     }
@@ -804,7 +804,7 @@ export async function restartWholeComputer(db: PlacementDb, computer: ComputerRe
         return again?.transition?.kind === 'restart' && again.transition.requestId === input.requestId
             ? { ok: true, transitionId: again.transition.transitionId, path: 'restart', size } : { ok: false, reason: 'switch_in_progress' };
     }
-    console.info(JSON.stringify({ event: 'compute-transition', kind: 'restart', phase: 'requested', current: size, target: size }));
+    console.info(JSON.stringify(stampTrace({ event: 'compute-transition', computer8: computer8(computer), kind: 'restart', phase: 'requested', current: size, target: size })));
     runDriver(db, computer, t, deps);
     return { ok: true, transitionId: t.transitionId, path: 'restart', size };
 }

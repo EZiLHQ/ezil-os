@@ -13,13 +13,23 @@ the plain-language summary of what that code does, kept in sync with it.
 
 ## What is collected
 
-One thing only: **structured records of failures** — a crash, a boot phase that failed,
-an API call that returned an error, a desktop window that failed to open. Nine closed
-event classes exist (`boot_phase`, `boot_summary`, `boot_stall`, `crash`, `window_error`,
-`api_failure`, `display_failure`, `worker_exception`, `contract_violation`); nothing
-outside that list is accepted — `POST /api/shell/telemetry` validates every event against
-a strict schema (`app/src/server/telemetry/schema.ts`) and silently drops anything that
-doesn't match, rather than storing an unrecognised shape.
+Two things: **structured records of failures** — a crash, a boot phase that failed,
+an API call that returned an error, a desktop window that failed to open — and, since
+founder decision D1 (incident da062ae8, 2026-11-28), **the action trail**: one record per
+action or app-open step (`action`). Ten closed event classes exist (`boot_phase`,
+`boot_summary`, `boot_stall`, `crash`, `window_error`, `api_failure`, `display_failure`,
+`worker_exception`, `contract_violation`, `action`); nothing outside that list is
+accepted — `POST /api/shell/telemetry` validates every event against a strict schema
+(`app/src/server/telemetry/schema.ts`) and silently drops anything that doesn't match,
+rather than storing an unrecognised shape.
+
+The action trail has a fixed privacy floor: **never keystrokes, repository contents,
+tokens or screen content.** An `action` record is a closed snake_case action name
+(`code`, e.g. `share_screen`), its logical origin (`site`) and at most the app it
+belongs to (`attrs.app_id`). Its `detail` is never stored, whatever a sender puts there
+(`app/src/server/telemetry/ingest.ts`). The server accepts the class before any sender
+uses it, because the strict schema drops an unknown class whole; the shell does not send
+it yet.
 
 Each stored row carries, at most:
 
@@ -135,8 +145,9 @@ never collected" untrue. Worker- and container-side records join to a request by
 - **Browser/OS fingerprinting signals** (User-Agent, screen size, locale, timezone).
   None of these answer the one question this system exists to answer ("how many people
   hit this specific bug"), so none are collected.
-- **A behavioural trail of what you clicked or typed.** Only failures are recorded, and
-  only the failure itself — never a breadcrumb history leading up to it.
+- **What you typed.** Since D1 the trail of *actions* is recorded (see "What is
+  collected"): which control or step, never its text. No keystroke, field value,
+  repository content or screen content is ever part of a record.
 
 ## How to turn it off
 
@@ -153,10 +164,17 @@ find and flip:
   Because the ingest route never changes what the product does based on whether a batch
   arrived, blocking it has no functional side effect on EZiL-OS itself.
 
-There is deliberately no in-product toggle yet, because there is deliberately no
-telemetry to opt out of beyond crash/error records already stripped of anything
-identifying. If that changes — if a future version collects anything beyond failure
-records — this document and a real settings toggle are expected to change together.
+There is no in-product toggle. This document used to promise one if anything beyond
+failure records was ever collected; founder decision D1 (2026-11-28) made the action trail
+always on instead, inside the privacy floor stated under "What is collected".
+
+Every `POST /api/shell/telemetry` also leaves one server log line,
+`{"event":"telemetry-ingest","outcome":…}`, naming what happened to the batch
+(`stored` with a count, or why it was dropped: `unauthenticated`, `too_large`,
+`bad_json`, `no_valid_events`, `rate_limited`, `shed`, `failed`). It carries event
+counts and the session trace only — never the user, the body or any event field. It
+exists because every drop is silent to the client by design, and in incident da062ae8
+nothing could say why a reporter's failures were not stored.
 
 ## The guarantee: telemetry can never affect what you see
 

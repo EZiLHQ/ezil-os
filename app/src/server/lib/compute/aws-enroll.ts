@@ -31,6 +31,7 @@ import { readEnrollmentPlacement as readPlacement, consumeMigrationEnrollment as
     checkMigrationEnrollmentDigest as checkEnrollmentDigest } from './provider-migrate-provision';
 import { ImageJobConflictError, POOL_SESSION_PENDING, ENROLLABLE_STATES, ENROLLMENT_PENDING, ENROLLMENT_SUCCEEDED, type Placement, type PlacementDb, type PlacementState } from './placement';
 import { mintPreviewTokenV2 } from './preview-token-v2';
+import { traceHeaders } from '../trace-context';
 
 /** C-6: at most 10 minutes between issue and enrollment. */
 
@@ -211,7 +212,8 @@ export function createWorkerTunnelClient(cfg: { workerUrl: string; secret: strin
         );
         return doFetch(`${cfg.workerUrl.replace(/\/$/, '')}${TUNNELS_PATH}`, {
             method,
-            headers: { 'content-type': 'application/json', 'x-ezil-auth': auth },
+            // TRACE-PLAN Phase 0: the ambient session trace (its own header; outside a request there is none).
+            headers: { 'content-type': 'application/json', 'x-ezil-auth': auth, ...traceHeaders() },
             body: text,
             redirect: 'error',
             signal: AbortSignal.timeout(15_000),

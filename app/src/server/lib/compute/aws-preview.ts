@@ -6,6 +6,7 @@ import {
     type CloudflareGuacamoleConfig,
 } from '@/server/lib/cloudflare-guacamole-provider';
 import { failureReason, isReasonSegment } from '@/server/lib/failure-diagnostics';
+import { traceHeaders } from '@/server/lib/trace-context';
 
 import { readAwsBrowserZone, type Env } from './aws-config';
 import {
@@ -309,6 +310,8 @@ export async function requestAwsPreview(
                 'Content-Type': 'application/json',
                 [CORRELATION_HEADER]: correlationId,
                 [PREVIEW_TOKEN_V2_HEADER]: token,
+                // TRACE-PLAN Phase 0: the session trace in its own header, never as the correlation id.
+                ...traceHeaders(),
             },
             body,
             redirect: 'error',

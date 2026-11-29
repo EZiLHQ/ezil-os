@@ -1,6 +1,7 @@
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `/api/shell/preview-url` — mint a fresh app-preview window URL for one of
@@ -52,7 +53,7 @@ async function shellCaller(req: Request) {
  * Mint a fresh app-preview window URL for the given computer. This is the
  * long one when the desktop is cold — see `maxDuration` above.
  */
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         // Authenticate BEFORE parsing the body — an unauthenticated caller
         // should learn exactly one thing (not signed in), not whether their
@@ -76,3 +77,6 @@ export async function POST(req: Request) {
         return shellErrorResponse(err, 'POST /api/shell/preview-url');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const POST = traced(handlePOST);

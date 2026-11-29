@@ -1,6 +1,7 @@
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `/api/shell/screen` — change the X screen mode of a LIVE desktop.
@@ -64,7 +65,7 @@ async function shellCaller(req: Request) {
  * `computerId` travels in the query string rather than a body because a GET
  * with a body is a request many intermediaries are free to drop.
  */
-export async function GET(req: Request) {
+async function handleGET(req: Request) {
     try {
         const { ctx, caller } = await shellCaller(req);
         if (!ctx.user) return shellUnauthenticated();
@@ -79,7 +80,7 @@ export async function GET(req: Request) {
     }
 }
 
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         // Authenticate BEFORE parsing the body — an unauthenticated caller
         // should learn exactly one thing (not signed in), not whether their
@@ -116,3 +117,7 @@ export async function POST(req: Request) {
         return shellErrorResponse(err, 'POST /api/shell/screen');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const GET = traced(handleGET);
+export const POST = traced(handlePOST);

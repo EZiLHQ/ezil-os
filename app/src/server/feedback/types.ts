@@ -153,7 +153,11 @@ export const diagnosticsSchema = z
             network: z.object({ effectiveType: z.enum(['slow-2g', '2g', '3g', '4g']).optional(), saveData: z.boolean().optional() }).strict().optional(),
         }).strict(),
         traceApp: z.enum(['secure-browser', 'desktop', 'code', 'app-store', 'settings', 'preview']),
-        tracePhases: z.array(z.object({ code: z.string().regex(/^[a-z][a-z0-9_:-]{0,39}$/), tMs: int }).strict()).max(24),
+        // `errorCode` (TRACE-PLAN Phase 0, shell): a phase's failure code in its own field (`mint_cancelled` +
+        // `cancelled`), so the phase name stays a phase. The shell sends it only when the boot payload advertises
+        // `desktopState.ui.feedbackTracePhaseCodes`, which is set only where this schema accepts it.
+        tracePhases: z.array(z.object({ code: z.string().regex(/^[a-z][a-z0-9_:-]{0,39}$/), tMs: int,
+            errorCode: z.string().regex(/^[a-z][a-z0-9_]{0,39}$/).optional() }).strict()).max(24),
         shellVersion: short(64),
         appCommit: short(64),
         browser: z.object({ family: short(32), major: int }).strict(),

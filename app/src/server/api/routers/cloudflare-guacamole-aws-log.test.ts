@@ -43,6 +43,8 @@ function caller() {
     return cloudflareGuacamoleRouter.createCaller({ user: { id: userId }, db: { ...fake.db,
         query: { computers: { findFirst: async () => ({ id: computerId }) } } } } as never);
 }
+/** TRACE-PLAN Phase 0: the request's correlation id (`newCorrelationId`, a lowercase UUID) on the answer and its line. */
+const CID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ask = (procedure: Procedure) => procedure === 'previewUrl'
     ? caller().previewUrl({ computerId, sessionId: computerId }) : caller()[procedure]({ computerId });
 
@@ -66,16 +68,19 @@ afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(
 
 describe.each(surfaces)('%s (%s): one aws-preview line per non-ok answer', (surface, procedure) => {
     it('the Worker answered 503 aws_desktop_starting (the live Code stall): its code and status', async () => {
-        expect(await ask(procedure)).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computeProvider: 'aws-ec2' });
+        const answer = await ask(procedure) as { correlationId?: string };
+        expect(answer).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computeProvider: 'aws-ec2', correlationId: expect.stringMatching(CID) });
+        // The id the shell keeps as `serverCorrelationId` is the one on this answer's log line.
+        expect(lines()[0]?.correlationId).toBe(answer.correlationId);
         expect(lines()).toEqual([{ event: 'aws-preview', surface, computer: '22222222', status: 503, error: 'sandbox_starting',
-            reason: 'aws_desktop_starting', ms: expect.any(Number) }]);
+            reason: 'aws_desktop_starting', correlationId: expect.stringMatching(CID), ms: expect.any(Number) }]);
     });
     it('an ensure refusal that never reached the preview: the ensure code', async () => {
         mocks.ensure.mockResolvedValue({ ok: false, error: 'computer_stopping', errorCode: 'computer_stopping', retryable: true });
         expect(await ask(procedure)).toMatchObject({ ok: false, errorCode: 'sandbox_starting' });
         expect(mocks.preview).not.toHaveBeenCalled();
         expect(lines()).toEqual([{ event: 'aws-preview', surface, computer: '22222222', status: null, error: 'sandbox_starting',
-            reason: 'computer_stopping', ms: expect.any(Number) }]);
+            reason: 'computer_stopping', correlationId: expect.stringMatching(CID), ms: expect.any(Number) }]);
     });
     it('a billing refusal on an AWS computer; none for a Cloudflare one', async () => {
         mocks.gate.mockResolvedValue({ allowed: false, reason: 'fair_use_paused' });
@@ -131,7 +136,7 @@ describe.each(surfaces)('%s (%s): round 6 seams', (surface, procedure) => {
         vi.mocked(fetch).mockResolvedValue(Response.json({ ok: false, error: 'aws_desktop_starting', reason: 'config_pending' }, { status: 503 }));
         expect(await ask(procedure)).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computePreparing: true, computeProvider: 'aws-ec2' });
         expect(lines()).toEqual([{ event: 'aws-preview', surface, computer: '22222222', status: 503, error: 'sandbox_starting',
-            reason: 'aws_desktop_starting', detail: 'config_pending', ms: expect.any(Number) }]);
+            reason: 'aws_desktop_starting', detail: 'config_pending', correlationId: expect.stringMatching(CID), ms: expect.any(Number) }]);
     });
     it.each([['aws_desktop_config_unapplied', 'desktop_config_unapplied'], ['aws_desktop_failed', 'desktop_failed']])(
         'the Worker\'s terminal %s reaches the shell as %s', async (error, errorCode) => {
@@ -140,7 +145,7 @@ describe.each(surfaces)('%s (%s): round 6 seams', (surface, procedure) => {
             expect(out).toMatchObject({ ok: false, error, errorCode, computeProvider: 'aws-ec2' });
             expect(out).not.toHaveProperty('computePreparing');
             expect(lines()).toEqual([{ event: 'aws-preview', surface, computer: '22222222', status: 502, error: errorCode,
-                reason: error, ms: expect.any(Number) }]);
+                reason: error, correlationId: expect.stringMatching(CID), ms: expect.any(Number) }]);
         });
 });
 
@@ -150,11 +155,11 @@ describe.each(surfaces)('%s (%s): da062ae8 lost tunnel', (surface, procedure) =>
         vi.mocked(fetch).mockResolvedValue(Response.json({ ok: false, error: 'aws_tunnel_lost' }, { status: 503 }));
         const answer = await ask(procedure);
         expect(answer).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computeProvider: 'aws-ec2', computeLaunching: true,
-            reason: 'sandbox_starting:host_replacing' });
+            reason: 'sandbox_starting:host_replacing', correlationId: expect.stringMatching(CID) });
         expect(answer).not.toMatchObject({ errorCode: 'desktop_failed' });
         expect(mocks.replace).toHaveBeenCalledExactlyOnceWith(expect.anything(), { userId, computerId }, { generation: 7, leaseEpoch: 11 });
         expect(lines()).toEqual([{ event: 'aws-preview', surface, computer: '22222222', status: 503, error: 'sandbox_starting',
-            reason: 'aws_tunnel_lost', ms: expect.any(Number) }]);
+            reason: 'aws_tunnel_lost', correlationId: expect.stringMatching(CID), ms: expect.any(Number) }]);
     });
     it('a replacement that throws never changes the answer', async () => {
         vi.mocked(fetch).mockResolvedValue(Response.json({ ok: false, error: 'aws_tunnel_lost' }, { status: 503 }));
@@ -171,7 +176,7 @@ describe.each(surfaces)('%s (%s): da062ae8 lost tunnel', (surface, procedure) =>
     it('while a replacement is in flight: its answer, with no ensure and no preview', async () => {
         mocks.replacing.mockResolvedValue({ ok: false, error: 'host_replacing', errorCode: 'sandbox_starting', retryable: true,
             provider: 'cloudflare-guacamole', computeProvider: 'aws-ec2', reason: 'sandbox_starting:host_replacing', computeLaunching: true });
-        expect(await ask(procedure)).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computeLaunching: true });
+        expect(await ask(procedure)).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computeLaunching: true, correlationId: expect.stringMatching(CID) });
         expect(mocks.ensure).not.toHaveBeenCalled();
         expect(mocks.preview).not.toHaveBeenCalled();
         expect(lines()).toMatchObject([{ surface, status: null, error: 'sandbox_starting', reason: 'host_replacing' }]);

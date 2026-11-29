@@ -1,6 +1,7 @@
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `/api/shell/desktop` — start a computer's desktop, and poll whether it is up.
@@ -77,7 +78,7 @@ async function shellCaller(req: Request) {
  * post-handoff check that the desktop origin is really serving. Neither wakes
  * a container.
  */
-export async function GET(req: Request) {
+async function handleGET(req: Request) {
     try {
         const { ctx, caller } = await shellCaller(req);
         if (!ctx.user) return shellUnauthenticated();
@@ -118,7 +119,7 @@ export async function GET(req: Request) {
  * Start (or attach to) the computer's desktop and return its preview URL.
  * This is the request that can take ~22s cold — see `maxDuration` above.
  */
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         // Authenticate BEFORE parsing the body. An unauthenticated caller
         // should learn exactly one thing — that they are not signed in — not
@@ -171,3 +172,7 @@ export async function POST(req: Request) {
         return shellErrorResponse(err, 'POST /api/shell/desktop');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const GET = traced(handleGET);
+export const POST = traced(handlePOST);

@@ -6,11 +6,12 @@ import { createTRPCContext } from '@/server/api/trpc';
 import { deploySha } from '@/server/feedback/deploy-sha';
 import { handleFeedbackRequest } from '@/server/feedback/http-handler';
 import type { ShellFeatureEnv } from '@/server/shell/features';
+import { traced } from '@/server/lib/trace-context';
 
 export const runtime = 'nodejs';
 export const maxDuration = 20;
 
-async function handle(req: Request): Promise<Response> {
+async function handleRequest(req: Request): Promise<Response> {
     let committedDb: FeedbackDb | undefined;
     const response = await handleFeedbackRequest(req, {
         env: process.env as ShellFeatureEnv,
@@ -36,6 +37,8 @@ async function handle(req: Request): Promise<Response> {
     return response;
 }
 
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines.
+const handle = traced(handleRequest);
 export const POST = handle;
 export const GET = handle;
 export const DELETE = handle;

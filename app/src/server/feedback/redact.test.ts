@@ -202,4 +202,21 @@ describe('report session bundle', () => {
         expect(sanitizeDiagnostics({ tracePhases: extra } as unknown as FeedbackDiagnostics)?.tracePhases).toEqual([]);
         expect(sanitizeDiagnostics({ tracePhases: Array.from({ length: 30 }, () => ({ code: 'display_live', tMs: 1 })) })?.tracePhases).toHaveLength(24);
     });
+
+    it('keeps a phase failure code in its own field, and drops only that code when it is unsafe', () => {
+        const tracePhases = [
+            { code: 'mint_cancelled', tMs: 129868, errorCode: 'cancelled' },
+            { code: 'mint_error', tMs: 2, errorCode: 'sk_' + 'a'.repeat(30) },
+            { code: 'mint_error', tMs: 3, errorCode: 'deadbeefcafe' },
+            { code: 'mint_error', tMs: 4, errorCode: 'timeout' },
+        ];
+        expect(diagnosticsSchema.safeParse({ tracePhases }).success).toBe(true);
+        expect(sanitizeDiagnostics({ tracePhases })?.tracePhases).toEqual([
+            { code: 'mint_cancelled', tMs: 129868, errorCode: 'cancelled' },
+            { code: 'mint_error', tMs: 2 }, { code: 'mint_error', tMs: 3 },
+            { code: 'mint_error', tMs: 4, errorCode: 'timeout' }]);
+        // The wire shape stays closed: an upper-case, hyphenated or over-long code fails the schema.
+        for (const errorCode of ['Cancelled', 'fetch-failed', 'a'.repeat(41), '_x', ''])
+            expect(diagnosticsSchema.safeParse({ tracePhases: [{ code: 'mint_error', tMs: 1, errorCode }] }).success).toBe(false);
+    });
 });

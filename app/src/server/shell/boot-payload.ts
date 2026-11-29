@@ -313,6 +313,15 @@ export interface ShellDesktopState {
      * feedback feature where this object is built, so they are absent unless feedback is enabled.
      */
     ui?: { floatingControls: boolean; feedbackScreenshots: boolean; feedbackEventDiagnostics?: boolean; feedbackReportBundle?: boolean; feedbackAppFailures?: boolean;
+        /** This server's feedback schema accepts `diagnostics.tracePhases[].errorCode`. Gated on feedback, like the three above. */
+        feedbackTracePhaseCodes?: boolean;
+        /**
+         * TRACE-PLAN Phase 0: this server's telemetry schema accepts `events[].sessionTrace` (a lowercase UUIDv4, or
+         * dropped without costing the event). The shell puts its session trace in the body only when this is `true`,
+         * which is what traces beaconed telemetry (a beacon carries no `x-ezil-trace` header). Telemetry is not
+         * gated on a feature, so neither is this.
+         */
+        telemetrySessionTrace?: boolean;
         /** Images one report may carry; absent = one (a server without `screenshots`). Present only with screenshots on. */
         feedbackScreenshotsMax?: number;
         /** Upload-first: on Send the shell PUTs each image, then posts the report with `screenshotRefs`. Present only with screenshots on. */
@@ -386,8 +395,8 @@ export function toShellDesktopState(
         hasHmacSecret: provider?.hasHmacSecret === true,
         status: 'idle',
         endpoints,
-        ui: { floatingControls: features.floatingControls, feedbackScreenshots: features.feedbackScreenshots,
-            ...(features.feedback ? { feedbackEventDiagnostics: true, feedbackReportBundle: true, feedbackAppFailures: true } : {}),
+        ui: { floatingControls: features.floatingControls, feedbackScreenshots: features.feedbackScreenshots, telemetrySessionTrace: true,
+            ...(features.feedback ? { feedbackEventDiagnostics: true, feedbackReportBundle: true, feedbackAppFailures: true, feedbackTracePhaseCodes: true } : {}),
             ...(features.feedbackScreenshots ? { feedbackScreenshotsMax: FEEDBACK_LIMITS.imagesMax, feedbackStagedUploads: true } : {}) },
     };
 }

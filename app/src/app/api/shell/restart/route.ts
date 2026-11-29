@@ -1,6 +1,7 @@
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `/api/shell/restart` — restart the desktop stack inside one of the caller's
@@ -56,7 +57,7 @@ async function shellCaller(req: Request) {
     return { ctx, caller: appRouter.createCaller(ctx) };
 }
 
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         // Authenticate BEFORE parsing the body, same order as the sibling
         // routes: an unauthenticated caller learns exactly one thing.
@@ -86,3 +87,6 @@ export async function POST(req: Request) {
         return shellErrorResponse(err, 'POST /api/shell/restart');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const POST = traced(handlePOST);

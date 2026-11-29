@@ -2,6 +2,7 @@ import { fetchRequestHandler } from '@trpc/server/adapters/fetch';
 
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `maxDuration` is NOT inherited from any platform default — it must be
@@ -21,7 +22,8 @@ export const maxDuration = 300;
 const hasBody = (req: Request) => req.body !== null || req.headers.has('transfer-encoding')
     || (req.headers.get('content-length') ?? '0') !== '0';
 
-const handler = (req: Request) =>
+// TRACE-PLAN Phase 0: the request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+const handler = traced((req: Request) =>
     fetchRequestHandler({
         endpoint: '/api/trpc',
         req,
@@ -35,6 +37,6 @@ const handler = (req: Request) =>
                       console.error(`[tRPC] ${path ?? '<no-path>'} failed: ${error.message}`);
                   }
                 : undefined,
-    });
+    }));
 
 export { handler as GET, handler as POST };

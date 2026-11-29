@@ -78,6 +78,13 @@
       "when": 1795510800000,
       "tag": "0034_assignment_migration_clock",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1795910400000,
+      "tag": "0042_error_event_trace_id",
+      "breakpoints": true
     }
   ]
 }
