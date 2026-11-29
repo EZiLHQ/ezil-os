@@ -328,6 +328,27 @@ describe.skipIf(!URL_)('OS <-> editor chain (real OS, Worker forwarder, extensio
         };
         const sessionBy = async (id: string) => (await client`SELECT * FROM public.ezil_agent_sessions WHERE id = ${id}::uuid`)[0]!;
 
+        it('closes a created editor chat through the signed sync and confirms that its sibling stays open', async () => {
+            for (const [k, v] of Object.entries(CONTROLS)) vi.stubEnv(k, v);
+            await fresh();
+            const w = fake.world({ sessions: ['s1'], open: ['s1'] });
+            const a = await editor(w, 'boot-close');
+            await a.tick(3);
+            const row = await drive(a, write<Row>('agentSession.create', { computerId: computer, idempotencyKey: randomUUID() }));
+            expect(row.status).toBe('applied');
+            expect(w.open).toContain('new1');
+            const { closeSession } = await import('./control-store');
+            const caller = { userId: alice, clientId: 'universe-profile' };
+            const input = { sessionId: row.sessionId!, idempotencyKey: randomUUID() };
+            const closed = await drive(a, closeSession(h.db as never, caller, input));
+            expect(closed).toMatchObject({ kind: 'close', status: 'closed', sessionId: row.sessionId });
+            expect(w.open).toEqual(['s1']);
+            expect(w.models.has('new1')).toBe(true);
+            expect(w.calls.cancel).toEqual([]);
+            expect(await closeSession(h.db as never, caller, input)).toEqual(closed);
+            expect((await sessionBy(input.sessionId)).open).toBe(false);
+        });
+
         it('negotiates protocol 2; a client with no account evidence (no availableIds) is never attested, so models stay unavailable with the exact gap; a create with no model really creates a chat and reads back the runtime model', async () => {
             for (const [k, v] of Object.entries(CONTROLS)) vi.stubEnv(k, v);
             await fresh();
