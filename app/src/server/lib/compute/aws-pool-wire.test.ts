@@ -248,7 +248,8 @@ it('production pool dependencies are the P8 implementations and shared intent bu
     expect(deps.buildWork).toBe(buildLifecycleWork);
 });
 it('the replenish transaction includes demand and reservations and commits before launch', async () => {
-    const h = harness(); const demand = vi.fn(async (tx: unknown) => { expect(tx).toBe(h.db); return { opens15m: 0, activeStandard: 1, activePremium: 0,
+    // One eligible user online, so the elastic pool provisions one spare (a launch to order after COMMIT).
+    const h = harness(); const demand = vi.fn(async (tx: unknown) => { expect(tx).toBe(h.db); return { waiting: 1, opens15m: 0, activeStandard: 1, activePremium: 0,
         bootMinutes: null, spares: 0, vcpuInUse: 0, regionVcpuCap: 10, killSwitch: false, idleReady: [], booting: [] }; });
     await runPoolReplenish({ db: h.db, data: { ...data, readPoolDemand: demand }, store: { ...h.store, reconcile: undefined },
         classes: [h.c], deployments: { [h.c.region]: h.f.deployment }, now: () => NOW,

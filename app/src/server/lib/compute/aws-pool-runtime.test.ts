@@ -76,7 +76,7 @@ it('D4: the production pass log keeps its memo across cron requests (one line, t
     try {
         const env = { ...f.deps.env, AWS_REGIONS: 'ap-south-1' };
         const c = createPoolReplenishDeps(f.deps.db, env, store).classes[0]!;
-        const entries = [{ c, record: { target: 1, recent: 0, base: 1, spares: 1, provisioned: 0, retired: 0, retirements: [], slowHosts: [] } }];
+        const entries = [{ c, record: { target: 1, recent: 0, waiting: 0, reason: 'floor' as const, spares: 1, provisioned: 0, retired: 0, retirements: [], slowHosts: [] } }];
         // Each cron GET builds fresh deps; the memo must outlive them.
         createPoolReplenishDeps(f.deps.db, env, store).log(entries, false);
         createPoolReplenishDeps(f.deps.db, env, store).log(entries, false);
@@ -98,7 +98,7 @@ it('D4: the production pass log passes `failed` through, so a failed pass with a
         const env = { ...f.deps.env, AWS_REGIONS: 'ap-south-1' };
         const c = createPoolReplenishDeps(f.deps.db, env, store).classes[0]!;
         // target 3 is a signature no earlier test emitted, so this first line is a change (the memo is module-level).
-        const entries = [{ c, record: { target: 3, recent: 0, base: 1, spares: 1, provisioned: 0, retired: 0, retirements: [], slowHosts: [] } }];
+        const entries = [{ c, record: { target: 3, recent: 0, waiting: 0, reason: 'floor' as const, spares: 1, provisioned: 0, retired: 0, retirements: [], slowHosts: [] } }];
         createPoolReplenishDeps(f.deps.db, env, store).log(entries, false);
         const before = info.mock.calls.length;
         expect(before).toBe(1);

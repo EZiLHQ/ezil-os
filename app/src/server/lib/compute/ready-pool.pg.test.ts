@@ -64,6 +64,8 @@ describe.skipIf(!PG)('P8 ready pool on production Drizzle PostgreSQL', () => {
         // The real provider-migration table: capacity-demand reauthorization reads it through the production store.
         await client!.unsafe(local(readFileSync(path.resolve(__dirname, '../../../../drizzle/0006_compute_migrations.sql'), 'utf8')));
         await client!.unsafe(local(readFileSync(path.resolve(__dirname, '../../../../drizzle/0010_migration_restore_progress.sql'), 'utf8')));
+        // Elastic pool presence (0043), applied from the production migration file.
+        await client!.unsafe(local(readFileSync(path.resolve(__dirname, '../../../../drizzle/0043_compute_presence.sql'), 'utf8')));
         await client!.unsafe(`CREATE TABLE ${schema}.ezil_computers (id uuid PRIMARY KEY, user_id uuid NOT NULL, deleted_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), metadata jsonb);
             CREATE TABLE ${schema}.test_users (id uuid PRIMARY KEY, deleted_at timestamptz, banned_until timestamptz);
             CREATE TABLE ${schema}.ezil_billing_size_preferences (user_id uuid PRIMARY KEY, size text);
@@ -71,7 +73,9 @@ describe.skipIf(!PG)('P8 ready pool on production Drizzle PostgreSQL', () => {
             CREATE TABLE ${schema}.ezil_billing_payment_issues (user_id uuid, subscription_id text, invoice_kind text, resolved_at timestamptz, issue text, stripe_event_created timestamptz);
             CREATE TABLE ${schema}.ezil_billing_subscriptions (
             stripe_subscription_id text PRIMARY KEY, user_id uuid, sku text, status text,
-            current_period_start timestamptz, current_period_end timestamptz);
+            current_period_start timestamptz, current_period_end timestamptz,
+            -- paid-compute-access-sql.ts reads the never-paid-trial pair (standing.ts); NULL = not a trial.
+            trial_end timestamptz, first_paid_at timestamptz);
             CREATE TABLE ${schema}.ezil_billing_compute_epochs (
                 id uuid PRIMARY KEY, user_id uuid, computer_id uuid, subscription_id text, size text, ready_at timestamptz);`);
     });
@@ -79,7 +83,7 @@ describe.skipIf(!PG)('P8 ready pool on production Drizzle PostgreSQL', () => {
         await client!.unsafe(`TRUNCATE ${schema}.ezil_compute_pool_hosts, ${schema}.ezil_computer_placements,
             ${schema}.ezil_billing_subscriptions, ${schema}.ezil_billing_compute_epochs, ${schema}.test_users,
             ${schema}.ezil_billing_grants, ${schema}.ezil_billing_size_preferences, ${schema}.ezil_billing_payment_issues,
-            ${schema}.ezil_compute_capacity_demands, ${schema}.ezil_computers`);
+            ${schema}.ezil_compute_capacity_demands, ${schema}.ezil_computers, ${schema}.ezil_compute_presence`);
     });
     afterAll(async () => { try { if (created) await client!.unsafe(`DROP SCHEMA ${schema} CASCADE`); } finally { await client?.end(); } });
     async function boot(n = 1) {
@@ -653,6 +657,39 @@ describe.skipIf(!PG)('P8 ready pool on production Drizzle PostgreSQL', () => {
         await placement(2); await epoch(102, 2, 2);
         expect((await readPoolDemand(db, c, NOW)).activePremium).toBe(0);
     });
+    it('elastic pool: waiting counts eligible class users seen in the last ten minutes with no running computer', async () => {
+        const seen = (n: number, minutes: number) => db.execute(sql`INSERT INTO public.ezil_compute_presence (user_id, seen_at)
+            VALUES (${uuid(n)}::uuid, ${ago(minutes).toISOString()}::timestamptz)`);
+        for (const n of [1, 2, 3, 5]) await subscriber(n);
+        await subscriber(6, 'premium_monthly_v3');
+        await db.execute(sql`INSERT INTO public.ezil_billing_size_preferences VALUES (${uuid(6)}::uuid, 'cmp-4')`);
+        await db.execute(sql`INSERT INTO auth.users (id) VALUES (${uuid(4)}::uuid)`);
+        await placement(3, 3, 'm6i.large', 'RUNNING');
+        await seen(1, 2);   // counted
+        await seen(2, 11);  // too long ago
+        await seen(3, 1);   // already running a computer
+        await seen(4, 1);   // not eligible (no paid standing)
+        await seen(6, 1);   // eligible for another class (m6i.xlarge)
+        expect((await readPoolDemand(db, c, NOW)).waiting).toBe(1);
+        expect((await readPoolDemand(db, { ...c, instanceType: 'm6i.xlarge' }, NOW)).waiting).toBe(1);
+        await seen(5, 0);
+        expect((await readPoolDemand(db, c, NOW)).waiting).toBe(2);
+        // The real upsert moves seen_at forward only.
+        const { writePoolPresence, resetPoolPresenceForTests } = await import('./pool-presence');
+        resetPoolPresenceForTests();
+        expect(await writePoolPresence(db, uuid(2), NOW)).toBe('written');
+        expect((await readPoolDemand(db, c, NOW)).waiting).toBe(3);
+        resetPoolPresenceForTests();
+        expect(await writePoolPresence(db, uuid(2), ago(30))).toBe('written');
+        expect((await readPoolDemand(db, c, NOW)).waiting).toBe(3);
+    });
+    it('elastic pool: 0043 keeps the presence table private (RLS on, no client privileges)', async () => {
+        const result = await client!.unsafe(`SELECT relrowsecurity,
+            has_table_privilege('anon', oid, 'SELECT,INSERT,UPDATE,DELETE') AS anon_access,
+            has_table_privilege('authenticated', oid, 'SELECT,INSERT,UPDATE,DELETE') AS authenticated_access
+            FROM pg_class WHERE oid = '${schema}.ezil_compute_presence'::regclass`);
+        expect(result[0]).toMatchObject({ relrowsecurity: true, anon_access: false, authenticated_access: false });
+    });
     it.each(['incomplete','unpaid','canceled'])('unpaid/inactive %s never supplies a spare floor', async status => {
         await subscriber(1, 'premium_monthly_v3', status);
         expect((await readPoolDemand(db, c, NOW)).activePremium).toBe(0);
@@ -677,8 +714,8 @@ describe.skipIf(!PG)('P8 ready pool on production Drizzle PostgreSQL', () => {
         for (let i=1;i<=n;i++) { await subscriber(i); await placement(i,i,'m6i.large','PROVISIONING'); }
         const d = await readPoolDemand(db,c,NOW);
         expect(d.pending).toBe(n);
-        // Demand-driven (66d9ad63): never more spares than paid users of the class, so n paid + n pending targets n.
-        expect(poolData.planPool(c,{...d,regionVcpuCap:100},NOW)).toMatchObject({target:n,provision:2});
+        // Elastic pool: opens waiting now are claimants, so n pending targets n, up to the class ceiling (6), four boots a pass.
+        expect(poolData.planPool(c,{...d,regionVcpuCap:100},NOW)).toMatchObject({target:Math.min(6,n),provision:Math.min(4,n)});
         await db.execute(sql`UPDATE public.ezil_computer_placements SET lifecycle_job_id = ${uuid(900)}::uuid`);
         expect((await readPoolDemand(db,c,NOW)).pending).toBe(0);
         await boot(101);
@@ -690,6 +727,8 @@ describe.skipIf(!PG)('P8 ready pool on production Drizzle PostgreSQL', () => {
         vi.stubEnv('EZIL_AWS_KILL_SWITCH','0');
         try {
             await subscriber(1); await subscriber(2,'premium_monthly_v3');
+            // Elastic pool: staging has no floor, so one eligible user online is what asks for the one spare.
+            await db.execute(sql`INSERT INTO public.ezil_compute_presence (user_id, seen_at) VALUES (${uuid(1)}::uuid, ${NOW.toISOString()}::timestamptz)`);
             const starter = {start:vi.fn(async () => {})}, deployment = fixtureDeployment('ap-south-1');
             const deps = {db,data:poolData,store:createPoolDispatchStore(db,process.env,{starter}),starter,
                 classes:[{...c,deployment}],deployments:{[c.region]:deployment},now:()=>NOW,
@@ -1448,13 +1487,14 @@ describe.skipIf(!PG)('P8 ready pool on production Drizzle PostgreSQL', () => {
             await premium(1); await premium(2);
             const before = await readPoolDemand(db, xxl, NOW);
             expect(before).toMatchObject({ activePremium: 2, pending: 0 });
-            expect(poolData.planPool(xxl, { ...before, regionVcpuCap: 100 }, NOW).target).toBe(1);
+            // Elastic pool: subscribers alone warm nothing on staging.
+            expect(poolData.planPool(xxl, { ...before, regionVcpuCap: 100 }, NOW).target).toBe(0);
             await switching(1);
             const after = await readPoolDemand(db, xxl, NOW);
             expect(after.pending).toBe(1);
-            expect(poolData.planPool(xxl, { ...after, regionVcpuCap: 100 }, NOW).target).toBe(2);
-            // Within the cap: no room, no extra spare.
-            expect(poolData.planPool(xxl, { ...after, regionVcpuCap: 8 }, NOW).target).toBe(1);
+            expect(poolData.planPool(xxl, { ...after, regionVcpuCap: 100 }, NOW).target).toBe(1);
+            // Within the cap: no room, no spare.
+            expect(poolData.planPool(xxl, { ...after, regionVcpuCap: 0 }, NOW).target).toBe(0);
             // Other classes are untouched.
             expect((await readPoolDemand(db, { ...c, instanceType: 'm6i.xlarge' }, NOW)).pending).toBe(0);
         });

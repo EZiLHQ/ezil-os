@@ -7,7 +7,7 @@ import { withAdmission, type AdmissionLock, type PlacementDb, type PlacementExec
 import { closeExpiredDemands, closeOrphanedDemands, lockRegionDemands, updateDemandCleanup } from './capacity-demand';
 import { instanceVcpu } from './aws-config';
 import { poolGuard } from './aws-pool-errors';
-import { poolPolicy, type PoolClass, type PoolData, type PoolHostRow, type PoolReadinessDiagnostic } from './ready-pool';
+import { poolPolicy, poolReason, type PoolClass, type PoolData, type PoolHostRow, type PoolReadinessDiagnostic, type PoolReason } from './ready-pool';
 
 /** Durable launch reservations and job storage are implemented in aws-pool-dispatch.ts; prepare commits BEFORE StartExecution and retains unknown jobs
  * for recovery, with the same jobId, digest and input. Provision reservations must
@@ -24,7 +24,9 @@ export interface PoolDispatchStore {
     outcome(work: LifecycleWork, outcome: 'started' | 'refused' | 'unknown'): Promise<void>;
 }
 export interface PoolPassRecord {
-    target: number; recent: number; base: number; spares: number; provisioned: number; retired: number;
+    target: number; recent: number; spares: number; provisioned: number; retired: number;
+    /** Eligible users online without a running computer (elastic pool), and why the target is what it is. */
+    waiting: number; reason: PoolReason;
     retirements: { poolHostId: string; jobId: string; outcome: 'pending' | 'started' | 'refused' | 'unknown' }[];
     slowHosts: PoolReadinessDiagnostic[];
 }
@@ -61,13 +63,17 @@ export function poolWork(c: PoolClass, d: LifecycleDeployment, operation: 'pool-
         dataVolumeId: null, previousGeneration: null, previousInstanceId: null, previousFenceToken: null,
         deployment: d, instanceType: c.instanceType, dataVolumeGiB: null, leaseEpoch: 1, userData: null });
 }
+/** Per-pass dispatch budgets across all classes (elastic pool bursts; were 2 and 2). Each class is also bounded by
+ * `POOL_MAX_PROVISION_PER_PASS` and the region vCPU cap. */
+export const POOL_PASS_PROVISION_BUDGET = 8;
+export const POOL_PASS_RETIRE_BUDGET = 4;
 export async function runPoolReplenish(deps: PoolReplenishDeps): Promise<PoolPassRecord[] | null> {
     await deps.store.reconcile?.();
     const records: PoolPassRecord[] = [];
     const entries: PoolPassEntry[] = [];
     let prepared;
     try { prepared = await deps.withLock(async (locked, lock) => {
-        let provisionBudget = 2, retireBudget = 2;
+        let provisionBudget = POOL_PASS_PROVISION_BUDGET, retireBudget = POOL_PASS_RETIRE_BUDGET;
         // Demand hygiene under the same admission-ordered transaction: fixed DB-clock expiry, and
         // demands whose computer was deleted or changed hands are cancelled (committed retirements continue).
         if (locked && lock) { await closeExpiredDemands(locked, lock); await closeOrphanedDemands(locked, lock); }
@@ -97,7 +103,7 @@ export async function runPoolReplenish(deps: PoolReplenishDeps): Promise<PoolPas
             const protectedVcpu=peers.filter(s=>s!==snapshot).reduce((sum,s)=>sum+Math.max(0,s.minimum-s.demand.spares)*instanceVcpu(s.c.instanceType),0);
             const capacity=Math.max(0,Math.min(demand.regionVcpuCap-protectedVcpu,
                 floorMissing ? demand.vcpuInUse+(snapshot.minimum-demand.spares)*instanceVcpu(c.instanceType) : demand.regionVcpuCap));
-            const plan = deps.data.planPool(c, {...demand,regionVcpuCap:capacity}, now);
+            const plan = deps.data.planPool(c, {...demand,regionVcpuCap:capacity}, now, deps.data.POOL_POLICY);
             // Protected future launches can lower the capacity-derived target to zero
             // while surplus is still retiring. That is not permission to remove an
             // eligible shape's last usable ready host; launch capacity stays unchanged.
@@ -113,7 +119,7 @@ export async function runPoolReplenish(deps: PoolReplenishDeps): Promise<PoolPas
             poolGuard('plan_counts', Number.isSafeInteger(plan.provision) && plan.provision >= 0
                 && Number.isSafeInteger(plan.target) && plan.target >= 0, 503);
             const record: PoolPassRecord = { target: plan.target, recent: Math.ceil(demand.opens15m * (demand.bootMinutes ?? 4) / 15),
-                base: Math.ceil(.04 * demand.activeStandard + .10 * demand.activePremium), spares: demand.spares, provisioned: 0, retired: 0,
+                waiting: demand.waiting ?? 0, reason: poolReason(demand, plan.target), spares: demand.spares, provisioned: 0, retired: 0,
                 retirements: [], slowHosts: await deps.data.readPoolReadinessDiagnostics(db, c, now) };
             records.push(record); entries.push({ c, record });
             const reserve = async (operation: 'pool-provision' | 'pool-retire', id?: string,
@@ -202,7 +208,7 @@ export function newPoolPassLogMemo(): PoolPassLogMemo { return { signature: null
 export function poolPassLine(entries: PoolPassEntry[], memo: PoolPassLogMemo, now: Date, opts: { failed?: boolean } = {}): string | null {
     const failed = !!opts.failed;
     const classes = entries.map(({ c, record: r }) => ({ region: c.region, type: c.instanceType, target: r.target, spares: r.spares,
-        provisioned: r.provisioned, retired: r.retired, retirements: r.retirements, slowHosts: r.slowHosts }));
+        waiting: r.waiting, reason: r.reason, provisioned: r.provisioned, retired: r.retired, retirements: r.retirements, slowHosts: r.slowHosts }));
     const signature = classes.map(k => `${k.region}:${k.type}:${k.target}:${k.spares}`).sort().join(',');
     const changed = failed || memo.failed || signature !== memo.signature
         || classes.some(k => k.provisioned + k.retired > 0 || k.retirements.length > 0 || k.slowHosts.length > 0);

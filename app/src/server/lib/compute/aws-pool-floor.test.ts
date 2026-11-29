@@ -5,6 +5,10 @@ import { fixtureDeployment } from './aws-intent.test-support';
 import { poolFixture } from './aws-pool-test-support';
 import type { PoolReplenishDeps } from './aws-pool-replenish';
 
+// The floor machinery under a table where every shape has a floor of one (the staging policy before the elastic
+// pool; production's m6i.large floor still relies on it). The large class's surplus comes from three users online.
+const FLOORS = { 'ap-south-1:m6i.large': { minSpares: 1, maxSpares: 16 }, 'ap-south-1:m6i.xlarge': { minSpares: 1, maxSpares: 8 },
+    'ap-south-1:m6i.2xlarge': { minSpares: 1, maxSpares: 4 } };
 function simulation(cap=14, excess=false, young=false, deferRetirement=false) {
     const f=poolFixture(), deployment=fixtureDeployment('ap-south-1',[...data.POOL_TYPES]);
     let now=new Date('2026-10-25T12:00:00Z'), sequence=0;
@@ -20,10 +24,10 @@ function simulation(cap=14, excess=false, young=false, deferRetirement=false) {
     const vcpu=(type:string)=>type==='m6i.large'?2:type==='m6i.xlarge'?4:8;
     const used=()=>hosts.filter(h=>h.state!=='retired').reduce((sum,h)=>sum+vcpu(h.instanceType),0);
     const classes=data.POOL_TYPES.map(instanceType=>({region:deployment.region,zoneId:deployment.zoneId,instanceType,deployment}));
-    const deps:PoolReplenishDeps={db:f.deps.db,data:{...data,
+    const deps:PoolReplenishDeps={db:f.deps.db,data:{...data,POOL_POLICY:FLOORS,
         readPoolDemand:async(_tx,c)=>{
             const own=hosts.filter(h=>h.instanceType===c.instanceType);
-            return {opens15m:0,activeStandard:c.instanceType==='m6i.large'?26:0,activePremium:c.instanceType==='m6i.large'?0:1,
+            return {waiting:c.instanceType==='m6i.large'?3:0,opens15m:0,activeStandard:c.instanceType==='m6i.large'?26:0,activePremium:c.instanceType==='m6i.large'?0:1,
                 bootMinutes:null,spares:own.filter(h=>['ready','booting'].includes(h.state)).length,vcpuInUse:used(),regionVcpuCap:cap,killSwitch:false,
                 idleReady:own.filter(h=>h.state==='ready'&&!h.leasedComputerId).map(h=>({poolHostId:h.poolHostId,readyAt:h.readyAt!})),
                 booting:own.filter(h=>h.state==='booting').map(h=>({poolHostId:h.poolHostId,createdAt:h.createdAt}))};

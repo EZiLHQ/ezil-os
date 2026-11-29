@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm';
 import { paidComputeAccessCtes, paidComputeBranches, type PaidComputeBranches } from '@/server/billing/v3/paid-compute-access-sql';
 import { RUNNING_CLASS_STATES, type Placement, type PlacementExecutor } from './placement';
 import { AWS_REGION_PATTERN, INSTANCE_VCPU, instanceVcpu, readAwsRegions } from './aws-config';
+import { POOL_PRESENCE_WINDOW_MS, poolPresencePresent } from './pool-presence';
 
 export const POOL_TYPES = ['m6i.large', 'm6i.xlarge', 'm6i.2xlarge'] as const;
 export type PoolClass = { region: string; zoneId: string; instanceType: typeof POOL_TYPES[number]; deployment?: import('./aws-intent').LifecycleDeployment };
@@ -15,6 +16,8 @@ export interface PoolHostRow {
     claimLeaseEpoch: number | null; claimFence: string | null; claimVolumeSerial: string | null;
 }
 export interface PoolDemand {
+    /** Eligible users of this class seen on EZiL OS in the last ten minutes with no running computer (pool-presence.ts). */
+    waiting?: number;
     pending?: number; opens15m: number; activeStandard: number; activePremium: number; bootMinutes: number | null;
     ready?: number; spares: number; vcpuInUse: number; regionVcpuCap: number; killSwitch: boolean;
     /** Active capacity demands' reserved vCPU in this region (capacity-demand.ts). Future demand, not physical liability. */
@@ -28,21 +31,31 @@ export type PoolData = Pick<typeof import('./ready-pool'), 'recordPoolEnrollment
 export interface PoolReadinessDiagnostic {
     poolHostId: string; instanceId: string | null; createdAt: string; enrolledAt: string | null; health: string;
 }
-/** Demand-driven pool (founder, 2026-10-26): one ready spare per class while any paid user has
- * selected it, rising with activity. Idle spares never exceed that class's paid users. maxSpares is
- * only a runaway ceiling; the region vCPU cap still bounds every class. */
+/**
+ * Elastic pool (founder 2026-11-29). A class keeps spares only while someone could take one: eligible users online
+ * without a running computer (`waiting`), recent opens, or opens waiting now. When nobody is around it keeps
+ * `minSpares` (the floor) and nothing else. `maxSpares` is only a runaway ceiling; the region vCPU cap still bounds
+ * every class. Staging (mum) has no floor: testers' presence warms it, and the cold path always works.
+ */
 export const POOL_POLICY: Record<string, { minSpares: number; maxSpares: number }> = {
-    'ap-south-1:m6i.large': { minSpares: 1, maxSpares: 16 },
-    'ap-south-1:m6i.xlarge': { minSpares: 1, maxSpares: 8 },
-    'ap-south-1:m6i.2xlarge': { minSpares: 1, maxSpares: 4 },
+    'ap-south-1:m6i.large': { minSpares: 0, maxSpares: 6 },
+    'ap-south-1:m6i.xlarge': { minSpares: 0, maxSpares: 4 },
+    'ap-south-1:m6i.2xlarge': { minSpares: 0, maxSpares: 2 },
 };
-/** Production namespace prd (founder 2026-10-30, "one warm spare"): exactly one ready m6i.large
- * spare, larger classes always cold. The mum policy above is unchanged. */
+/** Production namespace prd: the same elastic rule, plus one m6i.large spare kept warm around the clock
+ * (founder 2026-11-29, "Keep 1 spare 24/7"). Larger classes warm only while their users are online. */
 export const PRD_POOL_POLICY: Record<string, { minSpares: number; maxSpares: number }> = {
-    'ap-south-1:m6i.large': { minSpares: 1, maxSpares: 1 },
-    'ap-south-1:m6i.xlarge': { minSpares: 0, maxSpares: 0 },
-    'ap-south-1:m6i.2xlarge': { minSpares: 0, maxSpares: 0 },
+    'ap-south-1:m6i.large': { minSpares: 1, maxSpares: 6 },
+    'ap-south-1:m6i.xlarge': { minSpares: 0, maxSpares: 4 },
+    'ap-south-1:m6i.2xlarge': { minSpares: 0, maxSpares: 2 },
 };
+/** Share of `waiting` users kept warm: ten Premium users online with no computer running warm five spares. */
+export const POOL_WAITING_SHARE = 0.5;
+/** An unclaimed ready spare above target retires once it has been ready this long (was 30 minutes). */
+export const POOL_IDLE_RETIRE_MS = 10 * 60_000;
+/** Burst speed: new spares one class may start in one pass (was 2), and retirements per pass. */
+export const POOL_MAX_PROVISION_PER_PASS = 4;
+export const POOL_MAX_RETIRE_PER_PASS = 4;
 /** The policy follows the class's namespace; a class without a deployment keeps the mum policy. */
 export function poolPolicy(c: Pick<PoolClass, 'region' | 'instanceType' | 'deployment'>,
     base: Record<string, { minSpares: number; maxSpares: number }> = POOL_POLICY): { minSpares: number; maxSpares: number } {
@@ -215,32 +228,44 @@ export async function markPoolHost(db: PlacementExecutor, poolHostId: string, fr
 }
 
 /** A single class plan. The caller holds the advisory lock and shares the two-boot budget across classes. */
-export function planPool(c: PoolClass, d: PoolDemand, now: Date): { target: number; provision: number; retire: string[]; fail: string[] } {
+/** Why a class's target is what it is, for the pool-replenish log line (most specific first). */
+export type PoolReason = 'kill_switch' | 'pending' | 'presence' | 'opens' | 'floor' | 'quiet';
+export function poolReason(d: Pick<PoolDemand, 'killSwitch' | 'pending' | 'waiting' | 'opens15m'>, target: number): PoolReason {
+    if (d.killSwitch) return 'kill_switch';
+    if ((d.pending ?? 0) > 0) return 'pending';
+    if ((d.waiting ?? 0) > 0) return 'presence';
+    if (d.opens15m > 0) return 'opens';
+    return target > 0 ? 'floor' : 'quiet';
+}
+/** `policies` is the table the caller's floor logic uses (`PoolData.POOL_POLICY`); prd classes always use `PRD_POOL_POLICY`. */
+export function planPool(c: PoolClass, d: PoolDemand, now: Date,
+    policies: Record<string, { minSpares: number; maxSpares: number }> = POOL_POLICY): { target: number; provision: number; retire: string[]; fail: string[] } {
     for (const n of [d.opens15m, d.activeStandard, d.activePremium, d.spares, d.vcpuInUse, d.regionVcpuCap]) count(n);
     const boot = d.bootMinutes ?? 4;
     if (!Number.isFinite(boot) || boot <= 0) throw new Error('pool_boot_minutes_invalid');
-    const policy = poolPolicy(c);
+    const policy = poolPolicy(c, policies);
     const recent = Math.ceil(d.opens15m * boot / 15);
-    const base = Math.ceil(0.04 * d.activeStandard + 0.10 * d.activePremium);
     const pending = count(d.pending ?? 0);
+    const waiting = count(d.waiting ?? 0);
     const paid = d.activeStandard + d.activePremium;
-    const want = Math.max(policy.minSpares, base, recent, pending + policy.minSpares);
-    // Founder 2026-10-26: the minimum is one. The base class keeps one warm spare even with no
-    // paid user yet, so the first upgrade adopts instantly; larger classes warm only once selected.
-    const floor = c.instanceType === 'm6i.large' ? policy.minSpares : 0;
-    // One computer per user: idle spares beyond the class's paid users (or waiting opens) can never be claimed.
-    const desired = paid + pending > 0 ? Math.min(policy.maxSpares, want, Math.max(paid, pending)) : floor;
+    // Founder 2026-11-29: the floor is kept around the clock (prd m6i.large: 1; everything else: 0).
+    const floor = Math.min(policy.minSpares, policy.maxSpares);
+    // Someone could take a spare now: users online without a running computer, recent opens, or opens waiting.
+    const someone = waiting + recent + pending > 0;
+    const want = someone ? Math.max(1, Math.ceil(POOL_WAITING_SHARE * waiting), recent, pending + floor) : 0;
+    // One computer per user: spares beyond the class's possible claimants can never be claimed.
+    const desired = Math.max(floor, Math.min(policy.maxSpares, want, Math.max(paid, pending, waiting)));
     const capacity = Math.floor((d.regionVcpuCap - d.vcpuInUse - count(d.demandVcpu ?? 0)) / instanceVcpu(c.instanceType)) + d.spares;
     const target = d.killSwitch ? 0 : Math.max(0, Math.min(desired, capacity));
     const excess = Math.max(0, d.spares - target);
-    const aged = d.idleReady.filter(h => d.killSwitch || now.getTime() - h.readyAt.getTime() > 30 * MINUTE)
+    const aged = d.idleReady.filter(h => d.killSwitch || now.getTime() - h.readyAt.getTime() > POOL_IDLE_RETIRE_MS)
         .sort((a, b) => b.readyAt.getTime() - a.readyAt.getTime() || a.poolHostId.localeCompare(b.poolHostId));
     const ready = d.ready ?? Math.max(0,d.spares-d.booting.filter(h => !bootStalled(h, now)).length);
     const readyExcess = Math.min(excess,Math.max(0,ready-target));
     const retire = [...aged.filter(h => h.obsolete || h.unusable), ...aged.filter(h => !h.obsolete && !h.unusable).slice(0, readyExcess)]
-        .slice(0, 2).map(h => h.poolHostId);
+        .slice(0, POOL_MAX_RETIRE_PER_PASS).map(h => h.poolHostId);
     const fail = d.booting.filter(h => now.getTime() - h.createdAt.getTime() > 10 * MINUTE || bootStalled(h, now)).map(h => h.poolHostId);
-    return { target, provision: Math.min(2, Math.max(0, target - d.spares)), retire, fail };
+    return { target, provision: Math.min(POOL_MAX_PROVISION_PER_PASS, Math.max(0, target - d.spares)), retire, fail };
 }
 
 /** Shared effective source, standing and receipt funding for pool eligibility and demand. */
@@ -285,6 +310,13 @@ export async function readPoolDemand(db: PlacementExecutor, c: PoolClass, now: D
     const vcpu = (column: ReturnType<typeof sql>) => sql`CASE ${column} ${sql.join(Object.entries(INSTANCE_VCPU)
         .map(([type, n]) => sql`WHEN ${type} THEN ${n}::int`), sql` `)} ELSE 8 END`;
     const running = sql.join(RUNNING_CLASS_STATES.map(state => sql`${state}`), sql`, `);
+    // Elastic pool: eligible users of this class seen on EZiL OS lately with no running computer. Until migration
+    // 0043 exists this is 0, so the class keeps its floor and recent-open behaviour.
+    const waiting = await poolPresencePresent(db, now.getTime())
+        ? sql`(SELECT count(*) FROM subscribers s JOIN public.ezil_compute_presence presence ON presence.user_id = s.user_id
+                WHERE presence.seen_at > ${new Date(now.getTime() - POOL_PRESENCE_WINDOW_MS).toISOString()}::timestamptz
+                    AND NOT EXISTS (SELECT 1 FROM live_placements p WHERE p.owner_user_id = s.user_id))`
+        : sql`0`;
     const row = rowsOf(await db.execute(sql`
         WITH ${eligibleCtes(at, undefined, branches)}, subscribers AS (
             SELECT s.* FROM eligible s WHERE s.instance_type = ${c.instanceType}
@@ -319,6 +351,7 @@ export async function readPoolDemand(db: PlacementExecutor, c: PoolClass, now: D
                 WHERE p.state IN ('PROVISIONING', 'STARTING') AND p.instance_id IS NULL
                     AND p.lifecycle_job_id IS NULL) AS pending,
             ${switchingDemand(c, at)} AS switching,
+            ${waiting} AS waiting,
             (SELECT percentile_cont(0.9) WITHIN GROUP (ORDER BY extract(epoch FROM (ready_at - created_at)) / 60)
                 FROM class_hosts WHERE ready_at > ${at}::timestamptz - interval '24 hours'
                     AND ready_at <= ${at}::timestamptz AND ready_at > created_at) AS boot_minutes,
@@ -343,6 +376,7 @@ export async function readPoolDemand(db: PlacementExecutor, c: PoolClass, now: D
     const regions = readAwsRegions(process.env);
     const regionVcpuCap = regions.ok ? (regions.regions.find(r => r.name === c.region)?.maxRunning ?? 0) * 2 : 0;
     return {
+        waiting: count(row.waiting ?? 0),
         pending: count(row.pending ?? 0) + count(row.switching ?? 0), opens15m: count(row.opens), activeStandard: count(row.standard), activePremium: count(row.premium),
         bootMinutes: row.boot_minutes == null ? null : Number(row.boot_minutes), spares: count(row.spares), ready: count(row.ready ?? 0),
         vcpuInUse: count(row.vcpu), regionVcpuCap, killSwitch: process.env.EZIL_AWS_KILL_SWITCH === '1',

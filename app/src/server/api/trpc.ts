@@ -19,6 +19,7 @@ import type { User } from '@supabase/supabase-js';
 import { AUTH0_ISSUER } from '@/server/auth/issuer';
 import { db } from '@/server/db';
 import { createClient } from '@/utils/supabase/server';
+import { notePoolPresence } from '@/server/lib/compute/pool-presence';
 
 import { userFromBearer } from './bearer-auth';
 import {
@@ -154,6 +155,10 @@ export const createTRPCContext = async (opts: { headers: Headers; delegationRequ
         bearerUser === undefined
             ? (await supabase.auth.getUser()).data.user
             : bearerUser;
+
+    // Elastic warm pool: a signed-in OS request (the /os page and every shell route build this context) says the
+    // user is around, so their computer class warms within one replenish pass. Throttled, fire-and-forget.
+    if (user) notePoolPresence(db, user.id);
 
     return { db, user, headers: opts.headers };
 };
