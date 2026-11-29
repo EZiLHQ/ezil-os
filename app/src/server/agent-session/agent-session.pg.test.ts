@@ -257,6 +257,29 @@ describe.skipIf(!URL_)('EZiL Chat sessions through the editor bridge on Postgres
             expect([page.events.length, page.next]).toEqual([2, 4]);
         });
 
+        it('reads the exact send reply in a long conversation without substituting a newer or sibling reply', async () => {
+            const { owner, epoch, sessions } = await connect();
+            const session = sessions[0]!;
+            await client`INSERT INTO public.ezil_agent_events (session_id, seq, at, kind, operation_id, text)
+                SELECT ${session}::uuid, n, now(), 'assistant', gen_random_uuid(), 'historical'
+                FROM generate_series(1, 1100) n`;
+            await client`UPDATE public.ezil_agent_sessions SET next_seq = 1100 WHERE id = ${session}::uuid`;
+            const sends: Op[] = [];
+            for (const reply of ['first receipt', 'another receipt']) {
+                const op = await data<Op>(await write('agentSession.send', { sessionId: session, text: 'hello', idempotencyKey: randomUUID() }));
+                await sync({ ownerId: owner, epoch });
+                await sync({ ownerId: owner, epoch, reports: [{ operationId: op.id, status: 'running' }] });
+                await sync({ ownerId: owner, epoch, reports: [{ operationId: op.id, status: 'completed', responseText: reply }] });
+                sends.push(op);
+            }
+            const lookup = (operationId: string, replyForSession: string) => read('agentSession.operation', { operationId, replyForSession });
+            expect(await data(await lookup(sends[0]!.id, session))).toMatchObject({ status: 'completed', replyText: 'first receipt' });
+            expect(await data(await lookup(sends[1]!.id, session))).toMatchObject({ replyText: 'another receipt' });
+            expect(await code(await lookup(sends[0]!.id, sessions[1]!))).toBe('NOT_FOUND');
+            expect(await code(await lookup(randomUUID(), session))).toBe('NOT_FOUND');
+            expect(await data(await read('agentSession.operation', { operationId: sends[0]!.id }))).not.toHaveProperty('replyText');
+        });
+
         it('busy or not open: back in the queue and delivered again; a definitive refusal is rejected', async () => {
             const { owner, epoch, sessions } = await connect();
             const op = await data<Op>(await write('agentSession.send', { sessionId: sessions[1], text: 'hello', idempotencyKey: randomUUID() }));
@@ -517,6 +540,7 @@ describe.skipIf(!URL_)('EZiL Chat sessions through the editor bridge on Postgres
             }
             for (const id of [bobOp!.id as string, randomUUID()]) {
                 expect(await code(await read('agentSession.operation', { operationId: id }))).toBe('NOT_FOUND');
+                expect(await code(await read('agentSession.operation', { operationId: id, replyForSession: bobSession }))).toBe('NOT_FOUND');
                 expect(await code(await write('agentSession.cancel', { operationId: id, idempotencyKey: randomUUID() }))).toBe('NOT_FOUND');
             }
             const listed = await data<Session[]>(await read('agentSession.list'));

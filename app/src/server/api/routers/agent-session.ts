@@ -74,8 +74,8 @@ export const agentSessionRouter = createTRPCRouter({
         .query(({ ctx, input }) => run(() => listEvents(ctx.db, ctx.user.id, input.sessionId, input.after ?? 0, input.limit ?? 50))),
 
     operation: editorProcedure
-        .input(z.object({ operationId: uuid }).strict())
-        .query(({ ctx, input }) => run(() => getOperation(ctx.db, ctx.user.id, input.operationId))),
+        .input(z.object({ operationId: uuid, replyForSession: uuid.optional() }).strict())
+        .query(({ ctx, input }) => run(() => getOperation(ctx.db, ctx.user.id, input.operationId, input.replyForSession))),
 
     /** EZiL MCP session controls (proposals/session-controls.md): the editor-allowed catalog, or unavailable with a reason and no models. */
     models: editorProcedure
