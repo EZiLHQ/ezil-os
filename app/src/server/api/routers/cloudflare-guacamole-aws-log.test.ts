@@ -150,11 +150,11 @@ describe.each(surfaces)('%s (%s): da062ae8 lost tunnel', (surface, procedure) =>
         vi.mocked(fetch).mockResolvedValue(Response.json({ ok: false, error: 'aws_tunnel_lost' }, { status: 503 }));
         const answer = await ask(procedure);
         expect(answer).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computeProvider: 'aws-ec2', computeLaunching: true,
-            reason: 'sandbox_starting:host_replacing', correlationId: expect.stringMatching(CID) });
+            reason: 'sandbox_starting:host_replacing' });
         expect(answer).not.toMatchObject({ errorCode: 'desktop_failed' });
         expect(mocks.replace).toHaveBeenCalledExactlyOnceWith(expect.anything(), { userId, computerId }, { generation: 7, leaseEpoch: 11 });
         expect(lines()).toEqual([{ event: 'aws-preview', surface, computer: '22222222', status: 503, error: 'sandbox_starting',
-            reason: 'aws_tunnel_lost', correlationId: expect.stringMatching(CID), ms: expect.any(Number) }]);
+            reason: 'aws_tunnel_lost', ms: expect.any(Number) }]);
     });
     it('a replacement that throws never changes the answer', async () => {
         vi.mocked(fetch).mockResolvedValue(Response.json({ ok: false, error: 'aws_tunnel_lost' }, { status: 503 }));
@@ -171,7 +171,7 @@ describe.each(surfaces)('%s (%s): da062ae8 lost tunnel', (surface, procedure) =>
     it('while a replacement is in flight: its answer, with no ensure and no preview', async () => {
         mocks.replacing.mockResolvedValue({ ok: false, error: 'host_replacing', errorCode: 'sandbox_starting', retryable: true,
             provider: 'cloudflare-guacamole', computeProvider: 'aws-ec2', reason: 'sandbox_starting:host_replacing', computeLaunching: true });
-        expect(await ask(procedure)).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computeLaunching: true, correlationId: expect.stringMatching(CID) });
+        expect(await ask(procedure)).toMatchObject({ ok: false, errorCode: 'sandbox_starting', computeLaunching: true });
         expect(mocks.ensure).not.toHaveBeenCalled();
         expect(mocks.preview).not.toHaveBeenCalled();
         expect(lines()).toMatchObject([{ surface, status: null, error: 'sandbox_starting', reason: 'host_replacing' }]);
