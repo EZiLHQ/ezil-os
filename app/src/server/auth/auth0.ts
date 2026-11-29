@@ -200,7 +200,24 @@ export function logoutUrl(origin: string): URL {
  * issuer, subject and optional commit attribution from verified email claims come back, never the token.
  */
 export async function verifyProjectIdToken(token: string): Promise<{ issuer: string; subject: string; expiresAt: number; gitAuthor?: GitAuthor }> {
-    const { clientId } = config();
+    const c = await retainedIdTokenClaims(token, config().clientId);
+    const gitAuthor = gitAuthorFromVerifiedClaims(c);
+    return { issuer: AUTH0_ISSUER, subject: c.sub as string, expiresAt: c.exp as number * 1000, ...(gitAuthor ? { gitAuthor } : {}) };
+}
+
+/**
+ * Re-verify an ID token another first-party app retained from its own EZiL ID sign-in (the Universe Profile Builder
+ * presenter, ../first-party/universe-profile). The same checks as `verifyProjectIdToken` with the caller's exact
+ * audience instead of OS's own client: no nonce, no expiry leeway. The email comes back only when EZiL ID verified it.
+ */
+export async function verifyRetainedIdTokenForAudience(token: string, clientId: string):
+    Promise<{ subject: string; expiresAt: number; verifiedEmail: string | null }> {
+    const c = await retainedIdTokenClaims(token, clientId);
+    const verifiedEmail = c.email_verified === true && typeof c.email === 'string' && /^[^\s@]+@[^\s@]+$/.test(c.email) ? c.email : null;
+    return { subject: c.sub as string, expiresAt: c.exp as number * 1000, verifiedEmail };
+}
+
+async function retainedIdTokenClaims(token: string, clientId: string): Promise<Record<string, unknown>> {
     try {
         if (token.length > 16384) throw new Error();
         const parts = token.split('.');
@@ -223,7 +240,6 @@ export async function verifyProjectIdToken(token: string): Promise<{ issuer: str
             // No leeway on expiry. `iat` keeps the login verifier's 60 s, so a clock behind Auth0 cannot refuse a token
             // minted a moment ago and send the person round the silent re-auth for nothing.
             || !Number.isFinite(c.exp) || c.exp <= now || !Number.isFinite(c.iat) || c.iat > now + 60 || c.iat >= c.exp) throw new Error();
-        const gitAuthor = gitAuthorFromVerifiedClaims(c);
-        return { issuer: AUTH0_ISSUER, subject: c.sub as string, expiresAt: c.exp * 1000, ...(gitAuthor ? { gitAuthor } : {}) };
+        return c;
     } catch { throw new Auth0Error('invalid_id_token'); }
 }

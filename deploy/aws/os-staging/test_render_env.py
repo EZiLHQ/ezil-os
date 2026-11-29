@@ -486,6 +486,25 @@ class DelegationEnvironmentTests(unittest.TestCase):
             with self.subTest(audience=invalid):
                 self.refused({**enabled, key: invalid}, "staging")
 
+    def test_universe_profile_tools_are_staging_only_and_need_both_public_pins(self):
+        gate, jwks, audience = (renderer.STAGING_UNIVERSE_PROFILE, renderer.STAGING_UNIVERSE_PRESENTER_JWKS,
+                                renderer.STAGING_UNIVERSE_ID_AUDIENCE)
+        stage = delegation(EZIL_DELEGATION_ISSUER="https://connect-staging.ezil.work",
+                           EZIL_DELEGATION_AUDIENCE="https://os-staging.ezil.work")
+        pins = {jwks: json.dumps({"keys": [P256_G]}, separators=(",", ":")), audience: "Synthetic_Universe-Client"}
+        self.assertNotIn(gate, renderer.validate({**self.staging, **stage}))
+        renderer.validate({**self.staging, **stage, **pins, gate: "enabled"})
+        renderer.validate({**self.staging, **stage, **pins, gate: "disabled"})
+        self.refused({**pins, gate: "enabled"}, "production")
+        self.refused({**stage, gate: "enabled"}, "staging")
+        self.refused({**stage, **pins, gate: "true"}, "staging")
+        self.refused({**stage, jwks: pins[jwks], gate: "enabled"}, "staging")
+        self.refused({**stage, **pins, gate: "enabled", "EZIL_DELEGATION_AUDIENCE": "https://other.example.invalid"}, "staging")
+        self.refused({**stage, **pins, jwks: json.dumps({"keys": [{**P256_G, "d": P256_G["x"]}]})}, "staging")
+        for invalid in ("short", "*", "a" * 129, "two,clients"):
+            with self.subTest(audience=invalid):
+                self.refused({**stage, **pins, audience: invalid}, "staging")
+
     def test_editor_switches_are_default_off_and_staging_only(self):
         first, second, controls = renderer.STAGING_EDITOR_SWITCHES
         origins = delegation(EZIL_DELEGATION_ISSUER="https://connect-staging.ezil.work",

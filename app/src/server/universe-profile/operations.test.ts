@@ -1,0 +1,99 @@
+import { describe, expect, it, vi } from 'vitest';
+
+import { MAX_RESULT_TEXT, OPERATIONS, runOperation, type OperationDeps } from './operations';
+
+const COMPUTER = '00000000-0000-4000-8000-0000000000c1';
+const SESSION = '00000000-0000-4000-8000-0000000000s1'.replace('s', 'a');
+const OPERATION = '00000000-0000-4000-8000-0000000000o1'.replace('o', 'b');
+const KEY = '00000000-0000-4000-8000-0000000000k1'.replace('k', 'd');
+
+function deps(answers: Record<string, unknown>, overrides: Partial<OperationDeps> = {}) {
+    const call = vi.fn(async (procedure: string) => {
+        const answer = answers[procedure];
+        if (answer instanceof Error) throw answer;
+        if (answer === undefined) throw Object.assign(new Error('unexpected'), { code: 'INTERNAL_SERVER_ERROR' });
+        return typeof answer === 'function' ? (answer as () => unknown)() : answer;
+    });
+    const value: OperationDeps = {
+        call, osOrigin: 'https://os-staging.ezil.work',
+        browserOpen: vi.fn(async () => ({ status: 200, body: { ok: true, runId: KEY, finalUrl: 'https://universe-staging.ezil.work/builder/profile-builder', title: 'Profile', httpStatus: 200, elapsedMs: 10 } })),
+        browserObserve: vi.fn(async () => ({ status: 200, body: { ok: true, browserSessionId: 'a'.repeat(43), expiresAt: '2026-11-29T16:00:00.000Z', observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' } })),
+        ...overrides,
+    };
+    return { value, call };
+}
+const trpcError = (code: string) => Object.assign(new Error(code), { code });
+
+describe('Universe profile operations', () => {
+    it('lists exactly the agreed ops, and only those that change something require a key', () => {
+        expect(Object.keys(OPERATIONS).sort()).toEqual(['browser.navigate', 'browser.observe', 'computer.ensure', 'computer.start',
+            'computer.status', 'editor.chat.close', 'editor.chat.open', 'editor.chat.result', 'editor.chat.send', 'editor.status']);
+        expect(Object.entries(OPERATIONS).filter(([, spec]) => spec.mutating).map(([name]) => name).sort())
+            .toEqual(['browser.navigate', 'computer.ensure', 'computer.start', 'editor.chat.close', 'editor.chat.open', 'editor.chat.send']);
+        expect(OPERATIONS['editor.chat.send'].input.safeParse({ sessionId: SESSION, text: 'x', path: '/api/trpc/x' }).success).toBe(false);
+    });
+
+    it('ensures the default computer through getOrCreateDefault', async () => {
+        const { value, call } = deps({ 'computer.getOrCreateDefault': { computer: { id: COMPUTER, name: 'Computer', userId: 'u' }, created: true } });
+        expect(await runOperation('computer.ensure', {}, KEY, value)).toEqual({ status: 200, body: { computer: { id: COMPUTER, name: 'Computer' }, created: true } });
+        expect(call).toHaveBeenCalledWith('computer.getOrCreateDefault', 'mutation', undefined);
+    });
+
+    it('closes with agentSession.close and reports closed only on the editor\'s readback', async () => {
+        const { value, call } = deps({ 'agentSession.close': { status: 'closed', reason: null } });
+        expect(await runOperation('editor.chat.close', { sessionId: SESSION }, KEY, value)).toEqual({
+            status: 200, body: { sessionId: SESSION, status: 'closed', closed: true, reason: null } });
+        expect(call).toHaveBeenCalledWith('agentSession.close', 'mutation', { sessionId: SESSION, idempotencyKey: KEY });
+        expect(call.mock.calls.some(([procedure]) => procedure === 'agentSession.cancel')).toBe(false);
+        for (const [status, reason] of [['rejected', 'not_open'], ['busy', 'session_running'], ['disconnected', 'no_connected_editor'], ['uncertain', 'no_report_in_time']]) {
+            const { value: other } = deps({ 'agentSession.close': { status, reason } });
+            expect(await runOperation('editor.chat.close', { sessionId: SESSION }, KEY, other)).toMatchObject({ body: { closed: false, status, reason } });
+        }
+    });
+
+    it('reports editor readiness only from the editor\'s own report, with the normal next click otherwise', async () => {
+        const ready = deps({ 'agentSession.models': { catalog: 'available', observedAt: '2026-11-29T15:00:00.000Z', models: [] } });
+        expect((await runOperation('editor.status', { computerId: COMPUTER }, null, ready.value)).body).toMatchObject({ ready: true, nextAction: null });
+        const idle = deps({ 'agentSession.models': { catalog: 'unavailable', reason: 'No editor is connected on this computer…', observedAt: 'x', models: [] } });
+        expect((await runOperation('editor.status', { computerId: COMPUTER }, null, idle.value)).body).toMatchObject({
+            ready: false, nextAction: { kind: 'open_code', url: `https://os-staging.ezil.work/app/desktop?computer=${COMPUTER}` } });
+    });
+
+    it('returns only the result text of that send in that session', async () => {
+        const long = 'z'.repeat(MAX_RESULT_TEXT + 5);
+        const { value } = deps({
+            'agentSession.operation': { id: OPERATION, sessionId: SESSION, kind: 'send', status: 'completed' },
+            'agentSession.events': { events: [
+                { seq: 1, kind: 'assistant', operationId: KEY, text: 'another send' },
+                { seq: 2, kind: 'assistant', operationId: OPERATION, text: long },
+            ] },
+        });
+        const result = await runOperation('editor.chat.result', { sessionId: SESSION, operationId: OPERATION }, null, value);
+        expect(result.body).toMatchObject({ status: 'completed', final: true });
+        expect((result.body as { text: string }).text).toHaveLength(MAX_RESULT_TEXT);
+        const wrong = deps({ 'agentSession.operation': { id: OPERATION, sessionId: KEY, kind: 'send', status: 'completed' } });
+        await expect(runOperation('editor.chat.result', { sessionId: SESSION, operationId: OPERATION }, null, wrong.value)).rejects.toMatchObject({ status: 404 });
+        const running = deps({ 'agentSession.operation': { id: OPERATION, sessionId: SESSION, kind: 'send', status: 'running' } });
+        expect((await runOperation('editor.chat.result', { sessionId: SESSION, operationId: OPERATION }, null, running.value)).body)
+            .toMatchObject({ final: false, text: null });
+    });
+
+    it('maps the procedures\' own refusals and never invents success', async () => {
+        for (const [code, status] of [['NOT_FOUND', 404], ['CONFLICT', 409], ['BAD_REQUEST', 400], ['UNAUTHORIZED', 501], ['INTERNAL_SERVER_ERROR', 503]] as const) {
+            const { value } = deps({ 'agentSession.send': trpcError(code) });
+            await expect(runOperation('editor.chat.send', { sessionId: SESSION, text: 'hi' }, KEY, value)).rejects.toMatchObject({ status });
+        }
+    });
+
+    it('opens the browser through the existing receiver with the key as its run id, and passes its refusals through', async () => {
+        const { value } = deps({});
+        expect(await runOperation('browser.navigate', { computerId: COMPUTER, url: 'https://universe-staging.ezil.work/builder/profile-builder' }, KEY, value))
+            .toEqual({ status: 200, body: { status: 'opened', url: 'https://universe-staging.ezil.work/builder/profile-builder', title: 'Profile', httpStatus: 200 } });
+        expect(value.browserOpen).toHaveBeenCalledWith(COMPUTER, { requestId: KEY, url: 'https://universe-staging.ezil.work/builder/profile-builder', timeoutMs: 15_000 });
+        const denied = deps({}, { browserOpen: async () => ({ status: 403, body: { ok: false, runId: KEY, error: 'destination_denied', stage: 'destination', retryable: false } }) });
+        expect(await runOperation('browser.navigate', { computerId: COMPUTER, url: 'https://evil.example' }, KEY, denied.value))
+            .toEqual({ status: 403, body: { error: { code: 'destination_denied', retryable: false } } });
+        expect((await runOperation('browser.observe', { computerId: COMPUTER }, null, value)).body)
+            .toMatchObject({ observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' });
+    });
+});

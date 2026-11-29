@@ -8,7 +8,7 @@ const editorReads = new Set([
     'agentSession.models', 'agentSession.settings', 'agentSession.control',
 ]);
 const editorWrites = new Set([
-    'agentSession.send', 'agentSession.cancel', 'agentSession.create', 'agentSession.configure', 'computer.start',
+    'agentSession.send', 'agentSession.cancel', 'agentSession.create', 'agentSession.configure', 'agentSession.close', 'computer.start',
 ]);
 
 export const EDITOR_DELEGATION_POLICY = {

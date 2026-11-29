@@ -73,6 +73,10 @@ LIFECYCLE_DEPLOYMENTS_KEY = "EZIL_AWS_LIFECYCLE_DEPLOYMENTS"
 ASSIGNMENT_RECEIPT_KEY = "UNIVERSE_ASSIGNMENT_REPO_OPEN_SECRET"
 ASSIGNMENT_PILOT_JOBS = "EZIL_ASSIGNMENT_ENROLLMENT_PILOT_JOB_IDS"
 STAGING_BROWSER_ORIGINS = "EZIL_BROWSER_TEST_ALLOWED_ORIGINS"
+# Universe Profile Builder first-party tools (app/src/server/universe-profile/presenter.ts): staging only, off by default.
+STAGING_UNIVERSE_PROFILE = "EZIL_UNIVERSE_PROFILE_TOOLS"
+STAGING_UNIVERSE_PRESENTER_JWKS = "EZIL_UNIVERSE_PRESENTER_JWKS"
+STAGING_UNIVERSE_ID_AUDIENCE = "EZIL_UNIVERSE_ID_TOKEN_AUDIENCE"
 STAGING_PREVIEW_TOKEN_V2 = "EZIL_PREVIEW_TOKEN_V2"
 BROWSER_LOCAL_CONTROL_PORTS = frozenset((3000, 3002, 4243, 8080, 8181, 8443, 9090, 9222, 9223))
 DELEGATION_PINS = ("EZIL_DELEGATION_ISSUER", "EZIL_DELEGATION_AUDIENCE",
@@ -102,6 +106,7 @@ def validate(values, environment="staging"):
     staging_keys = frozenset((
         STAGING_BROWSER_OBSERVE, STAGING_BROWSER_OPEN, STAGING_BROWSER_CONTROL, STAGING_BROWSER_ORIGINS,
         STAGING_PREVIEW_TOKEN_V2, STAGING_ONBOARDING, STAGING_MCP_AUTH0_CLIENT,
+        STAGING_UNIVERSE_PROFILE, STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE,
         ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS,
     ))
     allowed = REQUIRED | OPTIONAL | (staging_keys if environment == "staging" else frozenset())
@@ -174,6 +179,19 @@ def validate(values, environment="staging"):
             or not values.get("CLOUDFLARE_GUACAMOLE_HMAC_SECRET")
         ):
             raise RenderError(f"{feature} requires the stage OS, Worker and complete delegation pins")
+    universe = values.get(STAGING_UNIVERSE_PROFILE)
+    if universe not in (None, "enabled", "disabled"):
+        raise RenderError("Universe profile tools must be exactly enabled or disabled")
+    universe_pins = [key for key in (STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE) if key in values]
+    if universe == "enabled" and (
+        len(universe_pins) != 2 or values.get("EZIL_DELEGATION_AUDIENCE") != "https://os-staging.ezil.work"
+    ):
+        raise RenderError("Universe profile tools require the presenter JWKS, the Universe ID token audience and the staging OS")
+    if universe_pins:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", values.get(STAGING_UNIVERSE_ID_AUDIENCE, "")):
+            raise RenderError("Universe ID token audience must be one Auth0 client ID")
+        if STAGING_UNIVERSE_PRESENTER_JWKS in values:
+            delegation_jwks(values[STAGING_UNIVERSE_PRESENTER_JWKS])
     origins = values.get(STAGING_BROWSER_ORIGINS)
     if origins is not None or values.get(STAGING_BROWSER_OPEN) == "enabled":
         entries = [value for value in re.split(r"[\s,]+", origins or "") if value]

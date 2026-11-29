@@ -1,0 +1,172 @@
+/**
+ * The fixed Profile Builder tool list (receipts contract-final.md + the OS amendment) and how each one maps onto an
+ * EXISTING owner-scoped OS procedure. Nothing here takes a path, procedure name or URL from the caller: an op picks one
+ * row, its input is a closed schema, and the row calls exactly one procedure through the same tRPC router, delegation
+ * gate and ownership checks the EZiL MCP uses. Ids that are not the builder's own read as not_found.
+ *
+ * Free of `@/server/db` and `@/env`: the procedure caller and the browser receivers are injected (./dispatch.ts).
+ */
+import { z } from 'zod';
+
+const uuid = z.string().uuid();
+
+export const OPERATIONS = {
+    'computer.ensure': { mutating: true, input: z.object({}).strict() },
+    'computer.status': { mutating: false, input: z.object({ computerId: uuid }).strict() },
+    'computer.start': { mutating: true, input: z.object({ computerId: uuid }).strict() },
+    'editor.status': { mutating: false, input: z.object({ computerId: uuid }).strict() },
+    'editor.chat.open': { mutating: true, input: z.object({ computerId: uuid }).strict() },
+    'editor.chat.send': { mutating: true, input: z.object({ sessionId: uuid, text: z.string().min(1).max(16_384) }).strict() },
+    'editor.chat.result': { mutating: false, input: z.object({ sessionId: uuid, operationId: uuid }).strict() },
+    'editor.chat.close': { mutating: true, input: z.object({ sessionId: uuid }).strict() },
+    'browser.navigate': { mutating: true, input: z.object({ computerId: uuid, url: z.string().min(1).max(2048) }).strict() },
+    'browser.observe': { mutating: false, input: z.object({ computerId: uuid, browserSessionId: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional() }).strict() },
+} as const;
+export type OperationName = keyof typeof OPERATIONS;
+export const isOperation = (op: unknown): op is OperationName => typeof op === 'string' && Object.hasOwn(OPERATIONS, op);
+
+/** One procedure call as the builder, through the router's delegation gate (exactly this procedure and type). */
+export type ProcedureCall = (procedure: string, type: 'query' | 'mutation', input?: unknown) => Promise<unknown>;
+/** The existing browser receivers' JSON answer and HTTP status. */
+export interface ReceiverReply { status: number; body: unknown }
+
+export interface OperationDeps {
+    call: ProcedureCall;
+    browserOpen: (computerId: string, input: { requestId: string; url: string; timeoutMs: number }) => Promise<ReceiverReply>;
+    browserObserve: (computerId: string, input: { browserSessionId?: string }) => Promise<ReceiverReply>;
+    /** This OS's own origin, for the readiness hand-off link. */
+    osOrigin: string;
+}
+
+export interface OperationReply { status: number; body: unknown }
+
+const FINAL_OPERATION = new Set(['completed', 'finished_unverified', 'failed', 'rejected', 'refused_allowance', 'expired', 'cancelled', 'uncertain']);
+export const MAX_RESULT_TEXT = 8_000;
+const MAX_EVENT_PAGES = 5;
+
+export class OperationError extends Error {
+    constructor(readonly status: number, readonly code: string, readonly retryable = false) {
+        super(code);
+    }
+}
+
+const record = (value: unknown): Record<string, unknown> =>
+    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const text = (value: unknown) => (typeof value === 'string' ? value : null);
+const ok = (body: unknown): OperationReply => ({ status: 200, body });
+
+/** The tRPC error codes the procedures throw, onto the contract's error codes. */
+export function procedureFailure(error: unknown): OperationError {
+    const code = record(error).code;
+    switch (code) {
+        case 'NOT_FOUND': return new OperationError(404, 'not_found');
+        case 'BAD_REQUEST': return new OperationError(400, 'invalid_input');
+        case 'CONFLICT': return new OperationError(409, 'idempotency_conflict');
+        // A procedure behind a staging switch that is off (editor sessions, computer start).
+        case 'UNAUTHORIZED': case 'FORBIDDEN': return new OperationError(501, 'op_unavailable');
+        case 'TOO_MANY_REQUESTS': return new OperationError(429, 'rate_limited', true);
+        default: return new OperationError(503, 'unavailable', true);
+    }
+}
+
+async function call(deps: OperationDeps, procedure: string, type: 'query' | 'mutation', input?: unknown) {
+    try {
+        return record(await deps.call(procedure, type, input));
+    } catch (error) {
+        throw procedureFailure(error);
+    }
+}
+
+/** The assistant text of exactly this send, newest page last; at most MAX_RESULT_TEXT characters (the tail). */
+async function resultText(deps: OperationDeps, sessionId: string, operationId: string): Promise<string | null> {
+    let after = 0;
+    let found: string | null = null;
+    for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
+        const events = await call(deps, 'agentSession.events', 'query', { sessionId, after, limit: 200 });
+        const list = Array.isArray(events.events) ? events.events.map(record) : [];
+        for (const event of list) {
+            if (event.kind === 'assistant' && event.operationId === operationId && typeof event.text === 'string') found = event.text;
+        }
+        const last = list.at(-1)?.seq;
+        if (list.length < 200 || typeof last !== 'number') break;
+        after = last;
+    }
+    return found === null ? null : found.length > MAX_RESULT_TEXT ? found.slice(-MAX_RESULT_TEXT) : found;
+}
+
+function receiverReply(reply: ReceiverReply, success: (body: Record<string, unknown>) => unknown): OperationReply {
+    const body = record(reply.body);
+    if (reply.status === 200 && body.ok === true) return ok(success(body));
+    const code = typeof body.error === 'string' && /^[a-z_]{1,64}$/.test(body.error) ? body.error : 'browser_unavailable';
+    return { status: reply.status >= 400 && reply.status < 600 ? reply.status : 503,
+        body: { error: { code, retryable: body.retryable === true } } };
+}
+
+/**
+ * Run one op for the builder. `input` has already passed OPERATIONS[op].input; `idempotencyKey` is present exactly for a
+ * mutating op. Replays are the underlying record's own: the same key and input return that record as it stands now, and
+ * the same key with other input is 409.
+ */
+export async function runOperation(op: OperationName, input: Record<string, unknown>, idempotencyKey: string | null,
+    deps: OperationDeps): Promise<OperationReply> {
+    const key = idempotencyKey!;
+    switch (op) {
+        case 'computer.ensure': {
+            const out = await call(deps, 'computer.getOrCreateDefault', 'mutation');
+            const computer = record(out.computer);
+            return ok({ computer: { id: String(computer.id), name: text(computer.name) }, created: out.created === true });
+        }
+        case 'computer.status': {
+            const computer = await call(deps, 'computer.get', 'query', { id: input.computerId });
+            return ok({ computer: { id: String(computer.id), name: text(computer.name) } });
+        }
+        case 'computer.start': {
+            const row = await call(deps, 'computer.start', 'mutation', { computerId: input.computerId, idempotencyKey: key });
+            return ok({ computerId: String(row.computerId), status: text(row.status), reason: text(row.reason) });
+        }
+        case 'editor.status': {
+            // Ready only on the editor's own fresh, account-scoped report; a link is never readiness.
+            const catalog = await call(deps, 'agentSession.models', 'query', { computerId: input.computerId });
+            const ready = catalog.catalog === 'available';
+            return ok({
+                computerId: input.computerId, ready, reason: ready ? null : text(catalog.reason), observedAt: text(catalog.observedAt),
+                nextAction: ready ? null : {
+                    kind: 'open_code',
+                    url: `${deps.osOrigin}/app/desktop?computer=${encodeURIComponent(String(input.computerId))}`,
+                },
+            });
+        }
+        case 'editor.chat.open': {
+            const row = await call(deps, 'agentSession.create', 'mutation', { computerId: input.computerId, idempotencyKey: key });
+            return ok({ sessionId: text(row.sessionId), status: text(row.status), reason: text(row.reason), expiresAt: text(row.expiresAt) });
+        }
+        case 'editor.chat.send': {
+            const sent = await call(deps, 'agentSession.send', 'mutation', { sessionId: input.sessionId, text: input.text, idempotencyKey: key });
+            return ok({ operationId: String(sent.id), status: text(sent.status), reason: text(sent.reason) });
+        }
+        case 'editor.chat.result': {
+            const operation = await call(deps, 'agentSession.operation', 'query', { operationId: input.operationId });
+            if (operation.sessionId !== input.sessionId || operation.kind !== 'send') throw new OperationError(404, 'not_found');
+            const final = FINAL_OPERATION.has(String(operation.status));
+            return ok({
+                status: text(operation.status), final, reason: text(operation.reason),
+                text: final ? await resultText(deps, String(input.sessionId), String(input.operationId)) : null,
+            });
+        }
+        case 'editor.chat.close': {
+            // A real close of the session's own chat tab (agentSession.close), never an operation cancel.
+            const row = await call(deps, 'agentSession.close', 'mutation', { sessionId: input.sessionId, idempotencyKey: key });
+            return ok({ sessionId: String(input.sessionId), status: text(row.status), closed: row.status === 'closed', reason: text(row.reason) });
+        }
+        case 'browser.navigate':
+            return receiverReply(await deps.browserOpen(String(input.computerId), { requestId: key, url: String(input.url), timeoutMs: 15_000 }),
+                body => ({ status: 'opened', url: text(body.finalUrl), title: text(body.title), httpStatus: body.httpStatus ?? null }));
+        case 'browser.observe':
+            return receiverReply(await deps.browserObserve(String(input.computerId),
+                input.browserSessionId === undefined ? {} : { browserSessionId: String(input.browserSessionId) }),
+            body => ({
+                observed: text(body.observed), profileHeadingVisible: body.profileHeadingVisible === true,
+                browserSessionId: text(body.browserSessionId), expiresAt: text(body.expiresAt), universeIdentity: 'unverified',
+            }));
+    }
+}

@@ -3,8 +3,8 @@
  * computers, reached through the editor bridge (EZiL MCP CONTRACT.md v3.0).
  *
  * Reads: list / get / events / operation, plus the MCP session controls' models / settings / control.
- * Writes: send / cancel, and the controls' create / configure, each with an
- * idempotency key. Everything is owner-scoped: another person's session or
+ * Writes: send / cancel, and the controls' create / configure / close, each with an
+ * idempotency key. `close` closes the session's own chat tab and is never an operation cancel. Everything is owner-scoped: another person's session or
  * operation is NOT_FOUND, exactly like a missing one. The EZiL MCP reaches
  * these only through `delegationGate` (ezil:sessions:read / :write).
  *
@@ -16,6 +16,7 @@ import { TRPCError } from '@trpc/server';
 import { z } from 'zod';
 
 import {
+    closeSession,
     configureSession,
     createSession,
     getControl,
@@ -88,7 +89,7 @@ export const agentSessionRouter = createTRPCRouter({
 
     /** The stored outcome of an earlier start, create, or configure by this client under a key, for the MCP's retry reconciliation. */
     control: editorProcedure
-        .input(z.object({ kind: z.enum(['create', 'configure', 'start']), idempotencyKey: uuid }).strict())
+        .input(z.object({ kind: z.enum(['create', 'configure', 'close', 'start']), idempotencyKey: uuid }).strict())
         .query(({ ctx, input }) => run(() => getControl(ctx.db, { userId: ctx.user.id, clientId: clientOf(ctx) }, input))),
 
     create: editorProcedure
@@ -101,6 +102,12 @@ export const agentSessionRouter = createTRPCRouter({
             .refine((value) => value.model !== undefined || value.effort !== undefined, { message: 'Nothing to change' }))
         .mutation(({ ctx, input }) => controlCall(ctx, 'agentSession.configure', input.idempotencyKey, () =>
             configureSession(ctx.db as unknown as SessionDb, { userId: ctx.user.id, clientId: clientOf(ctx) }, input))),
+
+    /** Close the session's exact chat tab in the editor: `closed` only after the editor read back that the tab is gone. */
+    close: editorProcedure
+        .input(z.object({ sessionId: uuid, idempotencyKey: uuid }).strict())
+        .mutation(({ ctx, input }) => controlCall(ctx, 'agentSession.close', input.idempotencyKey, () =>
+            closeSession(ctx.db as unknown as SessionDb, { userId: ctx.user.id, clientId: clientOf(ctx) }, input))),
 
     send: editorProcedure
         .input(z.object({ sessionId: uuid, text: z.string().min(1).max(16_384), idempotencyKey: uuid }).strict())

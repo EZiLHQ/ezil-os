@@ -1,0 +1,43 @@
+import { mintPreviewTokenV2, PREVIEW_TOKEN_V2_HEADER } from '@/server/lib/compute/preview-token-v2';
+
+import { BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
+import { handleBrowserObserve, readSmallBody } from './receiver';
+import { resolveCloudflareBrowserTarget } from './target';
+
+type Verify = (headers: Headers, input: string, procedure: string, scope: string) => Promise<{ userId: string; clientId: string } | null>;
+
+/**
+ * The staging browser observe/control receiver with its Worker hop, for any caller that brings its own `verify`: the
+ * EZiL MCP route (EZiL-Delegation) and the Universe Profile Builder endpoint (its verified presenter).
+ */
+export function stagingBrowserObserve(request: Request, verify: Verify): Promise<Response> {
+    const secret = process.env.CLOUDFLARE_GUACAMOLE_HMAC_SECRET?.trim();
+    const stagingConfigured = process.env.EZIL_DELEGATION_ISSUER === BROWSER_STAGING_MCP
+            && process.env.EZIL_DELEGATION_AUDIENCE === BROWSER_STAGING_OS
+            && process.env.CLOUDFLARE_GUACAMOLE_WORKER_URL?.replace(/\/$/, '') === BROWSER_STAGING_WORKER
+            && Boolean(secret);
+    return handleBrowserObserve(request, {
+        enabled: stagingConfigured && process.env.EZIL_DELEGATED_BROWSER_OBSERVE === 'enabled',
+        controlEnabled: stagingConfigured && process.env.EZIL_DELEGATED_BROWSER_CONTROL === 'enabled',
+        now: Date.now,
+        verify,
+        target: (principal, computerId) => resolveCloudflareBrowserTarget(principal, computerId, 'ezil-browser-observe-v1'),
+        async observe({ userId }, computerId, target, input) {
+            const endpoint = new URL('/sandbox/' + target.sandboxId + '/browser-observe', BROWSER_STAGING_WORKER);
+            const body = JSON.stringify({ binding: target.binding, ...input });
+            const signature = mintPreviewTokenV2(secret!, {
+                ts: Date.now(), sandboxId: target.sandboxId, computerId, userId,
+                provider: 'cloudflare', store: '', generation: 0, leaseEpoch: 0,
+            }, { method: 'POST', path: endpoint.pathname, body });
+            const response = await fetch(endpoint, {
+                method: 'POST', body, signal: AbortSignal.timeout(10_000), redirect: 'error', cache: 'no-store',
+                headers: { 'content-type': 'application/json', [PREVIEW_TOKEN_V2_HEADER]: signature },
+            });
+            if (!response.ok) {
+                void response.body?.cancel().catch(() => {});
+                return { ok: false, error: "browser_unavailable" };
+            }
+            return JSON.parse(await readSmallBody(response, 'action' in input ? BROWSER_UI_RESULT_MAX_BYTES : 2048)) as unknown;
+        },
+    });
+}
