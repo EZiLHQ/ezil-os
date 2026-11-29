@@ -48,6 +48,7 @@ async function mintToken(secret = SECRET, now = Date.now()): Promise<string> {
 }
 
 interface CallLog {
+  profileEditorAdmissions: Array<{ binding: unknown; signedAt: number }>;
   aiNonces: string[];
   editorBootComputerIds: Array<string | undefined>;
   aiStored: StoredAiCredential[];
@@ -180,6 +181,7 @@ function fakeSandboxNamespace(options: {
   /** The sandbox id the Worker actually opened the DO with. */
   let openedWith = SANDBOX_NAME;
   const calls: CallLog = {
+    profileEditorAdmissions: [],
     aiNonces: [],
     editorBootComputerIds: [],
     aiStored: [],
@@ -207,6 +209,10 @@ function fakeSandboxNamespace(options: {
   let nonce: string | null = null;
   let processResult: unknown;
   const impl: Record<string, (...args: unknown[]) => Promise<unknown>> = {
+    grantProfileEditorAdmission: async (binding, signedAt) => {
+      calls.profileEditorAdmissions.push({ binding, signedAt: Number(signedAt) });
+      return { ok: true, expiresAt: Number(signedAt) + 3_600_000, requiresRestart: true };
+    },
     getAiProxyNonce: async () => nonce,
     getRunningAiProxyNonce: async () => options.aiAccountFixture?.boot ?? null,
     getAiCreditsRelay: async () => 'none',
@@ -448,6 +454,93 @@ let worker: { fetch(request: Request, env: unknown, ctx?: ExecutionContext): Pro
 
 beforeEach(async () => {
   worker = await loadWorker();
+});
+
+describe('staging Profile Builder editor admission', () => {
+  const origin = 'https://api-desktop-staging.ezil.work';
+  const userId = 'a0000001-1111-4111-8111-111111111111';
+  const computerId = 'b0000001-2222-4222-8222-222222222222';
+  const sandboxId = 'guac-a000000111114111-b000000122224222';
+  const path = '/sandbox/' + sandboxId + '/profile-editor-admission';
+  const body = JSON.stringify({ purpose: 'universe-profile-editor-v1' });
+  const identity = { userId, computerId, sandboxId, provider: 'cloudflare', generation: 0, leaseEpoch: 0, store: '' } as const;
+  const stage = { SANDBOX_HMAC_SECRET: SECRET, EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'staging',
+    EZIL_OS_BRIDGE_URL: 'https://os-staging.ezil.work', EZIL_PROFILE_EDITOR_ADMISSION: 'enabled', SANDBOX_PREVIEW_ZONE_ROOT: 'ezil.work' };
+
+  async function request(overrides: Partial<PreviewTokenV2Claims> = {}, options: {
+    secret?: string; body?: string; origin?: string; route?: string; signed?: boolean;
+  } = {}) {
+    const route = options.route ?? path;
+    const data = options.body ?? body;
+    const headers = new Headers({ 'content-type': 'application/json' });
+    if (options.signed !== false) headers.set('x-ezil-auth', await mintPreviewTokenV2(options.secret ?? SECRET,
+      { ...identity, ts: Date.now(), ...overrides }, { method: 'POST', path: route, body: data }));
+    return new Request((options.origin ?? origin) + route, { method: 'POST', headers, body: data });
+  }
+
+  function expectSleeping(calls: CallLog) {
+    expect(calls.startProcess).toHaveLength(0);
+    expect(calls.restartDesktopStack).toHaveLength(0);
+    expect(calls.aiNonces).toHaveLength(0);
+    expect(calls.exec).toBe(0);
+    expect(calls.containerFetch).toHaveLength(0);
+    expect(calls.getExposedPorts).toBe(0);
+    expect(calls.exposePort).toHaveLength(0);
+  }
+
+  it('records the exact signed placement and expiry without waking the computer', async () => {
+    for (const generation of [0, 1]) {
+      const { binding, calls } = fakeSandboxNamespace({});
+      const ts = Date.now();
+      const res = await worker.fetch(await request({ generation, ts }), { ...stage, Sandbox: binding });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ ok: true, expiresAt: ts + 3_600_000, requiresRestart: true });
+      expect(calls.profileEditorAdmissions).toEqual([{ binding: { ...identity, generation }, signedAt: ts }]);
+      expectSleeping(calls);
+    }
+  });
+
+  it('requires the primary signer, a full bound Cloudflare placement and the exact input', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    const alias = 'fixture-mission-key';
+    const marker = 'unpublished-fixture-marker';
+    const env = { ...stage, SANDBOX_MISSION_HMAC_SECRET: alias, Sandbox: binding };
+    const incoming = [
+      await request({}, { signed: false }), await request({}, { secret: alias }),
+      await request({ userId: 'a000000111114111' }), await request({ computerId: 'b000000122224222' }),
+      await request({ userId: computerId }), await request({ computerId: userId }), await request({ sandboxId: SANDBOX_NAME }),
+      await request({ provider: 'aws-ec2' }), await request({ generation: 2 }), await request({ leaseEpoch: 1 }),
+      await request({ store: 'r2' }),
+      await request({}, { body: JSON.stringify({ purpose: marker }) }),
+      await request({}, { body: JSON.stringify({ purpose: 'universe-profile-editor-v1', extra: marker }) }),
+    ];
+    const legacy = await request({}, { signed: false });
+    legacy.headers.set('authorization', 'Bearer ' + await mintToken());
+    incoming.push(legacy);
+    for (const req of incoming) {
+      const res = await worker.fetch(req, env);
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      const reply = await res.text();
+      for (const privateValue of [marker, SECRET, alias, userId, computerId]) expect(reply).not.toContain(privateValue);
+    }
+    const noPrimary = await worker.fetch(await request({}, { secret: alias }), { ...env, SANDBOX_HMAC_SECRET: undefined });
+    expect(noPrimary.status).toBeGreaterThanOrEqual(400);
+    expect(calls.profileEditorAdmissions).toHaveLength(0);
+    expectSleeping(calls);
+  });
+
+  it('requires the exact staging host, OS origin, environment and enable switch', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    for (const override of [
+      { EZIL_PROFILE_EDITOR_ADMISSION: undefined }, { EZIL_PROFILE_EDITOR_ADMISSION: 'off' },
+      { EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'production' }, { EZIL_OS_BRIDGE_URL: 'https://os.ezil.work' },
+    ]) {
+      expect((await worker.fetch(await request(), { ...stage, ...override, Sandbox: binding })).status).toBeGreaterThanOrEqual(400);
+    }
+    expect((await worker.fetch(await request({}, { origin: 'https://api-desktop.ezil.work' }), { ...stage, Sandbox: binding })).status).toBeGreaterThanOrEqual(400);
+    expect(calls.profileEditorAdmissions).toHaveLength(0);
+    expectSleeping(calls);
+  });
 });
 
 describe('isolated runtime stop for stale recovery acceptance', () => {
@@ -3866,6 +3959,47 @@ describe('AI Durable Object storage and boot lifecycle', () => {
     expect(await obj.getEditorBridgeNonce()).toBeNull();
     obj.env = { ...obj.env, EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'staging' };
     expect((await obj.aiProxyBootEnv('ezil.work', SANDBOX_NAME, sameSandboxPrefix)).EZIL_EDITOR_BRIDGE_TOKEN).toBeUndefined();
+    expect(await obj.getEditorBridgeNonce()).toBeNull();
+  });
+
+  it('dynamic admission grants only the complete signed placement; cold grant, warm replay and sync fences', async () => {
+    const { obj, values } = await object();
+    const { PROFILE_EDITOR_GRANT_KEY, PROFILE_EDITOR_TTL_MS } = await import('./profile-editor-admission');
+    const { REVERSE_IMPORT_KEY } = await import('./workspace-migration-import');
+    const binding = { userId: 'a0000001-1111-4111-8111-111111111111', computerId: 'b0000001-2222-4222-8222-222222222222',
+      sandboxId: 'guac-a000000111114111-b000000122224222', provider: 'cloudflare', generation: 1, leaseEpoch: 0, store: '' } as const;
+    Object.assign(obj.env, { EZIL_PROFILE_EDITOR_ADMISSION: 'enabled', EZIL_OS_BRIDGE_URL: 'https://os-staging.ezil.work',
+      EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'staging' });
+    const ts = Date.now() - 1000;
+    const expiry = ts + PROFILE_EDITOR_TTL_MS;
+    obj.ctx.container.running = false;
+    expect(await obj.grantProfileEditorAdmission(binding, ts)).toEqual({ ok: true, expiresAt: expiry, requiresRestart: false });
+    expect(values.has(AI_PROXY_NONCE_STORAGE_KEY)).toBe(false);
+    obj.ctx.container.running = true;
+    for (const foreign of [{ ...binding, userId: binding.userId.slice(0, -1) + '9' },
+      { ...binding, computerId: binding.computerId.slice(0, -1) + '9' }, { ...binding, generation: 0 }]) {
+      if (foreign.generation === 1) expect(await obj.grantProfileEditorAdmission(foreign, ts + 1)).toEqual({ ok: false });
+      expect((await obj.aiProxyBootEnv('ezil.work', binding.sandboxId, foreign.computerId, foreign)).EZIL_EDITOR_BRIDGE_TOKEN).toBeUndefined();
+      expect(await obj.getEditorBridgeNonce()).toBeNull();
+    }
+    expect((await obj.aiProxyBootEnv('ezil.work', binding.sandboxId, binding.computerId)).EZIL_EDITOR_BRIDGE_TOKEN).toBeUndefined();
+    const warm = await obj.getAiProxyNonce();
+    expect(await obj.grantProfileEditorAdmission(binding, ts)).toEqual({ ok: true, expiresAt: expiry, requiresRestart: true });
+    expect(await obj.getAiProxyNonce()).toBe(warm);
+    const approved = await obj.aiProxyBootEnv('ezil.work', binding.sandboxId, binding.computerId, binding);
+    const nonce = await obj.getAiProxyNonce();
+    expect(approved.EZIL_EDITOR_BRIDGE_TOKEN).toBe(await deriveEditorBridgeToken(SECRET, binding.sandboxId, nonce));
+    expect(await obj.getEditorBridgeNonce()).toBe(nonce);
+    expect(await obj.grantProfileEditorAdmission(binding, ts)).toEqual({ ok: true, expiresAt: expiry, requiresRestart: false });
+    expect(await obj.getAiProxyNonce()).toBe(nonce);
+    obj.env.EZIL_PROFILE_EDITOR_ADMISSION = 'off';
+    expect(await obj.getEditorBridgeNonce()).toBeNull();
+    obj.env.EZIL_PROFILE_EDITOR_ADMISSION = 'enabled';
+    values.set(REVERSE_IMPORT_KEY, { status: 'pending' });
+    expect(await obj.getEditorBridgeNonce()).toBeNull();
+    values.delete(REVERSE_IMPORT_KEY);
+    expect(await obj.getEditorBridgeNonce()).toBe(nonce);
+    values.set(PROFILE_EDITOR_GRANT_KEY, { ...binding, expiresAt: Date.now() - 1 });
     expect(await obj.getEditorBridgeNonce()).toBeNull();
   });
 
