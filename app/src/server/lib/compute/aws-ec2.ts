@@ -226,7 +226,7 @@ const notReady = (errorCode: string, retryable = false, error = errorCode): Ensu
  * Round 6 R2-2: one line per AWS boot decision, so a cold open beside an idle spare says why. `path` is warm (a pool
  * adopt), cold (a cold provision/replace), wait (no boot on this ask: capacity demand, a pool release first, a grant
  * pending) or none (admission refused, or rebase_required: the volume's recorded lower is not the deployment's). `reason`: adopted, or why not warm (not_pool, not_stopped, tier_free,
- * release_failed, pool_type, volume_check, no_spare, capacity, volume_attached, grant_pending), or the refusal. No id beyond 8 chars.
+ * release_failed, host_replacing, pool_type, volume_check, no_spare, capacity, volume_attached, grant_pending), or the refusal. No id beyond 8 chars.
  */
 function logAwsOpen(computerId: string, path: 'warm' | 'cold' | 'wait' | 'none', reason: string): void {
     console.info(JSON.stringify({ event: 'aws-open', computer: computerId.slice(0, 8), path, reason }));
@@ -502,8 +502,9 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
     const admitBoot = async (request: AdmissionRequest, tier: AwsTier | undefined, e: Env,
         workRef: { get(): LifecycleWork | undefined; set(work: LifecycleWork): void },
         after: { replenish?: () => Promise<void> } = {},
-        /** Round 6 R2-2: why there is no pool tier (the caller knows): not STOPPED, or a failed pool-open release. */
-        untiered: 'not_stopped' | 'release_failed' = 'not_stopped') => {
+        /** Round 6 R2-2: why there is no pool tier (the caller knows): not STOPPED, a failed pool-open release, or (da062ae8)
+         * the lost-tunnel replacement's cold preference. */
+        untiered: 'not_stopped' | 'release_failed' | 'host_replacing' = 'not_stopped') => {
         let own: CapacityDemand | null | undefined;
         // Paid compute policy v1: resolved before the admission lock, never inside it.
         const userHoursExempt = await callerUserHoursExempt(request.userId);
@@ -579,7 +580,7 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
     return {
         kind: 'aws-ec2',
 
-        async ensure(_ctx, c) {
+        async ensure(_ctx, c, opts) {
             const cfg = configured();
             if (!cfg.ok) return notReady(cfg.code);
             // Refuse before any write when a later step could not run.
@@ -737,6 +738,9 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
                     const instanceType = resizeTo ? instanceTypeForTier(resizeTo) : placement.instanceType;
                     let poolTier = placement.state === 'STOPPED' ? openTier : undefined;
                     if (placement.lastError === POOL_OPEN_RELEASE_FAILED) poolTier = undefined;
+                    // Incident da062ae8: the lost-tunnel replacement boots cold, never onto another warm spare.
+                    const coldForReplacement = opts?.preferColdHost === true && placement.state === 'STOPPED';
+                    if (coldForReplacement) poolTier = undefined;
                     if (isPoolMode(deployment) && poolTier && poolTier !== 'free' && POOL_TYPES.includes(instanceType as PoolClass['instanceType'])) {
                         if (!deps.pool) return notReady('aws_intent_invalid');
                         const volume = await deps.describer?.describeVolume?.(placement.region, placement.volumeId).catch(() => null);
@@ -808,7 +812,8 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
                                 },
                             },
                             poolTier, cfg.e, { get: () => work, set: value => { work = value; } }, afterLaunch,
-                            placement.state === 'STOPPED' && placement.lastError === POOL_OPEN_RELEASE_FAILED ? 'release_failed' : 'not_stopped',
+                            coldForReplacement ? 'host_replacing'
+                                : placement.state === 'STOPPED' && placement.lastError === POOL_OPEN_RELEASE_FAILED ? 'release_failed' : 'not_stopped',
                         );
                     } catch (error) {
                         if (error instanceof LifecycleIntentInvalidError) return notReady('aws_intent_invalid');

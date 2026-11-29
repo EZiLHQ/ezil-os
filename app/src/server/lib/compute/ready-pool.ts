@@ -93,12 +93,24 @@ function checkClass(c: PoolClass): void {
 function compatibleDeployment(c: PoolClass) {
     return c.deployment ? sql`(lifecycle_input::jsonb->>'document')::jsonb->'deployment' = ${JSON.stringify({...c.deployment, storage: {rootDeviceName:'/dev/sda1', ...c.deployment.storage}})}::jsonb` : sql`TRUE`;
 }
+/**
+ * Incident da062ae8 (2026-11-28, FIX-DESIGN §1a): the longest a ready spare stays claimable. A long-warm host
+ * accumulates held apt work (unattended-upgrades, then needrestart restarting `ezil-*` units) that runs at claim and
+ * can take the claimed computer's tunnel down. Older spares count as `unusable`, so the existing retire path
+ * (`planPool`) removes them and replenish boots a fresh one. This lowers the risk only: no age is proven safe,
+ * because the same timers also fire on cold hosts. The host-side token fix is the actual cure.
+ */
+export const POOL_MAX_SPARE_AGE_HOURS = 4;
+export const POOL_MAX_SPARE_AGE_MS = POOL_MAX_SPARE_AGE_HOURS * 60 * MINUTE;
 /** Identical readiness predicate for leasing and counting usable warm capacity. */
 function usableReady(at: string, host: ReturnType<typeof sql> = sql`ezil_compute_pool_hosts.id`) {
+    // The age cutoff is computed here and bound, like `bootStalledSql`: one value per call, never `now()`.
+    const oldest = new Date(Date.parse(at) - POOL_MAX_SPARE_AGE_MS).toISOString();
     return sql`state = 'ready' AND health = 'healthy'
                 AND instance_id IS NOT NULL
                 AND editor_ready_at IS NOT NULL AND editor_ready_at <= ${at}::timestamptz
                 AND ready_at IS NOT NULL AND ready_at <= ${at}::timestamptz
+                AND ready_at > ${oldest}::timestamptz
                 AND enrolled_at > ${at}::timestamptz - interval '10 minutes' AND enrolled_at <= ${at}::timestamptz
                 AND generation > 0 AND generation <= ${Number.MAX_SAFE_INTEGER}
                 AND leased_computer_id IS NULL AND leased_at IS NULL
@@ -144,7 +156,8 @@ export async function leasePoolHost(tx: PlacementExecutor, c: PoolClass, compute
             WHERE region = ${c.region} AND zone_id = ${c.zoneId} AND instance_type = ${c.instanceType}
                 AND ${compatibleDeployment(c)}
                 AND ${usableReady(at)}
-            ORDER BY pool_priority DESC, ready_at ASC, id ASC
+            /* Newest spare first (incident da062ae8): the least time warm is the least held host work at claim. */
+            ORDER BY pool_priority DESC, ready_at DESC, id ASC
             FOR UPDATE SKIP LOCKED LIMIT 1
         ) RETURNING *
     `));

@@ -18,7 +18,7 @@ vi.mock('@/server/billing/v2/compute-meter-observation', () => ({ recordComputeM
 vi.mock('./computer-store', () => ({ stampOpened: vi.fn(async () => {}) }));
 vi.mock('@/server/lib/ai-credential', () => ({ syncAiCredential: vi.fn() }));
 vi.mock('@/server/lib/compute/aws-preview', () => ({
-    requestAwsPreview: vi.fn(), prepareAwsPoolSession: vi.fn(async () => {}), waitForAwsPreviewPlacement: async () => false,
+    requestAwsPreview: vi.fn(), prepareAwsPoolSession: vi.fn(async () => {}), waitForAwsPreviewPlacement: async () => false, awsPreviewTunnelLost: () => undefined,
 }));
 vi.mock('@/server/api/trpc', () => {
     const t = initTRPC.context<{ user: { id: string }; db: unknown; headers: Headers }>().create();

@@ -807,6 +807,20 @@ describe('round 6 R2-2: aws-open decision lines', () => {
     ] as const)('a cold boot says why: %s', async (reason, make) => {
         expect(await open(make())).toEqual([{ event: 'aws-open', computer: id, path: 'cold', reason }]);
     });
+    it('da062ae8: the lost-tunnel replacement (preferColdHost) boots cold and says so; never leases a warm spare', async () => {
+        const s = setup({ rows: [stopped()] });
+        const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+        try {
+            await s.provider.ensure(ctx, computer, { ...options, preferColdHost: true });
+            expect(lines()).toEqual([{ event: 'aws-open', computer: id, path: 'cold', reason: 'host_replacing' }]);
+        } finally { info.mockRestore(); }
+        expect(s.pool.leasePoolHost).not.toHaveBeenCalled();
+        expect(s.starts.map(w => w.intent.operation)).not.toContain('adopt');
+        // Positive control: the same stopped computer without the flag adopts the warm spare.
+        const warm = setup({ rows: [stopped()] });
+        expect(await open(warm)).toEqual([{ event: 'aws-open', computer: id, path: 'warm', reason: 'adopted' }]);
+        expect(warm.pool.leasePoolHost).toHaveBeenCalledOnce();
+    });
     it('an attached volume releases first (wait/volume_attached); a pending grant waits (wait/grant_pending)', async () => {
         const attached = setup({ rows: [stopped()] });
         attached.volume.state = 'in-use'; attached.volume.attachments = [{ instanceId: attached.source.instanceId, state: 'attached' }];

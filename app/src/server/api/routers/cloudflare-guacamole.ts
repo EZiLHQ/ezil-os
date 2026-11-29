@@ -79,13 +79,13 @@ import {
 } from '@/server/lib/cloudflare-guacamole-provider';
 import { controlTargetFor, type ControlTarget } from '@/server/lib/compute/aws-control-auth';
 import { failureFields, failureReason, FailureDiagnosticsError } from '@/server/lib/failure-diagnostics';
-import { awsPreviewRefusal, prepareAwsPoolSession, requestAwsPreview, waitForAwsPreviewPlacement, type AwsPreviewResult } from '@/server/lib/compute/aws-preview';
+import { awsPreviewRefusal, awsPreviewTunnelLost, prepareAwsPoolSession, requestAwsPreview, waitForAwsPreviewPlacement, type AwsPreviewResult } from '@/server/lib/compute/aws-preview';
 import { isPlacementReadEnabled } from '@/server/lib/compute/aws-config';
 import { PlacementOwnerError, readPlacement, type PlacementExecutor } from '@/server/lib/compute/placement';
 import { resetCapacityAttempt } from '@/server/lib/compute/aws-pool-demand';
 import {
-    awsPreviewAnswer, awsStatusAnswer, cloudflareMigrationAnswer, computerStoppedAnswer, REVERSE_WARM_HELD, reverseMoveAnswer, reverseMoveOnOpen,
-    routeComputer, stopCooldownAnswer, withAwsFailureDiagnostics,
+    awsPreviewAnswer, awsStatusAnswer, cloudflareMigrationAnswer, computerStoppedAnswer, hostReplacementAnswer, replaceLostAwsHost, REVERSE_WARM_HELD,
+    reverseMoveAnswer, reverseMoveOnOpen, routeComputer, stopCooldownAnswer, withAwsFailureDiagnostics,
 } from './compute-dispatch';
 import type { PlacementDb } from '@/server/lib/compute/placement';
 import type { ComputeProvider } from '@/server/lib/compute/provider';
@@ -157,6 +157,18 @@ function awsAnswered<T extends { ok: boolean }>(kind: string, surface: 'desktop'
         // Round 6: the Worker's allow-listed `aws_desktop_starting` reason (config_pending, code_starting, …) when it gave one.
         ...(refusal?.detail ? { detail: code(refusal.detail) } : {}), ms: Date.now() - startedAt }));
     return answer;
+}
+
+/**
+ * Incident da062ae8 (FIX-DESIGN §1b): the one shared step after every AWS preview (desktop, app, Code). When the Worker
+ * judged this epoch's tunnel lost (`aws_tunnel_lost`, re-read as the current epoch), start the epoch's one host
+ * replacement. Awaited (a few reads, one EC2 describe, one CAS; the stop and wake run after the answer), and never
+ * changes the answer: it is already `sandbox_starting` with the launch budget.
+ */
+async function replaceOnTunnelLoss(db: unknown, computer: { userId: string; computerId: string }, preview: AwsPreviewResult | undefined): Promise<void> {
+    const lost = preview ? awsPreviewTunnelLost(preview) : undefined;
+    if (!lost) return;
+    try { await replaceLostAwsHost(db as PlacementDb, computer, lost); } catch { /* the answer stands */ }
 }
 
 /**
@@ -314,6 +326,10 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
                 creditsPending: () => aiCreditsPendingFor(ctx.user.id),
             });
             if (routed.kind === 'aws-ec2') {
+                // da062ae8: a lost-tunnel replacement in flight is the server's to drive: answer it, never wake it here.
+                const replacing = await hostReplacementAnswer(ctx.db as unknown as PlacementExecutor, computer);
+                if (replacing) return awsAnswered(routed.kind, 'desktop', input.computerId,
+                    withAwsFailureDiagnostics(replacing, correlationId, 'cloudflareGuacamole.previewUrl'), startedAt);
                 let preview: AwsPreviewResult | undefined;
                 const answer = await awsPreviewAnswer(
                     await routed.provider.ensure({ correlationId }, computer, ensureOptions),
@@ -322,6 +338,7 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
                     { wait: () => waitForAwsPreviewPlacement(ctx.db, computer, signal),
                         ensure: () => routed.provider.ensure({ correlationId }, computer, ensureOptions), signal },
                 );
+                await replaceOnTunnelLoss(ctx.db, computer, preview);
                 return awsAnswered(routed.kind, 'desktop', input.computerId,
                     withAwsFailureDiagnostics(answer, correlationId, 'cloudflareGuacamole.previewUrl'), startedAt, preview);
             }
@@ -604,9 +621,14 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
                 billingRefusal: gate.reason, provider: 'cloudflare-guacamole' as const,
             }, startedAt);
             if (routed.kind === 'aws-ec2') {
-                // Hotfix r5: a hosted-app poll never restarts a computer that just stopped.
+                // Hotfix r5: a hosted-app poll never restarts a computer that just stopped (da062ae8: except the server's own
+                // lost-tunnel stop, which `stopCooldownAnswer` never holds).
                 const held = await stopCooldownAnswer(ctx.db, computer);
                 if (held) return awsAnswered(routed.kind, 'app', input.computerId, held, startedAt);
+                // da062ae8: a lost-tunnel replacement in flight is the server's to drive: answer it, never wake it here.
+                const replacing = await hostReplacementAnswer(ctx.db as unknown as PlacementExecutor, computer);
+                if (replacing) return awsAnswered(routed.kind, 'app', input.computerId,
+                    withAwsFailureDiagnostics(replacing, correlationId, 'cloudflareGuacamole.appPreviewUrl'), startedAt);
                 let preview: AwsPreviewResult | undefined;
                 const answer = await awsPreviewAnswer(
                     await routed.provider.ensure({ correlationId }, computer, ensureOptions),
@@ -614,6 +636,7 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
                     async () => (preview = await requestAwsPreview(ctx.db, computer, { ...ensureOptions, surface: 'app' }, config, hmacSecret, correlationId)),
                     () => prepareAwsPoolSession(ctx.db, computer, ensureOptions, config, hmacSecret, correlationId),
                 );
+                await replaceOnTunnelLoss(ctx.db, computer, preview);
                 return awsAnswered(routed.kind, 'app', input.computerId,
                     withAwsFailureDiagnostics(answer, correlationId, 'cloudflareGuacamole.appPreviewUrl'), startedAt, preview);
             }
@@ -859,9 +882,14 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
                 creditsPending: () => aiCreditsPendingFor(ctx.user.id),
             });
             if (routed.kind === 'aws-ec2') {
-                // Hotfix r5: a hosted-app poll never restarts a computer that just stopped.
+                // Hotfix r5: a hosted-app poll never restarts a computer that just stopped (da062ae8: except the server's own
+                // lost-tunnel stop, which `stopCooldownAnswer` never holds).
                 const held = await stopCooldownAnswer(ctx.db, computer);
                 if (held) return awsAnswered(routed.kind, 'code', input.computerId, held, startedAt);
+                // da062ae8: a lost-tunnel replacement in flight is the server's to drive: answer it, never wake it here.
+                const replacing = await hostReplacementAnswer(ctx.db as unknown as PlacementExecutor, computer);
+                if (replacing) return awsAnswered(routed.kind, 'code', input.computerId,
+                    withAwsFailureDiagnostics(replacing, correlationId, 'cloudflareGuacamole.codePreviewUrl'), startedAt);
                 // WARM-118: after the ownership and billing gates, the (never-throwing) credential sync overlaps the
                 // first ensure. Both settle before any preview or relay preparation; an ensure rejection is rethrown
                 // only once the sync has drained, so nothing is left running. Cloudflare keeps its order below.
@@ -876,6 +904,7 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
                     { wait: () => waitForAwsPreviewPlacement(ctx.db, computer, signal),
                         ensure: () => routed.provider.ensure({ correlationId }, computer, ensureOptions), signal },
                 );
+                await replaceOnTunnelLoss(ctx.db, computer, preview);
                 // Per-tab folder continuity: the Worker's code passes through the preview allowlist (aws-preview.ts);
                 // a hint this app refused says `invalid` here. Only on an open, never on a refusal.
                 const folded = answer.ok ? { ...answer, ...folderAnswer((answer as { codeFolder?: unknown }).codeFolder) } : answer;
