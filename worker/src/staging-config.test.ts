@@ -69,8 +69,10 @@ describe('staging Worker resources and routes', () => {
       AWS_ORIGIN_ZONE: 'ezil.work',
       AWS_ORIGIN_ZONE_ALLOWLIST: 'ezil.work',
       EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'staging',
+      EZIL_PROFILE_EDITOR_ADMISSION: 'enabled',
     });
     expect(config.vars.EZIL_EDITOR_BRIDGE_ENVIRONMENT).toBeUndefined();
+    expect(config.vars.EZIL_PROFILE_EDITOR_ADMISSION).toBeUndefined();
     expect(config.vars.EZIL_OS_BRIDGE_URL).toBeUndefined();
     expect(staging.vars.EZIL_OS_BRIDGE_URL).toBeUndefined();
     expect(config.vars.EZIL_EDITOR_BRIDGE_TARGETS).toBeUndefined();
