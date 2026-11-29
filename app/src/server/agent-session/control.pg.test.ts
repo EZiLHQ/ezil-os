@@ -1231,6 +1231,82 @@ describe.skipIf(!URL_)('EZiL MCP session controls on Postgres', () => {
             });
         });
 
+        describe('first-party closeSession', () => {
+            const capable = { closeSession: true };
+            const close = (sessionId: string, idempotencyKey = randomUUID()) =>
+                control.closeSession(h.db as never, caller, { sessionId, idempotencyKey }, fast);
+            const closed = (delivery: Delivery, sessionResource: string) => ({
+                operationId: delivery.operationId, attemptId: delivery.attemptId, status: 'closed', sessionResource, observedAt: Date.now(),
+            });
+
+            it('closes only the requested chat after the current editor confirms its resource and attempt, and replays the result', async () => {
+                const { owner, epoch, sessions, resources } = await connect2();
+                await p2(owner, epoch, capable);
+                const key = randomUUID();
+                const pending = close(sessions[0]!, key);
+                const { delivery } = await untilDelivered(owner, epoch, 'close', () => capable);
+                expect(delivery).toMatchObject({ kind: 'close', sessionResource: resources[0], attemptId: expect.any(String) });
+                const report = closed(delivery, resources[0]!);
+                expect((await p2(owner, epoch, { ...capable, reports: [{ ...report, attemptId: randomUUID() }] })).applied).toBe(0);
+                expect((await sessionRow(sessions[0]!)).open).toBe(true);
+                expect((await p2(owner, epoch, { ...capable, reports: [report] })).applied).toBe(1);
+                const result = await pending;
+                expect(result).toMatchObject({ id: delivery.operationId, kind: 'close', status: 'closed', sessionId: sessions[0] });
+                expect(await sessionRow(sessions[0]!)).toMatchObject({ open: false, present: true, resource: resources[0] });
+                expect((await sessionRow(sessions[1]!)).open).toBe(true);
+                expect(await close(sessions[0]!, key)).toEqual(result);
+                expect(await controlRows(client`idempotency_key = ${key}::uuid`)).toHaveLength(1);
+                const replay = await p2(owner, epoch, { ...capable, reports: [report] });
+                expect(replay.applied).toBe(0);
+                expect(replay.deliver).toEqual([]);
+            });
+
+            it('keeps both chats open and marks the operation uncertain when the editor confirms the sibling resource', async () => {
+                const { owner, epoch, sessions, resources } = await connect2();
+                await p2(owner, epoch, capable);
+                const before = await untouched();
+                const pending = close(sessions[0]!);
+                const { delivery } = await untilDelivered(owner, epoch, 'close', () => capable);
+                await p2(owner, epoch, { ...capable, reports: [closed(delivery, resources[1]!)] });
+                expect(await pending).toMatchObject({ kind: 'close', status: 'uncertain', reason: 'close_readback_mismatch', sessionId: sessions[0] });
+                expect(await untouched()).toBe(before);
+            });
+
+            it('never hands close to an older protocol-2 editor that omits the capability', async () => {
+                const { owner, epoch, sessions } = await connect2();
+                const key = randomUUID();
+                const pending = close(sessions[0]!, key);
+                // Wait until the request is recorded so the legacy poll actually has a close to consider.
+                await vi.waitFor(async () => {
+                    expect(await controlRows(client`idempotency_key = ${key}::uuid`)).toHaveLength(1);
+                }, { interval: 10 });
+                // A pre-close OS reader selects status='queued' and treats unknown kinds as create.
+                expect((await controlRows(client`idempotency_key = ${key}::uuid`))[0]!.status).toBe('close_queued');
+                const old = await p2(owner, epoch);
+                expect(old.deliver.some((delivery) => delivery.kind === 'close')).toBe(false);
+                expect(await pending).toMatchObject({ status: 'rejected', reason: 'editor_close_unsupported' });
+                expect((await sessionRow(sessions[0]!)).open).toBe(true);
+            });
+
+            it('returns busy for a running chat without a delivery or session change', async () => {
+                const { owner, epoch, sessions } = await connect2(undefined, 'running');
+                await p2(owner, epoch, capable);
+                const before = await untouched();
+                expect(await close(sessions[0]!)).toMatchObject({ kind: 'close', status: 'busy' });
+                expect((await p2(owner, epoch, capable)).deliver).toEqual([]);
+                expect(await untouched()).toBe(before);
+            });
+
+            it('returns NOT_FOUND for another user\'s chat without storing a close operation', async () => {
+                const { sessions } = await connect2();
+                const input = { sessionId: sessions[0]!, idempotencyKey: randomUUID() };
+                await expect(control.closeSession(h.db as never, { ...caller, userId: bob }, input, fast))
+                    .rejects.toMatchObject({ code: 'NOT_FOUND' });
+                expect(await controlRows(client`idempotency_key = ${input.idempotencyKey}::uuid`)).toHaveLength(0);
+                expect((await sessionRow(input.sessionId)).open).toBe(true);
+            });
+        });
+
         describe('agentSession.configure', () => {
             const cfg = (sessionId: string, model = 'ezil/kimi-k3', key = randomUUID()) =>
                 write('agentSession.configure', { sessionId, model, idempotencyKey: key });

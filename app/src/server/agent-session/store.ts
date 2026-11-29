@@ -370,12 +370,13 @@ export const EDITOR_REPORTS = ['not_delivered', 'expired', 'rejected', 'running'
 export type EditorReportStatus = (typeof EDITOR_REPORTS)[number];
 
 /** Protocol 2 adds one report: a create or configure the editor carried out, with what the runtime read back. */
-export const EDITOR_REPORTS_V2 = [...EDITOR_REPORTS, 'applied'] as const;
+export const EDITOR_REPORTS_V2 = [...EDITOR_REPORTS, 'applied', 'closed'] as const;
 
 export interface EditorReport {
     operationId: string;
     attemptId: string;
-    status: EditorReportStatus | 'applied';
+    status: EditorReportStatus | 'applied' | 'closed';
+    observedAt?: number;
     reason?: string;
     requestId?: string;
     mode?: string;
@@ -408,6 +409,7 @@ export interface EditorSync {
     sessions?: EditorSession[];
     reports?: EditorReport[];
     catalog?: CatalogReport;
+    closeSession?: true;
 }
 
 export interface SyncOptions {
@@ -626,7 +628,7 @@ export async function syncEditor(db: SessionDb, computer: { id: string; userId: 
         await finalize(tx, expired, 'expired');
 
         // Controls first (protocol 2 bodies only): a create or configure is judged against the same owner and epoch as a send.
-        const controlDeliveries = proto2 && body.protocol === 2 ? await handOutControls(tx, computer, epoch, now) : [];
+        const controlDeliveries = proto2 && body.protocol === 2 ? await handOutControls(tx, computer, epoch, now, body.closeSession === true) : [];
 
         // Fair handout: at most one operation per session per sync (a cancel first), only work of the
         // computer's current owner in a session that is theirs and present, ready (not backed off) and
@@ -686,7 +688,7 @@ async function applyReport(tx: SqlExecutor, computer: { id: string; userId: stri
     const op = rows[0]!;
     const current = String(op.status) as Stored;
     // `applied` is a control answer: it never moves a send or a cancel.
-    if (report.status === 'applied') return false;
+    if (report.status === 'applied' || report.status === 'closed') return false;
     const from = (op.kind === 'send' ? SEND_FROM : CANCEL_FROM)[report.status];
     if (!from || !from.includes(current)) return false;
     const sessionId = String(op.session_id);

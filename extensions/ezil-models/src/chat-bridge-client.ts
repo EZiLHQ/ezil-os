@@ -36,7 +36,7 @@ const MAX_RESPONSE_CHARS = 16_000;
 const OWNER = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 export type ReportStatus = 'not_delivered' | 'expired' | 'rejected' | 'running' | 'cancel_requested' | 'completed' | 'cancelled'
-    | 'finished_unverified' | 'failed' | 'uncertain' | 'applied';
+    | 'finished_unverified' | 'failed' | 'uncertain' | 'applied' | 'closed';
 
 /** A report before it is tied to its attempt. */
 export interface Report {
@@ -58,7 +58,7 @@ export interface Delivery {
     operationId: string;
     attemptId: string;
     deliverWithinMs: number;
-    kind: 'send' | 'cancel' | 'create' | 'configure';
+    kind: 'send' | 'cancel' | 'create' | 'configure' | 'close';
     /** Absent for `create`. */
     sessionResource: string;
     text?: string;
@@ -70,8 +70,8 @@ export interface Delivery {
 }
 
 type SyncReply =
-    | { ok: true; protocol?: number; owner: 'self'; epoch: number; pollMs: number; deliver: Delivery[] }
-    | { ok: true; protocol?: number; owner: 'other'; pollMs: number };
+    | { ok: true; protocol?: number; closeSession?: boolean; owner: 'self'; epoch: number; pollMs: number; deliver: Delivery[] }
+    | { ok: true; protocol?: number; closeSession?: boolean; owner: 'other'; pollMs: number };
 
 /**
  * One catalog row, in the MCP proposal's shape. Effort is per model here: `efforts` is empty, `configuredEffort` is
@@ -203,6 +203,8 @@ export class ChatBridgeClient {
     /** What the workbench speaks (hello) and what OS last answered with; protocol 2 needs both. */
     private workbench = 1;
     private os = 1;
+    private osCanClose = false;
+    private workbenchCanClose = false;
     private claimedEpoch = 0;
     private ticks = 0;
     /** Fixed by the first `hello` (before the first sync) and never changed: OS keys the lease and every report on it. */
@@ -271,6 +273,7 @@ export class ChatBridgeClient {
             const hello = await this.call({ op: 'hello' }) as View | undefined;
             if (!hello || hello.ok !== true || (hello.protocol !== 1 && hello.protocol !== 2)) return IDLE_MS;
             this.workbench = hello.protocol;
+            this.workbenchCanClose = hello.closeSession === true;
             if (this.ownerId === null) {
                 this.ownerId = ownerIdFor(this.deps.ownerId, hello.unattended === true);
                 if (this.ownerId !== this.deps.ownerId) this.deps.log('[chat-bridge] this window is the private unattended workbench');
@@ -284,13 +287,20 @@ export class ChatBridgeClient {
         this.seq += 1;
         const protocol = this.protocol();
         const body: Record<string, unknown> = { protocol, ownerId: this.ownerId, epoch: this.epoch, seq: this.seq };
+        if (protocol === 2 && this.osCanClose && this.workbenchCanClose) body.closeSession = true;
         if (this.epoch > 0 && this.claimedEpoch === this.epoch && (this.ticks % SESSIONS_EVERY === 1 || this.ticks <= 2)) {
             const sessions = await this.sessions(protocol);
             if (sessions) body.sessions = sessions;
             if (protocol === 2) body.catalog = await this.catalog();
         }
         const sending = this.reports.splice(0, MAX_REPORTS);
-        if (sending.length) body.reports = sending;
+        if (sending.length) {
+            // An OS rollback may no longer accept close receipts. Report an unverified outcome in
+            // that case so syncing can continue; never resend the command.
+            body.reports = this.osCanClose ? sending : sending.map(report => report.status === 'closed'
+                ? { operationId: report.operationId, attemptId: report.attemptId, status: 'uncertain', reason: 'close_receipt_unsupported' }
+                : report);
+        }
 
         const reply = await this.sync(body);
         if (!reply) {
@@ -300,6 +310,7 @@ export class ChatBridgeClient {
         }
         if (!this.consentCurrent()) return IDLE_MS;
         this.os = reply.protocol === 2 ? 2 : 1;
+        this.osCanClose = reply.closeSession === true;
         if (reply.owner === 'other') {
             this.lose();
             return Math.max(reply.pollMs, 1_000);
@@ -348,6 +359,7 @@ export class ChatBridgeClient {
             return null;
         }
         if (response.status !== 200) {
+            if (response.status === 400) this.osCanClose = false;
             this.deps.log(`[chat-bridge] sync refused: HTTP ${response.status}`);
             return null;
         }
@@ -418,7 +430,7 @@ export class ChatBridgeClient {
     private async deliver(delivery: Delivery, receivedAt: number): Promise<void> {
         if (!this.consentCurrent()) return;
         const attempt = delivery.attemptId;
-        if (delivery.kind === 'create' || delivery.kind === 'configure') {
+        if (delivery.kind === 'create' || delivery.kind === 'configure' || delivery.kind === 'close') {
             this.report(await this.control(delivery, receivedAt), attempt);
             return;
         }
@@ -455,7 +467,11 @@ export class ChatBridgeClient {
             await this.finish(delivery.sessionResource, report, attempt);
             return;
         }
-        const target = delivery.targetOperationId!;
+        if (delivery.kind !== 'cancel' || !delivery.targetOperationId) {
+            this.report({ operationId: delivery.operationId, status: 'rejected', reason: 'unsupported_kind' }, attempt);
+            return;
+        }
+        const target = delivery.targetOperationId;
         let view: View | undefined;
         try {
             view = await this.call({ op: 'cancel', ...this.fence(), commandId: target }) as View | undefined;
@@ -499,6 +515,22 @@ export class ChatBridgeClient {
         if (delivery.kind === 'configure' && delivery.model === undefined) return { operationId, status: 'rejected', reason: 'nothing_to_change' };
         const deliverWithinMs = Math.max(0, Math.floor(delivery.deliverWithinMs - (Date.now() - receivedAt)));
         try {
+            if (delivery.kind === 'close') {
+                if (!this.osCanClose || !this.workbenchCanClose || !delivery.sessionResource) {
+                    return { operationId, status: 'rejected', reason: 'editor_close_unsupported' };
+                }
+                const view = await this.call({ op: 'close', ...this.fence(), commandId: operationId,
+                    sessionResource: delivery.sessionResource, deliverWithinMs }) as View | undefined;
+                if (view?.status === 'closed' && view.ok === true && view.kind === 'close'
+                    && view.commandId === operationId && view.sessionResource === delivery.sessionResource
+                    && Number.isSafeInteger(view.observedAt) && Number(view.observedAt) >= 0) {
+                    return { operationId, status: 'closed', sessionResource: delivery.sessionResource, observedAt: Number(view.observedAt) };
+                }
+                const report = controlReport(operationId, view);
+                // A model/configuration readback can never confirm closure.
+                return report.status === 'applied' || view?.status === 'closed'
+                    ? { operationId, status: 'uncertain', reason: 'close_readback_mismatch' } : report;
+            }
             return controlReport(operationId, await this.call(delivery.kind === 'create'
                 ? { op: 'create', ...this.fence(), commandId: operationId, deliverWithinMs, ...(delivery.model !== undefined ? { model: delivery.model } : {}) }
                 : { op: 'setModel', ...this.fence(), commandId: operationId, sessionResource: delivery.sessionResource, model: delivery.model, deliverWithinMs,

@@ -53,10 +53,10 @@ export type CatalogReport =
 export interface ControlDelivery {
     operationId: string;
     attemptId: string;
-    kind: 'create' | 'configure';
+    kind: 'create' | 'configure' | 'close';
     deliverWithinMs: number;
     model?: string;
-    /** `configure` only: the target session. */
+    /** The exact target for configure or close. */
     sessionResource?: string;
     /** `configure` only, and only for a session OS created (docs/EDITOR-BRIDGE-PROTOCOL-2.md, `reveal`). */
     reveal?: true;
@@ -74,7 +74,7 @@ export async function storeCatalog(tx: SqlExecutor, computerId: string, now: SQL
 export async function controlReassigned(tx: SqlExecutor, computer: { id: string; userId: string }, now: SQL): Promise<void> {
     await tx.execute(sql`/* control-sync:reassigned-queued */
         UPDATE public.ezil_control_operations SET status = 'rejected', reason = 'computer_reassigned', attempt_id = NULL, updated_at = ${now}
-        WHERE computer_id = ${computer.id}::uuid AND user_id <> ${computer.userId}::uuid AND status = 'queued'`);
+        WHERE computer_id = ${computer.id}::uuid AND user_id <> ${computer.userId}::uuid AND status IN ('queued', 'close_queued')`);
     await tx.execute(sql`/* control-sync:reassigned-held */
         UPDATE public.ezil_control_operations SET status = 'uncertain', reason = 'computer_reassigned', attempt_id = NULL, updated_at = ${now}
         WHERE computer_id = ${computer.id}::uuid AND user_id <> ${computer.userId}::uuid AND status = 'delivered'`);
@@ -91,9 +91,9 @@ export async function expireControls(tx: SqlExecutor, now: SQL, scope: SQL): Pro
     const rows = await tx.execute(sql`/* control-sync:expire */
         UPDATE public.ezil_control_operations c SET
             status = CASE WHEN c.kind = 'create' THEN 'expired' WHEN ${busy} THEN 'busy' ELSE 'failed' END,
-            reason = CASE WHEN c.kind = 'configure' AND ${busy} THEN 'session_running' ELSE 'deadline_passed' END,
+            reason = CASE WHEN c.kind IN ('configure','close') AND ${busy} THEN 'session_running' ELSE 'deadline_passed' END,
             attempt_id = NULL, updated_at = ${now}
-        WHERE c.status = 'queued' AND c.expires_at IS NOT NULL AND c.expires_at <= ${now} AND ${scope}
+        WHERE c.status IN ('queued', 'close_queued') AND c.expires_at IS NOT NULL AND c.expires_at <= ${now} AND ${scope}
         RETURNING c.id`);
     return rows.length;
 }
@@ -102,7 +102,7 @@ export async function expireControls(tx: SqlExecutor, now: SQL, scope: SQL): Pro
 export async function overdueConfigures(tx: SqlExecutor, now: SQL, scope: SQL): Promise<number> {
     const rows = await tx.execute(sql`/* control-sync:overdue-configure */
         UPDATE public.ezil_control_operations c SET status = 'uncertain', reason = 'no_report_in_time', attempt_id = NULL, updated_at = ${now}
-        WHERE c.status = 'delivered' AND c.kind = 'configure' AND c.expires_at + ${ms(CONFIGURE_REPORT_GRACE_MS)} <= ${now} AND ${scope}
+        WHERE c.status = 'delivered' AND c.kind IN ('configure','close') AND c.expires_at + ${ms(CONFIGURE_REPORT_GRACE_MS)} <= ${now} AND ${scope}
         RETURNING c.id`);
     return rows.length;
 }
@@ -125,16 +125,23 @@ export async function controlLifecycle(tx: SqlExecutor, computer: { id: string }
  * session is open and idle in the editor's last report and has no send queued or with the editor (the editor re-checks and
  * answers `busy`; a configure is never held for it). Reveal comes from the database only: `created_by_os`.
  */
-export async function handOutControls(tx: SqlExecutor, computer: { id: string; userId: string }, epoch: number, now: SQL): Promise<ControlDelivery[]> {
+export async function handOutControls(tx: SqlExecutor, computer: { id: string; userId: string }, epoch: number, now: SQL, closeSession: boolean): Promise<ControlDelivery[]> {
+    // Earlier extensions treat unknown delivery kinds as cancel. Never hand them a close.
+    const refuseUnsupported = closeSession ? sql`` : sql`unsupported AS (
+        UPDATE public.ezil_control_operations SET status = 'rejected', reason = 'editor_close_unsupported', updated_at = ${now}
+        WHERE computer_id = ${computer.id}::uuid AND user_id = ${computer.userId}::uuid AND kind = 'close' AND status = 'close_queued'
+    ),`;
     const handed = await tx.execute(sql`/* control-sync:handout */
-        WITH picked AS (
+        WITH ${refuseUnsupported} picked AS (
             SELECT c.id FROM public.ezil_control_operations c
-            WHERE c.computer_id = ${computer.id}::uuid AND c.user_id = ${computer.userId}::uuid AND c.status = 'queued'
+            WHERE c.computer_id = ${computer.id}::uuid AND c.user_id = ${computer.userId}::uuid AND c.status IN ('queued', 'close_queued')
               AND c.not_before <= ${now} AND c.expires_at > ${now}
-              AND (c.kind = 'create' OR (
+              AND (c.kind = 'create' OR ((c.kind = 'configure' OR (c.kind = 'close' AND ${closeSession})) AND
                     EXISTS (SELECT 1 FROM public.ezil_agent_sessions s WHERE s.id = c.session_id AND s.computer_id = ${computer.id}::uuid
                         AND s.user_id = ${computer.userId}::uuid AND s.present
-                        AND ((s.open AND s.status = 'idle') OR (s.created_by_os IS TRUE AND s.status IN ('idle', 'unknown'))))
+                        AND ((s.open AND s.status = 'idle')
+                            OR (s.created_by_os IS TRUE AND s.status IN ('idle', 'unknown'))
+                            OR (c.kind = 'close' AND s.status IN ('idle', 'unknown'))))
                     AND NOT EXISTS (SELECT 1 FROM public.ezil_agent_operations o WHERE o.session_id = c.session_id
                         AND o.status IN ('queued', 'delivered', 'running', 'cancel_requested'))))
             ORDER BY c.created_at, c.id
@@ -144,7 +151,7 @@ export async function handOutControls(tx: SqlExecutor, computer: { id: string; u
         UPDATE public.ezil_control_operations c
         SET status = 'delivered', delivered_epoch = ${epoch}, attempt_id = gen_random_uuid(), attempts = COALESCE(c.attempts, 0) + 1,
             delivered_at = ${now}, updated_at = ${now}
-        WHERE c.id IN (SELECT id FROM picked) AND c.status = 'queued'
+        WHERE c.id IN (SELECT id FROM picked) AND c.status IN ('queued', 'close_queued')
         RETURNING c.id, c.kind, c.attempt_id, c.requested_model, c.created_at,
             GREATEST(0, floor(extract(epoch FROM (c.expires_at - ${now})) * 1000))::bigint AS within_ms,
             (SELECT s.resource FROM public.ezil_agent_sessions s WHERE s.id = c.session_id) AS resource,
@@ -152,13 +159,13 @@ export async function handOutControls(tx: SqlExecutor, computer: { id: string; u
     return Array.from(handed)
         .sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)) || String(a.id).localeCompare(String(b.id)))
         .map((row): ControlDelivery => {
-            const configure = row.kind === 'configure';
+            const kind = row.kind as ControlDelivery['kind'];
             return {
-                operationId: String(row.id), attemptId: String(row.attempt_id), kind: configure ? 'configure' : 'create',
+                operationId: String(row.id), attemptId: String(row.attempt_id), kind,
                 deliverWithinMs: Number(row.within_ms),
                 ...(typeof row.requested_model === 'string' ? { model: row.requested_model } : {}),
-                ...(configure ? { sessionResource: String(row.resource) } : {}),
-                ...(configure && row.created_by_os === true ? { reveal: true as const } : {}),
+                ...(kind !== 'create' ? { sessionResource: String(row.resource) } : {}),
+                ...(kind === 'configure' && row.created_by_os === true ? { reveal: true as const } : {}),
             };
         });
 }
@@ -168,7 +175,7 @@ interface Outcome { status: string; reason: string | null }
 const reasonOr = (report: EditorReport, fallback: string) => report.reason ?? fallback;
 
 /** What a definite editor answer (anything but `applied`) means for each kind, onto the frozen statuses. Null: not a control answer. */
-export function controlOutcome(kind: 'create' | 'configure', report: EditorReport): Outcome | 'requeue' | null {
+export function controlOutcome(kind: ControlDelivery['kind'], report: EditorReport): Outcome | 'requeue' | null {
     switch (report.status) {
         case 'not_delivered':
             if (kind === 'create') return 'requeue';
@@ -212,9 +219,26 @@ export async function applyControlReport(tx: SqlExecutor, computer: { id: string
     if (rows.length !== 1 || rows[0]!.status !== 'delivered') return false;
     const op = rows[0]!;
     const id = String(op.id);
-    const kind = op.kind === 'configure' ? 'configure' : 'create';
+    const kind = op.kind as ControlDelivery['kind'];
+
+    if (report.status === 'closed') {
+        if (kind !== 'close') return false;
+        // Closing ends this pane only. Keep the transcript, session record and all other panes.
+        const updated = report.sessionResource && Number.isSafeInteger(report.observedAt)
+            ? await tx.execute(sql`/* control-sync:close-session */
+                UPDATE public.ezil_agent_sessions SET open = false, status = 'unknown', model = NULL, model_at = ${now}, seen_at = ${now}
+                WHERE id = ${String(op.session_id)}::uuid AND resource = ${report.sessionResource}
+                    AND computer_id = ${computer.id}::uuid AND user_id = ${computer.userId}::uuid RETURNING id`)
+            : [];
+        const verified = updated.length === 1;
+        await tx.execute(sql`/* control-sync:closed */
+            UPDATE public.ezil_control_operations SET status = ${verified ? 'closed' : 'uncertain'},
+                reason = ${verified ? null : 'close_readback_mismatch'}, attempt_id = NULL, updated_at = ${now} WHERE id = ${id}::uuid`);
+        return true;
+    }
 
     if (report.status === 'applied') {
+        if (kind === 'close') return false;
         const model = typeof report.model === 'string' ? report.model : null;
         if (kind === 'create') {
             // A created session is OS's only if it is new to OS and the editor says it holds no request: anything else
