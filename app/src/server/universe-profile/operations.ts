@@ -109,7 +109,11 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
         }
         case 'computer.start': {
             const row = await call(deps, 'computer.start', 'mutation', { computerId: input.computerId, idempotencyKey: key });
-            return ok({ computerId: String(row.computerId), status: text(row.status), reason: text(row.reason) });
+            return ok({ computerId: String(row.computerId), status: text(row.status), reason: text(row.reason),
+                ...(row.reason === 'editor_owner_restart_required' ? { nextAction: {
+                    kind: 'owner_stop_then_start', guidance: 'Save your work, stop your computer in EZiL OS, then request a fresh start in Profile Builder.',
+                } } : {}),
+            });
         }
         case 'editor.status': {
             // Ready only on the editor's own fresh, account-scoped report; a link is never readiness. `agentSession.models`
@@ -123,7 +127,8 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({
                 computerId: input.computerId, editor: connected ? 'connected' : 'not_connected', ready, reason, observedAt: text(catalog.observedAt),
                 nextAction: connected ? null : {
-                    kind: 'open_code',
+                    kind: 'open_code', setting: 'ezil.chatBridge.enabled',
+                    guidance: 'Open Code and enable EZiL Chat Bridge in your own settings if you want Profile Builder to control this editor.',
                     url: `${deps.osOrigin}/app/code?computer=${encodeURIComponent(String(input.computerId))}`,
                 },
             });

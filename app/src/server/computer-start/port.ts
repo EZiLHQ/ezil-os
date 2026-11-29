@@ -48,7 +48,7 @@ export function startPort(db: Db, computer: ComputerRef): StartPort {
             const gate = await gateComputerStart({ deps, ...computer, kind: route.kind, instanceType: route.instanceType, now: deps.now() });
             return gate.allowed ? { allowed: true } : { allowed: false, reason: gate.reason };
         },
-        async boot(): Promise<BootOutcome> {
+        async boot(_route, profileEditorGeneration): Promise<BootOutcome> {
             const target = current();
             const config = resolveCloudflareGuacamoleConfig();
             const hmacSecret = process.env.CLOUDFLARE_GUACAMOLE_HMAC_SECRET?.trim() ?? '';
@@ -66,7 +66,9 @@ export function startPort(db: Db, computer: ComputerRef): StartPort {
                 }
                 return { state: 'failed', reason: result.errorCode };
             }
-            const result = await target.provider.ensure({ correlationId }, computer, options, 'complete');
+            const result = profileEditorGeneration === undefined
+                ? await target.provider.ensure({ correlationId }, computer, options, 'complete')
+                : await target.provider.ensure({ correlationId }, computer, options, 'complete', profileEditorGeneration);
             if (cloudflareMigrationAnswer(result)) return { state: 'failed', reason: 'computer_migrating' };
             if (!result.ok) {
                 // The Worker can time out its readiness wait after the DO already accepted the boot.

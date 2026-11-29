@@ -13,6 +13,7 @@ import { stagingBrowserObserve } from '@/server/browser-observe/staging';
 import { BROWSER_OPEN_PROCEDURE } from '@/server/browser-open/contract';
 import { stagingBrowserOpen } from '@/server/browser-open/staging';
 import { handleProfileTools, MAX_BODY_BYTES } from '@/server/universe-profile/endpoint';
+import { admitProfileEditor } from '@/server/universe-profile/editor-admission';
 import type { ReceiverReply } from '@/server/universe-profile/operations';
 import { PRESENTER_ISSUER, presenterConfig, presenterEnabled, verifyPresenter } from '@/server/universe-profile/presenter';
 
@@ -69,6 +70,9 @@ export async function POST(request: Request): Promise<Response> {
                 async call(procedure, type, input) {
                     const ctx: TRPCContext = {
                         db, user, headers: new Headers(),
+                        ...(procedure === 'computer.start' && type === 'mutation' ? {
+                            prepareProfileEditor: (computerId, provider) => admitProfileEditor(db, userId, computerId, provider),
+                        } : {}),
                         delegation: { status: 'accepted', type, call: { jti, clientId: CLIENT_ID, userId, procedure } },
                     };
                     const [scope, name] = procedure.split('.') as [string, string];

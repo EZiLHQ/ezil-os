@@ -52,6 +52,8 @@ export interface TRPCContext {
     user: User | null;
     headers: Headers;
     delegation?: DelegationState;
+    /** Installed only by the verified staging Universe presenter on its computer.start mutation. */
+    prepareProfileEditor?: import('@/server/computer-start/start').PrepareProfileEditor;
 }
 
 export type { TrpcDelegationRequest };
