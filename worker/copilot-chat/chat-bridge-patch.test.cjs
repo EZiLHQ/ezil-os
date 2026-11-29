@@ -34,6 +34,9 @@ test('[chat-bridge] adds exactly its two hunks to the real workbench.js, inert b
         assert.equal(verify.status, 0, verify.stderr);
 
         const patched = fs.readFileSync(path.join(root, wb), 'utf8');
+        // The close control uses the same native lookup as ChatWidgetService's own reveal operation.
+        assert.ok(patched.includes('findExistingChatEditorByUri(e){for(let t of this.editorGroupsService.groups)for(let i of t.editors)if(i instanceof Cc&&xe(i.sessionResource,e))return{editor:i,group:t}}'));
+        assert.ok(patched.includes('static{this.TypeID="workbench.input.chatSession"}'));
         // The script inlines it through $(cat), which drops trailing newlines.
         const bridgeJs = fs.readFileSync(path.join(__dirname, 'chat-bridge.js'), 'utf8').replace(/\n+$/, '');
         const start = patched.indexOf('_ezilChatBridge(){');
@@ -69,7 +72,7 @@ test('[chat-bridge] adds exactly its two hunks to the real workbench.js, inert b
         assert.deepEqual([...registered.keys()], ['_ezil.chatBridge.v1']);
         assert.equal(disposables.length, 1, 'a second pane in the same window does not register a second bridge');
         await Promise.resolve(registered.get('_ezil.chatBridge.v1')({}, { op: 'hello' })).then((hello) => {
-            assert.deepEqual(hello, { ok: true, protocol: 2, owner: null, workspaceFolders: ['vscode-remote://remote/workspace'] });
+            assert.deepEqual(hello, { ok: true, protocol: 2, closeSession: true, owner: null, workspaceFolders: ['vscode-remote://remote/workspace'], unattended: false });
             disposables[0].dispose();
             assert.equal(registered.size, 0);
             assert.equal(fakeGlobal.__ezilChatBridgeV1, false);

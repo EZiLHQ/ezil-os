@@ -133,7 +133,7 @@
      * adds one (a silent slash command) finishes without it and is reported finished_unverified.
      */
     function commandView(record, extra) {
-        if (record.kind === 'create' || record.kind === 'configure') return controlView(record, extra);
+        if (record.kind === 'create' || record.kind === 'configure' || record.kind === 'close') return controlView(record, extra);
         const response = record.response;
         let status = record.status;
         if (status === 'accepted') {
@@ -409,6 +409,60 @@
         });
     }
 
+    // ChatWidgetService looks up the native ChatEditorInput by session URI across all groups, including
+    // inactive tabs. Never reveal the chat, close the active editor, clear a widget, or delete its history.
+    async function close(req) {
+        if (!UUID.test(req.commandId) || !isText(req.sessionResource, 2048)
+            || !Number.isSafeInteger(req.deliverWithinMs) || req.deliverWithinMs < 0) return fail('bad_request');
+        const denied = fenced(req);
+        if (denied) return denied;
+        const key = req.sessionResource;
+        const deadline = now() + req.deliverWithinMs;
+        return reserve(req, key, { kind: 'close', key, request: key }, async () => {
+            const session = (await localSessions()).get(key);
+            const stale = fenced(req);
+            if (stale) return stale;
+            if (!session) return { ok: true, status: 'unknown_session' };
+            const target = widgets.findExistingChatEditorByUri(session.resource);
+            const widget = widgets.getWidgetBySessionResource(session.resource);
+            if (!target) return { ok: true, status: widget ? 'unsupported_session' : 'not_open' };
+            const { editor, group } = target;
+            if (editor.typeId !== 'workbench.input.chatSession' || editor.sessionResource?.toString() !== key
+                || !group.editors.includes(editor) || widget?._lockedAgent) return { ok: true, status: 'unsupported_session' };
+            const model = editor.model || chat.getSession(session.resource);
+            if (!model || model.sessionResource?.toString() !== key) return { ok: true, status: 'unsupported_session' };
+            const busy = busyState(model);
+            // A pending edit confirmation or a person's draft must be resolved in the editor.
+            if (busy.inProgress || busy.needsInput || busy.blocked || busy.pending || editor.showConfirm()
+                || widget?.getInput?.()?.trim()) return { ok: true, status: 'busy' };
+            if (now() > deadline) return { ok: true, status: 'expired' };
+            const record = { kind: 'close', commandId: req.commandId, key, request: key, resource: session.resource,
+                status: 'uncertain', reason: 'close_outcome_unknown', model: null, requestCount: model.getRequests().length, observedAt: null };
+            remember(record);
+            try {
+                const accepted = await group.closeEditor(editor, { preserveFocus: true });
+                if (accepted === false) {
+                    record.status = 'failed';
+                    record.reason = 'close_refused';
+                } else if (accepted === true && !group.editors.includes(editor)) {
+                    // The group removes the tab synchronously, but its pane may still be switching widgets.
+                    for (let i = 0; i <= 20 && !fenced(req); i++) {
+                        if (widgets.findExistingChatEditorByUri(session.resource)) break;
+                        if (!widgets.getWidgetBySessionResource(session.resource)) {
+                            record.status = 'closed';
+                            record.reason = null;
+                            record.observedAt = now();
+                            break;
+                        }
+                        if (i === 20 || now() >= deadline) break;
+                        await new Promise(resolve => setTimeout(resolve, 50));
+                    }
+                }
+            } catch { /* The tab may already have closed. Keep the original command uncertain. */ }
+            return controlView(record);
+        });
+    }
+
     async function submit(req) {
         if (!UUID.test(req.commandId) || !isText(req.sessionResource, 2048) || !isText(req.text, MAX_TEXT) || !req.text.trim()
             || !Number.isSafeInteger(req.deliverWithinMs) || req.deliverWithinMs < 0) {
@@ -528,7 +582,7 @@
         try {
             switch (request.op) {
                 case 'hello':
-                    return { ok: true, protocol: PROTOCOL, owner: owner && { id: owner.id, epoch: owner.epoch }, workspaceFolders: deps.workspaceFolders(), unattended };
+                    return { ok: true, protocol: PROTOCOL, closeSession: true, owner: owner && { id: owner.id, epoch: owner.epoch }, workspaceFolders: deps.workspaceFolders(), unattended };
                 case 'claim': {
                     if (!OWNER.test(request.ownerId) || !Number.isSafeInteger(request.epoch) || request.epoch < 1) return fail('bad_request');
                     if (owner && (request.epoch < owner.epoch || (request.epoch === owner.epoch && request.ownerId !== owner.id))) {
@@ -565,6 +619,7 @@
                 }
                 case 'create': return await create(request);
                 case 'setModel': return await setModel(request);
+                case 'close': return await close(request);
                 case 'submit': return await submit(request);
                 case 'cancel': return await cancel(request);
                 case 'command': {
