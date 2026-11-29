@@ -19,6 +19,7 @@ import type { User } from '@supabase/supabase-js';
 import { AUTH0_ISSUER } from '@/server/auth/issuer';
 import { db } from '@/server/db';
 import { createClient } from '@/utils/supabase/server';
+import { notePoolPresence } from '@/server/lib/compute/pool-presence';
 
 import { userFromBearer } from './bearer-auth';
 import {
@@ -112,6 +113,12 @@ export const createTRPCContext = async (opts: { headers: Headers; delegationRequ
         bearerUser === undefined
             ? (await supabase.auth.getUser()).data.user
             : bearerUser;
+
+    // Elastic warm pool: a signed-in browser request (the /os page and every shell route build this context) says the
+    // user is around, so their computer class warms within one replenish pass. Throttled, fire-and-forget. Browser
+    // cookie sessions only: a bearer-token client (CLI, MCP, an agent) may call on a timer while nobody is at
+    // EZiL OS, and must never hold a spare warm around the clock.
+    if (user && bearerUser === undefined) notePoolPresence(db, user.id);
 
     return { db, user, headers: opts.headers };
 };
