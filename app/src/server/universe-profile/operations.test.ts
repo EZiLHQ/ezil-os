@@ -56,7 +56,7 @@ describe('Universe profile operations', () => {
         expect((await runOperation('editor.status', { computerId: COMPUTER }, null, ready.value)).body).toMatchObject({ ready: true, nextAction: null });
         const idle = deps({ 'agentSession.models': { catalog: 'unavailable', reason: 'No editor is connected on this computer…', observedAt: 'x', models: [] } });
         expect((await runOperation('editor.status', { computerId: COMPUTER }, null, idle.value)).body).toMatchObject({
-            ready: false, nextAction: { kind: 'open_code', url: `https://os-staging.ezil.work/app/desktop?computer=${COMPUTER}` } });
+            ready: false, nextAction: { kind: 'open_code', url: `https://os-staging.ezil.work/app/code?computer=${COMPUTER}` } });
     });
 
     it('returns only the result text of that send in that session', async () => {

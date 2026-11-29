@@ -132,7 +132,7 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
                 computerId: input.computerId, ready, reason: ready ? null : text(catalog.reason), observedAt: text(catalog.observedAt),
                 nextAction: ready ? null : {
                     kind: 'open_code',
-                    url: `${deps.osOrigin}/app/desktop?computer=${encodeURIComponent(String(input.computerId))}`,
+                    url: `${deps.osOrigin}/app/code?computer=${encodeURIComponent(String(input.computerId))}`,
                 },
             });
         }
