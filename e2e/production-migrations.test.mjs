@@ -816,3 +816,18 @@ test('error-event trace id 0042 is an additive inventoried snapshot, never autom
   assert.doesNotThrow(() => additiveSQL(loaded.files.get(path).sql, loaded.manifest.schemas));
   assert.equal(loaded.manifest.initialCatalog.sourceDigest, 'e884a81df52d591799e97b1ca59685fa7a70449d91de414c777866f5a26438f5');
 });
+
+test('compute presence 0043 is an additive inventoried snapshot, never automatic production SQL', async () => {
+  const root = fileURLToPath(new URL('../', import.meta.url));
+  const loaded = await validate(root);
+  const path = 'app/drizzle/0043_compute_presence.sql';
+  assert.equal(loaded.manifest.sources.find(row => row.path === path)?.kind, 'snapshot');
+  assert.equal(loaded.files.get(path)?.sha256, hash(await readFile(join(root, path))));
+  assert.equal(loaded.manifest.migrations.some(row => row.path === path), false);
+  assert.doesNotMatch(applySQL(loaded), /ezil_compute_presence/);
+  // Additive by the shared grammar: one new table, its indexes, RLS on and client privileges revoked.
+  assert.doesNotThrow(() => additiveSQL(loaded.files.get(path).sql, loaded.manifest.schemas));
+  assert.match(loaded.files.get(path).sql, /ENABLE ROW LEVEL SECURITY/);
+  assert.match(loaded.files.get(path).sql, /REVOKE ALL ON TABLE public\.ezil_compute_presence FROM public, anon, authenticated/);
+  assert.equal(loaded.manifest.initialCatalog.sourceDigest, 'e884a81df52d591799e97b1ca59685fa7a70449d91de414c777866f5a26438f5');
+});

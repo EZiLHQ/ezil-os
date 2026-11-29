@@ -140,6 +140,11 @@
       "path": "app/drizzle/0042_error_event_trace_id.sql",
       "sha256": "b597faa212b765f1c78ebc42b643629d60d2d01e167c2504b9aeac16fbaf6215",
       "kind": "snapshot"
+    },
+    {
+      "path": "app/drizzle/0043_compute_presence.sql",
+      "sha256": "aa3ef7050425f79a4a134107f8ed1bcf29f90fde419e354668ff14a35088cb67",
+      "kind": "snapshot"
     }
   ],
   "initialCatalog": {

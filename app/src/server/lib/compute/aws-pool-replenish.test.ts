@@ -24,13 +24,14 @@ function fixture() {
 it('reads P8 demand/planner under the lock, dispatches through the existing start path and logs P2', async () => {
     const { deps } = fixture();
     const records = await runPoolReplenish(deps);
-    expect(records).toEqual([{ target: 4, recent: 2, base: 1, spares: 1, provisioned: 2, retired: 0, retirements: [], slowHosts: [] }]);
+    expect(records).toEqual([{ target: 4, recent: 2, waiting: 0, reason: 'opens', spares: 1, provisioned: 4, retired: 0, retirements: [], slowHosts: [] }]);
     expect(deps.withLock).toHaveBeenCalledOnce();
     expect(deps.data.readPoolDemand).toHaveBeenCalledWith(deps.db, deps.classes[0], NOW);
-    expect(deps.data.planPool).toHaveBeenCalledWith(deps.classes[0], expect.anything(), NOW);
+    // The planner reads the same injected policy table the floor logic uses.
+    expect(deps.data.planPool).toHaveBeenCalledWith(deps.classes[0], expect.anything(), NOW, deps.data.POOL_POLICY);
     expect(deps.log).toHaveBeenCalledExactlyOnceWith([{ c: deps.classes[0], record: records![0] }], false);
     const calls = vi.mocked(deps.starter.start).mock.calls;
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(4);
     for (const [region, w] of calls) {
         const i = JSON.parse(JSON.parse(w.input).document);
         expect(i.operation).toBe('pool-provision'); expect(i.deployment.region).toBe(region);
@@ -41,29 +42,29 @@ it('honors the measured boot p90 in the P2 log', async () => {
     const { deps, demand } = fixture(); demand.bootMinutes = 12;
     expect((await runPoolReplenish(deps))![0]!.recent).toBe(4);
 });
-it('limits provisions globally across classes including unknown outcomes', async () => {
-    const { deps } = fixture(); deps.classes.push({ region: 'us-east-1', zoneId: 'use1-az4', instanceType: 'm6i.large' });
+it('limits provisions globally across classes (eight per pass) including unknown outcomes', async () => {
+    const { deps, plan } = fixture(); plan.provision = 6; deps.classes.push({ region: 'us-east-1', zoneId: 'use1-az4', instanceType: 'm6i.large' });
     deps.starter.start = vi.fn(async () => { throw new Error('lost response'); });
     const records = await runPoolReplenish(deps).catch(() => null);
-    expect(deps.store.prepare).toHaveBeenCalledTimes(2);
-    expect(deps.store.outcome).toHaveBeenCalledTimes(2);
+    expect(deps.store.prepare).toHaveBeenCalledTimes(8);
+    expect(deps.store.outcome).toHaveBeenCalledTimes(8);
     expect(vi.mocked(deps.store.outcome).mock.calls.every(([, outcome]) => outcome === 'unknown')).toBe(true);
     expect(records!.every(r => r.provisioned === 0)).toBe(true);
     const inputs = vi.mocked(deps.starter.start).mock.calls.map(([, w]) => w.input);
-    expect(new Set(inputs).size).toBe(2); // retries preserve the exact input and job
+    expect(new Set(inputs).size).toBe(8); // retries preserve the exact input and job
 });
 it('records definite refusal and never counts it as a provision', async () => {
     const { deps } = fixture(); deps.starter.start = vi.fn(async () => { throw new AwsClientError('aws_capacity', false); });
     expect((await runPoolReplenish(deps))![0]!.provisioned).toBe(0);
     expect(deps.store.outcome).toHaveBeenCalledWith(expect.anything(), 'refused');
 });
-it('preserves planner retirement order, deduplicates and limits retirement globally', async () => {
-    const { deps, plan } = fixture(); plan.provision = 0; plan.retire = [HOST, HOST, OTHER, 'third'];
+it('preserves planner retirement order, deduplicates and limits retirement globally (four per pass)', async () => {
+    const { deps, plan } = fixture(); plan.provision = 0; plan.retire = [HOST, HOST, OTHER, 'third', 'fourth', 'fifth'];
     deps.classes.push({ region: 'us-east-1', zoneId: 'use1-az4', instanceType: 'm6i.large' });
     const records = await runPoolReplenish(deps).catch(() => null);
-    expect(deps.store.prepare).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(deps.data.markPoolHost).mock.calls.map(c => c[1])).toEqual([HOST, OTHER]);
-    expect(records!.map(r => r.retired)).toEqual([2, 0]);
+    expect(deps.store.prepare).toHaveBeenCalledTimes(4);
+    expect(vi.mocked(deps.data.markPoolHost).mock.calls.map(c => c[1])).toEqual([HOST, OTHER, 'third', 'fourth']);
+    expect(records!.map(r => r.retired)).toEqual([4, 0]);
 });
 it('marks stale boots failed and retires them without competing with leases', async () => {
     const { deps, plan } = fixture(); plan.provision = 0; plan.fail = [HOST]; plan.retire = [HOST];
@@ -192,7 +193,7 @@ it('takes the admission lock FIRST, then holds the pool advisory lock until disp
 // D4 (round 5): one compact single-line JSON per pass, only when something changed, plus a 15-minute heartbeat.
 const CLASS_L: PoolClass = { region: 'ap-south-1', zoneId: 'aps1-az1', instanceType: 'm6i.large' };
 const CLASS_XL: PoolClass = { region: 'ap-south-1', zoneId: 'aps1-az1', instanceType: 'm6i.xlarge' };
-const idle = (spares = 1, target = 1): PoolPassRecord => ({ target, recent: 0, base: 1, spares, provisioned: 0, retired: 0, retirements: [], slowHosts: [] });
+const idle = (spares = 1, target = 1): PoolPassRecord => ({ target, recent: 0, waiting: 0, reason: target > 0 ? 'floor' : 'quiet', spares, provisioned: 0, retired: 0, retirements: [], slowHosts: [] });
 const pass = (...records: PoolPassRecord[]): PoolPassEntry[] => records.map((record, i) => ({ c: i === 0 ? CLASS_L : CLASS_XL, record }));
 const at = (minutes: number) => new Date(NOW.getTime() + minutes * 60_000);
 describe('poolPassLine (D4 pool-replenish log)', () => {
@@ -201,8 +202,8 @@ describe('poolPassLine (D4 pool-replenish log)', () => {
         const line = poolPassLine(pass(idle(1, 1), idle(0, 0)), memo, NOW);
         expect(line).not.toBeNull(); expect(line).not.toContain('\n');
         expect(JSON.parse(line!)).toEqual({ event: 'pool-replenish', classes: [
-            { region: 'ap-south-1', type: 'm6i.large', target: 1, spares: 1, provisioned: 0, retired: 0, retirements: [], slowHosts: [] },
-            { region: 'ap-south-1', type: 'm6i.xlarge', target: 0, spares: 0, provisioned: 0, retired: 0, retirements: [], slowHosts: [] }] });
+            { region: 'ap-south-1', type: 'm6i.large', target: 1, spares: 1, waiting: 0, reason: 'floor', provisioned: 0, retired: 0, retirements: [], slowHosts: [] },
+            { region: 'ap-south-1', type: 'm6i.xlarge', target: 0, spares: 0, waiting: 0, reason: 'quiet', provisioned: 0, retired: 0, retirements: [], slowHosts: [] }] });
     });
     it('stays silent for unchanged idle passes and heartbeats once per 15 minutes', () => {
         const memo = newPoolPassLogMemo();
@@ -270,7 +271,8 @@ it('a dispatch-phase failure after the lock commits is logged once as failed, th
     expect(deps.log).toHaveBeenCalledExactlyOnceWith([{ c: deps.classes[0], record: expect.objectContaining({ target: 4 }) }], true);
 });
 it('logs each pass exactly once, pairing every record with its own class', async () => {
-    const { deps, demand } = fixture(); deps.classes.push({ ...CLASS_XL, zoneId: deps.classes[0]!.zoneId });
+    // Pairing only: no dispatch (the fixture deployment launches m6i.large, and the pass budget now reaches every class).
+    const { deps, demand, plan } = fixture(); plan.provision = 0; deps.classes.push({ ...CLASS_XL, zoneId: deps.classes[0]!.zoneId });
     deps.data.readPoolDemand = vi.fn(async (_db, c) => ({ ...demand, spares: c.instanceType === 'm6i.xlarge' ? 7 : 3 }));
     const records = await runPoolReplenish(deps);
     expect(deps.log).toHaveBeenCalledOnce();
