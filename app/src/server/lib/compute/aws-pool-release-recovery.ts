@@ -13,6 +13,7 @@ import { assertNoImageReservation, lockImagePlacement, readCanaryComputer, readP
 import { completedPoolWriterHolds, readCompletedPoolLease, retireCompletedPoolLease } from './ready-pool';
 import { forwardMoveBusy, reverseMoveHolds } from './provider-reverse-store';
 import { POOL_RELEASE_RECOVERY_PREFIX as PREFIX } from './release-heal';
+import { deleteTunnelLogged } from './aws-tunnel-delete';
 
 type Execution = Awaited<ReturnType<LifecycleExecutionReader['describe']>>;
 type Replay = { intent: LifecycleWork['intent']; stoppedAt: string | null; sourceJobId: string; error: string | null;
@@ -226,7 +227,7 @@ export async function reconcilePoolReleaseRecovery(deps: ReceiptDeps, p: Placeme
             return fail('recovery_success_time_missing_or_invalid', 'RECOVERING');
         }
         if (deps.tunnels) {
-            const fenced = await deps.tunnels.deleteTunnel({ userId: p.ownerUserId }, { computerId: p.computerId,
+            const fenced = await deleteTunnelLogged(deps.tunnels, 'pool_release_recovery', { userId: p.ownerUserId }, { computerId: p.computerId,
                 sandboxId: awsSandboxId(p.ownerUserId, p.computerId), generation: p.generation, leaseEpoch: p.leaseEpoch }).catch(() => ({ ok: false }));
             if (!fenced.ok) return true;
         }

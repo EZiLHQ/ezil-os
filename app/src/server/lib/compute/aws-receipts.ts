@@ -61,6 +61,7 @@ import {
 } from './placement';
 import { paidUserHoursExemption, type UserHoursExemption } from './paid-compute-policy';
 import { usageFor, utcMonthStart, type MonthUsage } from './usage';
+import { deleteTunnelLogged } from './aws-tunnel-delete';
 
 /** Read-only `DescribeExecution` in the placement's region (Step Functions). */
 export interface LifecycleExecutionReader {
@@ -441,8 +442,8 @@ export async function applyLifecycleReceipt(deps: ReceiptDeps, p0: Placement, de
     // client = nothing to fence. Idempotent: a stopped computer's tunnel is already gone.
     const fence = async (x: Placement): Promise<boolean> => {
         if (!deps.tunnels) return true;
-        const fenced = await deps.tunnels
-            .deleteTunnel({ userId: x.ownerUserId }, { computerId: x.computerId.toLowerCase(), sandboxId: awsSandboxId(x.ownerUserId, x.computerId), generation: x.generation, leaseEpoch: x.leaseEpoch })
+        const fenced = await deleteTunnelLogged(deps.tunnels, 'receipt_stop_fence',
+            { userId: x.ownerUserId }, { computerId: x.computerId.toLowerCase(), sandboxId: awsSandboxId(x.ownerUserId, x.computerId), generation: x.generation, leaseEpoch: x.leaseEpoch })
             .catch(() => ({ ok: false }));
         return fenced.ok;
     };
@@ -633,8 +634,8 @@ async function recoverLostInstance(deps: GuestStopDeps, p: Placement, stateTrans
         return false; // Unknown: leave it, try again on the next look.
     }
     if (deps.tunnels) {
-        const fenced = await deps.tunnels
-            .deleteTunnel({ userId: p.ownerUserId }, { computerId: p.computerId.toLowerCase(), sandboxId: awsSandboxId(p.ownerUserId, p.computerId), generation: p.generation, leaseEpoch: p.leaseEpoch })
+        const fenced = await deleteTunnelLogged(deps.tunnels, 'receipt_volume_release',
+            { userId: p.ownerUserId }, { computerId: p.computerId.toLowerCase(), sandboxId: awsSandboxId(p.ownerUserId, p.computerId), generation: p.generation, leaseEpoch: p.leaseEpoch })
             .catch(() => ({ ok: false }));
         if (!fenced.ok) return false;
     }
@@ -1063,8 +1064,8 @@ export async function settleUnconfirmedAwsPlacement(
  */
 async function releaseWithoutResources(deps: GuestStopDeps, p: Placement): Promise<boolean> {
     if (deps.tunnels) {
-        const fenced = await deps.tunnels
-            .deleteTunnel({ userId: p.ownerUserId }, { computerId: p.computerId.toLowerCase(), sandboxId: awsSandboxId(p.ownerUserId, p.computerId), generation: p.generation, leaseEpoch: p.leaseEpoch })
+        const fenced = await deleteTunnelLogged(deps.tunnels, 'guest_stop_release',
+            { userId: p.ownerUserId }, { computerId: p.computerId.toLowerCase(), sandboxId: awsSandboxId(p.ownerUserId, p.computerId), generation: p.generation, leaseEpoch: p.leaseEpoch })
             .catch(() => ({ ok: false }));
         if (!fenced.ok) return false;
     }

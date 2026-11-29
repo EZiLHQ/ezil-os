@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { parseTrace } from '../lib/trace-context';
 import { ATTRS_ALLOW_LIST, EVENT_CLASSES, OUTCOMES, SOURCES, TELEMETRY_LIMITS } from './types';
 import type { EventClass } from './types';
 
@@ -54,6 +55,12 @@ export const telemetryEventInputSchema = z
         // on that class's allow-list) happens in `sanitizeAttrs` below, not
         // here — that step must never fail the event, only narrow it.
         attrs: z.record(z.string().max(64), attrScalar).optional(),
+        /**
+         * TRACE-PLAN Phase 0: the shell's session trace (`x-ezil-trace`), stored as `trace_id`. A lowercase UUIDv4
+         * or nothing: any other value is DROPPED here and the event is kept (a bad trace must never cost the event,
+         * which is what a plain `.uuid()` failure inside this `.strict()` parse would do).
+         */
+        sessionTrace: z.unknown().transform(value => parseTrace(value)).optional(),
     })
     .strict();
 

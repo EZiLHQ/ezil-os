@@ -1,6 +1,7 @@
 import { createTRPCContext } from '@/server/api/trpc';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
 import { projectGrantOrRefusal, projectIds, projectInvalid, retainedIdentityOrRefusal, shellRefusal } from '@/server/works/shell-project';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `/api/shell/code-repo-snapshot` — a read-only view of a Universe project repository for when the user's
@@ -19,7 +20,7 @@ import { projectGrantOrRefusal, projectIds, projectInvalid, retainedIdentityOrRe
  */
 export const maxDuration = 120;
 
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         const ctx = await createTRPCContext({ headers: new Headers(req.headers) });
         if (!ctx.user) return shellUnauthenticated();
@@ -51,3 +52,6 @@ export async function POST(req: Request) {
         return shellErrorResponse(err, 'POST /api/shell/code-repo-snapshot');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const POST = traced(handlePOST);

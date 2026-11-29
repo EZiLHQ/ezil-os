@@ -391,7 +391,7 @@ describe('shell-facing AWS answers', () => {
             .resolves.toMatchObject({ reason: 'kill_switch' });
     });
 
-    it('FEEDBACK-DIAG: a refusal is logged with the request id it carries; a wait is not', () => {
+    it('FEEDBACK-DIAG: a refusal is logged with the request id it carries; a wait carries it unwarned (its aws-preview line holds it)', () => {
         const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
         const corr = '550e8400-e29b-41d4-a716-446655440000';
         const refused = withAwsFailureDiagnostics(
@@ -403,8 +403,11 @@ describe('shell-facing AWS answers', () => {
 
         warn.mockClear();
         const waiting = withAwsFailureDiagnostics({ ok: false, error: 'computer_starting', errorCode: 'sandbox_starting' }, corr, 'x');
-        expect(waiting).toEqual({ ok: false, error: 'computer_starting', errorCode: 'sandbox_starting', reason: 'computer_starting' });
+        expect(waiting).toEqual({ ok: false, error: 'computer_starting', errorCode: 'sandbox_starting', reason: 'computer_starting', correlationId: corr });
         expect(warn).not.toHaveBeenCalled();
+        // A malformed id is dropped from a wait too, never repaired.
+        expect(withAwsFailureDiagnostics({ ok: false, error: 'computer_starting', errorCode: 'sandbox_starting' }, 'not an id', 'x'))
+            .toEqual({ ok: false, error: 'computer_starting', errorCode: 'sandbox_starting', reason: 'computer_starting' });
 
         const ready = { ok: true, url: 'https://x.test/' };
         expect(withAwsFailureDiagnostics(ready, corr, 'x')).toBe(ready);
@@ -516,6 +519,8 @@ describe('routers: AWS previews use their own Worker route', () => {
         await expect(open()).resolves.toEqual({
             ok: false, error: 'sandbox_starting', errorCode: 'sandbox_starting',
             provider: 'cloudflare-guacamole', computeProvider: 'aws-ec2', reason: 'sandbox_starting',
+            // TRACE-PLAN Phase 0: the wait carries this request's id (the same one its aws-preview line holds).
+            correlationId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/),
         });
         const out = await open();
         expect(out).toMatchObject({ ...ready, provider: 'cloudflare-guacamole', computeProvider: 'aws-ec2' });

@@ -3,6 +3,7 @@ import { clearProjectIdentity, retainedIdentity } from '@/server/auth/retained-i
 import { assignmentEnrollmentEnabled, enrollAssignmentRepository, EnrollmentError } from '@/server/git/assignment-enrollment';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
 import { isCrossOriginWrite } from '@/utils/request-origin';
+import { traced } from '@/server/lib/trace-context';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 70;
@@ -19,7 +20,7 @@ const refreshIdentity = () => refuse('IDENTITY_REFRESH_REQUIRED', 'Confirm your 
  * `/app/assignment-enrollment`. os-staging and a permitted QA subject or verified pilot-job participant only (`assignmentEnrollmentEnabled`); the actor is
  * the signed-in session's own retained EZiL ID, never anything in the body.
  */
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         if (!assignmentEnrollmentEnabled()) return notFound();
         // A browser same-origin fetch only: unlike the shell-wide rule, a request carrying neither header is refused too.
@@ -59,3 +60,6 @@ export async function POST(req: Request) {
         return shellJson({ status: 'bound', attemptId, ref: result.ref, baseSha: result.baseSha, codeUrl });
     } catch (error) { return shellErrorResponse(error, 'POST /api/shell/assignment-enrollment'); }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const POST = traced(handlePOST);

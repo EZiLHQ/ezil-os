@@ -6,6 +6,7 @@ import { buildLifecycleWork, type LifecycleDeployment, type LifecycleWork } from
 import { isPoolMode, lifecycleExecutionArn, LifecycleReceiptSchema, sessionEndWork, startLifecycleJob, type ReceiptDeps } from './aws-receipts';
 import { ENROLLMENT_FAILED, failStalledPoolEnrollment, readCanaryComputer, withAdmission, writeLivePoolRecovery, type Placement, type PlacementDb, type PlacementExecutor } from './placement';
 import { hasFailedPoolLease, isStalledPoolLease, markPoolHost, retirePoolLease } from './ready-pool';
+import { deleteTunnelLogged } from './aws-tunnel-delete';
 
 export const ADOPT_STALL_MS = 180_000;
 export const RELEASE_RETRY_AFTER_MS = 60_000;
@@ -106,7 +107,7 @@ export async function reconcileStalledPoolAdopt(deps: ReceiptDeps, p: Placement,
         || receipt.generation !== p.generation || receipt.leaseEpoch !== p.leaseEpoch || receipt.fenceToken !== p.fenceToken
         || receipt.instanceId !== p.instanceId || receipt.volumeId !== p.volumeId || receipt.state !== 'retired') return true;
     if (deps.tunnels) {
-        const fenced = await deps.tunnels.deleteTunnel({ userId: p.ownerUserId }, { computerId: p.computerId,
+        const fenced = await deleteTunnelLogged(deps.tunnels, 'pool_adopt_stall', { userId: p.ownerUserId }, { computerId: p.computerId,
             sandboxId: awsSandboxId(p.ownerUserId, p.computerId), generation: p.generation, leaseEpoch: p.leaseEpoch }).catch(() => ({ ok: false }));
         if (!fenced.ok) return true;
     }

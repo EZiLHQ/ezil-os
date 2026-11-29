@@ -6,6 +6,7 @@ import type { HistoricalSourceProof } from './aws-historical-source';
 import { parseRebaseJson, RebaseHash } from './aws-rebase-json';
 import { reconcileReplacementGeneration, type Placement } from './placement';
 import type { LifecycleExecutionReader, ReceiptDeps } from './aws-receipts';
+import { deleteTunnelLogged } from './aws-tunnel-delete';
 
 const envelopeSchema = z.object({ schemaVersion: z.literal(1), document: z.string(), digest: RebaseHash }).strict();
 type Execution = Awaited<ReturnType<LifecycleExecutionReader['describe']>>;
@@ -136,7 +137,7 @@ export async function settleReplacementGeneration(deps: ReceiptDeps, p: Placemen
         if (!attachedToStoppedSource && (volume.state !== 'available' || volume.attachments.length !== 0)) return 'unconfirmed';
         if (deps.tunnels) {
             const { awsSandboxId } = await import('./aws-enroll');
-            const fenced = await deps.tunnels.deleteTunnel({ userId: p.ownerUserId }, {
+            const fenced = await deleteTunnelLogged(deps.tunnels, 'rebase_generation', { userId: p.ownerUserId }, {
                 computerId: p.computerId, sandboxId: awsSandboxId(p.ownerUserId, p.computerId), generation: p.generation, leaseEpoch: p.leaseEpoch,
             });
             if (!fenced.ok) return 'unconfirmed';

@@ -22,6 +22,7 @@ import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/sh
 import {
     projectGrantOrRefusal, projectIds, projectInvalid, projectRepoConfiguredOrRefusal, retainedIdentityOrRefusal, shellRefusal,
 } from '@/server/works/shell-project';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `/api/shell/code-preview-url` — mint a fresh code-server window URL for one
@@ -131,7 +132,7 @@ async function shellCaller(req: Request) {
  * Mint a fresh code-server window URL for the given computer. This is the
  * long one when the desktop is cold — see `maxDuration` above.
  */
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     const startedAt = Date.now();
     try {
         // Authenticate BEFORE parsing the body — an unauthenticated caller
@@ -624,3 +625,6 @@ async function openRepositoryUrl(ctx: ProjectCtx, caller: ShellCaller, request: 
 
 }
 
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const POST = traced(handlePOST);

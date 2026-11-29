@@ -1,6 +1,7 @@
 import { createHash, createHmac } from 'node:crypto';
 
 import { deriveGuacamoleSandboxId, type CloudflareGuacamoleConfig } from './cloudflare-guacamole-provider';
+import { traceHeaders } from './trace-context';
 
 /**
  * EZiL AI credential push: the server half of the Worker's `/ai/v1/*` proxy
@@ -131,6 +132,7 @@ export async function pushAiCredential(
             headers: {
                 'content-type': 'application/json',
                 'x-ezil-signature': mintAiCredentialSignature(hmacSecret, sandboxName, body),
+                ...traceHeaders(),
             },
             body,
             // A Durable Object storage write; short, because desktop start awaits it.
@@ -243,7 +245,7 @@ export async function pushAiPlan(
         const res = await fetchImpl(endpoint, {
             method: 'POST',
             redirect: 'manual',
-            headers: { 'content-type': 'application/json', 'x-ezil-signature': mintAiCredentialSignature(hmacSecret, sandboxName, body, now) },
+            headers: { 'content-type': 'application/json', 'x-ezil-signature': mintAiCredentialSignature(hmacSecret, sandboxName, body, now), ...traceHeaders() },
             body,
             signal: AbortSignal.any([signal, timeout.signal]),
         });
@@ -388,7 +390,7 @@ export async function deleteAiCredential(
         const endpoint = `${config.workerUrl.replace(/\/$/, '')}/sandbox/${encodeURIComponent(sandboxName)}/ai-credential`;
         const response = await fetchImpl(endpoint, {
             method: 'DELETE',
-            headers: { 'x-ezil-signature': mintAiCredentialSignature(hmacSecret, sandboxName, '', Date.now(), 'DELETE') },
+            headers: { 'x-ezil-signature': mintAiCredentialSignature(hmacSecret, sandboxName, '', Date.now(), 'DELETE'), ...traceHeaders() },
             redirect: 'manual',
             signal,
         });

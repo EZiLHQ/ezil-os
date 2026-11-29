@@ -37,6 +37,7 @@ import { fingerprint, normalizeDetail } from './fingerprint';
 import { sanitizeAttrs, type ParsedTelemetryEventInput } from './schema';
 import { sanitizeErrorMessage } from './sanitize';
 import { TELEMETRY_LIMITS } from './types';
+import { parseTrace } from '../lib/trace-context';
 
 export type IngestDb = Pick<
     PgDatabase<PgQueryResultHKT, typeof schema, ExtractTablesWithRelations<typeof schema>>,
@@ -55,6 +56,35 @@ export interface IngestResult {
 const EMPTY_RESULT: IngestResult = { fingerprintsTouched: 0, inserted: 0, attempted: 0 };
 
 /**
+ * TRACE-PLAN Phase 0: `ezil_error_events.trace_id` (migration 0042) may not exist yet where this code runs: the app
+ * ships before the column is applied. The column is therefore NOT in the Drizzle table (Drizzle lists every table
+ * column in an INSERT, so a missing column would fail every batch and recreate "0 rows in ezil_error_events").
+ * Instead, stored rows get their trace in a second, savepoint-guarded UPDATE, and only once this probe has seen the
+ * column. A positive answer is kept; a negative one is rechecked after `TRACE_COLUMN_RECHECK_MS`, so applying the
+ * migration needs no restart. A failed probe counts as absent.
+ */
+export const TRACE_COLUMN_RECHECK_MS = 5 * 60_000;
+let traceColumn: { present: boolean; checkedAt: number } | null = null;
+/** Test-only: forget the cached column probe. */
+export function resetTraceColumnProbeForTests(): void { traceColumn = null; }
+type ExecTx = { execute(query: ReturnType<typeof sql>): Promise<unknown> };
+function firstRow(result: unknown): Record<string, unknown> | undefined {
+    const rows = Array.isArray(result) ? result : (result as { rows?: unknown[] } | null)?.rows;
+    return Array.isArray(rows) ? rows[0] as Record<string, unknown> | undefined : undefined;
+}
+async function traceColumnPresent(tx: ExecTx, nowMs: number): Promise<boolean> {
+    if (traceColumn && (traceColumn.present || nowMs - traceColumn.checkedAt < TRACE_COLUMN_RECHECK_MS)) return traceColumn.present;
+    let present = false;
+    try {
+        // The same name resolution as the Drizzle table (unqualified, by search_path). Never errors on a missing table.
+        present = firstRow(await tx.execute(sql`SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+            WHERE attrelid = to_regclass('ezil_error_events') AND attname = 'trace_id' AND NOT attisdropped) AS present`))?.present === true;
+    } catch { present = false; }
+    traceColumn = { present, checkedAt: nowMs };
+    return present;
+}
+
+/**
  * Ingest an already-validated (`schema.ts`) batch of events for one caller.
  *
  * `userHash` is computed by the CALLER from the authenticated session — this
@@ -66,6 +96,8 @@ export async function ingestBatch(
     db: IngestDb,
     events: ParsedTelemetryEventInput[],
     userHash: string,
+    /** TRACE-PLAN Phase 0: the request's own `x-ezil-trace` (already validated), for events that carry none. */
+    opts: { requestTrace?: string } = {},
 ): Promise<IngestResult> {
     if (events.length === 0) return EMPTY_RESULT;
     // Defence in depth — the route/schema layer already caps at 50, but this
@@ -80,7 +112,8 @@ export async function ingestBatch(
         // `sanitizeErrorMessage` before the wire (design §8.1) — defence in
         // depth against a producer bug, never trusting the client's word
         // that its own string was already safe.
-        const detail = e.detail !== undefined ? sanitizeErrorMessage(e.detail) : undefined;
+        // D1 privacy floor: an `action` event never stores free text, whatever the producer sent.
+        const detail = e.detail !== undefined && e.eventClass !== 'action' ? sanitizeErrorMessage(e.detail) : undefined;
         const fp = fingerprint({
             eventClass: e.eventClass,
             source: e.source,
@@ -106,6 +139,8 @@ export async function ingestBatch(
             occurredAt: new Date(e.occurredAt),
             receivedAt: now,
             normalizedDetail: normalizeDetail(detail ?? ''),
+            // Validated at the wire (`schema.ts`) and in the handler; re-checked here as the last line before a write.
+            traceId: parseTrace(e.sessionTrace) ?? parseTrace(opts.requestTrace) ?? null,
         };
     });
 
@@ -195,6 +230,21 @@ export async function ingestBatch(
             return { fingerprintsTouched: 0, inserted: 0, attempted: rows.length };
         }
         const grouped = foldByFingerprint(stored);
+
+        // 1b. TRACE-PLAN Phase 0: each stored row's session trace, only where the column exists. In a savepoint, so a
+        //     failure here (a column dropped underneath us) costs the traces, never the events or the counters below.
+        const traced = stored.filter(row => row.traceId !== null);
+        if (traced.length > 0 && await traceColumnPresent(tx, now.getTime())) {
+            try {
+                await tx.transaction(async (savepoint) => {
+                    await savepoint.execute(sql`/* telemetry:trace */ UPDATE ezil_error_events AS e SET trace_id = v.trace_id::uuid
+                        FROM (VALUES ${sql.join(traced.map(row => sql`(${row.eventId}::uuid, ${row.traceId})`), sql`, `)}) AS v(event_id, trace_id)
+                        WHERE e.event_id = v.event_id AND e.trace_id IS NULL`);
+                });
+            } catch {
+                console.warn('[telemetry] trace not stored');
+            }
+        }
 
         // 2. Fingerprints dimension (upsert). Must run before 3 (the FK).
         //    `last_seen_at` advances only when something was actually stored,

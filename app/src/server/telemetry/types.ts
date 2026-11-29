@@ -26,6 +26,14 @@ export const EVENT_CLASSES = [
     'display_failure',
     'worker_exception',
     'contract_violation',
+    /**
+     * Founder decision D1 (incident da062ae8): the action trail is always on, not only inside a consented feedback
+     * report. One event per user action or app-open step (`code` is the closed snake_case action name, `site` the
+     * logical origin). Accepted here BEFORE any producer sends it, because the strict wire schema drops an unknown
+     * class whole. Privacy floor: never keystrokes, repository contents, tokens or screen content. `detail` is never
+     * stored for this class (`ingest.ts`), and attrs are limited to `ATTRS_ALLOW_LIST.action`.
+     */
+    'action',
 ] as const;
 export type EventClass = (typeof EVENT_CLASSES)[number];
 
@@ -53,6 +61,8 @@ export const ATTRS_ALLOW_LIST: Record<EventClass, readonly string[]> = {
     boot_stall: [],
     worker_exception: [],
     contract_violation: [],
+    // D1: which app the action belongs to, and nothing else. No free text, no ids.
+    action: ['app_id'],
 };
 
 /**

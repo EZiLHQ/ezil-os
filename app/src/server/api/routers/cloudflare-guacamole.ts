@@ -78,7 +78,8 @@ import {
     surfacePreviewErrorAsValue,
 } from '@/server/lib/cloudflare-guacamole-provider';
 import { controlTargetFor, type ControlTarget } from '@/server/lib/compute/aws-control-auth';
-import { failureFields, failureReason, FailureDiagnosticsError } from '@/server/lib/failure-diagnostics';
+import { failureFields, failureReason, FailureDiagnosticsError, isCorrelationId } from '@/server/lib/failure-diagnostics';
+import { stampTrace } from '@/server/lib/trace-context';
 import { awsPreviewRefusal, awsPreviewTunnelLost, prepareAwsPoolSession, requestAwsPreview, waitForAwsPreviewPlacement, type AwsPreviewResult } from '@/server/lib/compute/aws-preview';
 import { isPlacementReadEnabled } from '@/server/lib/compute/aws-config';
 import { PlacementOwnerError, readPlacement, type PlacementExecutor } from '@/server/lib/compute/placement';
@@ -149,13 +150,16 @@ const LOG_CODE = /^[a-z0-9_]{1,64}$/;
 function awsAnswered<T extends { ok: boolean }>(kind: string, surface: 'desktop' | 'app' | 'code', computerId: string, answer: T,
     startedAt: number, preview?: AwsPreviewResult): T {
     if (kind !== 'aws-ec2' || answer.ok) return answer;
-    const own = answer as { error?: unknown; errorCode?: unknown };
+    const own = answer as { error?: unknown; errorCode?: unknown; correlationId?: unknown };
     const refusal = preview ? awsPreviewRefusal(preview) : undefined;
     const code = (value: unknown) => typeof value === 'string' && LOG_CODE.test(value) ? value : 'other';
-    console.info(JSON.stringify({ event: 'aws-preview', surface, computer: computerId.toLowerCase().slice(0, 8), status: refusal?.status ?? null,
+    console.info(JSON.stringify(stampTrace({ event: 'aws-preview', surface, computer: computerId.toLowerCase().slice(0, 8), status: refusal?.status ?? null,
         error: code(own.errorCode), reason: code(refusal?.reason ?? own.error),
         // Round 6: the Worker's allow-listed `aws_desktop_starting` reason (config_pending, code_starting, …) when it gave one.
-        ...(refusal?.detail ? { detail: code(refusal.detail) } : {}), ms: Date.now() - startedAt }));
+        ...(refusal?.detail ? { detail: code(refusal.detail) } : {}),
+        // TRACE-PLAN Phase 0: the id this answer carries (`withAwsFailureDiagnostics`, `sandbox_starting` included), so the
+        // shell's `serverCorrelationId` names this line. Absent when the answer carries none (billing, stop hold, move).
+        ...(isCorrelationId(own.correlationId) ? { correlationId: own.correlationId } : {}), ms: Date.now() - startedAt })));
     return answer;
 }
 

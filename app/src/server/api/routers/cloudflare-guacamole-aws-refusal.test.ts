@@ -40,9 +40,10 @@ afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
 
 describe('AWS Code and desktop preview holds', () => {
     const starting = { ok: false, error: 'computer_starting', errorCode: 'computer_starting', retryable: true, computeLaunching: true };
-    // FEEDBACK-DIAG: a wait names the provider's own code; it is not logged, so it carries no correlation id.
+    // FEEDBACK-DIAG: a wait names the provider's own code. TRACE-PLAN Phase 0: it carries the request's correlation id,
+    // which its one `aws-preview` log line also holds.
     const waitingAnswer = { ...starting, errorCode: 'sandbox_starting', provider: 'cloudflare-guacamole', computeProvider: 'aws-ec2',
-        reason: 'computer_starting' };
+        reason: 'computer_starting', correlationId: expect.stringMatching(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/) };
     function setup(signal?: AbortSignal) {
         vi.useFakeTimers();
         const userId = '11111111-1111-4111-8111-111111111111';

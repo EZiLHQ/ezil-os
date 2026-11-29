@@ -12,6 +12,7 @@ import {
 import { env } from '@/env';
 import { shellFeaturesFor } from '@/server/shell/features';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { traced } from '@/server/lib/trace-context';
 
 /**
  * `/api/shell/session` — who the shell is, and which computer it owns.
@@ -46,7 +47,7 @@ async function shellCaller(req: Request) {
 }
 
 /** Read the session. Never writes — a user with no computer gets `computer: null`. */
-export async function GET(req: Request) {
+async function handleGET(req: Request) {
     try {
         const { ctx, caller } = await shellCaller(req);
         if (!ctx.user) return shellUnauthenticated();
@@ -74,7 +75,7 @@ export async function GET(req: Request) {
 }
 
 /** Get-or-create the caller's default computer and return the full boot payload. */
-export async function POST(req: Request) {
+async function handlePOST(req: Request) {
     try {
         const { ctx, caller } = await shellCaller(req);
         if (!ctx.user) return shellUnauthenticated();
@@ -97,3 +98,7 @@ export async function POST(req: Request) {
         return shellErrorResponse(err, 'POST /api/shell/session');
     }
 }
+
+// TRACE-PLAN Phase 0: this request's `x-ezil-trace` (UUIDv4 only) for its log lines and its Worker calls.
+export const GET = traced(handleGET);
+export const POST = traced(handlePOST);
