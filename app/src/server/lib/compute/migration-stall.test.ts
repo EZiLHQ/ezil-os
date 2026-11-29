@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MIGRATION_STALL_MS, MIGRATION_STALL_REPEAT_MS, migrationStallAge, migrationStallEvent, reportMigrationStall, resetMigrationStallReportsForTests } from './migration-stall';
 import { telemetryEventInputSchema } from '@/server/telemetry/schema';
 import { shouldAlert } from '@/server/telemetry/incident-alerts';
+import { KNOWN_CODES, KNOWN_SITES, knownLabel } from '@/server/telemetry/incident-labels';
+import { MIGRATION_STATES, TERMINAL_MIGRATION_STATES } from './provider-migrate';
 
 const created = '2026-11-25T14:56:07.669626+00:00';
 const t0 = Date.parse(created);
@@ -58,5 +60,10 @@ describe('migrationStallEvent', () => {
     it('one user is enough for an incident alert', () => {
         const at = new Date('2026-11-29T09:00:00Z');
         expect(shouldAlert({ eventClass: 'api_failure', code: 'migration_stalled', distinctUsers: 1, events: 1, firstAt: at, lastAt: at })).toBe(true);
+    });
+    it('the alert mail names the stall and its state instead of (other)', () => {
+        expect(knownLabel('migration_stalled', KNOWN_CODES)).toBe('migration_stalled');
+        for (const state of MIGRATION_STATES.filter(s => !TERMINAL_MIGRATION_STATES.includes(s)))
+            expect(knownLabel(`compute.migration.${state}`, KNOWN_SITES)).toBe(`compute.migration.${state}`);
     });
 });
