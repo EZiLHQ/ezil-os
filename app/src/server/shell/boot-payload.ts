@@ -313,6 +313,8 @@ export interface ShellDesktopState {
      * feedback feature where this object is built, so they are absent unless feedback is enabled.
      */
     ui?: { floatingControls: boolean; feedbackScreenshots: boolean; feedbackEventDiagnostics?: boolean; feedbackReportBundle?: boolean; feedbackAppFailures?: boolean;
+        /** This server's feedback schema accepts `diagnostics.tracePhases[].errorCode`. Gated on feedback, like the three above. */
+        feedbackTracePhaseCodes?: boolean;
         /** Images one report may carry; absent = one (a server without `screenshots`). Present only with screenshots on. */
         feedbackScreenshotsMax?: number;
         /** Upload-first: on Send the shell PUTs each image, then posts the report with `screenshotRefs`. Present only with screenshots on. */
@@ -387,7 +389,7 @@ export function toShellDesktopState(
         status: 'idle',
         endpoints,
         ui: { floatingControls: features.floatingControls, feedbackScreenshots: features.feedbackScreenshots,
-            ...(features.feedback ? { feedbackEventDiagnostics: true, feedbackReportBundle: true, feedbackAppFailures: true } : {}),
+            ...(features.feedback ? { feedbackEventDiagnostics: true, feedbackReportBundle: true, feedbackAppFailures: true, feedbackTracePhaseCodes: true } : {}),
             ...(features.feedbackScreenshots ? { feedbackScreenshotsMax: FEEDBACK_LIMITS.imagesMax, feedbackStagedUploads: true } : {}) },
     };
 }

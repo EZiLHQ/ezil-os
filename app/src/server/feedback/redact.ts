@@ -86,8 +86,11 @@ export function sanitizeDiagnostics(
         out.tracePhases = input.tracePhases.slice(-24).flatMap(phase => {
             const parsed = diagnosticsSchema.shape.tracePhases.unwrap().element.safeParse(phase);
             if (!parsed.success) return [];
-            const { code } = parsed.data;
-            return redactDescription(code).count > 0 || IDENTIFIER_LIKE.test(code) ? [] : [parsed.data];
+            const { code, errorCode } = parsed.data;
+            if (redactDescription(code).count > 0 || IDENTIFIER_LIKE.test(code)) return [];
+            // The same rule for the failure code, which costs only itself: the phase is kept without it.
+            const keepCode = errorCode !== undefined && redactDescription(errorCode).count === 0 && !IDENTIFIER_LIKE.test(errorCode);
+            return [{ code, tMs: parsed.data.tMs, ...(keepCode ? { errorCode } : {}) }];
         });
     }
     if (input.shellVersion !== undefined) out.shellVersion = diagnosticString(input.shellVersion, 64);

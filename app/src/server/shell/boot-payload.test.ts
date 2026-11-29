@@ -259,7 +259,7 @@ describe('buildShellBootPayload', () => {
         expect(toShellDesktopState(null).endpoints.feedback).toBeUndefined();
         const on = toShellDesktopState(null, { floatingControls: true, feedback: true, feedbackScreenshots: true });
         expect(on.endpoints.feedback).toBe('/api/shell/feedback');
-        expect(on.ui).toEqual({ floatingControls: true, feedbackScreenshots: true, feedbackEventDiagnostics: true, feedbackReportBundle: true, feedbackAppFailures: true, feedbackScreenshotsMax: 5, feedbackStagedUploads: true });
+        expect(on.ui).toEqual({ floatingControls: true, feedbackScreenshots: true, feedbackEventDiagnostics: true, feedbackReportBundle: true, feedbackAppFailures: true, feedbackTracePhaseCodes: true, feedbackScreenshotsMax: 5, feedbackStagedUploads: true });
         // Upload-first is advertised only inside the existing screenshots gate: with screenshots off it is absent.
         expect(toShellDesktopState(null, { floatingControls: true, feedback: true, feedbackScreenshots: false }).ui).not.toHaveProperty('feedbackStagedUploads');
         expect(toShellDesktopState(null, { floatingControls: false, feedback: false, feedbackScreenshots: false }).endpoints.feedback).toBeUndefined();
@@ -272,6 +272,17 @@ describe('buildShellBootPayload', () => {
         const body = { v: 1, clientRequestId: '44444444-4444-4444-8444-444444444444', category: 'bug', description: 'x',
             diagnostics: { recentEvents: [{ eventClass: 'api_failure', site: 'ezil-os:apps/desktop#mint', code: 'unauthorized',
                 reason: 'worker_http_401:hmac_signature_mismatch', correlationId: 'srv_0123456789ab' }] } };
+        expect(feedbackSubmitSchema.safeParse(body).success).toBe(true);
+    });
+
+    it('advertises tracePhases[].errorCode only with feedback on, and its schema accepts what the shell then sends', () => {
+        // The shell (diagnostics.js trace_phase_codes_accepted) sends `errorCode` only when it reads this `true`;
+        // a server without it parses each phase as strict {code, tMs} and would 400 the whole report.
+        expect(toShellDesktopState(null).ui).not.toHaveProperty('feedbackTracePhaseCodes');
+        expect(toShellDesktopState(null, { floatingControls: false, feedback: false, feedbackScreenshots: true }).ui).not.toHaveProperty('feedbackTracePhaseCodes');
+        expect(toShellDesktopState(null, { floatingControls: false, feedback: true, feedbackScreenshots: false }).ui?.feedbackTracePhaseCodes).toBe(true);
+        const body = { v: 1, clientRequestId: '44444444-4444-4444-8444-444444444444', category: 'bug', description: 'x',
+            diagnostics: { tracePhases: [{ code: 'launch_start', tMs: 0 }, { code: 'mint_cancelled', tMs: 129868, errorCode: 'cancelled' }] } };
         expect(feedbackSubmitSchema.safeParse(body).success).toBe(true);
     });
 
