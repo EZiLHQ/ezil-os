@@ -71,12 +71,23 @@
 // why the dependency runs this direction and not the other.
 import { newEventId, ambientCorrelationId } from './trace.js';
 import { isCorrelationId, isFailureReason } from './failure-diagnostics.js';
+import { sessionTrace, traceFetch } from './session-trace.js';
 
 function bootPayload () {
     const raw = typeof window === 'undefined' ? null : window.__EZIL_BOOT__;
     if ( ! raw || typeof raw !== 'object' ) return null;
     if ( ! raw.user || typeof raw.user.id !== 'string' ) return null;
     return raw;
+}
+
+/**
+ * TRACE-PLAN Phase 0: does this server's event schema take the per-event `sessionTrace` (the page's `x-ezil-trace`,
+ * stored as `ezil_error_events.trace_id`)? Read fresh at every capture; absent means no. The event schema is strict,
+ * so an older server would refuse the whole batch on the extra key. `navigator.sendBeacon` carries no header, so
+ * this field is the only way a beaconed event gets its trace.
+ */
+function sessionTraceAccepted () {
+    return bootPayload()?.desktopState?.ui?.telemetrySessionTrace === true;
 }
 
 const SCHEMA_VERSION = 1;
@@ -478,7 +489,7 @@ function send (url, body) {
         const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
             ? AbortSignal.timeout(SEND_TIMEOUT_MS)
             : undefined;
-        fetch(url, {
+        traceFetch(url, {
             method: 'POST',
             credentials: 'same-origin',
             headers: { 'content-type': 'application/json' },
@@ -627,6 +638,10 @@ export function capture (input) {
             : undefined;
         const computerId = terminalAi ? undefined : explicitComputerId ?? ambientComputerId();
         if ( computerId ) event.computerId = computerId;
+        // The account's session trace, when the server takes it. Never on the terminal AI projection, which carries
+        // no identity of any kind.
+        const trace = terminalAi || ! sessionTraceAccepted() ? null : sessionTrace();
+        if ( trace ) event.sessionTrace = trace;
         if ( input.attrs && typeof input.attrs === 'object' ) {
             const attrs = {};
             for ( const [k, v] of Object.entries(input.attrs) ) {

@@ -17,6 +17,7 @@ import { deleteComputerCopy } from '../../../../../app/src/app/computers/_lib/de
 import UIAlert from '../../../../src/UI/UIAlert.js';
 import registry from '../../../apps/registry.js';
 import session from '../../../session.js';
+import { traceFetch } from '../../../session-trace.js';
 import trpc from '../trpc.js';
 import TabBilling from './billing.js';
 import { feedback_enabled, open_feedback_dialog } from '../../feedback/feedback.js';
@@ -1156,7 +1157,7 @@ async function postSwitch (computerId, size, requestId) {
     const url = session.payload()?.desktopState?.endpoints?.switch;
     if ( typeof url === 'string' && url ) {
         try {
-            const res = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+            const res = await traceFetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ computerId, size, requestId }) });
             if ( res.status === 401 ) return { ok: false, reason: 'unauthorized' };
             const data = await res.json().catch(() => null);
@@ -1288,7 +1289,7 @@ async function handleStop ($win) {
     try {
         // Same guarantee as Delete: every window on this computer closes first.
         await closeSandboxWindows(computer.id);
-        const res = await fetch('/api/shell/stop', { method: 'POST', credentials: 'same-origin',
+        const res = await traceFetch('/api/shell/stop', { method: 'POST', credentials: 'same-origin',
             headers: { 'content-type': 'application/json' }, body: JSON.stringify({ computerId: computer.id }) }).catch(() => null);
         const data = res ? await res.json().catch(() => null) : null;
         // Phase B (§6.2): the waiting or blocked provider's stop answer is the move (the user cannot stop the export

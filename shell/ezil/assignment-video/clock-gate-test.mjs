@@ -12,7 +12,7 @@ const id='2d5fd5d2-ad3e-47ea-9a95-60eb51bce32a';
 const recordingId='01111111-2222-4333-8444-555555555555';
 const repo='https://github.ezil.work/default/u-0123456789abcdef-a-'+id+'.git';
 const name=repo.split('/').at(-1).slice(0,-4);
-const SHARE='Share this OS tab and open assignment';
+const SHARE='Share screen';
 const checkout={ok:true,repository:{id:'test',workspaceFolder:'/workspace',checkoutFolder:'/workspace/'+name},assignmentOpen:{attemptId:id,proof:'x'.repeat(60)}};
 const folderUrl='https://fixture.test/?'+new URLSearchParams({folder:checkout.repository.checkoutFolder});
 const tick=(ms=0)=>new Promise(resolve=>setTimeout(resolve,ms));

@@ -58,6 +58,8 @@ const MAX_BREADCRUMBS = 24;
 /** Matches `TELEMETRY_LIMITS.MAX_ATTR_STRING_LEN` (`app/src/server/telemetry/types.ts`)
  * — the wire cap on any `attrs` string value, including `attrs.phases`. */
 const MAX_PHASES_STRING_LEN = 160;
+/** A breadcrumb's own `errorCode`: the shell's lowercase failure codes only. Anything else is dropped. */
+const ERROR_CODE = /^[a-z][a-z0-9_]{0,39}$/;
 
 function now () {
     return (typeof performance !== 'undefined' && typeof performance.now === 'function')
@@ -139,20 +141,27 @@ export function beginTrace (name) {
     const trace = {
         id,
         name: String(name ?? 'unknown'),
+        // `errorCode` rides in its own field, never folded into the phase name (phases stay <= 40 characters).
         snapshot: () => breadcrumbs.filter(b => /^[a-z][a-z0-9_:-]{0,39}$/.test(b.code))
-            .map(b => ({ code: b.code, tMs: Math.min(1_000_000_000, b.t) })),
+            .map(b => ({ code: b.code, tMs: Math.min(1_000_000_000, b.t), ...(b.errorCode ? { errorCode: b.errorCode } : {}) })),
 
         /** Record one breadcrumb. Capped at `MAX_BREADCRUMBS` — additional
          * calls are silently dropped, same "oldest guarantee kept, never an
          * unbounded buffer" discipline `telemetry.js`'s own buffer uses,
          * except here it is FEWER crumbs accepted rather than the oldest
          * evicted, since breadcrumbs are read in order once at `.end()` and
-         * the earliest phases are the ones most worth keeping. */
-        step (code) {
+         * the earliest phases are the ones most worth keeping.
+         *
+         * `errorCode`: the failure's own code (`timeout`, `cancelled`, ...), kept beside the phase rather than in its
+         * name, so a failed and a cancelled open stay two phases (`mint_error`, `mint_cancelled`) and the phase name
+         * stays inside its 40 characters. Only a lowercase snake_case code of at most 40 characters is kept. */
+        step (code, { errorCode } = {}) {
             if ( ended || breadcrumbs.length >= MAX_BREADCRUMBS ) return;
             const t = Math.max(0, Math.round(now() - t0));
             const safeCode = String(code ?? '').trim().slice(0, 64) || 'step';
-            breadcrumbs.push({ t, code: safeCode });
+            const crumb = { t, code: safeCode };
+            if ( typeof errorCode === 'string' && ERROR_CODE.test(errorCode) ) crumb.errorCode = errorCode;
+            breadcrumbs.push(crumb);
         },
 
         /**

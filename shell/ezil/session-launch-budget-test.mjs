@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { openDesktop, previewUrl, withWakeAndOneRetry, pendingOrRefused,
-    isComputeLaunching, isComputeMigrating, LAUNCH_DEADLINE_MS, LAUNCH_COPY } from './session.js';
+    isComputeLaunching, isComputeMigrating, isHostReplacing, LAUNCH_DEADLINE_MS, LAUNCH_COPY } from './session.js';
 
 const pending = { ok: false, errorCode: 'sandbox_starting', computeProvider: 'aws-ec2' };
 const launching = { ...pending, computeLaunching: true };
@@ -50,6 +50,26 @@ for (const [name, open] of surfaces) {
         });
     }
 }
+
+// D6: a host the server is replacing (a lost tunnel) is waited on like a fresh launch, with its copy, not given up at 216 s.
+for (const reason of ['host_replacing', 'sandbox_starting:host_replacing']) {
+    for (const [name, open] of surfaces) {
+        test(`${name}: a starting answer with reason ${reason} waits the ten-minute launch budget, shown as a launch`, async t => {
+            const out = await run(t, { open, answer: () => ({ ...pending, reason }), onWait: () => {
+                assert.equal(isComputeLaunching('launch-computer'), true);
+            } });
+            assert.equal(out.elapsed, 600_000);
+            assert.equal(out.result.errorCode, 'sandbox_starting');
+            assert.equal(isComputeLaunching('launch-computer'), false);
+        });
+    }
+}
+test('host_replacing is read as one reason segment, never a substring', () => {
+    assert.equal(isHostReplacing({ reason: 'host_replacing' }), true);
+    assert.equal(isHostReplacing({ reason: 'sandbox_starting:host_replacing' }), true);
+    for (const reason of [undefined, null, 'sandbox_starting', 'host_replacing_x', 'not_host_replacing', 1])
+        assert.equal(isHostReplacing({ reason }), false, String(reason));
+});
 
 test('replacement succeeds at 235.5s, beyond the incident cutoff, even after enrollment drops the flag', async t => {
     const out = await run(t, { answer: ({ now }) => now < 54_000 ? launching : now < 235_000 ? pending : ready });

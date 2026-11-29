@@ -283,7 +283,7 @@ try {
     page.on('pageerror', error => errors.push(error.message));
     const failed = [];
     page.on('requestfailed', request => failed.push([new URL(request.url()).pathname,request.failure()?.errorText]));
-    const share = page.getByRole('button',{name:/Share this (EZiL )?OS tab and open assignment/});
+    const share = page.getByRole('button',{name:'Share screen',exact:true});
     const editorFrame = page.frameLocator('.window[data-app="code"] iframe');
     const source = editorFrame.getByRole('textbox',{name:'Source code'});
     const control = page.getByRole('group',{name:'Assignment recording'});

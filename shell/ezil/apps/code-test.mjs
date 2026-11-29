@@ -139,7 +139,7 @@ let progressAnswer = null;
 window.fetch = async (url, opts = {}) => {
     const u = String(url);
     const body = opts.body ? JSON.parse(opts.body) : null;
-    calls.push({ url: u, method: opts.method ?? 'GET', body });
+    calls.push({ url: u, method: opts.method ?? 'GET', body, headers: opts.headers });
 
     const json = (payload, status = 200) => ({
         ok: status < 400, status,
@@ -1598,8 +1598,8 @@ await settle(4);
         window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
         window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event('close')); };
         const failureId = 'c1b2c3d4-1234-4123-8123-123456789abc';
-        const refusedFeedback = async (refusalReason, correlationId) => {
-            codeMintAnswer = () => ({ status: 502, payload: { error: { code: 'repo_open_failed', message: 'Not working.' },
+        const refusedFeedback = async (refusalReason, correlationId, answer = null) => {
+            codeMintAnswer = () => answer ?? ({ status: 502, payload: { error: { code: 'repo_open_failed', message: 'Not working.' },
                 refusalReason, correlationId } });
             await launch({ project: { repoUrl: GH } });
             await waitFor(() => spinnerKind(codeWin()) === 'failed', 4000);
@@ -1613,7 +1613,8 @@ await settle(4);
             dialog?.querySelector('[data-action="cancel"]')?.click();
             await waitFor(() => !window.document.querySelector('.ezil-feedback-dialog'), 2000);
             await closeCode();
-            return { traceId, diagnostics, event: diagnostics?.recentEvents?.findLast(e => e.site === 'ezil-os:apps/code#project') };
+            return { traceId, diagnostics, event: diagnostics?.recentEvents?.findLast(e => e.site === 'ezil-os:apps/code#project'),
+                mint: diagnostics?.recentEvents?.findLast(e => e.site === 'ezil-os:apps/code#mint') };
         };
         let refused = await refusedFeedback('repo_open:worker_http_502:clone_failed', failureId);
         push('10d 🔴 repository refusal cause/request id survive the real Code parser and consented feedback builder',
@@ -1628,8 +1629,36 @@ await settle(4);
         push('10d 🔴 a malformed or secret-shaped refusal cause/id is dropped, the refusal code kept',
             refused.event?.code === 'repo_open_failed' && !('reason' in refused.event) && !('correlationId' in refused.event)
                 && !JSON.stringify(refused.diagnostics ?? {}).includes('private'), JSON.stringify(refused.event));
+        // TRACE-PLAN Phase 0: the route's bare 409 for an unverified assignment checkout still names its producer.
+        refused = await refusedFeedback(null, null, { status: 409, payload: { error: { code: 'assignment_checkout_unverified', message: 'x' } } });
+        push('10d 🔴 the route\'s bare assignment_checkout_unverified 409 reaches feedback with the reason server_refused',
+            refused.event?.code === 'assigned_checkout_unverified' && refused.event.reason === 'server_refused', JSON.stringify(refused.event));
+        // A cancelled mint is its own phase, its code in its own field, and never counted as an error; a failed one
+        // stays `mint_error`. The code rides on the phase only for a server that says it accepts it.
+        PAYLOAD.desktopState.ui = { feedbackEventDiagnostics: true, feedbackReportBundle: true, feedbackTracePhaseCodes: true };
+        refused = await refusedFeedback(null, null, { payload: { ok: false, errorCode: 'cancelled' } });
+        const cancelPhase = refused.diagnostics?.tracePhases?.at(-1);
+        push('10d 🔴 a cancelled mint is recorded as mint_cancelled with errorCode "cancelled", never mint_error',
+            cancelPhase?.code === 'mint_cancelled' && cancelPhase.errorCode === 'cancelled'
+                && ! refused.diagnostics.tracePhases.some(phase => phase.code === 'mint_error') && refused.mint?.code === 'cancelled',
+            JSON.stringify(refused.diagnostics?.tracePhases));
+        refused = await refusedFeedback(null, null, { status: 500, payload: { error: { code: 'INTERNAL_SERVER_ERROR', message: 'x' } } });
+        const errorPhase = refused.diagnostics?.tracePhases?.at(-1);
+        push('10d 🔴 a failed mint stays mint_error, its code beside the phase',
+            errorPhase?.code === 'mint_error' && errorPhase.errorCode === 'unknown', JSON.stringify(refused.diagnostics?.tracePhases));
+        PAYLOAD.desktopState.ui = { feedbackEventDiagnostics: true, feedbackReportBundle: true };
+        refused = await refusedFeedback(null, null, { payload: { ok: false, errorCode: 'cancelled' } });
+        push('10d 🔴 a server that does not accept phase codes gets exactly {code, tMs} per phase',
+            refused.diagnostics?.tracePhases?.at(-1)?.code === 'mint_cancelled'
+                && refused.diagnostics.tracePhases.every(phase => JSON.stringify(Object.keys(phase)) === '["code","tMs"]'),
+            JSON.stringify(refused.diagnostics?.tracePhases));
         delete ENDPOINTS.feedback; delete PAYLOAD.desktopState.ui;
         codeMintAnswer = null;
+        // Every request this window made to its own server carried this page's one trace; the editor host never got it.
+        const traced = calls.filter(call => call.url.startsWith(ENDPOINTS.codePreviewUrl)).map(call => call.headers?.['x-ezil-trace']);
+        push('10d 🔴 every code-preview mint carries this page\'s one x-ezil-trace (a UUIDv4)',
+            traced.length > 0 && new Set(traced).size === 1 && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(traced[0]),
+            `${traced.length} mint(s), ${new Set(traced).size} distinct: ${traced[0]}`);
 
         // An address that is not one (a project-shaped object, an http URL) is not an address: plain Code, no repository asked.
         codeMintAnswer = null;

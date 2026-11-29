@@ -1,4 +1,7 @@
 // Same-origin control for the participant-selected EZiL OS assignment tab.
+// `traceFetch` puts this page's `x-ezil-trace` on the same-origin control calls only: the presigned media PUT below is
+// cross-origin with `credentials: 'omit'`, so the wrapper leaves it exactly as written.
+import { traceFetch } from '../session-trace.js';
 const path = '/api/shell/assignment-video';
 const buckets = new Map([
     ['https://os-staging.ezil.work', ['https://ezil-universe-staging-assignment-media-452630323510-aps1.s3.ap-south-1.amazonaws.com', '/universe-staging/assignment-media/v1/']],
@@ -25,7 +28,7 @@ async function callControl(attemptId, action, fields, fetcher, repositoryUrl) {
     return data;
 }
 
-export async function checkAssignmentVideoEligibility(attemptId, {repositoryUrl, fetcher = globalThis.fetch, clock = Date.now} = {}) {
+export async function checkAssignmentVideoEligibility(attemptId, {repositoryUrl, fetcher = traceFetch, clock = Date.now} = {}) {
     if (!uuid.test(attemptId)) throw failure('invalid_assignment');
     const result = await callControl(attemptId, 'preflight', {}, fetcher, repositoryUrl);
     if (result.status !== 'eligible' || result.attemptId !== attemptId || !Number.isFinite(Date.parse(result.expiresAt))
@@ -40,7 +43,7 @@ const hasClock = data => data && typeof data === 'object' && typeof data.deadlin
  * The assignment's server clock (`{serverNow, startedAt, deadlineAt, pausedAt, pauseReason, remainingMs, revision}`,
  * nullable before the clock starts). Needs no capture lease, so it answers after a refresh and after a share stops.
  */
-export async function checkAssignmentClock(attemptId, {fetcher = globalThis.fetch} = {}) {
+export async function checkAssignmentClock(attemptId, {fetcher = traceFetch} = {}) {
     if (!uuid.test(attemptId)) throw failure('invalid_assignment');
     const result = await callControl(attemptId, 'clock', {}, fetcher);
     if (!result || typeof result !== 'object' || !Number.isSafeInteger(result.revision)) throw failure('recording_unavailable');
@@ -55,7 +58,7 @@ const HOUR = 3600000;
  */
 const PREP_MEDIA_MS = HOUR + 240000;
 
-export function createAssignmentVideoTransport({attemptId, repoOpenProof, consentVersion, captureSessionId, onStop, onClock, maxEndMs = () => HOUR, paused = () => false, fetcher = globalThis.fetch,
+export function createAssignmentVideoTransport({attemptId, repoOpenProof, consentVersion, captureSessionId, onStop, onClock, maxEndMs = () => HOUR, paused = () => false, fetcher = traceFetch,
     clock = Date.now, pollMs = 3000}) {
     if (!uuid.test(attemptId) || (captureSessionId && !uuid.test(captureSessionId)) || typeof repoOpenProof !== 'string' || !/^[A-Za-z0-9_-]{48,1700}$/.test(repoOpenProof) || !Number.isSafeInteger(consentVersion) || consentVersion < 1)
         throw failure('invalid_assignment');

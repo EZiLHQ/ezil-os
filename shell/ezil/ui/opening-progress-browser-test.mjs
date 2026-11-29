@@ -54,6 +54,7 @@ window.AppSpinner = AppSpinner;`);
         ["import UIAlert from '../../../../src/UI/UIAlert.js';", "const UIAlert = async () => 'confirm';"],
         ["import registry from '../../../apps/registry.js';", 'const registry = { launch: async () => undefined };'],
         ["import session from '../../../session.js';", 'const session = { currentComputer: () => null, payload: () => null };'],
+        ["import { traceFetch } from '../../../session-trace.js';", 'const traceFetch = (...args) => globalThis.fetch(...args);'],
         ["import trpc from '../trpc.js';", 'const trpc = { query: async () => ({ ok: false }), mutate: async () => ({ ok: false }) };'],
         ["import TabBilling from './billing.js';", 'const TabBilling = { available: () => true };'],
         ["import { feedback_enabled, open_feedback_dialog } from '../../feedback/feedback.js';", 'const feedback_enabled = () => true, open_feedback_dialog = () => undefined;'],

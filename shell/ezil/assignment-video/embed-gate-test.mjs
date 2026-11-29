@@ -9,7 +9,10 @@
 // apart as production keeps them: the recording's MEDIA window and the assignment's CLOCK (`clock`, `editor-ready`).
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {confirmAssignmentFolder,openWithAssignmentConsent} from './shell.js';
+import {confirmAssignmentFolder,openWithAssignmentConsent,EDITOR_IDLE_MS,EDITOR_WAIT_LIMIT_MS} from './shell.js';
+import {recentEvents} from '../telemetry.js';
+import {isFailureReason} from '../failure-diagnostics.js';
+import {LAUNCH_DEADLINE_MS} from '../session.js';
 
 const id='2d5fd5d2-ad3e-47ea-9a95-60eb51bce32a';
 const repo='https://github.ezil.work/default/u-0123456789abcdef-a-'+id+'.git';
@@ -615,7 +618,7 @@ test('production placement gates the port: an unverified or stopping computer is
     const gate=embeddedGate(w,{computerInfo:async()=>aws()});
     try{
         await settle(40);
-        assert.ok(w.shown('Choose an assignment-ready computer'));assert.equal(w.button('Share this OS tab and open assignment'),undefined);
+        assert.ok(w.shown('Choose an assignment-ready computer'));assert.equal(w.button('Share screen'),undefined);
     }finally{await gate.close();}
 });
 test('a retransmitted first frame gets the same phase acknowledgement once, with no new upload, and only for identical bytes',async t=>{
@@ -1099,4 +1102,95 @@ test('a verified grant returned during an approved pause is checkpointed without
         assert.deepEqual(hold.checkpoints,[[session,'connection_lost']]);
         assert.equal(server.log.filter(event=>['prepare','confirm','put'].includes(event)).length,0,'no recording bytes travelled');
     }finally{await gate.close();await settle();p.close();}
+});
+
+// ---- D6: no fixed give-up on the editor while Code's open says the computer is still starting ---------------------
+/** The newest local diagnostic for one gate step (`ezil-os:assignment#<stage>`), as a feedback report reads it. */
+const lastReport=stage=>recentEvents().findLast(e=>e.site==='ezil-os:assignment#'+stage);
+test('D6: the editor wait outlasts its idle bound while Code reports the computer starting, then ends with its reason',async t=>{
+    assert.equal(EDITOR_IDLE_MS,80000,'the old fixed bound is now the no-progress bound');
+    assert.equal(EDITOR_WAIT_LIMIT_MS,LAUNCH_DEADLINE_MS,'the outer limit is the Code loader\'s own ten-minute ceiling');
+    assert.ok(isFailureReason('editor_no_progress')&&isFailureReason('editor_wait_limit'));
+    const server=fakeServer();t.mock.method(globalThis,'fetch',server.handler);
+    const w=embeddedWindow(),p=parentPort(),state={opened:0};
+    const gate=state.gate=embeddedGate(w,{prepare:async()=>checkout,open:()=>{state.opened++;},editorIdleMs:150,editorLimitMs:5000});
+    try{
+        await bound(w,p);
+        await p.rpc('begin',{captureSessionId:session,consentVersion:4});
+        const seed=seedPart();await p.rpc('upload',{captureSessionId:session,part:seed},[seed.bytes]);
+        let answer=null;const began=Date.now();
+        void p.rpc('unlock',{captureSessionId:session}).then(reply=>{answer=reply;});
+        await until(()=>state.opened===1,'the open mint');
+        // The server keeps answering "starting" (its host is being replaced): four idle bounds pass, the wait goes on.
+        for(const end=Date.now()+600;Date.now()<end;){gate.progress({ok:false,errorCode:'sandbox_starting',reason:'host_replacing'});await settle(40);}
+        assert.equal(answer,null,'still waiting while the open reports progress');
+        assert.equal(gate.access()?.phase,'open','the mint stays allowed');
+        await until(()=>answer!==null,'the idle bound',2000);
+        assert.ok(Date.now()-began>=600,'it waited past the old bound because the open was moving');
+        assert.deepEqual([answer.ok,answer.code],[false,'assigned_checkout_unverified']);
+        const event=lastReport('embed-unlock');
+        assert.deepEqual([event?.code,event?.reason],['assigned_checkout_unverified','editor_no_progress']);
+        assert.equal(server.count('editor-ready'),0,'no editor, so Universe is never told one is ready');
+        assert.equal(gate.locked(),true);assert.equal(gate.access(),null,'the phase is released: no further mint');
+    }finally{await gate.close();await settle();p.close();}
+});
+test('D6: the outer limit releases the phase even while progress keeps coming, and starts no time',async t=>{
+    const server=fakeServer();t.mock.method(globalThis,'fetch',server.handler);
+    const w=embeddedWindow(),p=parentPort(),state={opened:0};
+    const gate=state.gate=embeddedGate(w,{prepare:async()=>checkout,open:()=>{state.opened++;},editorIdleMs:120,editorLimitMs:450});
+    try{
+        await bound(w,p);
+        await p.rpc('begin',{captureSessionId:session,consentVersion:4});
+        const seed=seedPart();await p.rpc('upload',{captureSessionId:session,part:seed},[seed.bytes]);
+        let answer=null;
+        void p.rpc('unlock',{captureSessionId:session}).then(reply=>{answer=reply;});
+        await until(()=>state.opened===1,'the open mint');
+        for(const end=Date.now()+1500;answer===null&&Date.now()<end;){gate.progress({ok:false,errorCode:'sandbox_starting'});await settle(30);}
+        assert.deepEqual([answer?.ok,answer?.code],[false,'assigned_checkout_unverified']);
+        assert.equal(lastReport('embed-unlock')?.reason,'editor_wait_limit');
+        assert.equal(server.count('editor-ready'),0);assert.equal(server.canon.start,null,'no assignment time was started');
+        assert.equal(gate.access(),null);
+    }finally{await gate.close();await settle();p.close();}
+});
+test('D6: progress after the editor is verified, or from a gate with nothing waiting, changes nothing',async t=>{
+    const server=fakeServer();t.mock.method(globalThis,'fetch',server.handler);
+    const w=embeddedWindow(),p=parentPort(),state={opened:0,access:null};
+    const gate=state.gate=embeddedGate(w,{prepare:async()=>checkout,open:editorOpener(state),editorIdleMs:150,editorLimitMs:400});
+    try{
+        gate.progress({ok:false,errorCode:'sandbox_starting'});
+        await bound(w,p);
+        const {unlock}=await shareToEditor(p);
+        assert.equal(unlock.status,'ready');
+        gate.progress({ok:false,errorCode:'sandbox_starting'});
+        await settle(500);
+        assert.equal(gate.locked(),false,'a verified editor is never covered by a late progress report or a stale wait');
+    }finally{await gate.close();await settle();p.close();}
+});
+test('every assigned_checkout_unverified names its producer: an invalid checkout proof, a wrong editor folder',async t=>{
+    {
+        const server=fakeServer();t.mock.method(globalThis,'fetch',server.handler);
+        const w=embeddedWindow(),p=parentPort();
+        const gate=embeddedGate(w,{prepare:async()=>({...checkout,assignmentOpen:{attemptId:id,proof:'short'}})});
+        try{
+            await bound(w,p);
+            const refused=await p.rpc('begin',{captureSessionId:session,consentVersion:4});
+            assert.deepEqual([refused.ok,refused.code],[false,'assigned_checkout_unverified']);
+            const event=lastReport('embed-begin');
+            assert.deepEqual([event?.code,event?.reason],['assigned_checkout_unverified','checkout_proof_invalid']);
+        }finally{await gate.close();await settle();p.close();t.mock.restoreAll();}
+    }
+    {
+        const server=fakeServer();t.mock.method(globalThis,'fetch',server.handler);
+        const w=embeddedWindow(),p=parentPort(),state={opened:0};
+        const gate=state.gate=embeddedGate(w,{prepare:async()=>checkout,open:editorOpener(state,{root:'/root'})});
+        try{
+            await bound(w,p);
+            await p.rpc('begin',{captureSessionId:session,consentVersion:4});
+            const seed=seedPart();await p.rpc('upload',{captureSessionId:session,part:seed},[seed.bytes]);
+            assert.equal((await p.rpc('unlock',{captureSessionId:session})).code,'assigned_checkout_unverified');
+            assert.equal(lastReport('embed-unlock')?.reason,'editor_folder_mismatch');
+        }finally{await gate.close();await settle();p.close();t.mock.restoreAll();}
+    }
+    for(const reason of ['checkout_proof_invalid','editor_folder_mismatch','editor_frame_lost','server_refused','prepare_answer_invalid'])
+        assert.ok(isFailureReason(reason),reason);
 });

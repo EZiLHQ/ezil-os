@@ -26,6 +26,7 @@
 
 import telemetry from './telemetry.js';
 import { failureFields } from './failure-diagnostics.js';
+import { traceFetch } from './session-trace.js';
 import { WAKE_DEADLINE_MS, WAKE_REASK_MS, isRetryableBootErrorCode } from './boot-phases.js';
 // The shell's own "long enough ago to count as absent" threshold. Read by
 // `RELEASE_PRESENCE_AGO_MS` below so a release and a heartbeat cannot drift
@@ -184,7 +185,7 @@ function endpoint (name) {
 async function request (url, { method = 'GET', body, timeoutMs, signal } = {}) {
     let res;
     try {
-        res = await fetch(url, {
+        res = await traceFetch(url, {
             method,
             credentials: 'same-origin',
             headers: body === undefined ? undefined : { 'content-type': 'application/json' },
@@ -301,6 +302,10 @@ const movingRequests = new Map();
  * that ask's loop once seen: during the restart the Worker answers other starting codes without the flag.
  */
 const preparingRequests = new Map();
+/** The server's starting answer for a computer whose host it is replacing (`reason: 'host_replacing'`, or that segment). */
+export function isHostReplacing (res) {
+    return typeof res?.reason === 'string' && res.reason.split(':').includes('host_replacing');
+}
 export function isComputeLaunching (computerId) {
     return !!computerId && [...launchingRequests.values()].includes(computerId);
 }
@@ -657,8 +662,10 @@ async function withWakeAndOneRetry (issue, what, computerId, signal, { owner = s
                     maxIssues = asks - 1 + AWS_MAX_ISSUES;
                 }
             }
+            // D6: a computer whose host is being replaced (`reason` `host_replacing`, alone or as a segment) is a fresh
+            // launch for this loop's purposes: the same ten-minute budget and copy, never the 215 s wake give-up.
             const launching = res.ok !== true && res.errorCode === 'sandbox_starting'
-                && res.computeProvider === 'aws-ec2' && res.computeLaunching === true;
+                && res.computeProvider === 'aws-ec2' && (res.computeLaunching === true || isHostReplacing(res));
             if (launching && !migrating) {
                 if (computerId) launchingRequests.set(progressKey, computerId);
                 if (launchStartedAt === null) {

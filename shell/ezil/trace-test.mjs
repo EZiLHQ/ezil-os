@@ -145,5 +145,27 @@ push('no trace is ambient before beginTrace() is called', ambientCorrelationId()
     push('retained window traces are bounded', feedbackTraceSnapshot(code.id) === null);
 }
 
+// ── A failure's code rides in its own field; a cancel is its own phase ───────
+{
+    const t = beginTrace('code');
+    t.step('mint_cancelled', { errorCode: 'cancelled' });
+    t.step('mint_error', { errorCode: 'timeout' });
+    t.step('mint_error', { errorCode: 'IDENTITY_REFRESH_REQUIRED' });
+    t.step('mint_error', { errorCode: 'x'.repeat(41) });
+    t.step('confirm_ok');
+    const phases = feedbackTraceSnapshot(t.id).phases;
+    push('a cancelled mint is its own phase with its code beside it',
+        phases[0].code === 'mint_cancelled' && phases[0].errorCode === 'cancelled', JSON.stringify(phases[0]));
+    push('a failed mint keeps the phase name and the code apart',
+        phases[1].code === 'mint_error' && phases[1].errorCode === 'timeout', JSON.stringify(phases[1]));
+    push('an error code outside the lowercase 40-character shape is dropped, the phase kept',
+        phases[2].code === 'mint_error' && ! ('errorCode' in phases[2]) && ! ('errorCode' in phases[3]));
+    push('a phase without a code carries no errorCode key', ! ('errorCode' in phases[4]));
+    const summary = t.end('skipped');
+    push('the boot_summary phases string never folds the code into a phase name',
+        summary.phases.startsWith('mint_cancelled:') && ! summary.phases.includes('cancelled:cancelled') && ! summary.phases.includes('timeout'),
+        summary.phases);
+}
+
 console.log(`\n${checks.filter((c) => c.pass).length}/${checks.length} checks passed`);
 if ( checks.some((c) => ! c.pass) ) process.exit(1);

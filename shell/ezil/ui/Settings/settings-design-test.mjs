@@ -418,12 +418,13 @@ const computersSrc = read('tabs/computers.js')
     .replace("import UIAlert from '../../../../src/UI/UIAlert.js';", "const UIAlert = async () => 'confirm';")
     .replace("import registry from '../../../apps/registry.js';", 'const registry = { launch: async () => undefined };')
     .replace("import session from '../../../session.js';", 'const session = globalThis.__dSession;')
+    .replace("import { traceFetch } from '../../../session-trace.js';", 'const traceFetch = (...args) => globalThis.fetch(...args);')
     .replace("import trpc from '../trpc.js';", 'const trpc = { query: async () => ({ ok: false }), mutate: async () => ({ ok: false }) };')
     .replace("import TabBilling from './billing.js';", 'const TabBilling = { available: () => true };')
     .replace("import { feedback_enabled, open_feedback_dialog } from '../../feedback/feedback.js';", 'const feedback_enabled = () => true, open_feedback_dialog = () => undefined;')
     .replace("import { TRANSITION_EVENT, MOVE_LIMIT_BYTES } from '../../computer-progress.js';", "const TRANSITION_EVENT = 'ezil:computer-transition', MOVE_LIMIT_BYTES = 536870912;")
     + '\nexport const markSeen = id => seenInFlight.add(id);\n';
-assert.ok(! /^import /m.test(computersSrc), 'every import of computers.js is stubbed (opening-progress-browser-test relies on the same nine lines)');
+assert.ok(! /^import /m.test(computersSrc), 'every import of computers.js is stubbed (opening-progress-browser-test relies on the same ten lines)');
 const tab = await import(moduleUrl(computersSrc));
 const me = { id: 'c-1', name: 'My computer', slot: 1, createdAt: '2026-10-01T00:00:00Z', lastOpenedAt: null };
 const older = { id: 'c-0', name: 'Old computer', slot: 2, createdAt: '2026-09-01T00:00:00Z', lastOpenedAt: null };

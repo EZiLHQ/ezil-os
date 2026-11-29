@@ -1,4 +1,5 @@
 // EZiL-authored. Renew Git capabilities without reloading the editor or starting a computer.
+import { traceFetch } from '../session-trace.js';
 export const GIT_ACCESS_RENEW_MS = 120_000;
 const COPY = {
     IDENTITY_REFRESH_REQUIRED: 'Git needs your EZiL sign-in again. Reopen this repository to reconnect.',
@@ -6,7 +7,7 @@ const COPY = {
     repo_not_found: 'Your EZiL account no longer has access to this repository.',
 };
 
-export function createGitAccessRenewal ({ target, eligible, notice, fetch: request = globalThis.fetch,
+export function createGitAccessRenewal ({ target, eligible, notice, fetch: request = traceFetch,
     now = Date.now, interval = setInterval, clear = clearInterval }) {
     let disposed = false;
     let controller = null;

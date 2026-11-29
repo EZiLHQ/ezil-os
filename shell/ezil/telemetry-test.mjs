@@ -117,6 +117,54 @@ push('capture() called 1000x with no browser globals at all: never throws', ! th
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// 0a2. TRACE-PLAN Phase 0: the account's session trace rides each event as
+//      `sessionTrace` ONLY when the server says its strict schema takes it
+//      (`desktopState.ui.telemetrySessionTrace`), and never on the terminal AI
+//      projection. `sendBeacon` carries no header, so this field is how a
+//      beaconed event is joined to its report.
+// ═══════════════════════════════════════════════════════════════════════════
+{
+    const V4_TRACE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const dom = new JSDOM('<!doctype html><html><body></body></html>', { url: 'https://ezil.local/os', pretendToBeVisual: true });
+    const saved = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch };
+    const bodies = [];
+    const sink = async (_url, opts) => { bodies.push(JSON.parse(String(opts?.body ?? 'null'))); return { ok: true, status: 202 }; };
+    globalThis.window = dom.window; globalThis.document = dom.window.document;
+    globalThis.fetch = sink; dom.window.fetch = sink;
+    const ui = {};
+    dom.window.__EZIL_BOOT__ = { user: { id: 'u-telemetry-trace' },
+        desktopState: { ui, endpoints: { telemetry: 'https://ingest.invalid/api/shell/telemetry' } } };
+    try {
+        const { sessionTrace, resetSessionTrace } = await import('./session-trace.js');
+        resetSessionTrace();
+        const wire = await import('./telemetry.js?session-trace-wire');
+        const site = 'ezil-os:apps/code#mint';
+        wire.capture({ eventClass: 'api_failure', site, code: 'trace_flag_off' });
+        ui.telemetrySessionTrace = true;
+        wire.capture({ eventClass: 'api_failure', site, code: 'trace_flag_on' });
+        wire.capture({ eventClass: 'api_failure', site: 'ezil-os:apps/code#aiRequest', code: 'ai_provider_error' });
+        wire.flushNow();
+        const events = bodies.flatMap(b => b?.events ?? []);
+        const off = events.find(e => e.code === 'trace_flag_off');
+        const on = events.find(e => e.code === 'trace_flag_on');
+        const ai = events.find(e => e.code === 'ai_provider_error');
+        push('🔴 0a2 without the server flag no event carries sessionTrace (a strict schema would drop the batch)',
+            off && ! ('sessionTrace' in off), JSON.stringify(off && Object.keys(off).sort()));
+        push('0a2 with the flag an event carries the account trace, a lowercase UUIDv4 equal to x-ezil-trace',
+            V4_TRACE.test(on?.sessionTrace ?? '') && on.sessionTrace === sessionTrace(), String(on?.sessionTrace));
+        push('🔴 0a2 the terminal AI projection never carries sessionTrace, flag or not',
+            ai && ! ('sessionTrace' in ai), JSON.stringify(ai && Object.keys(ai).sort()));
+    } catch ( err ) {
+        push('🔴 0a2 session trace wire field ran', false, String(err?.stack ?? err));
+    } finally {
+        globalThis.window = saved.window; globalThis.document = saved.document; globalThis.fetch = saved.fetch;
+        if ( saved.window === undefined ) delete globalThis.window;
+        if ( saved.document === undefined ) delete globalThis.document;
+        dom.window.close();
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // 0b. eventId MUST be a real RFC-4122 v4 uuid in EVERY crypto environment.
 //
 //     🔴 The ingest route validates `eventId: z.string().uuid()` inside a
