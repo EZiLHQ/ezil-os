@@ -40,7 +40,7 @@ export const START_STATUSES = ['starting', 'running', 'refused_allowance', 'fail
 export type CreateStatus = (typeof CREATE_STATUSES)[number];
 export type ConfigureStatus = (typeof CONFIGURE_STATUSES)[number];
 export type StartStatus = (typeof START_STATUSES)[number];
-export type ControlKind = 'create' | 'configure';
+export type ControlKind = 'create' | 'configure' | 'close';
 
 export interface StartRow {
     id: string;
@@ -50,7 +50,7 @@ export interface StartRow {
     reason: string | null;
 }
 
-export const PROCEDURE_OF = { create: 'agentSession.create', configure: 'agentSession.configure', start: 'computer.start' } as const;
+export const PROCEDURE_OF = { create: 'agentSession.create', configure: 'agentSession.configure', close: 'agentSession.close', start: 'computer.start' } as const;
 
 /** Who is asking: the person and the OAuth client they act through ('' for their own signed-in session). */
 export interface ControlCaller { userId: string; clientId: string }
@@ -64,7 +64,7 @@ export interface Effective { model: string | null; effort: string | null; observ
 export interface ControlRow {
     id: string;
     kind: ControlKind;
-    status: CreateStatus | ConfigureStatus;
+    status: CreateStatus | ConfigureStatus | 'closed';
     sessionId: string | null;
     computerId: string;
     updatedAt: string;
@@ -102,7 +102,7 @@ export interface NewControl {
     proc: string;
     key: string;
     inputDigest: string;
-    kind: 'create' | 'configure' | 'start';
+    kind: ControlKind | 'start';
     computerId: string;
     sessionId: string | null;
     status: string;
@@ -191,7 +191,7 @@ function derive(row: Record<string, unknown>): Derived {
     const stored = String(row.status);
     const reason = typeof row.reason === 'string' ? row.reason : null;
     const create = row.kind === 'create';
-    if (stored === 'queued') {
+    if (stored === 'queued' || stored === 'close_queued') {
         if (row.past_expiry === true) return { status: create ? 'expired' : 'failed', reason: 'deadline_passed', expiresAt: null, final: true };
         return create ? { status: 'accepted', reason, expiresAt: iso(row.held_until), final: false }
             : { status: 'uncertain', reason: 'in_progress', expiresAt: null, final: false };
@@ -418,9 +418,9 @@ async function settle(db: SqlExecutor, id: string, kind: ControlKind, timing: Co
         // (a configure's `busy`, say) is what is returned, never only what time derives.
         const now = sql`clock_timestamp()`;
         await expireControls(db, now, sql`c.id = ${id}::uuid`);
-        if (kind === 'configure') await overdueConfigures(db, now, sql`c.id = ${id}::uuid`);
+        if (kind !== 'create') await overdueConfigures(db, now, sql`c.id = ${id}::uuid`);
         const { row, final, stored } = await readControl(db, id);
-        if (final && stored === 'queued' && resweeps < 3) {
+        if (final && (stored === 'queued' || stored === 'close_queued') && resweeps < 3) {
             resweeps += 1;
             continue;
         }
@@ -456,10 +456,20 @@ export async function createSession(db: SessionDb, caller: ControlCaller, input:
 export async function configureSession(db: SessionDb, caller: ControlCaller, input: ConfigureInput, timing: ControlTiming = CONTROL_TIMING): Promise<ControlRow> {
     refuseEffort(input.effort);
     if (input.model === undefined) throw new SessionStoreError('BAD_REQUEST', 'nothing_to_change');
-    const requested: Selection = { model: input.model, effort: null };
+    return controlSession(db, caller, 'configure', input, timing);
+}
+
+export function closeSession(db: SessionDb, caller: ControlCaller, input: { sessionId: string; idempotencyKey: string },
+    timing: ControlTiming = CONTROL_TIMING): Promise<ControlRow> {
+    return controlSession(db, caller, 'close', input, timing);
+}
+
+async function controlSession(db: SessionDb, caller: ControlCaller, kind: 'configure' | 'close', input: ConfigureInput,
+    timing: ControlTiming): Promise<ControlRow> {
+    const requested: Selection = { model: input.model ?? null, effort: null };
     const inputDigest = digest({ sessionId: input.sessionId.toLowerCase(), ...requested });
     const id = await db.transaction(async (tx) => {
-        const replay = await replayControl(tx, caller, PROCEDURE_OF.configure, input.idempotencyKey, inputDigest);
+        const replay = await replayControl(tx, caller, PROCEDURE_OF[kind], input.idempotencyKey, inputDigest);
         if (replay) return String(replay.id);
         const session = await getSession(tx, caller.userId, input.sessionId);
         if (!await ownsComputer(tx, caller.userId, session.computerId, true)) throw new SessionStoreError('NOT_FOUND');
@@ -470,22 +480,25 @@ export async function configureSession(db: SessionDb, caller: ControlCaller, inp
             LIMIT 1`);
         const info = await bridgeInfo(tx, caller.userId, session.computerId);
         // A session OS created may be hidden by a later one (one chat pane per group); the editor shows it again for `reveal`.
-        const own = (await tx.execute(sql`/* control:created-by-os */
+        const own = kind === 'configure' && (await tx.execute(sql`/* control:created-by-os */
             SELECT created_by_os IS TRUE AS own FROM public.ezil_agent_sessions WHERE id = ${session.id}::uuid`))[0]?.own === true;
         let verdict: Verdict;
         if (session.bridge !== 'connected') verdict = { queue: false, status: 'disconnected', reason: NO_EDITOR_REASON };
         else if (info.protocol !== 2) verdict = { queue: false, status: 'rejected', reason: 'editor_controls_unsupported' };
         else if (session.status === 'running' || holding.length > 0) verdict = { queue: false, status: 'busy', reason: 'session_running' };
-        else if (!session.open && !own) verdict = { queue: false, status: 'rejected', reason: 'session_not_open' };
+        else if (kind === 'configure' && !session.open && !own) verdict = { queue: false, status: 'rejected', reason: 'session_not_open' };
         // Connected, but the editor has not shown this session idle: not provably safe to change (the editor re-checks and says busy).
-        else if (session.status !== 'idle' && !(own && session.status === 'unknown')) verdict = { queue: false, status: 'rejected', reason: 'session_state_unknown' };
+        else if (kind === 'configure' && session.status !== 'idle' && !(own && session.status === 'unknown')) verdict = { queue: false, status: 'rejected', reason: 'session_state_unknown' };
         else verdict = modelVerdict(info, requested.model) ?? { queue: true };
+        // A server from before this feature maps unrecognized, queued control kinds to create.
+        // Its SQL cannot pick up close_queued, including during a staggered rollout or rollback.
+        const queuedStatus = kind === 'close' ? 'close_queued' : 'queued';
         return String((await insertControl(tx, caller, {
-            proc: PROCEDURE_OF.configure, key: input.idempotencyKey, inputDigest, kind: 'configure', computerId: session.computerId, sessionId: session.id,
-            status: verdict.queue ? 'queued' : verdict.status, reason: verdict.queue ? null : verdict.reason, requested,
+            proc: PROCEDURE_OF[kind], key: input.idempotencyKey, inputDigest, kind, computerId: session.computerId, sessionId: session.id,
+            status: verdict.queue ? queuedStatus : verdict.status, reason: verdict.queue ? null : verdict.reason, requested,
             ...(verdict.queue ? { ttlMs: timing.configureWaitMs } : {}),
         })).row.id);
     });
     await pruneControlSometimes(db);
-    return settle(db, id, 'configure', timing);
+    return settle(db, id, kind, timing);
 }

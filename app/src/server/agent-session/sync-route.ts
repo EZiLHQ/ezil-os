@@ -90,6 +90,7 @@ const catalog = z.discriminatedUnion('status', [
 ]);
 const bodyV2 = z.object({
     protocol: z.literal(2), ...head,
+    closeSession: z.literal(true).optional(),
     sessions: z.array(sessionV1.extend({ model: modelToken.nullable(), requests: z.number().int().min(0).nullable() }).strict()).max(MAX_SESSIONS).optional(),
     reports: z.array(reportV1.extend({
         status: z.enum(EDITOR_REPORTS_V2),
@@ -193,7 +194,7 @@ export async function handleEditorSync(request: Request, deps: EditorSyncDeps): 
             epoch: result.owner === 'self' ? result.epoch : null, delivered: result.owner === 'self' ? result.deliver.length : 0,
             reports: parsed.reports?.length ?? 0, applied: result.owner === 'self' ? result.applied : 0,
         }));
-        return reply(200, { ok: true, protocol: controls ? 2 : 1, ...result });
+        return reply(200, { ok: true, protocol: controls ? 2 : 1, ...(controls ? { closeSession: true } : {}), ...result });
     } catch {
         return reply(500, { error: 'sync_failed' });
     }
