@@ -30,7 +30,7 @@ function world({ sessions = ['s1', 's2'], open = ['s1'], lockedAgent = false, no
     picker = PICKER, startThrows = false, openFails = false, sticky = true, listEmpty = true, userAgent = undefined, href = undefined, checkpoint = undefined } = {}) {
     const models = new Map();
     const loaded = new Map();
-    const calls = { send: [], cancel: [], acquire: 0, disposed: 0, started: 0, opened: [], switched: [] };
+    const calls = { send: [], cancel: [], acquire: 0, disposed: 0, started: 0, opened: [], closed: [], switched: [] };
     const addModel = (id, used) => {
         const listeners = new Set();
         models.set(id, {
@@ -126,7 +126,23 @@ function world({ sessions = ['s1', 's2'], open = ['s1'], lockedAgent = false, no
         widgets.set(id, w);
         return w;
     };
+    const editorGroup = {
+        editors: [],
+        async closeEditor(editor, options) {
+            calls.closed.push({ id: editor.sessionResource.id, options });
+            const index = this.editors.indexOf(editor);
+            if (index === -1) return false;
+            this.editors.splice(index, 1);
+            const shown = open.indexOf(editor.sessionResource.id);
+            if (shown >= 0) open.splice(shown, 1);
+            return true;
+        },
+    };
     const chatWidgetService = {
+        findExistingChatEditorByUri(resource) {
+            const editor = editorGroup.editors.find(input => input.sessionResource.toString() === resource.toString());
+            return editor && { editor, group: editorGroup };
+        },
         getWidgetBySessionResource: (resource) => (open.includes(resource.id) ? widget(resource.id) : undefined),
         getAllWidgets: () => open.map(widget),
         // One chat editor pane per group (observed in 4.141.0): opening a chat as a tab hides the one shown before it.
@@ -134,6 +150,10 @@ function world({ sessions = ['s1', 's2'], open = ['s1'], lockedAgent = false, no
             calls.opened.push({ id: resource.id, target, options });
             if (openDelay) await openDelay();
             if (openFails) return undefined;
+            if (!this.findExistingChatEditorByUri(resource)) editorGroup.editors.push({
+                typeId: 'workbench.input.chatSession', sessionResource: resource,
+                model: models.get(resource.id), showConfirm: () => false,
+            });
             if (editorShown && editorShown !== resource.id && open.includes(editorShown)) open.splice(open.indexOf(editorShown), 1);
             editorShown = resource.id;
             if (!open.includes(resource.id)) open.push(resource.id);
@@ -142,7 +162,7 @@ function world({ sessions = ['s1', 's2'], open = ['s1'], lockedAgent = false, no
         },
     };
     const bridge = create({ chatService, chatWidgetService, workspaceFolders: () => ['vscode-remote://remote/workspace'], now, createdTimeoutMs: 20, ...(userAgent === undefined ? {} : { userAgent }), href });
-    return { bridge, models, calls, open, widget, loaded, setNextSend: (fn) => { nextSend = fn; } };
+    return { bridge, models, calls, open, widget, loaded, editorGroup, setNextSend: (fn) => { nextSend = fn; } };
 }
 
 module.exports = { create, uri, obs, CMD, deferred, world, PICKER };
