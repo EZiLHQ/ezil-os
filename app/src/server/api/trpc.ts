@@ -156,9 +156,11 @@ export const createTRPCContext = async (opts: { headers: Headers; delegationRequ
             ? (await supabase.auth.getUser()).data.user
             : bearerUser;
 
-    // Elastic warm pool: a signed-in OS request (the /os page and every shell route build this context) says the
-    // user is around, so their computer class warms within one replenish pass. Throttled, fire-and-forget.
-    if (user) notePoolPresence(db, user.id);
+    // Elastic warm pool: a signed-in browser request (the /os page and every shell route build this context) says the
+    // user is around, so their computer class warms within one replenish pass. Throttled, fire-and-forget. Browser
+    // cookie sessions only: a bearer-token client (CLI, MCP, an agent) may call on a timer while nobody is at
+    // EZiL OS, and must never hold a spare warm around the clock.
+    if (user && bearerUser === undefined) notePoolPresence(db, user.id);
 
     return { db, user, headers: opts.headers };
 };
