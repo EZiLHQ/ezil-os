@@ -8444,7 +8444,9 @@ const worker = {
 
     const observation = path.match(/^\/sandbox\/(guac-[a-z0-9]{16}-[a-z0-9]{16})\/browser-observe$/);
     if (method === 'POST' && observation) {
-      if ((env.SANDBOX_MCP_BROWSER_OBSERVE !== 'on' && env.SANDBOX_MCP_BROWSER_CONTROL !== 'on')
+      const profileOpenEnabled = env.SANDBOX_MCP_BROWSER_OPEN === 'on'
+        && env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS?.split(/[\s,]+/u).includes('https://universe-staging.ezil.work');
+      if ((!profileOpenEnabled && env.SANDBOX_MCP_BROWSER_OBSERVE !== 'on' && env.SANDBOX_MCP_BROWSER_CONTROL !== 'on')
         || url.origin !== 'https://api-desktop-staging.ezil.work') {
         return json({ ok: false, error: 'browser_unavailable' }, 404);
       }
@@ -8471,17 +8473,27 @@ const worker = {
           return json({ ok: false, error: 'browser_invalid_request' }, 400);
         }
         const modern = Object.hasOwn(parsed, 'action');
-        if (modern ? env.SANDBOX_MCP_BROWSER_CONTROL !== 'on' : env.SANDBOX_MCP_BROWSER_OBSERVE !== 'on') {
+        const action = 'action' in parsed ? parsed.action : null;
+        const profileOpen = !!action && typeof action === 'object' && 'kind' in action && action.kind === 'open_profile_builder';
+        if (profileOpen) {
+          if (!profileOpenEnabled) return json({ ok: false, error: 'browser_unavailable' }, 404);
+          // No caller-supplied URL, source tab, selectors or other public control parameters cross this boundary.
+          if (request.headers.get('content-type') !== 'application/json' || Object.keys(parsed).length !== 3
+            || Object.keys(action).length !== 1 || !('binding' in parsed) || typeof parsed.binding !== 'string'
+            || !/^[0-9a-f]{64}$/.test(parsed.binding) || !('requestId' in parsed) || typeof parsed.requestId !== 'string'
+            || !BROWSER_OPEN_UUID.test(parsed.requestId)) return json({ ok: false, error: 'browser_invalid_request' }, 400);
+        } else if (modern ? env.SANDBOX_MCP_BROWSER_CONTROL !== 'on' : env.SANDBOX_MCP_BROWSER_OBSERVE !== 'on') {
           return json({ ok: false, error: 'browser_unavailable' }, 404);
         }
         if (!modern && input.byteLength > 1024) return json({ ok: false, error: 'browser_invalid_request' }, 413);
         const capability = modern ? await workerBrowserOpenCapability(env, target) : undefined;
         if (modern && !capability) return json({ ok: false, error: 'browser_unavailable' }, 503);
         const deadline = Math.min(claims.ts + 8_000, Date.now() + 8_000);
+        if (deadline <= Date.now()) return json({ ok: false, error: 'browser_unavailable' }, 503);
         const upstream = await withDeadline(openSandbox(env, target).observeExistingBrowser(body, deadline, capability ?? undefined), 8_000, 'browser.observe');
         const remaining = deadline - Date.now();
         if (remaining <= 0) return json({ ok: false, error: 'browser_unavailable' }, 503);
-        const bytes = await withDeadline(readBoundedBody(upstream, modern ? 96_000 : 2048), remaining, 'browser.observe.body');
+        const bytes = await withDeadline(readBoundedBody(upstream, modern && !profileOpen ? 96_000 : 2048), remaining, 'browser.observe.body');
         if (bytes === 'too_large') throw new Error('browser_oversized');
         return new Response(bytes, { status: upstream.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
       } catch {
