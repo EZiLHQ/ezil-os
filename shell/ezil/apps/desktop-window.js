@@ -94,6 +94,7 @@ import { bindNativeBrowser } from './native.js';
 import session, { DESKTOP_BOOT_TIMEOUT_MS } from '../session.js';
 import { claim as claimWarm } from '../warm.js';
 import telemetry from '../telemetry.js';
+import { traceFetch } from '../session-trace.js';
 import { FRAME_CONFIRM_DEADLINE_MS, applyDisplayEvidence, computeBootUiState } from '../boot-phases.js';
 import { HEARTBEAT_INTERVAL_MS, isPresent, shouldHeartbeat } from '../activity-heartbeat.js';
 import { watchRuntimeOnReturn } from '../runtime-recheck.js';
@@ -1645,7 +1646,7 @@ export async function openDesktopWindow (ctx = {}) {
         relay_renewal = res.relay && relay_endpoint ? createRelayRenewal({
             state: res.relay,
             refresh: async runtimeId => {
-                const response = await fetch(relay_endpoint, { method:'POST', credentials:'same-origin',
+                const response = await traceFetch(relay_endpoint, { method:'POST', credentials:'same-origin',
                     headers:{'Content-Type':'application/json'},body:JSON.stringify({computerId:computer.id,runtimeId}),
                     signal:AbortSignal.timeout(30000) });
                 // The refusal code is in the body (a 200 `{ok:false,error}`, or a 409 from an older route).

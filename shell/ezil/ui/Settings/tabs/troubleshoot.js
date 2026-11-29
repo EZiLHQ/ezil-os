@@ -81,6 +81,7 @@ import session from '../../../session.js';
 import trpc from '../trpc.js';
 import telemetry from '../../../telemetry.js';
 import { ambientCorrelationId } from '../../../trace.js';
+import { traceFetch } from '../../../session-trace.js';
 import { feedback_enabled, open_feedback_dialog, list_my_reports, delete_my_report } from '../../feedback/feedback.js';
 import { MOVE_COPY, TRANSITION_EVENT } from '../../computer-progress.js';
 
@@ -424,7 +425,7 @@ async function handleRestartComputer ($win) {
     if ( ! confirmed ) return;
     let answer = null;
     try {
-        const res = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+        const res = await traceFetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ computerId, scope: 'computer', requestId: restartRequestId(computerId) }) });
         answer = res.status === 401 ? { ok: false, errorCode: 'unauthorized' } : await res.json().catch(() => null);
         if ( ! res.ok && answer?.ok !== false ) answer = { ok: false, errorCode: 'unknown' };
