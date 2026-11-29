@@ -87,13 +87,11 @@ describe('Universe profile operations', () => {
     it('returns only the result text of that send in that session', async () => {
         const long = 'z'.repeat(MAX_RESULT_TEXT + 5);
         const { value } = deps({
-            'agentSession.operation': { id: OPERATION, sessionId: SESSION, kind: 'send', status: 'completed' },
-            'agentSession.events': { events: [
-                { seq: 1, kind: 'assistant', operationId: KEY, text: 'another send' },
-                { seq: 2, kind: 'assistant', operationId: OPERATION, text: long },
-            ] },
+            'agentSession.operation': { id: OPERATION, sessionId: SESSION, kind: 'send', status: 'completed', replyText: long },
         });
         const result = await runOperation('editor.chat.result', { sessionId: SESSION, operationId: OPERATION }, null, value);
+        expect(value.call).toHaveBeenCalledWith('agentSession.operation', 'query', { operationId: OPERATION, replyForSession: SESSION });
+        expect(value.call).toHaveBeenCalledTimes(1);
         expect(result.body).toMatchObject({ status: 'completed', final: true });
         expect((result.body as { text: string }).text).toHaveLength(MAX_RESULT_TEXT);
         const wrong = deps({ 'agentSession.operation': { id: OPERATION, sessionId: KEY, kind: 'send', status: 'completed' } });

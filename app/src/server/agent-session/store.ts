@@ -167,15 +167,21 @@ function opView(row: Record<string, unknown>): Op {
  * transaction without that join, so a deletion racing the commit cannot turn a
  * recorded write into NOT_FOUND.
  */
-async function readOp(db: SqlExecutor, userId: string, operationId: string, liveComputer = true): Promise<Record<string, unknown> | null> {
+async function readOp(db: SqlExecutor, userId: string, operationId: string, liveComputer = true, replyForSession?: string): Promise<Record<string, unknown> | null> {
     const rows = await db.execute(sql`/* agent-session:op */
         SELECT o.id, o.session_id, o.kind, o.status, o.idempotency_key, o.target_id, o.updated_at, o.expires_at,
             o.mode, o.selected_model_id, o.reason, o.delivered_epoch, (o.expires_at <= now()) AS past_expiry,
+            ${replyForSession ? sql`(SELECT e.text FROM public.ezil_agent_events e
+                WHERE e.operation_id = o.id AND e.session_id = o.session_id AND e.kind = 'assistant'
+                ORDER BY e.seq DESC LIMIT 1) AS reply_text,` : sql``}
             (w.lease_until > now() AND w.user_id = o.user_id) IS TRUE AS lease_live, w.epoch AS owner_epoch
         FROM public.ezil_agent_operations o
         ${liveComputer ? sql`JOIN public.ezil_computers c ON c.id = o.computer_id AND c.deleted_at IS NULL AND c.user_id = o.user_id` : sql``}
         LEFT JOIN public.ezil_editor_bridge_owner w ON w.computer_id = o.computer_id
-        WHERE o.id = ${operationId}::uuid AND o.user_id = ${userId}::uuid`);
+        WHERE o.id = ${operationId}::uuid AND o.user_id = ${userId}::uuid
+        ${replyForSession ? sql`AND o.kind = 'send' AND o.session_id = ${replyForSession}::uuid
+            AND EXISTS (SELECT 1 FROM public.ezil_agent_sessions s WHERE s.id = o.session_id
+                AND s.computer_id = o.computer_id AND s.user_id = o.user_id AND s.present)` : sql``}`);
     return rows.length === 1 ? rows[0]! : null;
 }
 
@@ -244,10 +250,13 @@ export async function listEvents(db: SqlExecutor, userId: string, sessionId: str
     return { events: list, next: rows.length > limit ? list[list.length - 1]!.seq : null };
 }
 
-export async function getOperation(db: SqlExecutor, userId: string, operationId: string): Promise<Op> {
-    const row = await readOp(db, userId, operationId);
+export async function getOperation(db: SqlExecutor, userId: string, operationId: string, replyForSession?: string):
+    Promise<Op & { replyText?: string | null }> {
+    const row = await readOp(db, userId, operationId, true, replyForSession);
     if (!row) throw new SessionStoreError('NOT_FOUND');
-    return opView(row);
+    const op = opView(row);
+    if (!replyForSession) return op;
+    return { ...op, replyText: typeof row.reply_text === 'string' ? row.reply_text : null };
 }
 
 interface Caller { userId: string; clientId: string }

@@ -44,7 +44,6 @@ const FINAL_OPERATION = new Set(['completed', 'finished_unverified', 'failed', '
 export const MAX_RESULT_TEXT = 8_000;
 /** The start of `agentSession.models`' answer when no editor holds a live lease (control-store.ts GAP_NO_EDITOR). */
 export const NO_EDITOR_ANSWER = 'No editor is connected on this computer';
-const MAX_EVENT_PAGES = 5;
 
 export class OperationError extends Error {
     constructor(readonly status: number, readonly code: string, readonly retryable = false) {
@@ -77,23 +76,6 @@ async function call(deps: OperationDeps, procedure: string, type: 'query' | 'mut
     } catch (error) {
         throw procedureFailure(error);
     }
-}
-
-/** The assistant text of exactly this send, newest page last; at most MAX_RESULT_TEXT characters (the tail). */
-async function resultText(deps: OperationDeps, sessionId: string, operationId: string): Promise<string | null> {
-    let after = 0;
-    let found: string | null = null;
-    for (let page = 0; page < MAX_EVENT_PAGES; page += 1) {
-        const events = await call(deps, 'agentSession.events', 'query', { sessionId, after, limit: 200 });
-        const list = Array.isArray(events.events) ? events.events.map(record) : [];
-        for (const event of list) {
-            if (event.kind === 'assistant' && event.operationId === operationId && typeof event.text === 'string') found = event.text;
-        }
-        const last = list.at(-1)?.seq;
-        if (list.length < 200 || typeof last !== 'number') break;
-        after = last;
-    }
-    return found === null ? null : found.length > MAX_RESULT_TEXT ? found.slice(-MAX_RESULT_TEXT) : found;
 }
 
 function receiverReply(reply: ReceiverReply, success: (body: Record<string, unknown>) => unknown): OperationReply {
@@ -155,12 +137,12 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({ operationId: String(sent.id), status: text(sent.status), reason: text(sent.reason) });
         }
         case 'editor.chat.result': {
-            const operation = await call(deps, 'agentSession.operation', 'query', { operationId: input.operationId });
+            const operation = await call(deps, 'agentSession.operation', 'query', { operationId: input.operationId, replyForSession: input.sessionId });
             if (operation.sessionId !== input.sessionId || operation.kind !== 'send') throw new OperationError(404, 'not_found');
             const final = FINAL_OPERATION.has(String(operation.status));
             return ok({
                 status: text(operation.status), final, reason: text(operation.reason),
-                text: final ? await resultText(deps, String(input.sessionId), String(input.operationId)) : null,
+                text: final && typeof operation.replyText === 'string' ? operation.replyText.slice(-MAX_RESULT_TEXT) : null,
             });
         }
         case 'editor.chat.close': {
