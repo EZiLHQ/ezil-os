@@ -18,6 +18,8 @@ Routing is by the signed path only:
                                        then the job's status from disk;
   GET /__ezil/control/export/{status,head,chunk/<i>} -> served by the edge FROM DISK
                                        (export.py's state and staged chunks), never the agent.
+  POST /__ezil/control/profile-browser/<sha256(body)> -> the desktop sidecar's one fixed private
+                                       route, with this boot's capability (staging hosts only).
 Anything else is 404.
 
 One request per connection (the upstream gets `Connection: close`), so a second request on
@@ -88,6 +90,15 @@ FOLDER_CL_RE = re.compile(r"[1-9][0-9]{0,3}")
 MAX_FOLDER_BODY = 4096
 STANDALONE_REPO_RE = re.compile(r"^/__ezil/control/standalone-repo-open/([0-9a-f]{64})$")
 STANDALONE_STATUS_RE = re.compile(r"^/__ezil/control/standalone-repo-open-status/([0-9a-f]{64})$")
+# The staging Profile Builder's private browser request (the Worker AWS branch of /sandbox/:name/browser-observe). The edge
+# builds the upstream request itself: one fixed sidecar port and path, the body's sha256 in the signed path,
+# and its own runDir capability as the bearer. 9223/9222 are never proxied (`PORTS` excludes them).
+BROWSER_RE = re.compile(r"^/__ezil/control/profile-browser/([0-9a-f]{64})$")
+BROWSER_SIDECAR_PORT = 9223
+BROWSER_SIDECAR_PATH = "/internal/mcp-browser-observe"
+MAX_BROWSER_BODY = 4096
+MAX_BROWSER_RESPONSE = 16384
+BROWSER_TIMEOUT = 9
 
 STREAM_BLOCK = 65536
 # The agent's own refusals of an `export` message (agent.handle): 409 export_invalid. Any other
@@ -325,6 +336,43 @@ def _forward_body(client, upstream, head):
     return pending
 
 
+def _fixed_exchange(host, port, request):
+    """One request on a fresh connection: (status, parsed JSON body). The response must declare a
+    Content-Length within MAX_BROWSER_RESPONSE and carry exactly that many bytes."""
+    deadline = time.monotonic() + BROWSER_TIMEOUT
+    with socket.create_connection((host, port), timeout=3) as up:
+        up.settimeout(BROWSER_TIMEOUT)
+        up.sendall(request)
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            if len(buf) > MAX_HEAD or time.monotonic() > deadline:
+                raise ValueError("browser_head")
+            data = up.recv(8192)
+            if not data:
+                raise ValueError("browser_eof")
+            buf += data
+        raw, rest = buf.split(b"\r\n\r\n", 1)
+        lines = raw.decode("latin-1").split("\r\n")
+        parts = lines[0].split(" ", 2)
+        if len(parts) < 2 or not parts[0].startswith("HTTP/1.") or not re.fullmatch(r"[0-9]{3}", parts[1]):
+            raise ValueError("browser_status")
+        lengths = [v.strip() for k, _, v in (line.partition(":") for line in lines[1:]) if k.strip().lower() == "content-length"]
+        if any(k.strip().lower() == "transfer-encoding" for k, _, _ in (line.partition(":") for line in lines[1:])) \
+                or len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,5}", lengths[0]) or int(lengths[0]) > MAX_BROWSER_RESPONSE:
+            raise ValueError("browser_length")
+        need = int(lengths[0])
+        while len(rest) < need:
+            if time.monotonic() > deadline:
+                raise ValueError("browser_timeout")
+            data = up.recv(min(65536, need - len(rest)))
+            if not data:
+                raise ValueError("browser_eof")
+            rest += data
+        if len(rest) != need:
+            raise ValueError("browser_length")
+        return int(parts[1]), json.loads(rest.decode("utf-8", "strict"))
+
+
 def _pipe(a, b, stop):
     try:
         while not stop.is_set():
@@ -379,6 +427,11 @@ class Edge:
                             head.method, path, int(self.clock()))
         if not ok:
             _reply(client, 401, {"ok": False, "error": err})
+            return
+        m = BROWSER_RE.fullmatch(path)
+        if m:
+            # Like Cloudflare's observeExistingBrowser: uses a running desktop, never counts as presence.
+            self._browser_observe(client, head, m.group(1), query)
             return
         self.seq.presence()
         restart = RESTART_RE.fullmatch(path)
@@ -462,7 +515,8 @@ class Edge:
         # The agent never answers with the config; pass only its own keys through.
         _reply(client, 200 if resp.get("ok") else 409,
                {k: resp[k] for k in ("ok", "state", "error", "configured", "expiresAt", "desktop", "ice",
-                                     "unit", "restartsExhausted", "bootId", "aiConfigured") if k in resp})
+                                     "unit", "restartsExhausted", "bootId", "aiConfigured",
+                                     "profileEditor", "profileEditorConfigured") if k in resp})
 
     def _ice(self, client, head, digest, query):
         """POST /__ezil/control/ice/<sha256>: a Content-Length body (no chunking, at most
@@ -616,6 +670,43 @@ class Edge:
             _reply(client, 503, {"ok": False, "error": "agent_unavailable"})
             return
         _reply(client, 200 if status else 202, answer)
+
+    # ------------------------------------------------------------ staged browser sidecar
+    def _browser_observe(self, client, head, digest, query):
+        """POST /__ezil/control/profile-browser/<sha256>: exactly Content-Length bytes (1..4096, no
+        chunking) hashing to the signed digest, sent as a fresh request to the desktop's sidecar on
+        its fixed port and path with this boot's capability. Caller headers are never forwarded.
+        Answers the sidecar's 200/401 JSON object (at most 16 KiB), else 503 browser_unavailable."""
+        cl, te = head.get("content-length"), head.get("transfer-encoding")
+        if head.method != "POST" or query:
+            _reply(client, 404, {"ok": False, "error": "not_found"})
+            return
+        if te or len(cl) != 1 or not FOLDER_CL_RE.fullmatch(cl[0]) or int(cl[0]) > MAX_BROWSER_BODY:
+            _reply(client, 400, {"ok": False, "error": "browser_invalid_request"})
+            return
+        try:
+            body, trailing = _recv_exact(client, int(cl[0]), head.rest)
+        except (ValueError, OSError):
+            _reply(client, 400, {"ok": False, "error": "browser_invalid_request"})
+            return
+        if trailing or not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
+            _reply(client, 400, {"ok": False, "error": "browser_invalid_request"})
+            return
+        token = desktop.read_browser_capability(self.cfg)
+        if token is None:
+            _reply(client, 404, {"ok": False, "error": "browser_unavailable"})
+            return
+        request = (f"POST {BROWSER_SIDECAR_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{BROWSER_SIDECAR_PORT}\r\n"
+                   f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                   f"Authorization: Bearer {token}\r\nConnection: close\r\n\r\n").encode("ascii") + body
+        try:
+            status, answer = _fixed_exchange(self.upstream_host, BROWSER_SIDECAR_PORT, request)
+        except (OSError, ValueError):
+            status, answer = None, None
+        if status not in (200, 401) or not isinstance(answer, dict):
+            _reply(client, 503, {"ok": False, "error": "browser_unavailable"})
+            return
+        _reply(client, status, answer)
 
     # ------------------------------------------------------------ reverse move export (§2.2)
     def _export_post(self, client, head, digest, query):

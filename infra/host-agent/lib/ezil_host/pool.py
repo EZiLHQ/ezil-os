@@ -526,7 +526,8 @@ def run_desktop(cfg, lease, detach=False):
     """One transition, owned by the normal desktop unit. Reattach after a crash
     between runc start and health completion instead of restarting a live session.
     """
-    if session_record(cfg, lease) is None:
+    record = session_record(cfg, lease)
+    if record is None:
         raise Refused("pool_session_missing")
     guard.require_stamp(cfg, lease)
     if desktop.state(cfg) != "running":
@@ -534,7 +535,8 @@ def run_desktop(cfg, lease, detach=False):
         if relay is None:
             raise Refused("pool_relay_missing")
         timing(cfg, "relayAvailableMs")
-        desktop.build_spec(cfg, lease, os.environ.get("EZIL_DESKTOP_MODE", "desktop"), desktop_config=relay)
+        desktop.build_spec(cfg, lease, os.environ.get("EZIL_DESKTOP_MODE", "desktop"), desktop_config=relay,
+                           app_origin=app_origin(cfg, record))
         desktop.write_ice_state(cfg, "applied", relay["expiresAt"])
         if desktop.run(cfg, detach=True, log=os.path.join(cfg.runDir, "desktop.log")) != 0:
             raise Refused("pool_desktop_start_failed")
