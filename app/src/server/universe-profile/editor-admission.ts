@@ -106,7 +106,7 @@ export async function admitProfileEditor(db: typeof database, userId: string, id
         if (!answer.receipt.requiresRestart) return { allowed: true, generation };
         // A running pre-upgrade boot cannot take the grant. The explicit request never restarts it or asks the owner to:
         // nothing boots, and the Worker's guarded idle flush stops it; a later explicit start admits it cold.
-        return { allowed: false, reason: forEditor ? 'editor_runtime_upgrade_pending' : 'editor_owner_restart_required' };
+        return forEditor ? { allowed: false, reason: 'editor_runtime_upgrade_pending', pending: true } : { allowed: false, reason: 'editor_owner_restart_required' };
     } catch {
         return unavailable();
     }

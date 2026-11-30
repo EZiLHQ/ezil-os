@@ -82,7 +82,7 @@ describe('signed staging editor admission', () => {
         })).toMatchObject({ ok: true, claims: { userId, computerId, provider: 'cloudflare', store: '', generation: 1, leaseEpoch: 0 } });
         // A running pre-upgrade boot: pending for the explicit request, the old owner action for the attended one.
         fetcher.mockResolvedValueOnce(reply(true));
-        expect(await admitted('cloudflare', true)).toEqual({ allowed: false, reason: 'editor_runtime_upgrade_pending' });
+        expect(await admitted('cloudflare', true)).toEqual({ allowed: false, reason: 'editor_runtime_upgrade_pending', pending: true });
         h.models.mockResolvedValue({ catalog: 'unavailable', reason: NO_EDITOR_ANSWER });
         fetcher.mockResolvedValueOnce(reply(true));
         expect(await admitted('cloudflare', false)).toEqual({ allowed: false, reason: 'editor_owner_restart_required' });

@@ -45,7 +45,8 @@ export type ProfileEditorAdmission = {
     allowed: true; generation?: 0 | 1; reason?: 'aws_static_editor_targets_only';
     /** AWS only. Until it admits, the row reads `starting` + `editor_admission_pending`, never admitted. */
     afterRunning?: () => Promise<EditorRunningAdmission>;
-} | { allowed: false; reason: string };
+/** `pending`: nothing was booted, and a later explicit start (a new key) may be admitted. Inert: no sweep reads it. */
+} | { allowed: false; reason: string; pending?: true };
 /** `forEditor`: the verified presenter's signed, explicit private workbench request. Never read from a wire input. */
 export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind'], request: { forEditor: boolean }) => Promise<ProfileEditorAdmission>;
 export type GateOutcome = { allowed: true } | { allowed: false; reason: string };
@@ -126,7 +127,7 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
         }
         if (prepareProfileEditor) {
             const editor = await prepareProfileEditor(input.computerId, pinned.kind, { forEditor: input.forEditor === true });
-            if (!editor.allowed) return await finish(db, id, 'failed', codeOf(editor.reason, 'editor_admission_unavailable'));
+            if (!editor.allowed) return await finish(db, id, editor.pending ? 'starting' : 'failed', codeOf(editor.reason, 'editor_admission_unavailable'));
             editorReason = editor.reason ?? null;
             editorGeneration = editor.generation;
             afterRunning = editor.afterRunning;
