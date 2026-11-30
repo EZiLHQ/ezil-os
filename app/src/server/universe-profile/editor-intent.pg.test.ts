@@ -353,6 +353,36 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         expect((await rowsFor(mcpKey))[0]).toMatchObject({ client_id: CLIENT, input_digest: digest({ computerId: ids.a1 }) });
     });
 
+    it('a signed first AWS boot reaches private admission on paced fresh-key attempts', async () => {
+        const input = { computerId: ids.a1, forEditor: true };
+        const first = randomUUID();
+        aws();
+        port.boot = 'starting';
+        port.onBoot = undefined;
+        expect((await tool('computer.start', input, first)).body)
+            .toMatchObject({ status: 'starting', reason: 'editor_admission_pending', editorAdmission: 'pending' });
+        expect(admissions).toHaveLength(0);
+        const second = randomUUID();
+        aws();
+        replies.push(() => Response.json({ error: 'aws_origin_unavailable' }, { status: 502 }));
+        expect((await tool('computer.start', input, second)).body)
+            .toMatchObject({ status: 'starting', reason: 'editor_admission_pending', editorAdmission: 'pending' });
+        const final = randomUUID();
+        port.onBoot = undefined;
+        expect((await tool('computer.start', input, final)).body)
+            .toMatchObject({ status: 'running', reason: null, editorAdmission: 'admitted' });
+        expect(calls.filter(c => c === 'boot')).toHaveLength(3);
+        expect(admissions).toHaveLength(2);
+        const path = '/sandbox/' + sandboxOf(alice, ids.a1) + '/profile-editor-admission';
+        const receipt = admissions.at(-1)!;
+        expect(await verifyPreviewTokenV2(receipt.auth, SECRET, { method: 'POST', path, body: AGENT })).toMatchObject({
+            ok: true, claims: { userId: alice, computerId: ids.a1, provider: 'aws-ec2', generation: 3, leaseEpoch: 4 },
+        });
+        expect((await rowsFor(first))[0]?.status).toBe('starting');
+        expect((await rowsFor(second))[0]?.status).toBe('starting');
+        expect((await rowsFor(final))[0]?.status).toBe('running');
+    });
+
     it.each(['admitted', 'host_unsupported', 'old_guest', 'ordinary'] as const)(
         'resumes a signed start and its original AWS image job after the request ends: %s', async outcome => {
         vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
