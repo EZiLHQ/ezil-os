@@ -29,7 +29,13 @@ test('missing preferences allow a current signed request on the owned code origi
     return Response.json({expiresAt:2000});
   }, () => 1000);
   assert.deepEqual(result,{mode:'request',expiresAt:2000});
-  for (const url of [origin.replace('https:', 'http:'), origin + '.elsewhere.test', origin + ':9999', origin.replace('https://','https://foo@'), 'https://example.org']) {
+  const aws = 'https://aws-8443-guac-0123456789abcdef-123456789abcdef0-aws.ezil.work';
+  assert.deepEqual(await decide(dir, {...env,EZIL_AI_BASE_URL:aws+'/ai/v1'}, async (url,init) => {
+    assert.equal(url,aws+'/editor-bridge/v1/profile-grant');
+    assert.equal(init.redirect,'error');
+    return Response.json({expiresAt:2000});
+  }, () => 1000), result);
+  for (const url of [origin.replace('https:', 'http:'), origin + '.elsewhere.test', origin + ':9999', aws.replace('-aws.ezil.work','-code.ezil.work'), aws + '.example.net', origin.replace('https://','https://foo@'), 'https://example.org']) {
     assert.deepEqual(await decide(dir, {...env,EZIL_AI_BASE_URL:url+'/ai/v1'}, never), {mode:'off'});
   }
   for (const expiresAt of [null,1000,4e6,'2000']) {

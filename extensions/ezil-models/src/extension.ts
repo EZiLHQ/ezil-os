@@ -401,7 +401,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 const allowed = () => vscode.workspace.getConfiguration('ezil').get('chatBridge.qaReceipts') === true;
                 const url = new URL(bridgeSync);
                 if (typeof owner !== 'string' || !owner.startsWith('unattended.') || !allowed()
-                    || url.protocol !== 'https:' || !url.hostname.endsWith('-code.ezil.work')) return undefined;
+                    || url.protocol !== 'https:' || !(url.hostname.endsWith('-code.ezil.work')
+                        || /^aws-8443-guac-[a-f0-9]{16}-[a-f0-9]{16}-aws\.ezil\.work$/.test(url.hostname))) return undefined;
                 return provider.beginBridgeReceipt(operationId, resource, line => { if (allowed()) log(line); });
             },
             ensureAgent: async () => {

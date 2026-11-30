@@ -33,7 +33,9 @@ function preferences(dir) {
 function statusUrl(ai) {
   try {
     const url = new URL(ai);
-    if (url.protocol === 'https:' && /^8443-guac-[a-f0-9]{16}-[a-f0-9]{16}-code\.ezil\.work$/.test(url.hostname)
+    const cloudflare = /^8443-guac-[a-f0-9]{16}-[a-f0-9]{16}-code\.ezil\.work$/.test(url.hostname);
+    const aws = /^aws-8443-guac-[a-f0-9]{16}-[a-f0-9]{16}-aws\.ezil\.work$/.test(url.hostname);
+    if (url.protocol === 'https:' && (cloudflare || aws)
         && !url.port && !url.username && !url.password && url.pathname === '/ai/v1' && !url.search && !url.hash) {
       return new URL('/editor-bridge/v1/profile-grant', url).href;
     }
