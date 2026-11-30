@@ -45,6 +45,17 @@ describe('signed staging editor admission', () => {
         })).toMatchObject({ ok: true, claims: { userId, computerId, provider: 'cloudflare', store: '', generation, leaseEpoch: 0 } });
     });
 
+    it('asks for the boot-scoped chat bridge (v2) only for an editor start; a plain start keeps v1', async () => {
+        expect(await admitProfileEditor({} as never, userId, computerId, 'cloudflare', true)).toEqual({ allowed: true, generation: 1 });
+        const [, init] = fetcher.mock.calls[0]!;
+        expect(init!.body).toBe('{"purpose":"universe-profile-editor-v2"}');
+        expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), secret, {
+            method: 'POST', path: route, body: String(init!.body),
+        })).toMatchObject({ ok: true, claims: { userId, computerId } });
+        await admitted();
+        expect(fetcher.mock.calls[1]![1]!.body).toBe('{"purpose":"universe-profile-editor-v1"}');
+    });
+
     it('never asks the owner to stop a cold computer, never restarts a warm one, and refuses a stale admission', async () => {
         fetcher.mockResolvedValueOnce(reply(true));
         expect(await admitted()).toEqual({ allowed: false, reason: 'editor_owner_restart_required' });

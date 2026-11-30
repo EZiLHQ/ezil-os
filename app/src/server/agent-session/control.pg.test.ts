@@ -233,6 +233,65 @@ describe.skipIf(!URL_)('EZiL MCP session controls on Postgres', () => {
             expect(calls).toEqual([]);
         });
 
+        it('an editor start: billing and pin first, then admission (v2) beside the owner credential; a failed credential boots nothing', async () => {
+            const { startComputer } = await import('@/server/computer-start/start');
+            const prepare = vi.fn(async (_computerId: string, _provider: string, forEditor: boolean) => {
+                calls.push(`editor-admission:${forEditor}`);
+                return { allowed: true as const, generation: 1 as const };
+            });
+            let credential: { ok: true } | { ok: false; reason: string } = { ok: true };
+            const enroll = vi.fn(async () => { calls.push('credential'); return credential; });
+            const run = (key: string, forEditor?: true) => startComputer(h.db as never, h.port as StartPort,
+                { userId: alice, clientId: 'profile-staging' }, { computerId: ids.a1, idempotencyKey: key, ...(forEditor ? { forEditor } : {}) },
+                prepare, enroll);
+            port.gate = { allowed: false, reason: 'no_plan' };
+            expect((await run(randomUUID(), true)).status).toBe('refused_allowance');
+            expect(calls).toEqual(['route:false', 'gate']);
+            resetPort();
+            expect((await run(randomUUID(), true)).status).toBe('running');
+            expect(calls.slice(0, 3)).toEqual(['route:false', 'gate', 'route:true']);
+            expect(calls.slice(3, 5).sort()).toEqual(['credential', 'editor-admission:true']);
+            expect(calls.slice(5)).toEqual(['boot']);
+            calls.length = 0;
+            // A plain start with the hooks installed keeps v1 admission and never mints a credential.
+            expect((await run(randomUUID())).status).toBe('running');
+            expect(calls).toEqual(['route:false', 'gate', 'route:true', 'editor-admission:false', 'boot']);
+            calls.length = 0;
+            credential = { ok: false, reason: 'ai_credential_unavailable' };
+            const key = randomUUID();
+            const failed = await run(key, true);
+            expect(failed).toMatchObject({ status: 'failed', reason: 'ai_credential_unavailable' });
+            expect(calls).not.toContain('boot');
+            calls.length = 0;
+            credential = { ok: true };
+            expect(await run(key, true)).toEqual(failed);
+            expect(calls).toEqual([]);
+        });
+
+        it('keeps plain and editor starts apart under one key (CONFLICT), and refuses forEditor without the presenter hooks', async () => {
+            const { startComputer } = await import('@/server/computer-start/start');
+            const prepare = vi.fn(async () => ({ allowed: true as const }));
+            const enroll = vi.fn(async () => ({ ok: true as const }));
+            const caller = { userId: alice, clientId: 'profile-staging' };
+            const key = randomUUID();
+            const plain = await startComputer(h.db as never, h.port as StartPort, caller, { computerId: ids.a1, idempotencyKey: key }, prepare, enroll);
+            await expect(startComputer(h.db as never, h.port as StartPort, caller,
+                { computerId: ids.a1, idempotencyKey: key, forEditor: true }, prepare, enroll)).rejects.toMatchObject({ code: 'CONFLICT' });
+            expect(await startComputer(h.db as never, h.port as StartPort, caller, { computerId: ids.a1, idempotencyKey: key }, prepare, enroll))
+                .toEqual(plain);
+            const [row] = await controlRows(client`idempotency_key = ${key}::uuid`);
+            expect(row!.input_digest).toBe(createHash('sha256').update(JSON.stringify({ computerId: ids.a1 })).digest('hex'));
+            calls.length = 0;
+            await expect(startComputer(h.db as never, h.port as StartPort, caller,
+                { computerId: ids.a1, idempotencyKey: randomUUID(), forEditor: true }, prepare)).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+            // The delegated EZiL MCP path installs no hooks: forEditor is refused before any row or port call.
+            const before = (await controlRows()).length;
+            const refused = await start({ computerId: ids.a1, idempotencyKey: randomUUID(), forEditor: true });
+            expect(await code(refused)).toBe('BAD_REQUEST');
+            expect((await controlRows()).length).toBe(before);
+            expect(calls).toEqual([]);
+        });
+
         it('is idempotent: a retry returns the original row and runs nothing, whatever has changed since', async () => {
             const key = randomUUID();
             const first = await data<Start>(await start({ computerId: ids.a1, idempotencyKey: key }));

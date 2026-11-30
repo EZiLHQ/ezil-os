@@ -42,6 +42,20 @@ describe('Universe profile operations', () => {
         expect(call).toHaveBeenCalledWith('computer.getOrCreateDefault', 'mutation', undefined);
     });
 
+    it('passes an editor start through as exactly forEditor:true, and a plain start without the key', async () => {
+        const row = { computerId: COMPUTER, status: 'starting', reason: null };
+        const { value, call } = deps({ 'computer.start': row });
+        await runOperation('computer.start', { computerId: COMPUTER }, KEY, value);
+        await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value);
+        expect(call.mock.calls).toEqual([
+            ['computer.start', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY }],
+            ['computer.start', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY, forEditor: true }],
+        ]);
+        for (const forEditor of [false, 'true', 1, null]) {
+            expect(OPERATIONS['computer.start'].input.safeParse({ computerId: COMPUTER, forEditor }).success).toBe(false);
+        }
+    });
+
     it('reads status from ownership and the recorded stage only, never a probe', async () => {
         const { value, call } = deps({ 'computer.get': { id: COMPUTER, name: 'Computer' }, 'computer.progress': { stage: 'unavailable', percent: null } });
         expect(await runOperation('computer.status', { computerId: COMPUTER }, null, value))

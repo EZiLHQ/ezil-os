@@ -14,7 +14,8 @@ const uuid = z.string().uuid();
 export const OPERATIONS = {
     'computer.ensure': { mutating: true, input: z.object({}).strict() },
     'computer.status': { mutating: false, input: z.object({ computerId: uuid }).strict() },
-    'computer.start': { mutating: true, input: z.object({ computerId: uuid }).strict() },
+    // `forEditor`: also enroll the owner's own AI credential and admit the editor (os-editor-enrollment-contract.md).
+    'computer.start': { mutating: true, input: z.object({ computerId: uuid, forEditor: z.literal(true).optional() }).strict() },
     'editor.status': { mutating: false, input: z.object({ computerId: uuid }).strict() },
     'editor.chat.open': { mutating: true, input: z.object({ computerId: uuid }).strict() },
     'editor.chat.send': { mutating: true, input: z.object({ sessionId: uuid, text: z.string().min(1).max(16_384) }).strict() },
@@ -117,7 +118,8 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({ computer: { id: String(computer.id), name: text(computer.name) }, stage: text(progress.stage) ?? 'unavailable' });
         }
         case 'computer.start': {
-            const row = await call(deps, 'computer.start', 'mutation', { computerId: input.computerId, idempotencyKey: key });
+            const row = await call(deps, 'computer.start', 'mutation',
+                { computerId: input.computerId, idempotencyKey: key, ...(input.forEditor === true ? { forEditor: true } : {}) });
             return ok({ computerId: String(row.computerId), status: text(row.status), reason: text(row.reason),
                 ...(row.reason === 'editor_owner_restart_required' ? { nextAction: {
                     kind: 'owner_stop_then_start', guidance: 'Save your work, stop your computer in EZiL OS, then request a fresh start in Profile Builder.',

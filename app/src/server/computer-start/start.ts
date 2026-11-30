@@ -39,7 +39,9 @@ export interface StartRoute {
 
 export type BootOutcome = { state: 'running' } | { state: 'starting' } | { state: 'failed'; reason: string };
 export type ProfileEditorAdmission = { allowed: true; generation?: 0 | 1; reason?: 'aws_static_editor_targets_only' } | { allowed: false; reason: string };
-export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind']) => Promise<ProfileEditorAdmission>;
+export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind'], forEditor: boolean) => Promise<ProfileEditorAdmission>;
+/** The owner's own model credential for this computer (universe-profile/editor-credential.ts). Never throws. */
+export type EnrollEditorCredential = (computerId: string) => Promise<{ ok: true } | { ok: false; reason: string }>;
 export type GateOutcome = { allowed: true } | { allowed: false; reason: string };
 
 export interface StartPort {
@@ -76,8 +78,13 @@ async function readStart(db: SqlExecutor, id: string): Promise<StartRow> {
 }
 
 export async function startComputer(db: SessionDb, port: StartPort, caller: ControlCaller,
-    input: { computerId: string; idempotencyKey: string }, prepareProfileEditor?: PrepareProfileEditor): Promise<StartRow> {
-    const inputDigest = createHash('sha256').update(JSON.stringify({ computerId: input.computerId.toLowerCase() })).digest('hex');
+    input: { computerId: string; idempotencyKey: string; forEditor?: true }, prepareProfileEditor?: PrepareProfileEditor,
+    enrollEditorCredential?: EnrollEditorCredential): Promise<StartRow> {
+    // Only the verified staging presenter installs both hooks; the router refuses `forEditor` without them.
+    if (input.forEditor && (!prepareProfileEditor || !enrollEditorCredential)) throw new SessionStoreError('BAD_REQUEST', 'for_editor_unavailable');
+    // A plain start keeps its exact digest; an editor start under the same key is another request (409).
+    const inputDigest = createHash('sha256').update(JSON.stringify(input.forEditor
+        ? { computerId: input.computerId.toLowerCase(), forEditor: true } : { computerId: input.computerId.toLowerCase() })).digest('hex');
     const recorded = await db.transaction(async (tx) => {
         const replay = await replayControl(tx, caller, PROCEDURE_OF.start, input.idempotencyKey, inputDigest);
         if (replay) return { created: false, row: replay };
@@ -108,8 +115,13 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
             return await finish(db, id, 'failed', 'route_changed');
         }
         if (prepareProfileEditor) {
-            const editor = await prepareProfileEditor(input.computerId, pinned.kind);
+            // Admitted and pinned: the editor admission and the owner's own credential, side by side within one budget.
+            const [editor, credential] = await Promise.all([
+                prepareProfileEditor(input.computerId, pinned.kind, input.forEditor === true),
+                input.forEditor ? enrollEditorCredential!(input.computerId) : undefined,
+            ]);
             if (!editor.allowed) return await finish(db, id, 'failed', codeOf(editor.reason, 'editor_admission_unavailable'));
+            if (credential && !credential.ok) return await finish(db, id, 'failed', codeOf(credential.reason, 'ai_credential_unavailable'));
             editorReason = editor.reason ?? null;
             editorGeneration = editor.generation;
         }

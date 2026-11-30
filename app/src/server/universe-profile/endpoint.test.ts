@@ -42,7 +42,7 @@ describe('Universe profile tools endpoint', () => {
         expect(response.headers.get('x-request-id')).toMatch(/^[0-9a-f-]{36}$/);
         expect(await response.json()).toEqual({ sessionId: SESSION, status: 'closed', closed: true, reason: null });
         expect(value.resolveAccount).toHaveBeenCalledWith('auth0|builder', null);
-        expect(value.operations).toHaveBeenCalledWith('user-1', 'j');
+        expect(value.operations).toHaveBeenCalledWith('user-1', 'j', 'auth0|builder');
         expect(call).toHaveBeenCalledWith('agentSession.close', 'mutation', { sessionId: SESSION, idempotencyKey: KEY });
     });
 

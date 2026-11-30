@@ -13,8 +13,8 @@ import { presenterEnabled } from './presenter';
 const unavailable = (): ProfileEditorAdmission => ({ allowed: false, reason: 'editor_admission_unavailable' });
 
 /** Only the verified staging presenter installs this callback, invoked after the ordinary start checks and pin. */
-export async function admitProfileEditor(db: typeof database, userId: string, id: string, provider: Parameters<PrepareProfileEditor>[1]):
-    Promise<ProfileEditorAdmission> {
+export async function admitProfileEditor(db: typeof database, userId: string, id: string, provider: Parameters<PrepareProfileEditor>[1],
+    forEditor = false): Promise<ProfileEditorAdmission> {
     const { EZIL_UNIVERSE_PROFILE_TOOLS, EZIL_DELEGATION_AUDIENCE } = process.env;
     if (!presenterEnabled({ EZIL_UNIVERSE_PROFILE_TOOLS, EZIL_DELEGATION_AUDIENCE })
         || process.env.CLOUDFLARE_GUACAMOLE_WORKER_URL?.replace(/\/$/, '') !== BROWSER_STAGING_WORKER) return unavailable();
@@ -42,7 +42,8 @@ export async function admitProfileEditor(db: typeof database, userId: string, id
         const generation = record.generation as 0 | 1;
         const sandboxId = deriveGuacamoleSandboxId(userId, computerId);
         const path = '/sandbox/' + sandboxId + '/profile-editor-admission';
-        const body = '{"purpose":"universe-profile-editor-v1"}';
+        // v2 asks the Worker for a boot-scoped chat bridge as well (receipts os-editor-enrollment-contract.md); a plain start stays v1.
+        const body = `{"purpose":"universe-profile-editor-${forEditor ? 'v2' : 'v1'}"}`;
         const signature = mintPreviewTokenV2(secret, {
             ts: Date.now(), sandboxId, computerId, userId, provider: 'cloudflare', store: '', generation, leaseEpoch: 0,
         }, { method: 'POST', path, body });
