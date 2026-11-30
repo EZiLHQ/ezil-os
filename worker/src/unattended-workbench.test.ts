@@ -18,7 +18,7 @@
  */
 import { afterEach, describe, expect, it } from 'bun:test';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, chownSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:net';
@@ -247,6 +247,10 @@ global.fetch = async (url, init) => {
         init.headers.authorization !== 'Bearer ' + process.env.EZIL_PROFILE_EDITOR_BOOT_TOKEN || !fs.existsSync(${JSON.stringify(grant)})) {
         return new Response('', {status:404});
     }
+    if (fs.readFileSync(${JSON.stringify(grant)},'utf8') === 'transient') {
+        fs.appendFileSync(${JSON.stringify(grant + '.failures')},'1');
+        return new Response('',{status:503});
+    }
     return Response.json({expiresAt:Date.now() + 60000});
 };`);
         const child = start(f, { NODE_OPTIONS: '--require=' + mockTransport, EZIL_EDITOR_BRIDGE_TOKEN: '',
@@ -260,6 +264,15 @@ global.fetch = async (url, init) => {
         expect(readFileSync(f.envFile, 'utf8')).not.toContain(token);
         const receipt = join(f.root, 'profile', 'profile-request-expires');
         expect(Number(readFileSync(receipt, 'utf8'))).toBeGreaterThan(Date.now());
+        const owner = browserPids(f);
+        writeFileSync(grant, 'transient');
+        expect(await until(() => existsSync(grant + '.failures') && readFileSync(grant + '.failures', 'utf8').length >= 2)).toBe(true);
+        expect(browserPids(f)).toEqual(owner);
+        const prior = new Date(Date.now() - 46_000);
+        utimesSync(receipt, prior, prior);
+        expect(await until(() => browserPids(f).length === 0 && !existsSync(receipt))).toBe(true);
+        writeFileSync(grant, 'active');
+        expect(await until(() => browserPids(f).length === 1 && existsSync(receipt))).toBe(true);
         rmSync(grant);
         expect(await until(() => browserPids(f).length === 0 && !existsSync(receipt))).toBe(true);
         expect(readFileSync(join(f.userData, 'User', 'settings.json'), 'utf8')).toBe(original);

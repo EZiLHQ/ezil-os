@@ -93,7 +93,7 @@ decide() {
   if ! [[ "${EZIL_EDITOR_BRIDGE_TOKEN:-}" =~ ^[0-9a-f]{64}$ || "${EZIL_PROFILE_EDITOR_BOOT_TOKEN:-}" =~ ^[0-9a-f]{64}$ ]]; then DECISION=no_boot_authorization; return 1; fi
   if [ -z "${EZIL_AI_BASE_URL:-}" ]; then DECISION=no_sync_route; return 1; fi
   if ! NODE_BIN="$(find_node)"; then DECISION=no_node; return 1; fi
-  PRIVATE_MODE="$("$NODE_BIN" "$GRANT_CHECK" "$USER_DATA_DIR" "$PROFILE_DIR" "$MODE" 2>/dev/null)" || PRIVATE_MODE=off
+  PRIVATE_MODE="$("$NODE_BIN" "$GRANT_CHECK" "$USER_DATA_DIR" "$PROFILE_DIR" "$MODE" "${1:-}" 2>/dev/null)" || PRIVATE_MODE=off
   case "$PRIVATE_MODE" in owner|request) ;; *) DECISION=not_opted_in; return 1 ;; esac
   if ! BROWSER_BIN="$(find_browser)"; then DECISION=no_browser; return 1; fi
   DECISION=authorized
@@ -187,7 +187,7 @@ run() {
       sleep "$CONSENT_RECHECK_S" &
       wait $! 2>/dev/null
       [ -f "$SHUTDOWN_FLAG" ] && { log "stopping: desktop shutdown"; stop_window; exit 0; }
-      if ! decide || [ "$PRIVATE_MODE" != "$launch_mode" ]; then log "stopping: no longer authorized ($DECISION)"; stop_window; break; fi
+      if ! decide "$launch_mode" || [ "$PRIVATE_MODE" != "$launch_mode" ]; then log "stopping: no longer authorized ($DECISION)"; stop_window; break; fi
     done
     if [ -n "$WINDOW_PGID" ]; then wait "$WINDOW_PGID" 2>/dev/null; rc=$?; else rc=0; fi
     WINDOW_PGID=""
