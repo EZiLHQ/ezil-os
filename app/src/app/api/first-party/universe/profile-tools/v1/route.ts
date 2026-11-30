@@ -67,11 +67,13 @@ export async function POST(request: Request): Promise<Response> {
             const user: User = { id: userId, aud: 'authenticated', app_metadata: {}, user_metadata: {}, created_at: '' };
             return {
                 osOrigin: BROWSER_STAGING_OS,
-                async call(procedure, type, input) {
+                async call(procedure, type, input, options) {
                     const ctx: TRPCContext = {
                         db, user, headers: new Headers(),
                         ...(procedure === 'computer.start' && type === 'mutation' ? {
-                            prepareProfileEditor: (computerId, provider) => admitProfileEditor(db, userId, computerId, provider),
+                            prepareProfileEditor: (computerId, provider, editor) => admitProfileEditor(db, userId, computerId, provider, editor),
+                            // The signed op input's explicit request; the procedure's own wire input cannot carry it.
+                            ...(options?.forEditor === true ? { profileForEditor: true as const } : {}),
                         } : {}),
                         delegation: { status: 'accepted', type, call: { jti, clientId: CLIENT_ID, userId, procedure } },
                     };

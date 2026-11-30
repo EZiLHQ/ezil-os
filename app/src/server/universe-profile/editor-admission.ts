@@ -11,10 +11,13 @@ import { NO_EDITOR_ANSWER } from './operations';
 import { presenterEnabled } from './presenter';
 
 const unavailable = (): ProfileEditorAdmission => ({ allowed: false, reason: 'editor_admission_unavailable' });
+/** The attended Code path's grant, and the explicit (`forEditor`) private workbench grant, at the same Worker route. */
+export const PROFILE_EDITOR_PURPOSE = { attended: 'universe-profile-editor-v1', agent: 'universe-profile-agent-v1' } as const;
 
 /** Only the verified staging presenter installs this callback, invoked after the ordinary start checks and pin. */
-export async function admitProfileEditor(db: typeof database, userId: string, id: string, provider: Parameters<PrepareProfileEditor>[1]):
-    Promise<ProfileEditorAdmission> {
+export async function admitProfileEditor(db: typeof database, userId: string, id: string, provider: Parameters<PrepareProfileEditor>[1],
+    request: Parameters<PrepareProfileEditor>[2] = { forEditor: false }): Promise<ProfileEditorAdmission> {
+    const forEditor = request.forEditor === true;
     const { EZIL_UNIVERSE_PROFILE_TOOLS, EZIL_DELEGATION_AUDIENCE } = process.env;
     if (!presenterEnabled({ EZIL_UNIVERSE_PROFILE_TOOLS, EZIL_DELEGATION_AUDIENCE })
         || process.env.CLOUDFLARE_GUACAMOLE_WORKER_URL?.replace(/\/$/, '') !== BROWSER_STAGING_WORKER) return unavailable();
@@ -31,18 +34,22 @@ export async function admitProfileEditor(db: typeof database, userId: string, id
         if (provider === 'cloudflare' && (record.leaseEpoch !== 0 || ![0, 1].includes(record.generation)
             || !['STOPPED', 'RUNNING'].includes(record.state))) return { allowed: false, reason: 'editor_placement_changed' };
 
-        // An active statically enabled editor needs no dynamic permission, on either provider.
-        const editor = await listModels(db, userId, computerId);
-        const connected = (editor.catalog === 'available' && editor.accountScoped === true)
-            || (editor.catalog === 'unavailable' && !!editor.reason && !editor.reason.startsWith(NO_EDITOR_ANSWER));
-        if (connected) return provider === 'cloudflare' ? { allowed: true, generation: record.generation as 0 | 1 } : { allowed: true };
-        // Preserve the normal AWS start. Static cohorts may connect after boot; no dynamic AWS authority is issued.
+        // An explicit request always asks the Worker, so it can grant or renew: a connected ordinary editor proves no
+        // private grant. Otherwise an active statically enabled editor needs no dynamic permission, on either provider.
+        if (!forEditor) {
+            const editor = await listModels(db, userId, computerId);
+            const connected = (editor.catalog === 'available' && editor.accountScoped === true)
+                || (editor.catalog === 'unavailable' && !!editor.reason && !editor.reason.startsWith(NO_EDITOR_ANSWER));
+            if (connected) return provider === 'cloudflare' ? { allowed: true, generation: record.generation as 0 | 1 } : { allowed: true };
+        }
+        // Preserve the normal AWS start. Static cohorts may connect after boot; no dynamic AWS authority is issued, so an
+        // explicit request answers this reason too, never a silent grant.
         if (provider === 'aws-ec2') return { allowed: true, reason: 'aws_static_editor_targets_only' };
 
         const generation = record.generation as 0 | 1;
         const sandboxId = deriveGuacamoleSandboxId(userId, computerId);
         const path = '/sandbox/' + sandboxId + '/profile-editor-admission';
-        const body = '{"purpose":"universe-profile-editor-v1"}';
+        const body = JSON.stringify({ purpose: forEditor ? PROFILE_EDITOR_PURPOSE.agent : PROFILE_EDITOR_PURPOSE.attended });
         const signature = mintPreviewTokenV2(secret, {
             ts: Date.now(), sandboxId, computerId, userId, provider: 'cloudflare', store: '', generation, leaseEpoch: 0,
         }, { method: 'POST', path, body });

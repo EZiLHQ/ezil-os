@@ -39,7 +39,8 @@ export interface StartRoute {
 
 export type BootOutcome = { state: 'running' } | { state: 'starting' } | { state: 'failed'; reason: string };
 export type ProfileEditorAdmission = { allowed: true; generation?: 0 | 1; reason?: 'aws_static_editor_targets_only' } | { allowed: false; reason: string };
-export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind']) => Promise<ProfileEditorAdmission>;
+/** `forEditor`: the verified presenter's signed, explicit private workbench request. Never read from a wire input. */
+export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind'], request: { forEditor: boolean }) => Promise<ProfileEditorAdmission>;
 export type GateOutcome = { allowed: true } | { allowed: false; reason: string };
 
 export interface StartPort {
@@ -76,8 +77,13 @@ async function readStart(db: SqlExecutor, id: string): Promise<StartRow> {
 }
 
 export async function startComputer(db: SessionDb, port: StartPort, caller: ControlCaller,
-    input: { computerId: string; idempotencyKey: string }, prepareProfileEditor?: PrepareProfileEditor): Promise<StartRow> {
-    const inputDigest = createHash('sha256').update(JSON.stringify({ computerId: input.computerId.toLowerCase() })).digest('hex');
+    input: { computerId: string; idempotencyKey: string; forEditor?: true }, prepareProfileEditor?: PrepareProfileEditor): Promise<StartRow> {
+    // Only the presenter's admission can honor an editor request: without it the flag is refused, never dropped.
+    if (input.forEditor === true && !prepareProfileEditor) throw new SessionStoreError('BAD_REQUEST');
+    // The explicit request is part of what the key promises (same key, other flag: CONFLICT). A plain start keeps its digest.
+    const computerId = input.computerId.toLowerCase();
+    const inputDigest = createHash('sha256').update(JSON.stringify(input.forEditor === true ? { computerId, forEditor: true } : { computerId }))
+        .digest('hex');
     const recorded = await db.transaction(async (tx) => {
         const replay = await replayControl(tx, caller, PROCEDURE_OF.start, input.idempotencyKey, inputDigest);
         if (replay) return { created: false, row: replay };
@@ -108,7 +114,7 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
             return await finish(db, id, 'failed', 'route_changed');
         }
         if (prepareProfileEditor) {
-            const editor = await prepareProfileEditor(input.computerId, pinned.kind);
+            const editor = await prepareProfileEditor(input.computerId, pinned.kind, { forEditor: input.forEditor === true });
             if (!editor.allowed) return await finish(db, id, 'failed', codeOf(editor.reason, 'editor_admission_unavailable'));
             editorReason = editor.reason ?? null;
             editorGeneration = editor.generation;
