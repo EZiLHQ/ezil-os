@@ -14,7 +14,8 @@ const computerId = '22222222-2222-4222-8222-222222222222';
 const worker = 'https://api-desktop-staging.ezil.work';
 const secret = 'a-test-secret';
 const route = '/sandbox/guac-1111111111114111-2222222222224222/profile-editor-admission';
-const admitted = (provider: 'aws-ec2' | 'cloudflare' = 'cloudflare') => admitProfileEditor({} as never, userId, computerId, provider);
+const admitted = (provider: 'aws-ec2' | 'cloudflare' = 'cloudflare', forEditor = false) =>
+    admitProfileEditor({} as never, userId, computerId, provider, { forEditor });
 const record = { provider: 'cloudflare', generation: 1, leaseEpoch: 0, state: 'STOPPED' };
 const fetcher = vi.fn<typeof fetch>();
 function reply(requiresRestart: boolean) {
@@ -66,6 +67,23 @@ describe('signed staging editor admission', () => {
             expect((await admitted()).allowed).toBe(false);
         }
         expect(fetcher).not.toHaveBeenCalled();
+    });
+
+    it('an explicit request always asks for the private workbench, over a connected editor too, and never on AWS', async () => {
+        h.models.mockResolvedValue({ catalog: 'available', accountScoped: true });
+        expect(await admitted('cloudflare', true)).toEqual({ allowed: true, generation: 1 });
+        expect(h.models).not.toHaveBeenCalled();
+        const [url, init] = fetcher.mock.calls[0]!;
+        expect(String(url)).toBe(worker + route);
+        expect(init).toMatchObject({ redirect: 'error', method: 'POST', body: '{"purpose":"universe-profile-agent-v1"}' });
+        expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), secret, {
+            method: 'POST', path: route, body: String(init!.body),
+        })).toMatchObject({ ok: true, claims: { userId, computerId, provider: 'cloudflare', store: '', generation: 1, leaseEpoch: 0 } });
+        fetcher.mockResolvedValueOnce(reply(true));
+        expect(await admitted('cloudflare', true)).toEqual({ allowed: false, reason: 'editor_owner_restart_required' });
+        h.placement.mockResolvedValue({ record: { ...record, provider: 'aws-ec2' } });
+        expect(await admitted('aws-ec2', true)).toEqual({ allowed: true, reason: 'aws_static_editor_targets_only' });
+        expect(fetcher).toHaveBeenCalledTimes(2);
     });
 
     it('retains connected static editors and normal AWS starts without requesting dynamic AWS admission', async () => {

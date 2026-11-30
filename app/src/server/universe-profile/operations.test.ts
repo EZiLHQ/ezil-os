@@ -36,6 +36,19 @@ describe('Universe profile operations', () => {
         expect(OPERATIONS['editor.chat.send'].input.safeParse({ sessionId: SESSION, text: 'x', path: '/api/trpc/x' }).success).toBe(false);
     });
 
+    it('forwards only an explicit editor request to computer.start, beside (never inside) the procedure input', async () => {
+        const { value, call } = deps({ 'computer.start': { computerId: COMPUTER, status: 'running', reason: null } });
+        expect(await runOperation('computer.start', { computerId: COMPUTER }, KEY, value))
+            .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null } });
+        expect(call).toHaveBeenLastCalledWith('computer.start', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY });
+        expect(await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value))
+            .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null } });
+        expect(call).toHaveBeenLastCalledWith('computer.start', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY }, { forEditor: true });
+        const input = OPERATIONS['computer.start'].input;
+        expect(input.safeParse({ computerId: COMPUTER, forEditor: true }).success).toBe(true);
+        for (const forEditor of [false, 'true', 1, null]) expect(input.safeParse({ computerId: COMPUTER, forEditor }).success).toBe(false);
+    });
+
     it('ensures the default computer through getOrCreateDefault', async () => {
         const { value, call } = deps({ 'computer.getOrCreateDefault': { computer: { id: COMPUTER, name: 'Computer', userId: 'u' }, created: true } });
         expect(await runOperation('computer.ensure', {}, KEY, value)).toEqual({ status: 200, body: { computer: { id: COMPUTER, name: 'Computer' }, created: true } });
