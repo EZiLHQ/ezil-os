@@ -17,9 +17,104 @@ const failureCodes = new Set(['browser_action_unavailable', 'browser_action_unce
     'browser_unavailable', 'browser_invalid_request']);
 export const PUBLIC_WEB_ACTIONS = Object.freeze(['open_public_url', 'read_public_page', 'click_public_element',
     'type_public_element', 'capture_public_page']);
-// Contract terms that suggest credentials, contact or payment data, beyond the shared desktop-tab rule.
-const SENSITIVE = '(?:^|[^\\p{L}\\p{N}])(?:' + SENSITIVE_FIELD_TERMS
-    + '|e[\\s_-]?mail|phone|tel|mobile|cvc|cvv|otp|one[\\s_-]?time|ssn|username|log[\\s_-]?in)(?=$|[^\\p{L}\\p{N}])';
+const CANDIDATE_LIMIT = 64;
+const FIELD_ENTRY_LIMIT = 64;
+const FIELD_CHAR_LIMIT = 2048;
+// Whole words from the shared desktop-tab rule plus the contract's contact and credential terms.
+const HINT_WORDS = new RegExp('(?:^|[^\\p{L}\\p{N}])(?:' + SENSITIVE_FIELD_TERMS
+    + '|e[\\s_-]?mail|mobile|one[\\s_-]?time|log[\\s_-]?(?:in|on)|user[\\s_-]?name)(?=$|[^\\p{L}\\p{N}])', 'iu');
+// Joined names such as cardnumber, useremail, newpassword or passwd: these count anywhere inside a word.
+const HINT_INSIDE = /pass|pwd|mail|phone|card|cvc|cvv|csc|otp|token|secret|ssn|login|logon|signin|user/u;
+// Short terms that also occur inside ordinary words (hotel, accessories, shipping) count only at a word start.
+const HINT_START = /^(?:tel|cc|pin)/u;
+
+/** Whether a text field's name, id, label, placeholder, title or autocomplete suggests private data. */
+export function sensitiveField (hints, autocomplete = '') {
+    const tokens = (typeof autocomplete === 'string' ? autocomplete : '').toLowerCase().split(/\s+/u).filter(Boolean);
+    if (tokens.some(token => token.startsWith('cc-') || token.endsWith('password') || token === 'one-time-code'
+        || token === 'email' || token.startsWith('tel') || token === 'username' || token === 'webauthn')) return true;
+    return [...hints, autocomplete].some(value => {
+        const text = (typeof value === 'string' ? value : '').replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase();
+        return HINT_WORDS.test(text)
+            || text.split(/[^\p{L}\p{N}]+/u).some(word => word !== '' && (HINT_INSIDE.test(word) || HINT_START.test(word)));
+    });
+}
+
+function cleanLabel (value) {
+    return (typeof value === 'string' ? value : '').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, ' ')
+        .replace(/\s+/gu, ' ').trim().slice(0, 80).replace(/[\uD800-\uDBFF]$/u, '').trim();
+}
+
+function firstLabel (values) {
+    for (const value of Array.isArray(values) ? values : []) {
+        const label = cleanLabel(value);
+        if (label) return label;
+    }
+    return '';
+}
+
+/**
+ * The sidecar's own eligibility decision for one raw in-page candidate on the page at `pageHref`. The page only
+ * reports DOM facts; this decides. A link: same-origin public http(s), not script, fragment-only or download, with a
+ * label. A text field: a named, enabled, editable text/search input or textarea in a same-origin GET form without a
+ * password field, no sensitive hint, and a bounded form data set in which `sentinel` marks exactly this field.
+ */
+export function publicElement (candidate, pageHref, sentinel) {
+    let page;
+    try { page = new URL(pageHref); } catch { return null; }
+    if (!candidate || typeof candidate !== 'object') return null;
+    if (candidate.kind === 'link') {
+        const raw = typeof candidate.rawHref === 'string' ? candidate.rawHref.trim() : '';
+        if (!raw || raw.startsWith('#') || /^javascript:/iu.test(raw) || candidate.download !== false) return null;
+        const url = publicWebUrl(candidate.href);
+        if (!url || url.origin !== page.origin) return null;
+        const fragment = url.hash !== '';
+        url.hash = '';
+        page.hash = '';
+        if (fragment && url.href === page.href) return null;
+        const label = firstLabel(candidate.names);
+        return label ? { kind: 'link', label, href: url.href } : null;
+    }
+    const { fields } = candidate;
+    const type = typeof candidate.type === 'string' ? candidate.type.trim().toLowerCase() : candidate.type;
+    if (candidate.kind !== 'text_input' || !(candidate.tag === 'textarea' || (candidate.tag === 'input' && [null, '', 'text', 'search'].includes(type)))
+        || candidate.disabled !== false || candidate.readOnly !== false || typeof candidate.name !== 'string' || !candidate.name
+        || candidate.method !== 'get' || candidate.hasPassword !== false || !Number.isInteger(candidate.maxLength)
+        || typeof sentinel !== 'string' || !sentinel || !Array.isArray(fields) || fields.length > FIELD_ENTRY_LIMIT
+        || !fields.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(part => typeof part === 'string'))) return null;
+    let target;
+    try { target = new URL(candidate.action); } catch { return null; }
+    if (!['http:', 'https:'].includes(target.protocol) || target.origin !== page.origin) return null;
+    const slots = fields.flatMap(([, value], index) => (value === sentinel ? [index] : []));
+    if (slots.length !== 1 || fields[slots[0]][0] !== candidate.name) return null;
+    const size = fields.reduce((sum, [name, value], index) => sum + name.length + (index === slots[0] ? 0 : value.length), 0);
+    if (size > FIELD_CHAR_LIMIT) return null;
+    const label = firstLabel([candidate.ariaLabel, candidate.labelledBy, candidate.labels, candidate.placeholder, candidate.title]);
+    if (!label || sensitiveField([label, candidate.ariaLabel, candidate.labelledBy, candidate.labels, candidate.placeholder,
+        candidate.title, candidate.name, candidate.id], candidate.autocomplete)) return null;
+    target.search = '';
+    target.hash = '';
+    return { kind: 'text_input', label, action: target.href, fields: fields.map(([name, value]) => [name, value]),
+        slot: slots[0], maxLength: candidate.maxLength };
+}
+
+/** Up to 16 eligible elements in document order, links deduplicated by href and label. */
+export function publicElements (candidates, pageHref, sentinel) {
+    if (!Array.isArray(candidates)) return null;
+    const elements = [];
+    const seen = new Set();
+    for (const candidate of candidates.slice(0, CANDIDATE_LIMIT)) {
+        if (elements.length >= ELEMENT_LIMIT) break;
+        const element = publicElement(candidate, pageHref, sentinel);
+        if (!element) continue;
+        if (element.kind === 'link') {
+            if (seen.has(element.href + '\n' + element.label)) continue;
+            seen.add(element.href + '\n' + element.label);
+        }
+        elements.push(element);
+    }
+    return elements;
+}
 
 function validElements (list) {
     return Array.isArray(list) && list.length <= ELEMENT_LIMIT
@@ -52,9 +147,9 @@ export function publicWebPayload (value, { capture = false } = {}) {
 
 // This runs on a single page with site scripts disabled. User-entered control values, frames,
 // hidden text, HTML and query strings are outside this projection. With `collect`, it also
-// lists up to 16 same-origin links and GET text fields. Their hrefs and form fields stay in the
-// sidecar; only the kind and visible label leave it.
-function describeDocument ({ expected, collect, sensitive, sentinel }) {
+// reports raw facts about up to 64 visible same-origin links and text fields for publicElement
+// to decide on. Hrefs and form fields stay in the sidecar; only the kind and label leave it.
+function describeDocument ({ expected, collect, sentinel }) {
     if (location.href !== expected || !document.body) return null;
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     const text = [];
@@ -73,100 +168,74 @@ function describeDocument ({ expected, collect, sensitive, sentinel }) {
     const result = { title: clean(document.title, 120), text: clean(text.join(' '), 600) };
     if (!collect) return result;
 
-    function label (value) {
-        return String(value ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu, ' ')
-            .replace(/\s+/gu, ' ').trim().slice(0, 80).replace(/[\uD800-\uDBFF]$/u, '').trim();
-    }
+    // Read through the prototypes: a control named elements, action or method cannot shadow them (DOM clobbering).
+    const getter = (proto, key) => Object.getOwnPropertyDescriptor(proto, key).get;
+    const formElements = getter(HTMLFormElement.prototype, 'elements');
+    const formAction = getter(HTMLFormElement.prototype, 'action');
+    const formMethod = getter(HTMLFormElement.prototype, 'method');
+    const own = (node, key) => getter(node instanceof HTMLButtonElement ? HTMLButtonElement.prototype : HTMLInputElement.prototype, key).call(node);
+    const attribute = (node, key) => Element.prototype.getAttribute.call(node, key);
+    const bounded = value => (typeof value === 'string' ? value.slice(0, 2048) : null);
     function shown (node) {
         if (node.closest('[hidden],[inert],[aria-hidden="true"],template,noscript')) return false;
         const style = getComputedStyle(node);
         return style.visibility === 'visible' && style.display !== 'none' && node.getClientRects().length > 0;
     }
-    function named (node) {
-        const ids = (node.getAttribute('aria-labelledby') ?? '').split(/\s+/u).filter(Boolean);
-        return node.getAttribute('aria-label')
-            || ids.map(id => document.getElementById(id)?.textContent ?? '').join(' ');
+    function labelledBy (node) {
+        return (attribute(node, 'aria-labelledby') ?? '').split(/\s+/u).filter(Boolean).slice(0, 8)
+            .map(id => Document.prototype.getElementById.call(document, id)?.textContent ?? '').join(' ');
     }
-    const risky = new RegExp(sensitive, 'iu');
-    const words = value => String(value ?? '').replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase();
-    const page = location.href.split('#')[0];
-    const elements = [];
-    const seen = new Set();
-    const nodes = document.querySelectorAll('a[href], input, textarea');
-    for (let i = 0; i < nodes.length && i < 2000 && elements.length < 16; i++) {
+    const candidates = [];
+    const nodes = Document.prototype.querySelectorAll.call(document, 'a[href], input, textarea');
+    for (let i = 0; i < nodes.length && i < 2000 && candidates.length < 64; i++) {
         const node = nodes[i];
         if (!shown(node)) continue;
         if (node instanceof HTMLAnchorElement) {
-            const raw = node.getAttribute('href').trim();
-            if (!raw || raw.startsWith('#') || /^javascript:/iu.test(raw) || node.hasAttribute('download')) continue;
-            let url;
-            try { url = new URL(node.href); } catch { continue; }
-            if (!['http:', 'https:'].includes(url.protocol) || url.origin !== location.origin) continue;
-            const fragment = url.hash !== '';
-            url.hash = '';
-            if (fragment && url.href === page) continue;
-            const image = node.querySelector('img[alt]')?.getAttribute('alt');
-            const name = label(named(node) || node.innerText || image || node.getAttribute('title'));
-            if (!name || seen.has(url.href + '\n' + name)) continue;
-            seen.add(url.href + '\n' + name);
-            elements.push({ kind: 'link', label: name, href: url.href });
+            // Only a budget filter: publicElement makes the decision.
+            let origin = null;
+            try { origin = new URL(node.href).origin; } catch { /* not a link target */ }
+            if (origin !== location.origin) continue;
+            candidates.push({ kind: 'link', href: bounded(node.href), rawHref: bounded(attribute(node, 'href')),
+                download: node.hasAttribute('download'), names: [attribute(node, 'aria-label'), labelledBy(node), node.innerText,
+                    node.querySelector('img[alt]')?.getAttribute('alt'), attribute(node, 'title')].map(bounded) });
             continue;
         }
-        const type = node.getAttribute('type')?.trim().toLowerCase();
-        const field = node instanceof HTMLTextAreaElement
-            || (node instanceof HTMLInputElement && (!type || type === 'text' || type === 'search'));
         const form = node.form;
-        if (!field || node.disabled || node.readOnly || !node.name || !form) continue;
-        const controls = Array.from(form.elements);
+        if (!form || !(node instanceof HTMLTextAreaElement || ['text', 'search'].includes(node.type))) continue;
+        const controls = Array.prototype.slice.call(formElements.call(form));
         // Enter submits as the form's default button would: its formmethod/formaction win.
         const submitter = controls.find(control => (control instanceof HTMLButtonElement || control instanceof HTMLInputElement)
             && ['submit', 'image'].includes(control.type));
-        const method = submitter?.hasAttribute('formmethod') ? submitter.formMethod : form.method;
-        let target;
-        try { target = new URL(submitter?.hasAttribute('formaction') ? submitter.formAction : form.action); } catch { continue; }
-        if (method !== 'get' || !['http:', 'https:'].includes(target.protocol) || target.origin !== location.origin
-            || controls.some(control => control instanceof HTMLInputElement && control.type === 'password')) continue;
-        const labels = Array.from(node.labels ?? [], item => item.textContent).join(' ');
-        const name = label(named(node) || labels || node.getAttribute('placeholder') || node.getAttribute('title'));
-        const hints = [name, labels, node.getAttribute('aria-label'), node.getAttribute('placeholder'), node.name, node.id,
-            node.getAttribute('autocomplete'), node.getAttribute('title')].map(words).join(' ');
-        if (!name || risky.test(hints)) continue;
+        const method = submitter?.hasAttribute('formmethod') ? own(submitter, 'formMethod') : formMethod.call(form);
+        const action = submitter?.hasAttribute('formaction') ? own(submitter, 'formAction') : formAction.call(form);
         // Read the GET form data set with a one-off marker in this field, then restore the field.
         const before = node.value;
-        let fields;
+        let fields = null;
         try {
             node.value = sentinel;
             let data;
             try { data = submitter && !submitter.disabled ? new FormData(form, submitter) : new FormData(form); }
             catch { data = new FormData(form); }
-            fields = Array.from(data).filter(([, value]) => typeof value === 'string');
+            const entries = [];
+            let chars = 0;
+            for (const [key, value] of data) {
+                if (typeof value !== 'string') continue;
+                entries.push([key, value]);
+                chars += key.length + (value === sentinel ? 0 : value.length);
+                if (entries.length > 64 || chars > 2048) break;
+            }
+            if (entries.length <= 64 && chars <= 2048) fields = entries;
         } finally { node.value = before; }
-        const slots = fields.flatMap(([key, value], index) => (value === sentinel ? [{ key, index }] : []));
-        if (slots.length !== 1 || slots[0].key !== node.name) continue;
-        target.search = '';
-        target.hash = '';
-        elements.push({ kind: 'text_input', label: name, action: target.href, fields, slot: slots[0].index, maxLength: node.maxLength });
+        candidates.push({ kind: 'text_input', tag: node instanceof HTMLTextAreaElement ? 'textarea' : 'input',
+            type: bounded(attribute(node, 'type')), disabled: node.disabled, readOnly: node.readOnly, name: bounded(node.name),
+            id: bounded(node.id), ariaLabel: bounded(attribute(node, 'aria-label')), labelledBy: bounded(labelledBy(node)),
+            labels: bounded(Array.from(node.labels ?? [], item => item.textContent).join(' ')),
+            placeholder: bounded(attribute(node, 'placeholder')), title: bounded(attribute(node, 'title')),
+            autocomplete: bounded(attribute(node, 'autocomplete')), method: bounded(method), action: bounded(action),
+            hasPassword: controls.some(control => control instanceof HTMLInputElement && control.type === 'password'),
+            fields, maxLength: node.maxLength });
     }
-    return { ...result, elements };
-}
-
-/** Keep each in-page element description private and assign this handle's refs e1..e16. */
-function retainElements (list) {
-    const retained = new Map();
-    if (!Array.isArray(list)) return null;
-    for (const item of list.slice(0, ELEMENT_LIMIT)) {
-        const label = typeof item?.label === 'string' ? item.label : '';
-        if (!label || label.length > 80 || UNSAFE_TEXT.test(label) || label !== label.replace(/\s+/gu, ' ').trim()) continue;
-        const ref = 'e' + (retained.size + 1);
-        if (item.kind === 'link' && typeof item.href === 'string') {
-            retained.set(ref, { kind: 'link', label, href: item.href });
-        } else if (item.kind === 'text_input' && typeof item.action === 'string' && Array.isArray(item.fields)
-            && item.fields.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(part => typeof part === 'string'))
-            && Number.isInteger(item.slot) && item.slot >= 0 && item.slot < item.fields.length && Number.isInteger(item.maxLength)) {
-            retained.set(ref, { kind: 'text_input', label, action: item.action, fields: item.fields, slot: item.slot, maxLength: item.maxLength });
-        }
-    }
-    return retained;
+    return { ...result, candidates };
 }
 
 function elementTarget (record, action, origin) {
@@ -201,15 +270,16 @@ export function createPublicWebTabs (surface, { now = Date.now, makeProxy = crea
     async function read (tab, deadline) {
         const url = liveUrl(tab);
         if (!url) return fail('browser_session_stale');
+        const id = tab.id;
         const collect = tab.elements === null;
-        const fields = await tab.page.evaluate(describeDocument, { expected: tab.href, collect,
-            ...(collect && { sensitive: SENSITIVE, sentinel: randomBytes(18).toString('base64url') }) });
-        if (!fields || tab.page.url() !== tab.href || tab.expires <= now() || Date.now() >= deadline) return fail('browser_session_stale');
+        const sentinel = randomBytes(18).toString('base64url');
+        const fields = await tab.page.evaluate(describeDocument, { expected: tab.href, collect, ...(collect && { sentinel }) });
+        if (!fields || tab.id !== id || tab.page.url() !== tab.href || tab.expires <= now() || Date.now() >= deadline) return fail('browser_session_stale');
         if (collect) {
-            const retained = retainElements(fields.elements);
-            if (!retained) return fail('browser_session_stale');
+            const elements = publicElements(fields.candidates, tab.href, sentinel);
+            if (!elements) return fail('browser_session_stale');
             // Refs belong to this handle only; the next navigation or rotation discards them.
-            tab.elements = retained;
+            tab.elements = new Map(elements.map((element, index) => ['e' + (index + 1), element]));
         }
         return publicWebPayload({ ok: true, observed: 'public_page', browserSessionId: tab.id,
             expiresAt: new Date(tab.expires).toISOString(), url: url.origin + url.pathname, title: fields.title, text: fields.text,
@@ -219,11 +289,13 @@ export function createPublicWebTabs (surface, { now = Date.now, makeProxy = crea
     async function capture (tab, deadline) {
         const url = liveUrl(tab);
         if (!url) return fail('browser_session_stale');
+        // The handle this capture was asked for; a navigation that starts meanwhile revokes or rotates it.
+        const id = tab.id;
         const fields = await tab.page.evaluate(describeDocument, { expected: tab.href, collect: false });
-        if (!fields) return fail('browser_session_stale');
+        if (!fields || tab.id !== id) return fail('browser_session_stale');
         const image = await maskedViewportJpeg(tab.page);
+        if (tab.id !== id || tab.page.url() !== tab.href || tab.expires <= now() || Date.now() >= deadline) return fail('browser_session_stale');
         if (!image || image.length === 0 || image.length > FRAME_LIMIT) return fail('browser_unavailable');
-        if (tab.page.url() !== tab.href || tab.expires <= now() || Date.now() >= deadline) return fail('browser_session_stale');
         return publicWebPayload({ ok: true, observed: 'public_page', browserSessionId: tab.id,
             expiresAt: new Date(tab.expires).toISOString(), url: url.origin + url.pathname, title: fields.title,
             image: { mime: 'image/jpeg', data: image.toString('base64') } }, { capture: true });

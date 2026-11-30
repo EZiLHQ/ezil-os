@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { publicWebAddress, publicWebUrl, publicWebPeer, createPublicWebProxy } from './public-web-egress.mjs';
-import { createPublicWebTabs, publicWebPayload } from './public-web-tab.mjs';
+import { createPublicWebTabs, publicElement, publicElements, publicWebPayload, sensitiveField } from './public-web-tab.mjs';
 
 test('all DNS answers must be public and the actual selected peer is the checked numeric address', async () => {
     for (const ip of ['0.1.1.1', '10.0.1.2', '100.64.0.3', '127.0.0.1', '169.254.169.254', '172.31.9.1', '192.168.0.9',
@@ -92,6 +92,106 @@ test('public projection lists at most 16 labelled elements and carries an image 
     assert.ok(Buffer.byteLength(ascii) < 16_384, String(Buffer.byteLength(ascii)));
 });
 
+const PAGE = 'https://docs.example.org/home?x=1#top';
+const MARK = 'm'.repeat(24);
+function linkCandidate (changes = {}) {
+    return { kind: 'link', href: 'https://docs.example.org/guide', rawHref: '/guide', download: false,
+        names: [null, '', 'Guide', null, null], ...changes };
+}
+function fieldCandidate (changes = {}) {
+    return { kind: 'text_input', tag: 'input', type: null, disabled: false, readOnly: false, name: 'q', id: '',
+        ariaLabel: null, labelledBy: '', labels: 'Search docs', placeholder: null, title: null, autocomplete: null,
+        method: 'get', action: 'https://docs.example.org/search?old=1#x', hasPassword: false,
+        fields: [['q', MARK], ['src', 'home']], maxLength: -1, ...changes };
+}
+const named = name => fieldCandidate({ name, fields: [[name, MARK]] });
+
+test('the sidecar alone decides which links are offered, from the raw page facts', () => {
+    assert.deepEqual(publicElement(linkCandidate(), PAGE, MARK), { kind: 'link', label: 'Guide', href: 'https://docs.example.org/guide' });
+    assert.deepEqual(publicElement(linkCandidate({ href: 'https://docs.example.org/a#b', rawHref: '/a#b' }), PAGE, MARK).href,
+        'https://docs.example.org/a');
+    for (const [names, label] of [[['Aria', 'By', 'Text'], 'Aria'], [[null, ' By \n id ', 'Text'], 'By id'],
+        [[null, '', '  ', 'Icon alt', 'Title'], 'Icon alt'], [[null, '', ' Read \t the\n docs '], 'Read the docs'],
+        [['x'.repeat(200)], 'x'.repeat(80)], [['a\u202eb'], 'a b'], [['\u0000 Zero'], 'Zero']]) {
+        assert.equal(publicElement(linkCandidate({ names }), PAGE, MARK)?.label, label, JSON.stringify(names));
+    }
+    for (const changes of [{ rawHref: '' }, { rawHref: '#top' }, { rawHref: ' #part' }, { rawHref: 'javascript:void(0)' },
+        { rawHref: ' JavaScript:x' }, { rawHref: null }, { download: true }, { download: undefined },
+        { href: 'https://other.example.org/' }, { href: 'http://docs.example.org/guide' }, { href: 'https://docs.example.org:8443/' },
+        { href: 'https://user@docs.example.org/' }, { href: 'file:///etc/passwd' }, { href: 'https://docs.example.org/' + 'p'.repeat(2048) },
+        { href: 'https://docs.example.org/home?x=1#part', rawHref: '/home?x=1#part' }, { names: [null, '', ' \n ', null, null] },
+        { names: 'Guide' }, { kind: 'button' }]) {
+        assert.equal(publicElement(linkCandidate(changes), PAGE, MARK), null, JSON.stringify(changes).slice(0, 120));
+    }
+    assert.equal(publicElement(linkCandidate(), 'not a url', MARK), null);
+    assert.equal(publicElement(null, PAGE, MARK), null);
+});
+
+test('the sidecar alone decides which GET text fields are offered, including size caps and sensitive names', () => {
+    assert.deepEqual(publicElement(fieldCandidate(), PAGE, MARK), { kind: 'text_input', label: 'Search docs',
+        action: 'https://docs.example.org/search', fields: [['q', MARK], ['src', 'home']], slot: 0, maxLength: -1 });
+    for (const changes of [{ tag: 'textarea' }, { type: '' }, { type: 'text' }, { type: ' Search ' }, { maxLength: 20 },
+        { ariaLabel: 'Aria' }, { labels: '', placeholder: 'Find' }, { labels: '', title: 'Find' }]) {
+        assert.ok(publicElement(fieldCandidate(changes), PAGE, MARK), JSON.stringify(changes));
+    }
+    for (const changes of [{ type: 'email' }, { type: 'password' }, { type: 'tel' }, { type: 'number' }, { type: 'hidden' },
+        { tag: 'select' }, { kind: 'link' }, { disabled: true }, { disabled: undefined }, { readOnly: true }, { name: '' }, { name: null },
+        { method: 'post' }, { method: 'dialog' }, { method: undefined }, { hasPassword: true }, { hasPassword: undefined },
+        { action: 'https://other.example.org/search' }, { action: 'http://docs.example.org/search' }, { action: 'javascript:alert(1)' },
+        { action: 'not a url' }, { fields: null }, { fields: [['q', 'value']] }, { fields: [['q', MARK], ['r', MARK]] },
+        { fields: [['other', MARK]] }, { fields: [['q', MARK], ['n', 1]] }, { maxLength: 1.5 }, { maxLength: undefined },
+        { labels: '', ariaLabel: ' ', placeholder: null }]) {
+        assert.equal(publicElement(fieldCandidate(changes), PAGE, MARK), null, JSON.stringify(changes));
+    }
+    assert.equal(publicElement(fieldCandidate(), PAGE, ''), null);
+    assert.equal(publicElement(fieldCandidate(), PAGE, 'other-marker'), null);
+    // At most 64 form entries and 2048 characters of names and page-supplied values.
+    const entries = count => [['q', MARK], ...Array.from({ length: count - 1 }, (_, i) => ['h' + i, 'v'])];
+    assert.ok(publicElement(fieldCandidate({ fields: entries(64) }), PAGE, MARK));
+    assert.equal(publicElement(fieldCandidate({ fields: entries(65) }), PAGE, MARK), null);
+    assert.ok(publicElement(fieldCandidate({ fields: [['q', MARK], ['h', 'v'.repeat(2046)]] }), PAGE, MARK));
+    assert.equal(publicElement(fieldCandidate({ fields: [['q', MARK], ['h', 'v'.repeat(2047)]] }), PAGE, MARK), null);
+    // Joined, prefixed and camel-case names, and autocomplete tokens, that suggest credentials, contact or payment data.
+    for (const name of ['cc-number', 'cc-csc', 'cc-exp', 'creditcard', 'cardnumber', 'phonenumber', 'useremail', 'newpassword',
+        'pwd', 'passwd', 'userName', 'user_email', 'otpCode', 'pin', 'pincode', 'telephone', 'tel', 'ssn', 'token', 'api_secret',
+        'login', 'e-mail', 'email', 'CVV', 'cvc2', 'csc', 'auth', 'billing-zip', 'address', 'mobile', 'signin', 'logonId']) {
+        assert.equal(publicElement(named(name), PAGE, MARK), null, name);
+    }
+    for (const changes of [{ id: 'cardnumber' }, { id: 'userPhone' }, { placeholder: 'Phone number', labels: '' },
+        { labels: 'Email address' }, { ariaLabel: 'Card number' }, { title: 'One-time code' }, { labelledBy: 'Your password' },
+        { labels: 'Log in' }, { labels: 'User name' }, { placeholder: 'PIN' }]) {
+        assert.equal(publicElement(fieldCandidate(changes), PAGE, MARK), null, JSON.stringify(changes));
+    }
+    for (const autocomplete of ['cc-number', 'cc-csc', 'cc-exp', 'CC-Name', 'current-password', 'new-password', 'one-time-code',
+        'email', 'tel', 'tel-national', 'username', 'section-a shipping email', 'billing street-address', 'webauthn']) {
+        assert.equal(publicElement(fieldCandidate({ autocomplete }), PAGE, MARK), null, autocomplete);
+    }
+    // Ordinary search fields stay offered, including words that merely contain tel, cc or pin.
+    for (const name of ['q', 'query', 'search', 's', 'term', 'keyword', 'keywords', 'search-input', 'site_search', 'searchTerm', 'find', 'author']) {
+        assert.ok(publicElement(named(name), PAGE, MARK), name);
+    }
+    for (const labels of ['Search', 'Search docs', 'Search hotels', 'Accessories', 'Find a term', 'Keywords', 'Shipping times',
+        'Spinning tops', 'Intel chips', 'Occupation']) {
+        assert.ok(publicElement(fieldCandidate({ labels }), PAGE, MARK), labels);
+    }
+    for (const autocomplete of ['off', 'on', 'search', '']) assert.ok(publicElement(fieldCandidate({ autocomplete }), PAGE, MARK), autocomplete);
+    assert.equal(sensitiveField(['Search docs', 'q'], 'off'), false);
+    assert.equal(sensitiveField(['Search docs', 'newPassword'], ''), true);
+    assert.equal(sensitiveField(['Search docs'], 'cc-exp'), true);
+});
+
+test('at most 16 offered elements, in page order, with duplicate links dropped', () => {
+    const links = Array.from({ length: 20 }, (_, i) => linkCandidate({ href: 'https://docs.example.org/p' + i, names: ['Page ' + i] }));
+    assert.deepEqual(publicElements(links, PAGE, MARK).map(item => item.label), links.slice(0, 16).map((_, i) => 'Page ' + i));
+    const mixed = [linkCandidate(), linkCandidate(), linkCandidate({ names: ['Guide again'] }), named('userName'), fieldCandidate(),
+        linkCandidate({ href: 'https://other.example.org/' })];
+    assert.deepEqual(publicElements(mixed, PAGE, MARK).map(item => [item.kind, item.label]),
+        [['link', 'Guide'], ['link', 'Guide again'], ['text_input', 'Search docs']]);
+    const late = [...Array.from({ length: 64 }, () => linkCandidate({ href: 'https://other.example.org/' })), linkCandidate()];
+    assert.deepEqual(publicElements(late, PAGE, MARK), []);
+    assert.equal(publicElements(undefined, PAGE, MARK), null);
+});
+
 /** A minimal stand-in for Playwright with JavaScript off, for the sidecar's own handle and ref bookkeeping. */
 const SLOT = '\u0000slot';
 function fakeSurface (site) {
@@ -116,11 +216,11 @@ function fakeSurface (site) {
                 async evaluate (_describe, arg) {
                     if (arg.expected !== href) return null;
                     const answer = site(href);
-                    return { title: answer.title, text: answer.text, ...(arg.collect && { elements: answer.elements.map(item => (item.fields
+                    return { title: answer.title, text: answer.text, ...(arg.collect && { candidates: answer.candidates.map(item => (item.fields
                         ? { ...item, fields: item.fields.map(([name, value]) => [name, value === SLOT ? arg.sentinel : value]) } : item)) }) };
                 },
                 async bringToFront () {},
-                async screenshot (options) { shots.push(options); return screenshot; },
+                async screenshot (options) { shots.push(options); return typeof screenshot === 'function' ? screenshot() : screenshot; },
                 locator: selector => ({ selector }),
                 once () {},
             };
@@ -164,13 +264,12 @@ test('a malformed click, type or capture is refused before any browser work', as
 });
 
 test('refs belong to one handle; a click or GET submit navigates through the same policy and capture keeps the handle', async () => {
-    const page = (title, extra = []) => ({ title, text: 'Visible ' + title, elements: [
-        { kind: 'link', label: 'Guide', href: 'https://docs.example.org/guide' },
-        { kind: 'text_input', label: 'Search docs', action: 'https://docs.example.org/search', fields: [['q', SLOT], ['src', 'home']], slot: 0, maxLength: 20 },
-        { kind: 'link', label: 'Elsewhere', href: 'https://other.example.org/' },
-        { kind: 'link', label: 'Missing', href: 'https://docs.example.org/missing' },
-        { kind: 'link', label: ' not  clean', href: 'https://docs.example.org/x' },
-        ...extra,
+    const page = title => ({ title, text: 'Visible ' + title, candidates: [
+        linkCandidate({ href: 'https://docs.example.org/guide', names: [null, '', 'Guide'] }),
+        fieldCandidate({ fields: [['q', SLOT], ['src', 'home']], maxLength: 20 }),
+        linkCandidate({ href: 'https://other.example.org/', names: ['Elsewhere'] }),
+        linkCandidate({ href: 'https://docs.example.org/missing', names: [' Missing\n '] }),
+        linkCandidate({ href: 'https://docs.example.org/x', names: [null, ' '] }),
     ] });
     const { surface, visits, shots, contexts, setShot } = fakeSurface(url => {
         const { pathname } = new URL(url);
@@ -187,17 +286,16 @@ test('refs belong to one handle; a click or GET submit navigates through the sam
     assert.equal(home.ok, true, JSON.stringify(home));
     assert.equal(home.url, 'https://docs.example.org/home');
     assert.deepEqual(home.elements, [{ ref: 'e1', kind: 'link', label: 'Guide' }, { ref: 'e2', kind: 'text_input', label: 'Search docs' },
-        { ref: 'e3', kind: 'link', label: 'Elsewhere' }, { ref: 'e4', kind: 'link', label: 'Missing' }]);
+        { ref: 'e3', kind: 'link', label: 'Missing' }]);
     assert.doesNotMatch(JSON.stringify(home), /guide|search|src|other\.example/);
     const handle = home.browserSessionId;
-    // Unknown refs, wrong element kinds, an over-long value and a foreign origin are refused without touching the tab.
+    // Unknown refs, wrong element kinds and an over-long value are refused without touching the tab.
     for (const [action, error] of [
         [{ kind: 'click_public_element', ref: 'e9' }, 'browser_element_unavailable'],
         [{ kind: 'type_public_element', ref: 'e16', text: 'x' }, 'browser_element_unavailable'],
         [{ kind: 'type_public_element', ref: 'e1', text: 'x' }, 'browser_action_unavailable'],
         [{ kind: 'click_public_element', ref: 'e2' }, 'browser_action_unavailable'],
         [{ kind: 'type_public_element', ref: 'e2', text: 'x'.repeat(21) }, 'browser_action_unavailable'],
-        [{ kind: 'click_public_element', ref: 'e3' }, 'browser_action_unavailable'],
     ]) assert.deepEqual(await send(mutate(handle, action)), { ok: false, error }, JSON.stringify(action));
     assert.equal(visits.length, 1);
     assert.deepEqual(await read(handle), home);
@@ -243,12 +341,19 @@ test('refs belong to one handle; a click or GET submit navigates through the sam
     assert.deepEqual(await send({ binding, browserSessionId: results.browserSessionId, action: { kind: 'capture_public_page' } }),
         { ok: false, error: 'browser_unavailable' });
     assert.deepEqual(await read(results.browserSessionId), results);
+    // A navigation that starts while a capture waits on its screenshot revokes that capture's handle.
+    let release;
+    setShot(() => new Promise(resolve => { release = () => resolve(Buffer.from([0xff, 0xd8, 0xff, 0xd9])); }));
+    const pending = send({ binding, browserSessionId: results.browserSessionId, action: { kind: 'capture_public_page' } });
+    while (!release) await new Promise(resolve => setImmediate(resolve));
     const guidePage = await send(mutate(results.browserSessionId, { kind: 'click_public_element', ref: 'e1' }));
     assert.equal(guidePage.ok, true);
+    release();
+    assert.deepEqual(await pending, { ok: false, error: 'browser_session_stale' });
     assert.equal(visits.at(-1), 'https://docs.example.org/guide');
     // A failed element navigation retires the tab, as a failed open does.
     const live = contexts.filter(context => !context.closed()).length;
-    assert.deepEqual(await send(mutate(guidePage.browserSessionId, { kind: 'click_public_element', ref: 'e4' })),
+    assert.deepEqual(await send(mutate(guidePage.browserSessionId, { kind: 'click_public_element', ref: 'e3' })),
         { ok: false, error: 'browser_page_unavailable' });
     assert.equal(contexts.filter(context => !context.closed()).length, live - 1);
     assert.deepEqual(await read(guidePage.browserSessionId), { ok: false, error: 'browser_session_stale' });
@@ -349,7 +454,7 @@ const FIXTURE_HOME = `<title>Home</title><h1>Visible Home</h1>
 <a href="http://second.example.org/">Second</a> <a href="javascript:void(0)">Script</a> <a href="#top">Top</a>
 <a href="/home#part">Part</a> <a href="/hidden" hidden>Hidden</a> <a href="/blank"></a> <a href="/file.txt" download>Download</a>
 <form action="/search"><label for="q">Search docs</label>
-  <input id="q" name="q" value="private-default" style="width:320px;height:80px;background:#ff0000;color:#ff0000">
+  <input id="q" name="q" value="private-default" style="width:320px;height:80px;background:#ff0000;color:#ffffff;font-size:40px">
   <input type="hidden" name="src" value="home"><button>Go</button></form>
 <form method="post" action="/post"><input name="note" placeholder="Post note"></form>
 <form action="/subscribe"><input name="user_email" placeholder="Your newsletter"></form>
@@ -359,7 +464,15 @@ const FIXTURE_HOME = `<title>Home</title><h1>Visible Home</h1>
 <form action="http://second.example.org/find"><input name="q" placeholder="Find elsewhere"></form>
 <form action="/find"><input placeholder="Unnamed field"></form>
 <input name="loose" placeholder="Loose field">
-<form action="/notes"><textarea name="body" aria-label="Notes"></textarea></form>`;
+<form action="/card"><input name="cc-number" placeholder="Number"></form>
+<form action="/nick"><input name="nick" autocomplete="cc-name" placeholder="Nickname"></form>
+<form action="/profile"><input name="userName" placeholder="Your handle"></form>
+<form action="/session2"><input type="hidden" name="elements"><input name="handle2" placeholder="Handle two"><input type="password" name="pw2"></form>
+<form action="/big"><input name="big" placeholder="Big form">${'<input type="hidden" name="h" value="v">'.repeat(70)}</form>
+<form action="/long"><input name="long" placeholder="Long form"><input type="hidden" name="h" value="${'v'.repeat(3000)}"></form>
+<form action="/notes"><textarea name="body" aria-label="Notes"></textarea></form>
+<form action="/lookup"><input type="hidden" name="action" value="spoof"><input type="hidden" name="method" value="post">
+  <input name="term" aria-label="Lookup term"></form>`;
 
 test('real Chromium lists only same-origin links and GET fields, then clicks, submits and captures in the isolated tab', { skip: !CHROME }, async () => {
     const { browser, surface, close } = await openChrome([
@@ -391,7 +504,7 @@ test('real Chromium lists only same-origin links and GET fields, then clicks, su
         assert.deepEqual(home.elements, [
             { ref: 'e1', kind: 'link', label: 'Docs' }, { ref: 'e2', kind: 'link', label: 'Read the docs' },
             { ref: 'e3', kind: 'link', label: 'Labelled link' }, { ref: 'e4', kind: 'text_input', label: 'Search docs' },
-            { ref: 'e5', kind: 'text_input', label: 'Notes' },
+            { ref: 'e5', kind: 'text_input', label: 'Notes' }, { ref: 'e6', kind: 'text_input', label: 'Lookup term' },
         ]);
         assert.doesNotMatch(JSON.stringify(home), /private-default|src|\/docs|second\.example/);
         assert.deepEqual(await send({ binding, browserSessionId: home.browserSessionId, action: { kind: 'read_public_page' } }), home);
@@ -420,16 +533,24 @@ test('real Chromium lists only same-origin links and GET fields, then clicks, su
         assert.equal(back.ok, true, JSON.stringify(back));
         assert.equal(seen.at(-1), 'http://first.example.org/home');
         assert.deepEqual(back.elements, home.elements);
+        // A value typed into the field must not survive the mask either.
+        const [publicPage] = browser.contexts()[1].pages();
+        await publicPage.locator('#q').fill('TYPED SENTINEL');
+        assert.equal(await publicPage.locator('#q').inputValue(), 'TYPED SENTINEL');
         const shot = await send({ binding, browserSessionId: back.browserSessionId, action: { kind: 'capture_public_page' } });
         assert.equal(shot.ok, true, JSON.stringify(shot).slice(0, 200));
         assert.equal(shot.browserSessionId, back.browserSessionId);
         assert.equal(shot.title, 'Home');
         const jpeg = Buffer.from(shot.image.data, 'base64');
         assert.ok(jpeg.length <= 60_000 && jpeg[0] === 0xff && jpeg[1] === 0xd8, String(jpeg.length));
-        // Decode in the owner's ordinary page: the red, filled search field is under the mask color, not its own pixels.
-        const [publicPage] = browser.contexts()[1].pages();
+        // Decode in the owner's ordinary page: every sampled pixel of the red field with its large white typed text
+        // is the mask color, so neither the field nor its value survives in the image.
         const box = await publicPage.locator('#q').boundingBox();
-        const pixel = await owned.evaluate(async ({ data, x, y }) => {
+        const points = [];
+        for (const fx of [0.05, 0.25, 0.5, 0.75, 0.95]) for (const fy of [0.15, 0.5, 0.85]) {
+            points.push([Math.round(box.x + 6 + fx * (box.width - 12)), Math.round(box.y + 6 + fy * (box.height - 12))]);
+        }
+        const decoded = await owned.evaluate(async ({ data, points }) => {
             const img = new Image();
             img.src = 'data:image/jpeg;base64,' + data;
             await img.decode();
@@ -437,10 +558,12 @@ test('real Chromium lists only same-origin links and GET fields, then clicks, su
             canvas.width = img.width; canvas.height = img.height;
             const context = canvas.getContext('2d');
             context.drawImage(img, 0, 0);
-            return [img.width, img.height, ...context.getImageData(x, y, 1, 1).data.slice(0, 3)];
-        }, { data: shot.image.data, x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) });
-        assert.deepEqual(pixel.slice(0, 2), [1280, 720]);
-        for (const [actual, expected] of [[pixel[2], 0x64], [pixel[3], 0x74], [pixel[4], 0x8b]]) assert.ok(Math.abs(actual - expected) <= 16, String(pixel));
+            return { size: [img.width, img.height], pixels: points.map(([x, y]) => Array.from(context.getImageData(x, y, 1, 1).data.slice(0, 3))) };
+        }, { data: shot.image.data, points });
+        assert.deepEqual(decoded.size, [1280, 720]);
+        for (const pixel of decoded.pixels) {
+            assert.ok(pixel.every((value, i) => Math.abs(value - [0x64, 0x74, 0x8b][i]) <= 20), JSON.stringify(decoded.pixels));
+        }
         // The capture neither navigated nor spent the refs of its handle.
         assert.equal(seen.at(-1), 'http://first.example.org/home');
         const docs = await send(act(back.browserSessionId, { kind: 'click_public_element', ref: 'e2' }));
@@ -452,6 +575,12 @@ test('real Chromium lists only same-origin links and GET fields, then clicks, su
         assert.deepEqual(await send({ binding, browserSessionId: noise.browserSessionId, action: { kind: 'capture_public_page' } }),
             { ok: false, error: 'browser_unavailable' });
         assert.equal((await send({ binding, browserSessionId: noise.browserSessionId, action: { kind: 'read_public_page' } })).ok, true);
+        // Named controls cannot shadow the form's action, method or elements: the real GET action is used.
+        const again = await send(act(noise.browserSessionId, { kind: 'open_public_url', url: 'http://first.example.org/home' }));
+        assert.deepEqual(again.elements, home.elements);
+        const lookup = await send(act(again.browserSessionId, { kind: 'type_public_element', ref: 'e6', text: 'docs' }));
+        assert.equal(lookup.ok, true, JSON.stringify(lookup));
+        assert.equal(seen.at(-1), 'http://first.example.org/lookup?action=spoof&method=post&term=docs');
         assert.equal(browser.contexts().length, 2);
         assert.equal(await owned.title(), 'Other owner tab');
     } finally { await close(); proxy.closeAllConnections(); proxy.close(); }
