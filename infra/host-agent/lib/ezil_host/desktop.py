@@ -164,6 +164,52 @@ def _write_private_atomic(path, data):
     os.replace(tmp, path)
 
 
+# ------------------------------------------------------------------ staged browser sidecar
+# The staging Profile Builder reaches the desktop's own browser sidecar only through the edge's
+# fixed signed route (edge.py `_browser_observe`). Each desktop boot gets a fresh random
+# capability: the sidecar's env holds it, a runDir (tmpfs, 0600) copy lets the edge present it, and
+# nothing else ever sees it. Only a host enrolled with the staging app gets one and the staging
+# origin; on any other host the env is emptied, so the sidecar keeps its profile and control gates shut.
+BROWSER_CAPABILITY = "desktop-browser-capability"
+BROWSER_STAGE_ENROLL_ORIGIN = "https://os-staging.ezil.work"
+BROWSER_STAGE_ORIGIN = "https://universe-staging.ezil.work"
+BROWSER_CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+
+
+def browser_stage_host(cfg):
+    url = cfg.get("enrollUrl")
+    return isinstance(url, str) and url.startswith(BROWSER_STAGE_ENROLL_ORIGIN + "/")
+
+
+def browser_env(cfg):
+    """The sidecar env for this boot. Writes (or, off staging, removes) the edge's runDir copy."""
+    path = _run_file(cfg, BROWSER_CAPABILITY)
+    if not browser_stage_host(cfg):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return {"EZIL_WORKER_BROWSER_MCP_TOKEN": "", "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": "",
+                "EZIL_WORKER_BROWSER_CONTROL": ""}
+    token = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+    _write_private_atomic(path, token.encode())
+    # No EZIL_WORKER_BROWSER_CONTROL: the generic read/navigate/click/type surface stays closed on AWS.
+    return {"EZIL_WORKER_BROWSER_MCP_TOKEN": token, "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": BROWSER_STAGE_ORIGIN,
+            "EZIL_WORKER_BROWSER_CONTROL": ""}
+
+
+def read_browser_capability(cfg):
+    """This boot's capability, or None (not a staging host, no desktop spec yet, or malformed)."""
+    if not browser_stage_host(cfg):
+        return None
+    try:
+        with open(_run_file(cfg, BROWSER_CAPABILITY), "rb") as f:
+            token = f.read(64).decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return token if BROWSER_CAPABILITY_RE.fullmatch(token) else None
+
+
 def write_desktop_config(cfg, c):
     _write_private_atomic(_run_file(cfg, DESKTOP_CONFIG), json.dumps(c, separators=(",", ":")).encode())
 
@@ -563,6 +609,8 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None):
     ai = desktop_config.get("ai") if desktop_config is not None else None
     env = set_env(env, {"EZIL_AI_BASE_URL": ai["baseUrl"] if ai else "",
                         "EZIL_AI_PROXY_TOKEN": ai["proxyToken"] if ai else ""})
+    env = set_env(env, browser_env(cfg) if mode == "desktop" else {
+        "EZIL_WORKER_BROWSER_MCP_TOKEN": "", "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": "", "EZIL_WORKER_BROWSER_CONTROL": ""})
     args = (["/bin/bash", "-c", "DESKTOP_MODE=neko bash /usr/local/bin/start-desktop.sh"] if mode == "desktop"
             else ["/bin/sleep", "infinity"])
     dm = cfg.dataMount
