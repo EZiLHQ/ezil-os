@@ -23,8 +23,9 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 sys.path.insert(0, HERE)
-from ezil_host import agent as agentmod, config, desktop, edge  # noqa: E402
+from ezil_host import agent as agentmod, config, desktop, edge, pool  # noqa: E402
 from test_edge import KEY, LEASE, gw_header, raw  # noqa: E402
+from test_ice import scratch, spec_env  # noqa: E402
 
 STAGE_ENROLL = "https://os-staging.ezil.work/api/internal/computers/enroll"
 BODY = json.dumps({"binding": "a" * 64, "action": {"kind": "open_profile_builder"},
@@ -95,23 +96,80 @@ class BrowserEnv(unittest.TestCase):
         self.assertNotEqual(first["EZIL_WORKER_BROWSER_MCP_TOKEN"], second["EZIL_WORKER_BROWSER_MCP_TOKEN"])
         self.assertEqual(desktop.read_browser_capability(self.cfg), second["EZIL_WORKER_BROWSER_MCP_TOKEN"])
 
-    def test_any_other_host_empties_the_env_and_removes_a_stale_capability(self):
+    def test_any_other_app_empties_the_env_and_removes_a_stale_capability(self):
+        cap = os.path.join(self.cfg.runDir, desktop.BROWSER_CAPABILITY)
+        for url in (None, "https://os.ezil.work/api/compute/aws/enroll", "https://os-staging.ezil.work.evil.org/x",
+                    "http://os-staging.ezil.work/x", "https://os-staging.ezil.work:8443/x",
+                    "https://user@os-staging.ezil.work/x", "https://os-staging.ezil.work/x?y=1"):
+            with self.subTest(url=url):
+                self.cfg.update(enrollUrl=STAGE_ENROLL)
+                desktop.browser_env(self.cfg)
+                self.cfg.update(enrollUrl=url)
+                self.assertEqual(desktop.browser_env(self.cfg), desktop.BROWSER_ENV_OFF)
+                self.assertFalse(os.path.exists(cap))
+                self.assertIsNone(desktop.read_browser_capability(self.cfg))
+
+    def test_a_pool_hosts_app_origin_decides_not_the_baked_enroll_url(self):
+        cap = os.path.join(self.cfg.runDir, desktop.BROWSER_CAPABILITY)
+        self.cfg.update(enrollUrl="https://os.ezil.work/api/compute/aws/enroll")      # shared AMI baked for prod
+        self.assertTrue(desktop.browser_env(self.cfg, "https://os-staging.ezil.work")["EZIL_WORKER_BROWSER_MCP_TOKEN"])
+        self.assertTrue(os.path.exists(cap))
+        self.cfg.update(enrollUrl=STAGE_ENROLL)                                       # baked staging, prod pool
+        self.assertEqual(desktop.browser_env(self.cfg, "https://os.ezil.work"), desktop.BROWSER_ENV_OFF)
+        self.assertFalse(os.path.exists(cap))
+
+    def test_a_non_desktop_spec_never_gets_a_capability(self):
         self.cfg.update(enrollUrl=STAGE_ENROLL)
         desktop.browser_env(self.cfg)
-        for url in (None, "https://os.ezil.work/api/internal/computers/enroll",
-                    "https://os-staging.ezil.work.evil.org/x", "http://os-staging.ezil.work/x", "https://os-staging.ezil.work"):
-            with self.subTest(url=url):
-                self.cfg.update(enrollUrl=url)
-                self.assertIsNone(desktop.read_browser_capability(self.cfg))
-                env = desktop.browser_env(self.cfg)
-                self.assertEqual(set(env.values()), {""})
-                self.assertFalse(os.path.exists(os.path.join(self.cfg.runDir, desktop.BROWSER_CAPABILITY)))
+        self.assertEqual(desktop.browser_env(self.cfg, staged=False), desktop.BROWSER_ENV_OFF)
+        self.assertIsNone(desktop.read_browser_capability(self.cfg))
 
     def test_malformed_capability_is_never_presented(self):
         self.cfg.update(enrollUrl=STAGE_ENROLL)
         with open(os.path.join(self.cfg.runDir, desktop.BROWSER_CAPABILITY), "wb") as f:
             f.write(b"short")
         self.assertIsNone(desktop.read_browser_capability(self.cfg))
+
+
+class SpecWiring(unittest.TestCase):
+    """The capability reaches exactly the container spec it was written for."""
+
+    def setUp(self):
+        self.d, self.cfg = scratch(self)
+        self.cfg.update(enrollUrl=STAGE_ENROLL)
+        self.cap = os.path.join(self.cfg.runDir, desktop.BROWSER_CAPABILITY)
+
+    def test_a_computers_desktop_spec_carries_the_file_capability(self):
+        desktop.build_spec(self.cfg, dict(LEASE), "desktop")
+        env, keys = spec_env(self.cfg)
+        for k in desktop.BROWSER_ENV_OFF:
+            self.assertEqual(keys.count(k), 1, k)
+        self.assertEqual(env["EZIL_WORKER_BROWSER_MCP_TOKEN"], desktop.read_browser_capability(self.cfg))
+        self.assertEqual(env["EZIL_BROWSER_TEST_ALLOWED_ORIGINS"], desktop.BROWSER_STAGE_ORIGIN)
+        self.assertEqual(env["EZIL_WORKER_BROWSER_CONTROL"], "")
+
+    def test_warm_and_shell_specs_get_none(self):
+        for lease, mode in (({"generation": 1, "leaseEpoch": 0}, "desktop"), (dict(LEASE), "shell")):
+            with self.subTest(mode=mode):
+                desktop.browser_env(self.cfg)
+                desktop.build_spec(self.cfg, lease, mode)
+                env, _ = spec_env(self.cfg)
+                self.assertEqual(env["EZIL_WORKER_BROWSER_MCP_TOKEN"], "")
+                self.assertFalse(os.path.exists(self.cap))
+
+    def test_pool_run_desktop_builds_with_the_pool_records_app_origin(self):
+        self.cfg.update(enrollUrl="https://os.ezil.work/api/compute/aws/enroll")
+        record = {"phase": "switched", "claim": dict(LEASE), "appOrigin": "https://os-staging.ezil.work",
+                  "sessionReadyReported": True}
+        relay = {"expiresAt": 1}
+        with mock.patch.object(pool, "session_record", return_value=record), \
+                mock.patch.object(pool.guard, "require_stamp"), mock.patch.object(pool, "timing"), \
+                mock.patch.object(pool, "wait_ready"), mock.patch.object(desktop, "state", return_value="stopped"), \
+                mock.patch.object(desktop, "wait_desktop_config", return_value=relay), \
+                mock.patch.object(desktop, "write_ice_state"), mock.patch.object(desktop, "read_ice_state", return_value="applied"), \
+                mock.patch.object(desktop, "run", return_value=0), mock.patch.object(desktop, "build_spec") as build:
+            pool.run_desktop(self.cfg, dict(LEASE), detach=True)
+        self.assertEqual(build.call_args.kwargs["app_origin"], "https://os-staging.ezil.work")
 
 
 class EdgeBrowser(unittest.TestCase):
@@ -210,8 +268,9 @@ class EdgeBrowser(unittest.TestCase):
             self.assertTrue(self.send(path=p).startswith(b"HTTP/1.1 404"), p)
         self.assertEqual(self.sidecar.requests, [])
 
-    def test_non_staging_host_has_no_capability_and_answers_404(self):
-        self.cfg.update(enrollUrl="https://os.ezil.work/api/internal/computers/enroll")
+    def test_non_staging_desktop_has_no_capability_and_answers_404(self):
+        self.cfg.update(enrollUrl="https://os.ezil.work/api/compute/aws/enroll")
+        desktop.browser_env(self.cfg)                         # this boot's spec, off staging
         out = self.send()
         self.assertTrue(out.startswith(b"HTTP/1.1 404") and b"browser_unavailable" in out, out[:80])
         self.assertEqual(self.sidecar.requests, [])
