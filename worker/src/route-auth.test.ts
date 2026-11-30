@@ -38,6 +38,8 @@ mock.module('cloudflare:workers', () => ({
 import { deriveEditorBridgeToken } from './editor-bridge';
 import { hmacSha256Hex, mintPreviewTokenV2, PREVIEW_TOKEN_PAYLOAD, TOKEN_MAX_AGE_MS, type PreviewTokenV2Claims } from './hmac';
 import { SCREEN_MODES } from './screen-modes';
+import { AWS_GATEWAY_HEADER, verifyGatewayHeader } from './aws-origin';
+import { sha256Hex } from './aws-ice';
 
 const SECRET = 'route-auth-test-secret';
 const SANDBOX_NAME = 'guac-abcdef0123456789-fedcba9876543210';
@@ -1792,6 +1794,123 @@ describe('delegated Browser observation Worker route', () => {
     expect((await send(input)).status).toBe(200);
     expect(calls.browserObservations).toEqual([{ body: JSON.stringify(input), deadline: expect.any(Number), hasCapability: true }]);
     expect(calls.startProcess).toHaveLength(0);
+  });
+
+  it('passes public pages and bound reads only under the owner-scoped staging capability', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    const env = { ...environment(binding), SANDBOX_MCP_BROWSER_OPEN: 'on', EZIL_BROWSER_TEST_ALLOWED_ORIGINS: 'https://universe-staging.ezil.work' };
+    const bound = 'a'.repeat(64);
+    const handle = 'H'.repeat(43);
+    const opener = { binding: bound, requestId: '5da1234a-cfb1-42b1-9951-a2d98376927c', action: { kind: 'open_public_url', url: 'https://example.com/page' } };
+    const read = { binding: bound, browserSessionId: handle, action: { kind: 'read_public_page' } };
+    const send = async (data: unknown) => worker.fetch(await signed({}, JSON.stringify(data)), env);
+    for (const url of ['javascript:alert(1)', 'http://127.0.0.1', 'http://0x7f000001', 'https://foo.internal', 'https://os-staging.ezil.work',
+      'https://not.example:8443', 'https://user:pass@example.com']) {
+      expect((await send({ ...opener, action: { ...opener.action, url } })).status).toBe(400);
+    }
+    expect((await send({ ...read, browserSessionId: undefined })).status).toBe(400);
+    expect((await send({ ...read, arbitrary: true })).status).toBe(400);
+    expect((await worker.fetch(await signed({}, JSON.stringify(opener)), environment(binding))).status).toBe(404);
+    expect((await worker.fetch(await signed({ userId: '11111111-1111-4111-8111-111111111111' }, JSON.stringify(opener)), env)).status).toBe(401);
+    expect(calls.browserObservations).toHaveLength(0);
+    for (const data of [opener, { ...opener, browserSessionId: handle }, read]) expect((await send(data)).status).toBe(200);
+    expect(calls.browserObservations.map(call => call.hasCapability)).toEqual([true, true, true]);
+  });
+
+  const hostKey = new Uint8Array(32).fill(23);
+  const awsClaims = { provider: 'aws-ec2' as const, generation: 4, leaseEpoch: 7 };
+  const current = { ...awsClaims, sandboxId: SANDBOX_NAME, computerId: claims.computerId,
+    controlKey: Buffer.from(hostKey).toString('base64'), originVerified: true };
+  const fixed = { binding: 'a'.repeat(64), requestId: '5da1234a-cfb1-42b1-9951-a2d98376927c', action: { kind: 'open_profile_builder' } };
+  const open = { ...fixed, action: { kind: 'open_public_url', url: 'https://example.com/?view=brief' } };
+  const fixedRead = { binding: fixed.binding, browserSessionId: 'H'.repeat(43) };
+  const read = { ...fixedRead, action: { kind: 'read_public_page' } };
+  function awsEnv(binding: unknown, record: unknown = current) {
+    return { ...environment(binding), AWS_ROUTING_ENABLED: 'on', SANDBOX_MCP_BROWSER_OPEN: 'on',
+      SANDBOX_MCP_BROWSER_OBSERVE: 'off', EZIL_BROWSER_TEST_ALLOWED_ORIGINS: 'https://universe-staging.ezil.work',
+      AWS_ORIGIN_ZONE: 'origin.ezil.work', AWS_ORIGIN_ZONE_ALLOWLIST: 'origin.ezil.work',
+      AWS_TUNNELS: { idFromName: (id: string) => id, get: () => ({ fetch: async (request: Request) => {
+        expect(new URL(request.url).pathname).toBe('/get-for-browser');
+        return Response.json({ record });
+      } }) } };
+  }
+
+  it('re-signs the exact bytes for the live AWS host and only returns the bounded sidecar JSON', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    const fetched: Request[] = [];
+    const realFetch = globalThis.fetch;
+    const page = { ok: true, observed: 'public_page', url: 'https://example.com/', title: 'Example', text: '頁'.repeat(600),
+      browserSessionId: fixedRead.browserSessionId, expiresAt: new Date(Date.now() + 120000).toISOString() };
+    globalThis.fetch = (async (input: string, init: RequestInit) => {
+      expect(init.redirect).toBe('error');
+      expect(init.signal).toBeDefined();
+      fetched.push(new Request(input, init));
+      const request = JSON.parse(String(init.body));
+      const result = request.action?.kind === 'open_profile_builder' || !request.action
+        ? { ok: true, observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified',
+          expiresAt: page.expiresAt, browserSessionId: page.browserSessionId } : page;
+      return Response.json(result, { headers: { 'x-sensitive': 'hidden' } });
+    }) as typeof fetch;
+    try {
+      for (const command of [open, { ...open, browserSessionId: fixedRead.browserSessionId }, read, fixed, fixedRead]) {
+        const raw = JSON.stringify(command, null, 1);
+        const answer = await worker.fetch(await signed(awsClaims, raw), awsEnv(binding));
+        expect(answer.status).toBe(200);
+        expect(answer.headers.get('x-sensitive')).toBeNull();
+        const req = fetched.at(-1)!;
+        const path = '/__ezil/control/profile-browser/' + await sha256Hex(raw);
+        expect(req.url).toBe('https://c-' + SANDBOX_NAME + '-g4-e7.origin.ezil.work' + path);
+        expect(await req.text()).toBe(raw);
+        expect(req.headers.get('x-ezil-auth')).toBeNull();
+        expect(await verifyGatewayHeader(req.headers.get(AWS_GATEWAY_HEADER), hostKey, current, 'POST', path, Math.floor(Date.now() / 1000)))
+          .toEqual({ ok: true });
+      }
+      expect(fetched).toHaveLength(5);
+      expect(calls.browserObservations).toHaveLength(0);
+    } finally { globalThis.fetch = realFetch; }
+  });
+
+  it('never dispatches a missing or stale AWS epoch, generic action, detached observe, or secondary sandbox authority', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    const realFetch = globalThis.fetch;
+    let hostCalls = 0;
+    globalThis.fetch = (async () => { hostCalls++; return Response.json({ ok: true }); }) as typeof fetch;
+    try {
+      const raw = JSON.stringify(open);
+      for (const record of [null, { ...current, originVerified: false }, { ...current, generation: 5 },
+        { ...current, leaseEpoch: 8 }, { ...current, computerId: claims.userId }, { ...current, controlKey: '' }]) {
+        expect((await worker.fetch(await signed(awsClaims, raw), awsEnv(binding, record))).status).toBe(503);
+      }
+      for (const command of [{ binding: fixed.binding }, { ...fixedRead, action: { kind: 'read' } },
+        { ...fixedRead, action: { kind: 'click' } }, { ...read, browserSessionId: undefined }, { ...fixedRead, headers: {} }]) {
+        expect((await worker.fetch(await signed(awsClaims, JSON.stringify(command)), awsEnv(binding))).status).toBe(400);
+      }
+      for (const changes of [{ userId: '11111111-1111-4111-8111-111111111111' }, { generation: 0 }, { leaseEpoch: 0 }]) {
+        expect((await worker.fetch(await signed({ ...awsClaims, ...changes }, raw), awsEnv(binding))).status).toBe(401);
+      }
+      const mission = await mintPreviewTokenV2('test-mission', { ...claims, ...awsClaims, ts: Date.now() },
+        { method: 'POST', path: pathname, body: raw });
+      const request = new Request(origin + pathname, { method: 'POST', headers: { 'x-ezil-auth': mission, 'content-type': 'application/json' }, body: raw });
+      expect((await worker.fetch(request, { ...awsEnv(binding), SANDBOX_MISSION_HMAC_SECRET: 'test-mission' })).status).toBe(401);
+      expect((await worker.fetch(await signed({ ...awsClaims, ts: Date.now() - 8500 }, raw), awsEnv(binding))).status).toBe(503);
+      expect(hostCalls).toBe(0);
+      expect(calls.browserObservations).toHaveLength(0);
+      expect(calls.startProcess).toHaveLength(0);
+    } finally { globalThis.fetch = realFetch; }
+  });
+
+  it('refuses an oversize or redirected AWS browser response without exposing the origin response', async () => {
+    const { binding } = fakeSandboxNamespace({});
+    const realFetch = globalThis.fetch;
+    try {
+      for (const response of [new Response('s'.repeat(8193), { headers: { 'content-type': 'application/json' } }),
+        new Response('private host response'), Response.redirect('https://example.com/', 302)]) {
+        globalThis.fetch = (async () => response) as typeof fetch;
+        const answer = await worker.fetch(await signed(awsClaims, JSON.stringify(open)), awsEnv(binding));
+        expect(answer.status).toBe(503);
+        expect(await answer.json()).toEqual({ ok: false, error: 'internal_error' });
+      }
+    } finally { globalThis.fetch = realFetch; }
   });
 
   it('refuses legacy auth, unrelated owners, AWS, oversized input and a closed gate', async () => {

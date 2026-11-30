@@ -180,6 +180,20 @@ function originFor(record: AwsTunnelRecord, zone: string): { host: string; key: 
   return { host, key };
 }
 
+// Only the verified staging Profile Assistant route calls this host operation. The gateway checks
+// the body digest and its current lease before delivering the request to the on-host desktop.
+export async function awsProfileBrowser(record: AwsTunnelRecord, zone: string, body: string, deadline: number,
+  fetchFn: FetchLike): Promise<Response> {
+  const { host, key } = originFor(record, zone);
+  const path = '/__ezil/control/profile-browser/' + await sha256Hex(body);
+  const header = await signGatewayHeader(key, record, 'POST', path, Math.floor(Date.now() / 1000));
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) throw new Error('browser_request_expired');
+  return fetchFn('https://' + host + path, { method: 'POST', body,
+    headers: { [AWS_GATEWAY_HEADER]: header, 'content-type': 'application/json' },
+    redirect: 'error', signal: AbortSignal.timeout(remaining) });
+}
+
 /** GW-5 `ice`: push the config; the body's sha256 is in the signed path. */
 export async function pushAwsDesktopConfig(
   record: AwsTunnelRecord,

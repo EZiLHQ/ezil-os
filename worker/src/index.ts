@@ -76,7 +76,7 @@ import { getSandbox, proxyToSandbox, type Sandbox, type SandboxEnv } from '@clou
 import { awsPreviewSurface, awsRoutingEnabled, handleAwsBrowserHost, handleAwsPreview, parseAwsBrowserHost, resolveAwsOriginZone, type AwsTunnelRecord } from './aws-origin';
 import { AwsTunnelRegistry, lookupAwsTunnel, lookupAwsTunnelForBrowser, routeAwsTunnels, verifyAwsTunnelOrigin, REGISTRY_PATHS, type RegistryFor } from './aws-tunnels';
 // The streamed desktop's TURN relay on an AWS host (no inbound rule): config push + in-place renewal.
-import { awsCodeServerAnswers, awsRelayRefresh, awsScreenDesktop, ensureAwsDesktop, ensureAwsDesktopConfig, readAwsDesktopStatus, type RelayMint, type ScreenDesktop } from './aws-ice';
+import { awsCodeServerAnswers, awsProfileBrowser, awsRelayRefresh, awsScreenDesktop, ensureAwsDesktop, ensureAwsDesktopConfig, readAwsDesktopStatus, type RelayMint, type ScreenDesktop } from './aws-ice';
 import { awsPrivateEditorGrant, awsProfileEditorBootToken, handleAwsProfileEditorAdmission } from './aws-profile-editor';
 // Not exported from here: workerd treats every named export of the entry module as a handler.
 import { recoverableStalePreview } from './stale-preview';
@@ -4761,13 +4761,14 @@ function awsRegistryFor(env: Env): RegistryFor | null {
  * sandbox, or for a non-AWS provider, is refused before any host call; a v2 `aws-ec2` claim
  * with no matching live tunnel is refused (502 `aws_origin_unavailable`), never null.
  */
-async function awsControlTarget(env: Env, request: Request, name: string, prefix: string):
+async function awsControlTarget(env: Env, request: Request, name: string, prefix: string, freshBrowser = false):
   Promise<{ record: AwsTunnelRecord; zone: string } | Response | null> {
   const v2c = verifiedV2Claims.get(request);
   if (v2c && v2c.sandboxId !== name) return json({ ok: false, error: `${prefix}_claims_mismatch` }, 401);
   const registry = awsRoutingEnabled(env.AWS_ROUTING_ENABLED) ? awsRegistryFor(env) : null;
   const zone = registry ? resolveAwsOriginZone(env) : null;
-  const record = registry && zone ? await lookupAwsTunnel(registry, name) : null;
+  const lookup = freshBrowser ? lookupAwsTunnelForBrowser : lookupAwsTunnel;
+  const record = registry && zone ? await lookup(registry, name) : null;
   if (v2c?.provider === 'aws-ec2') {
     // The app said AWS: without this epoch's live tunnel (absent, fenced, or routing off) the
     // control is REFUSED, like an AWS preview (aws-origin.ts handleAwsPreview), never served by
@@ -7532,11 +7533,15 @@ function sandboxIdFromPath(path: string): string | null {
  */
 /** No signed route accepts a larger body (project-files put is the largest); refused before buffering. */
 const V2_MAX_BODY_BYTES = PROJECT_FILES_MAX_PUT_REQUEST_BYTES;
+const BROWSER_OBSERVATION_PATH = /^\/sandbox\/(guac-[a-z0-9]{16}-[a-z0-9]{16})\/browser-observe$/;
 
-async function readBoundedBody(request: Request | Response, maxBytes: number): Promise<Uint8Array | 'too_large'> {
+async function readBoundedBody(request: Request | Response, maxBytes: number, consume = false): Promise<Uint8Array | 'too_large'> {
   const declared = request.headers.get('content-length');
-  if (declared !== null && !(Number(declared) <= maxBytes)) return 'too_large';
-  const stream = request.clone().body;
+  if (declared !== null && !(Number(declared) <= maxBytes)) {
+    if (consume) void request.body?.cancel().catch(() => {});
+    return 'too_large';
+  }
+  const stream = consume ? request.body : request.clone().body;
   if (!stream) return new Uint8Array(0);
   const reader = stream.getReader();
   const parts: Uint8Array[] = [];
@@ -7562,7 +7567,8 @@ async function preauthorizeV2(request: Request, env: Env, url: URL): Promise<Res
   if (url.search !== '') return json({ ok: false, error: 'hmac_v2_query_not_allowed' }, 401);
   let body: Uint8Array;
   try {
-    const read = await readBoundedBody(request, PROFILE_EDITOR_PATH.test(url.pathname) ? 256 : V2_MAX_BODY_BYTES);
+    const limit = PROFILE_EDITOR_PATH.test(url.pathname) ? 256 : BROWSER_OBSERVATION_PATH.test(url.pathname) ? 4096 : V2_MAX_BODY_BYTES;
+    const read = await readBoundedBody(request, limit);
     if (read === 'too_large') return json({ ok: false, error: 'request_too_large' }, 413);
     body = read;
   } catch {
@@ -7986,6 +7992,27 @@ async function aiProxyBootEnv(env: Env, hostname: string, sandboxId: string, non
     // The editor bridge's own token (./editor-bridge.ts), same boot nonce, only while the bridge is on.
     ...(secret && editorEnabled ? { EZIL_EDITOR_BRIDGE_TOKEN: await deriveEditorBridgeToken(secret, sandboxId, nonce) } : {}),
   };
+}
+
+// First-party signed operations have their own closed shape and cannot be used as general desktop commands.
+function validPublicWebBody(value: object): boolean {
+  const input = value as Record<string, unknown>;
+  const action = input.action as Record<string, unknown>;
+  if (!action || typeof input.binding !== 'string' || !/^[0-9a-f]{64}$/.test(input.binding)) return false;
+  const previous = input.browserSessionId;
+  if (previous !== undefined && (typeof previous !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(previous))) return false;
+  if (action.kind === 'read_public_page') return previous !== undefined && Object.keys(input).length === 3 && Object.keys(action).length === 1;
+  if (action.kind !== 'open_public_url' || Object.keys(input).length !== (previous ? 4 : 3) || Object.keys(action).length !== 2
+    || typeof input.requestId !== 'string' || !BROWSER_OPEN_UUID.test(input.requestId) || typeof action.url !== 'string'
+    || action.url.length > 2048 || !/^https?:\/\//i.test(action.url) || /[\s\\\x00-\x1f\x7f]/u.test(action.url)
+    || (action.url.split('://')[1] ?? '').split(/[/?#]/)[0]?.includes('@')) return false;
+  try {
+    const url = new URL(action.url);
+    return !url.port && !url.username && !url.password && url.hostname.length <= 253 && url.hostname.includes('.')
+      && url.hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+      && !/^\d+(?:\.\d+){3}$/.test(url.hostname)
+      && !/(?:^|\.)(?:localhost|localdomain|local|lan|internal|intranet|home|corp|test|invalid|onion|arpa|ezil\.work)$/.test(url.hostname);
+  } catch { return false; }
 }
 
 const BROWSER_OPEN_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -8514,7 +8541,7 @@ const worker = {
     const browserOpen = path.match(/^\/sandbox\/(guac-[a-z0-9]{16}-[a-z0-9]{16})\/browser-open-url$/);
     if (method === 'POST' && browserOpen) return handleBrowserOpen(request, env, url, browserOpen[1]!);
 
-    const observation = path.match(/^\/sandbox\/(guac-[a-z0-9]{16}-[a-z0-9]{16})\/browser-observe$/);
+    const observation = BROWSER_OBSERVATION_PATH.exec(path);
     if (method === 'POST' && observation) {
       const profileOpenEnabled = env.SANDBOX_MCP_BROWSER_OPEN === 'on'
         && env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS?.split(/[\s,]+/u).includes('https://universe-staging.ezil.work');
@@ -8524,14 +8551,15 @@ const worker = {
       }
       const claims = verifiedV2Claims.get(request);
       const target = observation[1]!;
-      if (!claims || claims.provider !== 'cloudflare' || claims.sandboxId !== target
-        || target !== deriveSandboxId(claims.userId, claims.computerId)
-        || claims.generation !== 0 || claims.leaseEpoch !== 0 || claims.store !== '') {
+      const isAws = claims?.provider === 'aws-ec2';
+      if (!claims || claims.sandboxId !== target || target !== deriveSandboxId(claims.userId, claims.computerId)
+        || claims.store !== '' || (isAws ? !profileOpenEnabled || claims.generation < 1 || claims.leaseEpoch < 1
+          : claims.provider !== 'cloudflare' || claims.generation !== 0 || claims.leaseEpoch !== 0)) {
         return json({ ok: false, error: 'browser_unauthorized' }, 401);
       }
       try {
-        const aws = await awsControlTarget(env, request, target, 'browser_observe');
-        if (aws) return json({ ok: false, error: 'browser_unavailable' }, 409);
+        const deadline = Math.min(claims.ts + 8_000, Date.now() + 8_000);
+        if (deadline <= Date.now()) return json({ ok: false, error: 'browser_unavailable' }, 503);
         const input = await readBoundedBody(request, 4096);
         if (input === 'too_large') return json({ ok: false, error: 'browser_invalid_request' }, 413);
         const body = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(input);
@@ -8546,26 +8574,63 @@ const worker = {
         }
         const modern = Object.hasOwn(parsed, 'action');
         const action = 'action' in parsed ? parsed.action : null;
-        const profileOpen = !!action && typeof action === 'object' && 'kind' in action && action.kind === 'open_profile_builder';
-        if (profileOpen) {
+        const kind = action && typeof action === 'object' && 'kind' in action ? action.kind : null;
+        const publicWeb = kind === 'open_public_url' || kind === 'read_public_page';
+        const profileOpen = kind === 'open_profile_builder';
+        const fixedRead = !modern && Object.keys(parsed).length === 2 && 'binding' in parsed && typeof parsed.binding === 'string'
+          && /^[a-f0-9]{64}$/.test(parsed.binding) && 'browserSessionId' in parsed && typeof parsed.browserSessionId === 'string'
+          && /^[A-Za-z0-9_-]{43}$/.test(parsed.browserSessionId);
+        if (isAws && (!(publicWeb || profileOpen || fixedRead) || request.headers.get('content-type') !== 'application/json')) {
+          return json({ ok: false, error: 'browser_invalid_request' }, 400);
+        }
+        if (publicWeb) {
+          if (!profileOpenEnabled) return json({ ok: false, error: 'browser_unavailable' }, 404);
+          if (request.headers.get('content-type') !== 'application/json' || !validPublicWebBody(parsed)) {
+            return json({ ok: false, error: 'browser_invalid_request' }, 400);
+          }
+        } else if (profileOpen && action && typeof action === 'object') {
           if (!profileOpenEnabled) return json({ ok: false, error: 'browser_unavailable' }, 404);
           // No caller-supplied URL, source tab, selectors or other public control parameters cross this boundary.
           if (request.headers.get('content-type') !== 'application/json' || Object.keys(parsed).length !== 3
             || Object.keys(action).length !== 1 || !('binding' in parsed) || typeof parsed.binding !== 'string'
             || !/^[0-9a-f]{64}$/.test(parsed.binding) || !('requestId' in parsed) || typeof parsed.requestId !== 'string'
             || !BROWSER_OPEN_UUID.test(parsed.requestId)) return json({ ok: false, error: 'browser_invalid_request' }, 400);
-        } else if (modern ? env.SANDBOX_MCP_BROWSER_CONTROL !== 'on' : env.SANDBOX_MCP_BROWSER_OBSERVE !== 'on') {
+        } else if (!isAws && (modern ? env.SANDBOX_MCP_BROWSER_CONTROL !== 'on' : env.SANDBOX_MCP_BROWSER_OBSERVE !== 'on')) {
           return json({ ok: false, error: 'browser_unavailable' }, 404);
         }
         if (!modern && input.byteLength > 1024) return json({ ok: false, error: 'browser_invalid_request' }, 413);
-        const capability = modern ? await workerBrowserOpenCapability(env, target) : undefined;
-        if (modern && !capability) return json({ ok: false, error: 'browser_unavailable' }, 503);
-        const deadline = Math.min(claims.ts + 8_000, Date.now() + 8_000);
-        if (deadline <= Date.now()) return json({ ok: false, error: 'browser_unavailable' }, 503);
-        const upstream = await withDeadline(openSandbox(env, target).observeExistingBrowser(body, deadline, capability ?? undefined), 8_000, 'browser.observe');
+        if (isAws) {
+          // Mission's separate v2 secret cannot authorize a first-party AWS desktop operation.
+          const primary = env.SANDBOX_HMAC_SECRET?.trim();
+          if (!primary || !(await verifyPreviewTokenV2(request.headers.get(PREVIEW_TOKEN_V2_HEADER), primary, {
+            method: 'POST', path, body: input,
+          })).ok) return json({ ok: false, error: 'browser_unauthorized' }, 401);
+        }
+        const routingBudget = deadline - Date.now();
+        if (routingBudget <= 0) return json({ ok: false, error: 'browser_unavailable' }, 503);
+        const aws = await withDeadline(awsControlTarget(env, request, target, 'browser_observe', isAws),
+          routingBudget, 'browser.observe.target');
+        let upstream: Response;
+        if (isAws) {
+          if (!aws || aws instanceof Response) return json({ ok: false, error: 'browser_unavailable' }, 503);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return json({ ok: false, error: 'browser_unavailable' }, 503);
+          upstream = await withDeadline(awsProfileBrowser(aws.record, aws.zone, body, deadline, fetch), remaining, 'browser.observe.aws');
+          if (upstream.status !== 200 || upstream.headers.get('content-type')?.split(';')[0]?.trim() !== 'application/json') {
+            void upstream.body?.cancel().catch(() => {});
+            return json({ ok: false, error: 'browser_unavailable' }, 503);
+          }
+        } else {
+          if (aws) return json({ ok: false, error: 'browser_unavailable' }, 409);
+          const capability = modern ? await workerBrowserOpenCapability(env, target) : undefined;
+          if (modern && !capability) return json({ ok: false, error: 'browser_unavailable' }, 503);
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) return json({ ok: false, error: 'browser_unavailable' }, 503);
+          upstream = await withDeadline(openSandbox(env, target).observeExistingBrowser(body, deadline, capability ?? undefined), remaining, 'browser.observe');
+        }
         const remaining = deadline - Date.now();
         if (remaining <= 0) return json({ ok: false, error: 'browser_unavailable' }, 503);
-        const bytes = await withDeadline(readBoundedBody(upstream, modern && !profileOpen ? 96_000 : 2048), remaining, 'browser.observe.body');
+        const bytes = await withDeadline(readBoundedBody(upstream, publicWeb ? 8192 : modern && !profileOpen ? 96_000 : 2048, isAws), remaining, 'browser.observe.body');
         if (bytes === 'too_large') throw new Error('browser_oversized');
         return new Response(bytes, { status: upstream.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
       } catch {
