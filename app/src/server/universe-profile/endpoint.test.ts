@@ -76,6 +76,39 @@ describe('Universe profile tools endpoint', () => {
         }
     });
 
+    it('requires a key for a public tab click or type and refuses one on a screenshot, checking each input before any browser call', async () => {
+        const browserSessionId = 'p'.repeat(43);
+        const computerId = '00000000-0000-4000-8000-0000000000c1';
+        const page = { ok: true, observed: 'public_page', url: 'https://example.com/', title: 'Example', text: '', browserSessionId,
+            expiresAt: '2026-11-29T16:00:00.000Z', elements: [] };
+        const browserProfileOpen = vi.fn<(computerId: string, input: unknown) => Promise<{ status: number; body: unknown }>>(
+            async () => ({ status: 200, body: page }));
+        const operations = vi.fn(() => ({ call: vi.fn(), osOrigin: 'https://os-staging.ezil.work', browserOpen: vi.fn(), browserProfileOpen, browserObserve: vi.fn() }));
+        const click = { op: 'browser.click', input: { computerId, browserSessionId, ref: 'e1' } };
+        const type = { op: 'browser.type', input: { computerId, browserSessionId, ref: 'e2', text: 'docs search' } };
+        const screenshot = { op: 'browser.screenshot', input: { computerId, browserSessionId } };
+        for (const [body, headers] of [[click, {}], [type, {}], [screenshot, { 'idempotency-key': KEY }]] as const) {
+            const { value } = deps({ operations });
+            expect((await handleProfileTools(request(body, headers), value)).status, body.op).toBe(400);
+            expect(value.verify).not.toHaveBeenCalled();
+        }
+        for (const body of [{ ...click, input: { ...click.input, ref: 'button.submit' } }, { ...type, input: { ...type.input, text: '<b>' } }]) {
+            const { value } = deps({ operations });
+            expect((await handleProfileTools(request(body, { 'idempotency-key': KEY }), value)).status).toBe(400);
+        }
+        expect(browserProfileOpen).not.toHaveBeenCalled();
+        for (const [body, headers] of [[click, { 'idempotency-key': KEY }], [type, { 'idempotency-key': KEY }], [screenshot, {}]] as const) {
+            const { value } = deps({ operations });
+            expect((await handleProfileTools(request(body, headers), value)).status, body.op).toBe(200);
+            expect(value.verify).toHaveBeenCalledWith(expect.any(String), expect.any(Uint8Array), body.op, 'idempotency-key' in headers ? KEY : null);
+        }
+        expect(browserProfileOpen.mock.calls.map(([, input]) => input)).toEqual([
+            { action: { kind: 'click_public_element', ref: 'e1' }, requestId: KEY, browserSessionId },
+            { action: { kind: 'type_public_element', ref: 'e2', text: 'docs search' }, requestId: KEY, browserSessionId },
+            { action: { kind: 'capture_public_page' }, browserSessionId },
+        ]);
+    });
+
     it('refuses a builder with no OS account it may act for', async () => {
         const { value, call } = deps({ resolveAccount: async () => null });
         expect((await handleProfileTools(request(close, { 'idempotency-key': KEY }), value)).status).toBe(403);

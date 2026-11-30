@@ -30,10 +30,12 @@ const trpcError = (code: string) => Object.assign(new Error(code), { code });
 
 describe('Universe profile operations', () => {
     it('lists exactly the agreed ops, and only those that change something require a key', () => {
-        expect(Object.keys(OPERATIONS).sort()).toEqual(['browser.navigate', 'browser.observe', 'computer.ensure', 'computer.start',
-            'computer.status', 'editor.chat.close', 'editor.chat.open', 'editor.chat.result', 'editor.chat.send', 'editor.status']);
+        expect(Object.keys(OPERATIONS).sort()).toEqual(['browser.click', 'browser.navigate', 'browser.observe', 'browser.screenshot',
+            'browser.type', 'computer.ensure', 'computer.start', 'computer.status', 'editor.chat.close', 'editor.chat.open',
+            'editor.chat.result', 'editor.chat.send', 'editor.status']);
         expect(Object.entries(OPERATIONS).filter(([, spec]) => spec.mutating).map(([name]) => name).sort())
-            .toEqual(['browser.navigate', 'computer.ensure', 'computer.start', 'editor.chat.close', 'editor.chat.open', 'editor.chat.send']);
+            .toEqual(['browser.click', 'browser.navigate', 'browser.type', 'computer.ensure', 'computer.start', 'editor.chat.close',
+                'editor.chat.open', 'editor.chat.send']);
         expect(OPERATIONS['editor.chat.send'].input.safeParse({ sessionId: SESSION, text: 'x', path: '/api/trpc/x' }).success).toBe(false);
     });
 
@@ -201,7 +203,8 @@ describe('Universe profile operations', () => {
     it('opens an owner-supplied public URL and binds the next navigation and read to the private tab', async () => {
         const browserSessionId = 'p'.repeat(43);
         const page = { observed: 'public_page', url: 'https://example.com/', title: 'Example Domain',
-            text: 'Example text', browserSessionId, expiresAt: '2026-11-29T16:00:00.000Z' };
+            text: 'Example text', browserSessionId, expiresAt: '2026-11-29T16:00:00.000Z',
+            elements: [{ ref: 'e1', kind: 'link', label: 'More information' }] };
         const browserProfileOpen = vi.fn(async () => ({ status: 200, body: { ok: true, ...page } }));
         const { value } = deps({}, { browserProfileOpen });
         const first = { computerId: COMPUTER, url: 'http://iana.org/domains/reserved?view=brief' };
@@ -218,6 +221,65 @@ describe('Universe profile operations', () => {
         expect(value.browserObserve).not.toHaveBeenCalled();
         expect(OPERATIONS['browser.observe'].input.safeParse({ computerId: COMPUTER, publicPage: true }).success).toBe(false);
         expect(OPERATIONS['browser.navigate'].input.safeParse({ ...next, url: 'https://os-staging.ezil.work/' }).success).toBe(false);
+    });
+
+    it('clicks and types only on the retained public tab by ref and returns the rotated page with its elements', async () => {
+        const browserSessionId = 'p'.repeat(43);
+        const page = { observed: 'public_page', url: 'https://example.com/search', title: 'Results', text: 'Visible results',
+            browserSessionId: 'r'.repeat(43), expiresAt: '2026-11-29T16:00:00.000Z',
+            elements: [{ ref: 'e1', kind: 'link', label: 'Back home' }, { ref: 'e2', kind: 'text_input', label: 'Search docs' }] };
+        const browserProfileOpen = vi.fn(async () => ({ status: 200, body: { ok: true, ...page } }));
+        const { value } = deps({}, { browserProfileOpen });
+        expect(await runOperation('browser.click', { computerId: COMPUTER, browserSessionId, ref: 'e1' }, KEY, value))
+            .toEqual({ status: 200, body: { status: 'opened', ...page } });
+        expect(browserProfileOpen).toHaveBeenLastCalledWith(COMPUTER, {
+            action: { kind: 'click_public_element', ref: 'e1' }, requestId: KEY, browserSessionId });
+        expect(await runOperation('browser.type', { computerId: COMPUTER, browserSessionId, ref: 'e2', text: 'docs search' }, KEY, value))
+            .toEqual({ status: 200, body: { status: 'opened', ...page } });
+        expect(browserProfileOpen).toHaveBeenLastCalledWith(COMPUTER, {
+            action: { kind: 'type_public_element', ref: 'e2', text: 'docs search' }, requestId: KEY, browserSessionId });
+        expect(value.browserOpen).not.toHaveBeenCalled();
+        expect(value.browserObserve).not.toHaveBeenCalled();
+        for (const [code, status] of [['browser_element_unavailable', 409], ['browser_action_unavailable', 409],
+            ['browser_session_stale', 409], ['browser_action_uncertain', 503], ['browser_page_unavailable', 404]] as const) {
+            const refused = deps({}, { browserProfileOpen: async () => ({ status, body: { ok: false, error: code } }) });
+            expect(await runOperation('browser.click', { computerId: COMPUTER, browserSessionId, ref: 'e9' }, KEY, refused.value))
+                .toEqual({ status, body: { error: { code, retryable: false } } });
+        }
+    });
+
+    it('shows the retained public tab as one masked image without page text and keeps the handle', async () => {
+        const browserSessionId = 'p'.repeat(43);
+        const shot = { observed: 'public_page', url: 'https://example.com/', title: 'Example Domain', browserSessionId,
+            expiresAt: '2026-11-29T16:00:00.000Z', image: { mime: 'image/jpeg', data: '/9j/2Q==' } };
+        const browserProfileOpen = vi.fn(async () => ({ status: 200, body: { ok: true, ...shot } }));
+        const { value } = deps({}, { browserProfileOpen });
+        expect(await runOperation('browser.screenshot', { computerId: COMPUTER, browserSessionId }, null, value))
+            .toEqual({ status: 200, body: shot });
+        expect(browserProfileOpen).toHaveBeenCalledWith(COMPUTER, { action: { kind: 'capture_public_page' }, browserSessionId });
+        const unavailable = deps({}, { browserProfileOpen: async () => ({ status: 503, body: { ok: false, error: 'browser_unavailable' } }) });
+        expect(await runOperation('browser.screenshot', { computerId: COMPUTER, browserSessionId }, null, unavailable.value))
+            .toEqual({ status: 503, body: { error: { code: 'browser_unavailable', retryable: false } } });
+    });
+
+    it('takes only strict public tab element inputs', () => {
+        const browserSessionId = 'p'.repeat(43);
+        const click = OPERATIONS['browser.click'].input;
+        const type = OPERATIONS['browser.type'].input;
+        const screenshot = OPERATIONS['browser.screenshot'].input;
+        expect(click.safeParse({ computerId: COMPUTER, browserSessionId, ref: 'e16' }).success).toBe(true);
+        expect(type.safeParse({ computerId: COMPUTER, browserSessionId, ref: 'e1', text: 'x'.repeat(80) }).success).toBe(true);
+        expect(screenshot.safeParse({ computerId: COMPUTER, browserSessionId }).success).toBe(true);
+        for (const input of [{ computerId: COMPUTER, ref: 'e1' }, { computerId: COMPUTER, browserSessionId, ref: 'e1', url: 'https://example.com/' },
+            ...['e0', 'e17', 'e01', 'a'.repeat(22), '#search', 'button'].map(ref => ({ computerId: COMPUTER, browserSessionId, ref })),
+            { computerId: COMPUTER, browserSessionId, ref: 'e1', text: 'x' }]) {
+            expect(click.safeParse(input).success, JSON.stringify(input)).toBe(false);
+        }
+        for (const text of ['', 'x'.repeat(81), 'line\nbreak', '<script>', 'a/b', undefined]) {
+            expect(type.safeParse({ computerId: COMPUTER, browserSessionId, ref: 'e1', text }).success).toBe(false);
+        }
+        for (const input of [{ computerId: COMPUTER }, { computerId: COMPUTER, browserSessionId, ref: 'e1' },
+            { computerId: COMPUTER, browserSessionId, fullPage: true }]) expect(screenshot.safeParse(input).success).toBe(false);
     });
 
     it.each(['http://localhost/', 'https://127.0.0.1/', 'http://169.254.169.254/', 'http://[::1]/',

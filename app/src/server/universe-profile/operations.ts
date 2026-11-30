@@ -8,7 +8,7 @@
  */
 import { z } from 'zod';
 import { CLOUDFLARE_WAKE_DISPATCHED } from '../agent-session/control-store';
-import { BROWSER_STAGING_OS, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_URL, profilePublicUrl, sessionId,
+import { BROWSER_STAGING_OS, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_URL, profilePublicUrl, publicControlText, publicElementRef, sessionId,
     type ProfileBrowserRequest } from '../browser-observe/contract';
 import { parseBrowserTestUrl } from '../browser-open/contract';
 
@@ -31,6 +31,12 @@ export const OPERATIONS = {
         z.object({ computerId: uuid, browserSessionId: sessionId.optional() }).strict(),
         z.object({ computerId: uuid, browserSessionId: sessionId, publicPage: z.literal(true) }).strict(),
     ]) },
+    // The retained public tab only: a ref is one of that handle's own e1..e16, never a selector or URL.
+    'browser.click': { mutating: true, input: z.object({ computerId: uuid, browserSessionId: sessionId, ref: publicElementRef }).strict() },
+    'browser.type': { mutating: true, input: z.object({
+        computerId: uuid, browserSessionId: sessionId, ref: publicElementRef, text: publicControlText,
+    }).strict() },
+    'browser.screenshot': { mutating: false, input: z.object({ computerId: uuid, browserSessionId: sessionId }).strict() },
 } as const;
 export type OperationName = keyof typeof OPERATIONS;
 export const isOperation = (op: unknown): op is OperationName => typeof op === 'string' && Object.hasOwn(OPERATIONS, op);
@@ -137,7 +143,7 @@ function receiverReply(reply: ReceiverReply, success: (body: Record<string, unkn
 // The private receiver has already checked the strict page projection, handle, expiry and owner placement.
 function publicPage(body: Record<string, unknown>) {
     return { observed: body.observed, url: body.url, title: body.title, text: body.text,
-        browserSessionId: body.browserSessionId, expiresAt: body.expiresAt };
+        browserSessionId: body.browserSessionId, expiresAt: body.expiresAt, elements: body.elements };
 }
 
 /**
@@ -253,5 +259,24 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
                 observed: text(body.observed), profileHeadingVisible: body.profileHeadingVisible === true,
                 browserSessionId: text(body.browserSessionId), expiresAt: text(body.expiresAt), universeIdentity: 'unverified',
             }));
+        case 'browser.click':
+            return receiverReply(await deps.browserProfileOpen(String(input.computerId), {
+                action: { kind: 'click_public_element', ref: String(input.ref) },
+                requestId: key, browserSessionId: String(input.browserSessionId),
+            }), body => ({ status: 'opened', ...publicPage(body) }));
+        case 'browser.type':
+            return receiverReply(await deps.browserProfileOpen(String(input.computerId), {
+                action: { kind: 'type_public_element', ref: String(input.ref), text: String(input.text) },
+                requestId: key, browserSessionId: String(input.browserSessionId),
+            }), body => ({ status: 'opened', ...publicPage(body) }));
+        case 'browser.screenshot':
+            // The receiver admitted only a same-handle JPEG capture with no page text.
+            return receiverReply(await deps.browserProfileOpen(String(input.computerId), {
+                action: { kind: 'capture_public_page' }, browserSessionId: String(input.browserSessionId),
+            }), body => {
+                const image = record(body.image);
+                return { observed: body.observed, url: body.url, title: body.title, browserSessionId: body.browserSessionId,
+                    expiresAt: body.expiresAt, image: { mime: image.mime, data: image.data } };
+            });
     }
 }
