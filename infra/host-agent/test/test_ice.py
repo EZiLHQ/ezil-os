@@ -351,6 +351,67 @@ class AiProxyDelivery(unittest.TestCase):
         self.assertNotIn(self.ai["proxyToken"], json.dumps(status))
         self.assertNotIn("config", status)
 
+    def test_boot_tokens_reach_only_private_config_container_env_and_booleans(self):
+        now = int(time.time() * 1000)
+        ai = {**self.ai, "editorToken": "e1" * 32, "profileEditorToken": "f2" * 32}
+        a = agentmod.Agent(self.cfg, {"generation": 1, "leaseEpoch": 2}, log=lambda _: None)
+        desktop.build_spec(self.cfg, {"generation": 1, "leaseEpoch": 2},
+                           desktop_config=desktop.validate_desktop_config(relay_config(now, ai=ai), now))
+        env, keys = spec_env(self.cfg)
+        self.assertEqual(env["EZIL_EDITOR_BRIDGE_TOKEN"], ai["editorToken"])
+        self.assertEqual(env["EZIL_PROFILE_EDITOR_BOOT_TOKEN"], ai["profileEditorToken"])
+        self.assertEqual((keys.count("EZIL_EDITOR_BRIDGE_TOKEN"), keys.count("EZIL_PROFILE_EDITOR_BOOT_TOKEN")), (1, 1))
+        status = a._desktop_status(time.time())
+        self.assertEqual((status["profileEditor"], status["profileEditorConfigured"], status["aiConfigured"]), (True, True, True))
+        for token in (ai["editorToken"], ai["profileEditorToken"]):
+            self.assertNotIn(token, json.dumps(status))
+            for root, _, files in os.walk(self.d):
+                for name in files:
+                    path = os.path.join(root, name)
+                    with open(path, "rb") as f:
+                        if token.encode() in f.read():
+                            self.assertEqual(os.path.relpath(path, self.cfg.runDir), "bundle/config.json")
+
+    def test_without_boot_tokens_env_is_empty_and_image_cannot_forge_them(self):
+        with open(self.cfg.imageConfigFile, "w") as f:
+            json.dump({"Env": ["EZIL_EDITOR_BRIDGE_TOKEN=" + "aa" * 32, "EZIL_PROFILE_EDITOR_BOOT_TOKEN=" + "bb" * 32]}, f)
+        a = agentmod.Agent(self.cfg, {"generation": 1, "leaseEpoch": 2}, log=lambda _: None)
+        for config in (None, relay_config(ai=self.ai)):
+            with self.subTest(ai=config is not None):
+                desktop.build_spec(self.cfg, {"generation": 1, "leaseEpoch": 2,
+                                              "ai": {**self.ai, "profileEditorToken": "f2" * 32}}, desktop_config=config)
+                env, keys = spec_env(self.cfg)
+                self.assertEqual((env["EZIL_EDITOR_BRIDGE_TOKEN"], env["EZIL_PROFILE_EDITOR_BOOT_TOKEN"]), ("", ""))
+                self.assertEqual(keys.count("EZIL_PROFILE_EDITOR_BOOT_TOKEN"), 1)
+                status = a._desktop_status(time.time())
+                self.assertEqual((status["profileEditor"], status["profileEditorConfigured"]), (True, False))
+
+    def test_invalid_boot_tokens_are_refused(self):
+        now = int(time.time() * 1000)
+        p, e = "f2" * 32, "e1" * 32
+        for ai in [{**self.ai, "profileEditorToken": self.ai["proxyToken"]},
+                   {**self.ai, "editorToken": p, "profileEditorToken": p},
+                   {**self.ai, "profileEditorToken": "F2" * 32}, {**self.ai, "profileEditorToken": p[:-2]},
+                   {**self.ai, "profileEditorToken": p + "\n"}, {**self.ai, "profileEditorToken": None},
+                   {**self.ai, "profileEditorToken": 7}, {**self.ai, "editorToken": e, "profileToken": p},
+                   {**self.ai, "proxyToken": None, "profileEditorToken": p}, {"baseUrl": self.ai["baseUrl"], "profileEditorToken": p}]:
+            with self.subTest(ai=ai), self.assertRaisesRegex(ValueError, "^ice_config_invalid$"):
+                desktop.validate_desktop_config(relay_config(now, ai=ai), now)
+        for ai in [{**self.ai, "editorToken": e}, {**self.ai, "profileEditorToken": p}, {**self.ai, "editorToken": e, "profileEditorToken": p}]:
+            with self.subTest(ai=ai):
+                self.assertEqual(desktop.validate_desktop_config(relay_config(now, ai=ai), now)["ai"], ai)
+
+    def test_edge_status_passes_profile_editor_booleans_only(self):
+        e = object.__new__(edge.Edge)
+        e.seq = mock.Mock()
+        e.seq.send.return_value = {"ok": True, "aiConfigured": True, "profileEditor": True, "profileEditorConfigured": False,
+                                   "profileEditorToken": "f2" * 32}
+        with mock.patch.object(edge, "_reply") as reply:
+            e._agent(None, "desktop_status")
+        status = reply.call_args.args[2]
+        self.assertEqual((status["profileEditor"], status["profileEditorConfigured"]), (True, False))
+        self.assertNotIn("profileEditorToken", status)
+
     def test_running_relay_without_ai_is_restarted_to_pick_up_token(self):
         a = agentmod.Agent(self.cfg, {"generation": 1, "leaseEpoch": 2}, log=lambda _: None)
         desktop.write_ice_state(self.cfg, "applied")

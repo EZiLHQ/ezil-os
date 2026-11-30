@@ -398,6 +398,9 @@ class Agent:
         c = desktop.read_desktop_config(self.cfg, int(now * 1000))
         result = {"ok": True, "configured": c is not None, "expiresAt": c["expiresAt"] if c else None,
                 "bootId": desktop.host_boot_id(), "aiConfigured": desktop.ai_configured(self.cfg),
+                # profileEditor: this agent accepts ai.profileEditorToken (older agents refuse it);
+                # profileEditorConfigured: the current desktop spec carries that boot token.
+                "profileEditor": True, "profileEditorConfigured": desktop.ai_configured(self.cfg, "profileEditor"),
                 "desktop": self._desktop_state(), "ice": desktop.read_ice_state(self.cfg),
                 "unit": self._desktop_unit(), "restartsExhausted": self._restarts_exhausted(now)}
         from . import pool
