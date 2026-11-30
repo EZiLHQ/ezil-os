@@ -48,7 +48,7 @@ async function mintToken(secret = SECRET, now = Date.now()): Promise<string> {
 }
 
 interface CallLog {
-  profileEditorAdmissions: Array<{ binding: unknown; signedAt: number }>;
+  profileEditorAdmissions: Array<{ binding: unknown; signedAt: number; forAgent?: true }>;
   aiNonces: string[];
   editorBootComputerIds: Array<string | undefined>;
   aiStored: StoredAiCredential[];
@@ -209,13 +209,14 @@ function fakeSandboxNamespace(options: {
   let nonce: string | null = null;
   let processResult: unknown;
   const impl: Record<string, (...args: unknown[]) => Promise<unknown>> = {
-    grantProfileEditorAdmission: async (binding, signedAt) => {
-      calls.profileEditorAdmissions.push({ binding, signedAt: Number(signedAt) });
+    grantProfileEditorAdmission: async (binding, signedAt, forAgent) => {
+      calls.profileEditorAdmissions.push({ binding, signedAt: Number(signedAt), ...(forAgent === true ? { forAgent: true as const } : {}) });
       return { ok: true, expiresAt: Number(signedAt) + 3_600_000, requiresRestart: true };
     },
     getAiProxyNonce: async () => nonce,
     getRunningAiProxyNonce: async () => options.aiAccountFixture?.boot ?? null,
     getAiCreditsRelay: async () => 'none',
+    getPrivateEditorGrant: async () => null,
     getEditorBridgeNonce: async () => calls.editorBootComputerIds.at(-1) ? nonce : null,
     getAiCredential: async () => usableAiCredential(credential),
     getAiModelAccess: async () => modelAccess,
@@ -498,6 +499,19 @@ describe('staging Profile Builder editor admission', () => {
       expect(calls.profileEditorAdmissions).toEqual([{ binding: { ...identity, generation }, signedAt: ts }]);
       expectSleeping(calls);
     }
+  });
+
+  it('requires a signed profile agent purpose before granting private startup', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    const ts = Date.now();
+    const options = { body: JSON.stringify({ purpose: 'universe-profile-agent-v1' }) };
+    const res = await worker.fetch(await request({ ts }, options), { ...stage, Sandbox: binding });
+    expect(res.status).toBe(200);
+    expect(calls.profileEditorAdmissions).toEqual([{ binding: identity, signedAt: ts, forAgent: true }]);
+    const unsigned = await worker.fetch(await request({ ts }, { ...options, signed: false }), { ...stage, Sandbox: binding });
+    expect(unsigned.status).toBeGreaterThanOrEqual(400);
+    expect(calls.profileEditorAdmissions).toHaveLength(1);
+    expectSleeping(calls);
   });
 
   it('requires the primary signer, a full bound Cloudflare placement and the exact input', async () => {
@@ -4029,6 +4043,42 @@ describe('AI Durable Object storage and boot lifecycle', () => {
     expect(await obj.getEditorBridgeNonce()).toBe(nonce);
     values.set(PROFILE_EDITOR_GRANT_KEY, { ...binding, expiresAt: Date.now() - 1 });
     expect(await obj.getEditorBridgeNonce()).toBeNull();
+  });
+
+  it('activates a dormant boot only for a signed private request on that placement', async () => {
+    const { obj, values } = await object();
+    const { PROFILE_EDITOR_TTL_MS } = await import('./profile-editor-admission');
+    const { REVERSE_IMPORT_KEY } = await import('./workspace-migration-import');
+    const { privateEditorNonce } = await import('./editor-bridge');
+    const binding = { userId: 'a0000001-1111-4111-8111-111111111111', computerId: 'b0000001-2222-4222-8222-222222222222',
+      sandboxId: 'guac-a000000111114111-b000000122224222', provider: 'cloudflare', generation: 1, leaseEpoch: 0, store: '' } as const;
+    Object.assign(obj.env, { EZIL_PROFILE_EDITOR_ADMISSION: 'enabled', EZIL_OS_BRIDGE_URL: 'https://os-staging.ezil.work',
+      EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'staging' });
+    obj.ctx.container.running = true;
+    const boot = await obj.aiProxyBootEnv('ezil.work', binding.sandboxId, binding.computerId, binding);
+    const nonce = await obj.getAiProxyNonce();
+    expect(boot.EZIL_PROFILE_EDITOR_BOOT_TOKEN).toBe(await deriveEditorBridgeToken(SECRET, binding.sandboxId, privateEditorNonce(nonce)));
+    expect(boot.EZIL_EDITOR_BRIDGE_TOKEN).toBeUndefined();
+    expect(boot.EZIL_AI_PROXY_TOKEN).not.toBe(boot.EZIL_PROFILE_EDITOR_BOOT_TOKEN);
+    expect(await obj.getPrivateEditorGrant()).toBeNull();
+    const ts = Date.now() - 1000;
+    await obj.grantProfileEditorAdmission(binding, ts);
+    expect(await obj.getPrivateEditorGrant()).toBeNull();
+    const expiresAt = ts + PROFILE_EDITOR_TTL_MS;
+    expect(await obj.grantProfileEditorAdmission(binding, ts, true)).toEqual({ ok: true, expiresAt, requiresRestart: false });
+    await obj.grantProfileEditorAdmission(binding, ts + 100);
+    expect(await obj.getPrivateEditorGrant()).toEqual({ nonce, expiresAt });
+    expect(await obj.getEditorBridgeNonce()).toBeNull();
+    obj.ctx.container.running = false;
+    expect(await obj.getPrivateEditorGrant()).toBeNull();
+    obj.ctx.container.running = true;
+    values.set(REVERSE_IMPORT_KEY, { status: 'pending' });
+    expect(await obj.getPrivateEditorGrant()).toBeNull();
+    values.delete(REVERSE_IMPORT_KEY);
+    const other = { ...binding, generation: 0 };
+    await obj.aiProxyBootEnv('ezil.work', binding.sandboxId, binding.computerId, other);
+    expect(await obj.getPrivateEditorGrant()).toBeNull();
+    expect(await obj.getAiProxyNonce()).not.toBe(nonce);
   });
 
   it('refuses a signed POST replay after logout, including timestamp ties and DO recovery', async () => {

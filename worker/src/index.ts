@@ -698,7 +698,7 @@ import {
   type CreditsRelay,
   type StoredAiCreditsPending,
 } from './ai-proxy';
-import { deriveEditorBridgeToken, editorBridgeTargetAllowed, handleEditorBridgeRequest, isEditorBridgePath, resolveOsBridgeUrl, type EditorBridgeProvider } from './editor-bridge';
+import { deriveEditorBridgeToken, editorBridgeTargetAllowed, handleEditorBridgeRequest, privateEditorNonce, type PrivateEditorGrant, isEditorBridgePath, resolveOsBridgeUrl, type EditorBridgeProvider } from './editor-bridge';
 
 import {
   PROFILE_EDITOR_GRANT_KEY, PROFILE_EDITOR_PATH, PROFILE_EDITOR_TTL_MS, PROFILE_EDITOR_WORKER, profileEditorBinding,
@@ -1025,10 +1025,11 @@ interface EzilWorkspacePersistRpc {
    */
   recordActivity(lastInputAgoMs: number): Promise<void>;
   startAiDesktop(hostname: string, sandboxId: string, command: string, env: Record<string, string>, computerId?: string, binding?: ProfileEditorBinding): Promise<string>;
-  grantProfileEditorAdmission(binding: ProfileEditorBinding, signedAt: number): Promise<ProfileEditorAdmission>;
+  grantProfileEditorAdmission(binding: ProfileEditorBinding, signedAt: number, forAgent?: boolean): Promise<ProfileEditorAdmission>;
   getAiProxyNonce(): Promise<string | null>;
   getRunningAiProxyNonce(): Promise<string | null>;
   getEditorBridgeNonce(): Promise<string | null>;
+  getPrivateEditorGrant(): Promise<PrivateEditorGrant | null>;
   putAiCredential(credential: StoredAiCredential, signedAt: number, includedModels?: readonly string[] | null, creditsPending?: boolean | null): Promise<{ stored: boolean; expiresAt: number }>;
   putAiModelAccess(includedModels: readonly string[] | null, signedAt: number, creditsPending?: boolean | null): Promise<{ stored: boolean }>;
   getAiCredential(): Promise<string | null>;
@@ -2219,6 +2220,8 @@ const EDITOR_BRIDGE_BOOT_KEY = 'editor-bridge-boot';
 interface EditorBridgeBoot {
   computerId: string;
   binding?: ProfileEditorBinding;
+  privateCapable?: boolean;
+  dormantOnly?: boolean;
   nonce: string;
 }
 
@@ -4051,7 +4054,7 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
   }
 
   /** Metadata-only grant. Its lifetime starts at OS signature time; a replay cannot extend it. */
-  async grantProfileEditorAdmission(binding: ProfileEditorBinding, signedAt: number): Promise<ProfileEditorAdmission> {
+  async grantProfileEditorAdmission(binding: ProfileEditorBinding, signedAt: number, forAgent?: boolean): Promise<ProfileEditorAdmission> {
     if (!profileEditorEnabled(this.env) || !Number.isSafeInteger(signedAt)
       || Math.abs(Date.now() - signedAt) > 60_000 || await this.migrationStartBlocked()) return { ok: false };
     const expiresAt = signedAt + PROFILE_EDITOR_TTL_MS;
@@ -4059,14 +4062,18 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
       const prior = await tx.get<ProfileEditorGrant>(PROFILE_EDITOR_GRANT_KEY);
       // Truncated sandbox names are routing hints, never proof two full identities are the same.
       if (prior && (prior.userId !== binding.userId || prior.computerId !== binding.computerId)) return null;
-      if (prior && prior.expiresAt >= expiresAt) return sameProfileEditorBinding(prior, binding) ? prior.expiresAt : null;
-      await tx.put(PROFILE_EDITOR_GRANT_KEY, { ...binding, expiresAt } satisfies ProfileEditorGrant);
-      return expiresAt;
+      if (prior && !sameProfileEditorBinding(prior, binding) && prior.expiresAt >= expiresAt) return null;
+      const current = prior && sameProfileEditorBinding(prior, binding) ? prior : undefined;
+      const privateUntil = Math.max(current?.privateUntil ?? 0, forAgent ? expiresAt : 0);
+      const end = Math.max(current?.expiresAt ?? 0, expiresAt);
+      await tx.put(PROFILE_EDITOR_GRANT_KEY, { ...binding, expiresAt: end, ...(privateUntil ? { privateUntil } : {}) } satisfies ProfileEditorGrant);
+      return forAgent ? privateUntil : end;
     });
     if (storedExpiry === null) return { ok: false };
     const boot = await this.ctx.storage.get<EditorBridgeBoot>(EDITOR_BRIDGE_BOOT_KEY);
     const configured = boot?.computerId === binding.computerId && boot?.nonce === await this.getAiProxyNonce()
-      && (!!editorBridgeOrigin(this.env, 'cloudflare', binding.computerId) || sameProfileEditorBinding(boot.binding, binding));
+      && (forAgent ? boot.privateCapable === true && sameProfileEditorBinding(boot.binding, binding)
+        : !boot.dormantOnly && (!!editorBridgeOrigin(this.env, 'cloudflare', binding.computerId) || sameProfileEditorBinding(boot.binding, binding)));
     return { ok: true, expiresAt: storedExpiry, requiresRestart: this.containerIsRunning() && !configured };
   }
 
@@ -4083,15 +4090,31 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
     const bound = binding && binding.sandboxId === sandboxId && binding.computerId === computerId ? binding : undefined;
     const editorEnabled = !!computerId && (!!editorBridgeOrigin(this.env, 'cloudflare', computerId) || await this.profileEditorGrantActive(bound));
     await this.ctx.storage.put(AI_PROXY_NONCE_STORAGE_KEY, nonce);
-    if (editorEnabled && computerId) {
-      await this.ctx.storage.put(EDITOR_BRIDGE_BOOT_KEY, { computerId, nonce, ...(bound ? { binding: bound } : {}) } satisfies EditorBridgeBoot);
+    // A dormant boot identity can be activated later by an OS-signed owner request without
+    // restarting any programs. Merely possessing it cannot open a chat or sync an editor.
+    const secret = resolveNekoDerivationSecret(this.env);
+    const privateCapable = !!bound && !!secret && profileEditorEnabled(this.env);
+    if ((editorEnabled || privateCapable) && computerId) {
+      await this.ctx.storage.put(EDITOR_BRIDGE_BOOT_KEY, { computerId, nonce, ...(bound ? { binding: bound } : {}),
+        ...(privateCapable ? { privateCapable: true } : {}), ...(!editorEnabled ? { dormantOnly: true } : {}) } satisfies EditorBridgeBoot);
     }
-    return aiProxyBootEnv(this.env, hostname, sandboxId, nonce, editorEnabled);
+    const env = await aiProxyBootEnv(this.env, hostname, sandboxId, nonce, editorEnabled);
+    if (privateCapable && secret) env.EZIL_PROFILE_EDITOR_BOOT_TOKEN = await deriveEditorBridgeToken(secret, sandboxId, privateEditorNonce(nonce));
+    return env;
+  }
+
+  async getPrivateEditorGrant(): Promise<PrivateEditorGrant | null> {
+    if (!profileEditorEnabled(this.env)) return null;
+    const boot = await this.ctx.storage.get<EditorBridgeBoot>(EDITOR_BRIDGE_BOOT_KEY);
+    if (!boot?.privateCapable || !boot.binding || boot.nonce !== await this.getRunningAiProxyNonce()) return null;
+    const grant = await this.ctx.storage.get<ProfileEditorGrant>(PROFILE_EDITOR_GRANT_KEY);
+    if (!grant?.privateUntil || grant.privateUntil <= Date.now() || !sameProfileEditorBinding(boot.binding, grant)) return null;
+    return { nonce: boot.nonce, expiresAt: grant.privateUntil };
   }
 
   async getEditorBridgeNonce(): Promise<string | null> {
     const boot = await this.ctx.storage.get<EditorBridgeBoot>(EDITOR_BRIDGE_BOOT_KEY);
-    if (!boot || (!editorBridgeOrigin(this.env, 'cloudflare', boot.computerId)
+    if (!boot || boot.dormantOnly || (!editorBridgeOrigin(this.env, 'cloudflare', boot.computerId)
       && !await this.profileEditorGrantActive(boot.binding))) return null;
     // A stale target record cannot authorize a different boot or a legacy restart.
     const currentNonce = await this.getAiProxyNonce();
@@ -8086,14 +8109,17 @@ async function handleEditorBridge(request: Request, env: Env, sandboxId: string,
     ? resolveOsBridgeUrl(env.EZIL_OS_BRIDGE_URL, env.EZIL_EDITOR_BRIDGE_ENVIRONMENT)
     : editorBridgeOrigin(env, 'aws-ec2', aws?.computerId);
   let nonce = aws?.aiProxyNonce ?? null;
+  let privateGrant: PrivateEditorGrant | null = null;
   if (aws === undefined && osUrl && (env.EZIL_EDITOR_BRIDGE_TARGETS || profileEditorEnabled(env))) {
     // An unauthenticated sync on an unadmitted code host must not affect container keepalive.
-    const sandbox = env.Sandbox.get(env.Sandbox.idFromName(sandboxId)) as unknown as Pick<EzilWorkspacePersistRpc, 'getEditorBridgeNonce'>;
-    nonce = await sandbox.getEditorBridgeNonce();
+    const sandbox = env.Sandbox.get(env.Sandbox.idFromName(sandboxId)) as unknown as Pick<EzilWorkspacePersistRpc, 'getEditorBridgeNonce' | 'getPrivateEditorGrant'>;
+    [nonce, privateGrant] = await Promise.all([sandbox.getEditorBridgeNonce(),
+      profileEditorEnabled(env) ? sandbox.getPrivateEditorGrant() : Promise.resolve(null)]);
   }
   return handleEditorBridgeRequest(request, {
     sandboxId,
-    osUrl: aws === undefined && !nonce ? null : osUrl,
+    osUrl: aws === undefined && !nonce && !privateGrant ? null : osUrl,
+    privateGrant,
     secret: resolveNekoDerivationSecret(env),
     nonce,
     fetch: (upstream) => fetch(upstream),
@@ -8420,20 +8446,23 @@ const worker = {
       const target = admission[1]!;
       const binding = profileEditorBinding(claims, target);
       if (!claims || !binding) return json({ ok: false }, 403);
+      let forAgent = false;
       try {
         const raw = await readBoundedBody(request, 256);
         if (raw === 'too_large') return json({ ok: false }, 413);
         const body: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw));
         if (request.headers.get('content-type') !== 'application/json' || !body || typeof body !== 'object'
-          || Object.keys(body).length !== 1 || !('purpose' in body) || body.purpose !== 'universe-profile-editor-v1') {
+          || Object.keys(body).length !== 1 || !('purpose' in body)
+          || (body.purpose !== 'universe-profile-editor-v1' && body.purpose !== 'universe-profile-agent-v1')) {
           return json({ ok: false }, 400);
         }
+        forAgent = body.purpose === 'universe-profile-agent-v1';
       } catch { return json({ ok: false }, 400); }
       try {
         if (await awsControlTarget(env, request, target, 'profile_editor')) return json({ ok: false }, 403);
         // The SDK openSandbox configures keepalive. Record this grant without starting anything.
         const sandbox = env.Sandbox.get(env.Sandbox.idFromName(target)) as unknown as Pick<EzilWorkspacePersistRpc, 'grantProfileEditorAdmission'>;
-        const result = await sandbox.grantProfileEditorAdmission(binding, claims.ts);
+        const result = await sandbox.grantProfileEditorAdmission(binding, claims.ts, forAgent);
         return result.ok ? json({ ok: true, expiresAt: result.expiresAt, requiresRestart: result.requiresRestart })
           : json({ ok: false }, 403);
       } catch { return json({ ok: false }, 503); }

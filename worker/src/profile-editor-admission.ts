@@ -16,7 +16,7 @@ export interface ProfileEditorBinding {
   leaseEpoch: 0;
   store: '';
 }
-export interface ProfileEditorGrant extends ProfileEditorBinding { expiresAt: number }
+export interface ProfileEditorGrant extends ProfileEditorBinding { expiresAt: number; privateUntil?: number }
 export type ProfileEditorAdmission = { ok: true; expiresAt: number; requiresRestart: boolean } | { ok: false };
 
 export function profileEditorEnabled(env: { EZIL_PROFILE_EDITOR_ADMISSION?: string; EZIL_OS_BRIDGE_URL?: string; EZIL_EDITOR_BRIDGE_ENVIRONMENT?: string }): boolean {

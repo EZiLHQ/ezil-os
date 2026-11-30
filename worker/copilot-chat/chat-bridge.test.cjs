@@ -599,6 +599,16 @@ test('setModel cannot mutate after disposal during an awaited open', async () =>
     assert.equal(w.calls.switched.length, 0);
 });
 
+test('a disabled default only admits the profile request marker on the private loopback workbench', async () => {
+    const privateUrl = 'http://127.0.0.1:8443/?ezilPrivateCode=1&ezilProfileAgent=1';
+    const options = { settingEnabled: false, href: privateUrl, userAgent: 'HeadlessChrome/158.0' };
+    assert.equal((await world(options).bridge.handle({op:'hello'})).profileAgent, true);
+    for (const patch of [{href:privateUrl.replace('127.0.0.1','example.com')}, {href: privateUrl.replace('&ezilProfileAgent=1','')},
+        {href:privateUrl.replace('ezilPrivateCode=1','ezilPrivateCode=0')}, {userAgent:'Chrome/158.0'}]) {
+        assert.equal(world({...options,...patch}).bridge, null);
+    }
+});
+
 test('hello names the private unattended workbench by its headless user agent, and nothing else', async () => {
     const headless = world({ href:'http://127.0.0.1:8443/?ezilPrivateCode=1', userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36' });
     assert.equal((await headless.bridge.handle({ op: 'hello' })).unattended, true);

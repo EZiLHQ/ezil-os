@@ -371,13 +371,28 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     } catch (error) {
         log(`[activate] @ezil participant not registered: ${error instanceof Error ? error.message : String(error)}`);
     }
-    // EZiL Chat bridge (chat-bridge-client.ts): only when ezil.chatBridge.enabled is true (the same setting the
-    // workbench side reads) and this computer was given an editor-bridge token. One owner id per window's extension host.
+    // A normal Code window uses the owner preference. The private staging window can also
+    // use a live, computer-scoped Profile Assistant request. Each window keeps its own lease.
     const bridgeSync = syncUrlFrom(process.env.EZIL_AI_BASE_URL);
     // The bridge's own boot token (Worker editor-bridge.ts), never the AI proxy token.
     const bridgeToken = process.env.EZIL_EDITOR_BRIDGE_TOKEN ?? '';
+    const profileToken = process.env.EZIL_PROFILE_EDITOR_BOOT_TOKEN || '';
+    const profileRequestAllowed = () => {
+        if (!/^[0-9a-f]{64}$/.test(profileToken)) return false;
+        const prefs = vscode.workspace.getConfiguration('ezil');
+        for (const key of ['chatBridge.enabled', 'chatBridge.unattended']) {
+            const value = prefs.inspect<boolean>(key);
+            if (value?.globalValue === false || value?.workspaceValue === false || value?.workspaceFolderValue === false) return false;
+        }
+        try {
+            const receipt = path.join(process.env.EZIL_UNATTENDED_WORKBENCH_DIR || '/run/ezil-unattended-workbench', 'profile-request-expires');
+            const expiry = Number(fs.readFileSync(receipt, 'utf8'));
+            return Number.isSafeInteger(expiry) && expiry > Date.now();
+        } catch { return false; }
+    };
+    const attendedEnabled = () => /^[0-9a-f]{64}$/.test(bridgeToken) && vscode.workspace.getConfiguration('ezil').get('chatBridge.enabled') === true;
     let chatBridge = 'off';
-    if (vscode.workspace.getConfiguration('ezil').get('chatBridge.enabled') === true && bridgeSync && /^[0-9a-f]{64}$/.test(bridgeToken)) {
+    if (bridgeSync && (attendedEnabled() || profileRequestAllowed())) {
         const client = new ChatBridgeClient({
             syncUrl: bridgeSync, token: bridgeToken, ownerId: `ext.${randomUUID()}`, log,
             execute: (request) => Promise.resolve(vscode.commands.executeCommand(BRIDGE_COMMAND, request)),
@@ -400,7 +415,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
             availableIds: (ids) => accountAvailableIds(store.models(), ids, fetch),
             // Consent to the private unattended workbench (docs/UNATTENDED-CODE.md), read on every round so withdrawing it takes
             // effect in that window at once; a window a person opened never consults it.
-            bridgeEnabled: () => vscode.workspace.getConfiguration('ezil').get('chatBridge.enabled') === true,
+            bridgeEnabled: attendedEnabled,
+            profileRequest: { token: profileToken, allowed: profileRequestAllowed },
             unattendedAllowed: () => vscode.workspace.getConfiguration('ezil').get('chatBridge.unattended') === true,
             // The effort this extension really sends for its own model (none through the Gateway), read-only.
             effortOf: (modelId) => {

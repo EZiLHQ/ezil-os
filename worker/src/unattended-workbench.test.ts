@@ -233,6 +233,40 @@ describeIf('start-unattended-workbench.sh keeps the window private', () => {
 });
 
 describeIf('start-unattended-workbench.sh is supervised and stays out of the lifecycle', () => {
+    it('a warm computer opens and closes the private agent workbench on a signed request without editing settings', async () => {
+        const f = await fixture();
+        const token = 'c'.repeat(64);
+        const original = '{"workbench.colorTheme":"Default Dark Modern"}';
+        f.settings(original);
+        const mockTransport = join(f.root, 'mock-grant.cjs');
+        const grant = join(f.root, 'grant');
+        const origin = 'https://8443-guac-0123456789abcdef-123456789abcdef0-code.ezil.work';
+        writeFileSync(mockTransport, `const fs = require('node:fs');
+global.fetch = async (url, init) => {
+    if (url !== ${JSON.stringify(origin + '/editor-bridge/v1/profile-grant')} ||
+        init.headers.authorization !== 'Bearer ' + process.env.EZIL_PROFILE_EDITOR_BOOT_TOKEN || !fs.existsSync(${JSON.stringify(grant)})) {
+        return new Response('', {status:404});
+    }
+    return Response.json({expiresAt:Date.now() + 60000});
+};`);
+        const child = start(f, { NODE_OPTIONS: '--require=' + mockTransport, EZIL_EDITOR_BRIDGE_TOKEN: '',
+            EZIL_PROFILE_EDITOR_BOOT_TOKEN: token, EZIL_AI_BASE_URL: origin + '/ai/v1' });
+        expect(await until(() => child.out().includes('not_opted_in'))).toBe(true);
+        expect(browserPids(f)).toHaveLength(0);
+        writeFileSync(grant, 'active');
+        expect(await until(() => existsSync(f.argvFile))).toBe(true);
+        const url = new URL(readFileSync(f.argvFile, 'utf8').trim().split('\n').at(-1)!);
+        expect(url.searchParams.get('ezilProfileAgent')).toBe('1');
+        expect(readFileSync(f.envFile, 'utf8')).not.toContain(token);
+        const receipt = join(f.root, 'profile', 'profile-request-expires');
+        expect(Number(readFileSync(receipt, 'utf8'))).toBeGreaterThan(Date.now());
+        rmSync(grant);
+        expect(await until(() => browserPids(f).length === 0 && !existsSync(receipt))).toBe(true);
+        expect(readFileSync(join(f.userData, 'User', 'settings.json'), 'utf8')).toBe(original);
+        child.kill('SIGTERM');
+        expect(await exited(child)).toBe(0);
+    });
+
     it('runs one instance at a time', async () => {
         const f = await fixture();
         f.settings(CONSENT);

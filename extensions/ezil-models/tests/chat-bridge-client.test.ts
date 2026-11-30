@@ -353,6 +353,28 @@ describe('the private unattended workbench (docs/UNATTENDED-CODE.md)', () => {
         void fetched;
     });
 
+    test('an active profile request opens only a private workbench and uses the distinct token', async () => {
+        let allowed = true;
+        const token = 'b'.repeat(64);
+        const synced: unknown[] = [];
+        for (const unattended of [false, true]) {
+            const { client } = deps(unattended, { bridgeEnabled: () => false, unattendedAllowed: () => false,
+                profileRequest: { allowed: () => allowed, token },
+                execute: async () => ({...hello(unattended), profileAgent: true}),
+                fetch: async (_url, init) => {
+                    synced.push([new Headers(init.headers).get('authorization'), JSON.parse(String(init.body)).ownerId]);
+                    return Response.json({ok:true,protocol:2,owner:'self',epoch:1,pollMs:2000,deliver:[]});
+                },
+            });
+            await client.tick();
+            if (unattended) {
+                allowed = false;
+                await client.tick();
+            }
+        }
+        expect(synced).toEqual([['Bearer ' + token, 'unattended.one']]);
+    });
+
     test('withdrawal of the main bridge preference during a sync prevents dispatch even in an open window', async () => {
         let allowed = true;
         const calls: unknown[] = [];

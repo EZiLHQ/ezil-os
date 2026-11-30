@@ -111,6 +111,8 @@ export interface BridgeClientDeps {
      */
     unattendedAllowed?: () => boolean;
     bridgeEnabled?: () => boolean;
+    /** Separate boot credential usable only inside a signed, unexpired Profile Assistant private workbench. */
+    profileRequest?: { token: string; allowed: () => boolean };
 }
 
 /** The code host's sync URL, from EZIL_AI_BASE_URL (`https://8443-<id>-code.<zone>/ai/v1`), or null. */
@@ -209,6 +211,7 @@ export class ChatBridgeClient {
     private ticks = 0;
     /** Fixed by the first `hello` (before the first sync) and never changed: OS keys the lease and every report on it. */
     private ownerId: string | null = null;
+    private privateRequest = false;
     private reports: (Report & { attemptId: string })[] = [];
     private readonly receipts = new Map<string, (requestId: string) => void>();
     private readonly tracked = new Map<string, Tracked>();
@@ -263,6 +266,7 @@ export class ChatBridgeClient {
     }
 
     private consentCurrent(): boolean {
+        if (this.privateRequest) return !this.stopped && this.deps.profileRequest?.allowed() === true;
         return !this.stopped && this.deps.bridgeEnabled?.() !== false
             && (!this.ownerId || !isUnattendedOwner(this.ownerId) || this.deps.unattendedAllowed?.() === true);
     }
@@ -276,6 +280,7 @@ export class ChatBridgeClient {
             this.workbenchCanClose = hello.closeSession === true;
             if (this.ownerId === null) {
                 this.ownerId = ownerIdFor(this.deps.ownerId, hello.unattended === true);
+                this.privateRequest = hello.unattended === true && hello.profileAgent === true;
                 if (this.ownerId !== this.deps.ownerId) this.deps.log('[chat-bridge] this window is the private unattended workbench');
             }
         } catch {
@@ -349,7 +354,7 @@ export class ChatBridgeClient {
         try {
             response = await this.deps.fetch(this.deps.syncUrl, {
                 method: 'POST',
-                headers: { authorization: `Bearer ${this.deps.token}`, 'content-type': 'application/json' },
+                headers: { authorization: `Bearer ${this.privateRequest ? this.deps.profileRequest?.token : this.deps.token}`, 'content-type': 'application/json' },
                 body: JSON.stringify(body),
                 redirect: 'error',
                 signal: AbortSignal.timeout(SYNC_TIMEOUT_MS),

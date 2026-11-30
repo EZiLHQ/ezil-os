@@ -24,6 +24,9 @@ import { readLimited } from './ai-proxy';
 import { isComputerId } from './aws-origin';
 
 export const EDITOR_BRIDGE_SYNC_PATH = '/editor-bridge/v1/sync';
+export const PROFILE_GRANT_PATH = '/editor-bridge/v1/profile-grant';
+export interface PrivateEditorGrant { nonce: string; expiresAt: number }
+export const privateEditorNonce = (bootNonce: string) => 'profile:' + bootNonce;
 export const EDITOR_BRIDGE_OS_PATH = '/api/editor-bridge/v1/sync';
 export const EDITOR_BRIDGE_MAX_BODY_BYTES = 256 * 1024;
 export const EDITOR_BRIDGE_MAX_RESPONSE_BYTES = 256 * 1024;
@@ -82,6 +85,7 @@ export interface EditorBridgeDeps {
   secret: string | null;
   /** This boot's AI proxy nonce (Cloudflare DO, or the AWS tunnel record). */
   nonce: string | null;
+  privateGrant?: PrivateEditorGrant | null;
   fetch: (request: Request) => Promise<Response>;
   now: () => number;
   log: (fields: Record<string, unknown>) => void;
@@ -93,16 +97,32 @@ const fail = (status: number, code: string) =>
 export async function handleEditorBridgeRequest(request: Request, deps: EditorBridgeDeps): Promise<Response> {
   const url = new URL(request.url);
   if (!deps.osUrl) return fail(404, 'not_found');
-  if (url.pathname !== EDITOR_BRIDGE_SYNC_PATH || url.search) return fail(404, 'not_found');
+  if (url.search) return fail(404, 'not_found');
+  const grant = deps.privateGrant;
+  const privateBearer = grant && grant.expiresAt > deps.now() && await verifyEditorBridgeBearer(
+    request.headers.get('authorization'), deps.secret, deps.sandboxId, privateEditorNonce(grant.nonce));
+  if (url.pathname === PROFILE_GRANT_PATH) {
+    if (request.method !== 'GET') return fail(405, 'method_not_allowed');
+    if (!privateBearer) return fail(404, 'not_found');
+    return Response.json({ expiresAt: grant.expiresAt }, { headers: { 'cache-control': 'no-store' } });
+  }
+  if (url.pathname !== EDITOR_BRIDGE_SYNC_PATH) return fail(404, 'not_found');
   if (request.method !== 'POST') return fail(405, 'method_not_allowed');
   if (!deps.secret) return fail(503, 'os_bridge_unavailable');
-  if (!(await verifyEditorBridgeBearer(request.headers.get('authorization'), deps.secret, deps.sandboxId, deps.nonce))) {
+  if (!privateBearer && !(await verifyEditorBridgeBearer(request.headers.get('authorization'), deps.secret, deps.sandboxId, deps.nonce))) {
     return fail(401, 'os_bridge_unauthorized');
   }
   if (Number(request.headers.get('content-length') ?? 0) > EDITOR_BRIDGE_MAX_BODY_BYTES) return fail(413, 'body_too_large');
   const body = await readLimited(request.body, EDITOR_BRIDGE_MAX_BODY_BYTES);
   if (body === null) return fail(413, 'body_too_large');
 
+  if (privateBearer) {
+    // A request-scoped private credential can only synchronize the private editor, and expires
+    // independently of the owner's separately enabled attended bridge.
+    let owner;
+    try { owner = JSON.parse(new TextDecoder().decode(body)).ownerId; } catch { return fail(400, 'bad_request'); }
+    if (typeof owner !== 'string' || !/^unattended\.[A-Za-z0-9_.:-]{1,117}$/.test(owner)) return fail(403, 'private_editor_required');
+  }
   const timestamp = String(Math.floor(deps.now() / 1000));
   const sandboxId = deps.sandboxId.toLowerCase();
   let upstream: Response;

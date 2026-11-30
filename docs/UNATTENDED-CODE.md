@@ -1,5 +1,7 @@
 # Unattended Code on staging
 
+A signed-in Universe user who explicitly asks Profile Assistant to start an agent chat can authorize the private workbench on their staging computer for up to one hour. The Worker binds that request to the full placement and current boot. The guest checks the grant on its own Code host. Expiry or an explicit opt-out in Code settings stops the private workbench. The request leaves the owner’s editor preferences intact.
+
 On an eligible Cloudflare computer, the owner can enable both `ezil.chatBridge.enabled` and `ezil.chatBridge.unattended` in the Code user settings. Both default to false. The desktop watches the restored machine preferences and starts the private workbench when both are true and the Worker issued the computer an editor credential for this boot. Switching either preference off closes the private workbench. The user's Code app and terminal keep running.
 
 The private workbench uses the packaged browser, a separate ephemeral profile, and Code's existing loopback port 8443. Its browser process runs as an unprivileged user with no display, inherited bearer credentials or debugging port. The ordinary Code extension and EZiL Gateway handle the chat, model choice, quota and tool approvals. This path generates no synthetic user prompt or human presence signal.
