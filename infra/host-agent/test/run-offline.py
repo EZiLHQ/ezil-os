@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Host-agent unit runner: no Docker, mounts, AWS, or network sockets.
 
-The privileged run-all.sh remains the integration runner. Its TCP EdgeE2E
-and FolderE2E tests are explicitly excluded here; all other discovered Python
-tests run.
+The privileged run-all.sh runs the TCP integration tests. All other discovered
+Python tests run here.
 """
 from pathlib import Path
 import socket
@@ -23,7 +22,8 @@ def cases(suite):
 if __name__ == "__main__":
     sys.dont_write_bytecode = True
     found = list(cases(unittest.defaultTestLoader.discover(str(Path(__file__).parent))))
-    excluded = [t for t in found if t.id().startswith(("test_edge.EdgeE2E.", "test_folder.FolderE2E."))]
+    tcp_suites = ("test_edge.EdgeE2E.", "test_edge_browser.EdgeBrowser.", "test_folder.FolderE2E.")
+    excluded = [t for t in found if t.id().startswith(tcp_suites)]
     suite = unittest.TestSuite(t for t in found if t not in excluded)
     print(f"Offline host-agent suite: {suite.countTestCases()} tests; {len(excluded)} TCP integration tests excluded",
           flush=True)

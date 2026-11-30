@@ -70,7 +70,8 @@ STOP_RECORD = ".ezil-last-stop.json"
 # buildNekoIceEnv). Renewal later goes through neko's own admin /api/relay, in place.
 DESKTOP_CONFIG = "desktop-config.json"     # runDir: the pushed relay config
 ICE_STATE = "desktop-ice.json"             # runDir: how the running desktop was started
-AI_STATE = "desktop-ai.json"               # runDir: boolean only, no token
+AI_STATE = "desktop-ai.json"               # runDir: booleans only, no token
+AI_TOKENS = ("proxyToken", "editorToken", "profileEditorToken")
 STOPPING = "stopping"                      # runDir: the agent committed to stopping; no desktop may start
 # runDir: a reverse-move export holds the desktop down for the host's life (REVERSE-MOVE-CONTRACT
 # §2.5 step 3). Only the desktop step honours it: the edge and the tunnel serve the export's chunks
@@ -136,8 +137,13 @@ def validate_desktop_config(c, now_ms):
             or neko["user"] == neko["admin"]):
         raise ValueError("ice_config_invalid")
     ai = c.get("ai")
-    if "ai" in c and (not isinstance(ai, dict) or set(ai) != {"baseUrl", "proxyToken"}
-            or not isinstance(ai["proxyToken"], str) or not re.fullmatch(r"[0-9a-f]{64}", ai["proxyToken"])
+    # Optional boot tokens: editorToken (the staged editor bridge) and profileEditorToken (a
+    # dormant private-workbench identity, inert until OS admits an owner's request). Each is
+    # its own 64-hex value, never equal to the AI proxy token or to each other.
+    tokens = [ai[k] for k in AI_TOKENS if k in ai] if isinstance(ai, dict) else []
+    if "ai" in c and (not isinstance(ai, dict) or not {"baseUrl", "proxyToken"} <= set(ai) <= {"baseUrl", *AI_TOKENS}
+            or not all(isinstance(t, str) and re.fullmatch(r"[0-9a-f]{64}", t) for t in tokens)
+            or len(set(tokens)) != len(tokens)
             or not isinstance(ai["baseUrl"], str)
             or not re.fullmatch(r"https://aws-8443-guac-[a-z0-9]{1,16}-[a-z0-9]{1,16}-aws\.[a-z0-9.-]+/ai/v1", ai["baseUrl"])):
         raise ValueError("ice_config_invalid")
@@ -162,6 +168,52 @@ def _write_private_atomic(path, data):
     finally:
         os.close(fd)
     os.replace(tmp, path)
+
+
+# ------------------------------------------------------------------ staged browser sidecar
+# The staging Profile Builder reaches the desktop's own browser sidecar only through the edge's
+# fixed signed route (edge.py `_browser_observe`). Each desktop boot gets a fresh random
+# capability: the sidecar's env holds it, a runDir (tmpfs, 0600) copy lets the edge present it, and
+# nothing else ever sees it. Only a host enrolled with the staging app gets one and the staging
+# origin; on any other host the env is emptied, so the sidecar keeps its profile and control gates shut.
+BROWSER_CAPABILITY = "desktop-browser-capability"
+BROWSER_STAGE_ENROLL_ORIGIN = "https://os-staging.ezil.work"
+BROWSER_STAGE_ORIGIN = "https://universe-staging.ezil.work"
+BROWSER_CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+
+
+def browser_stage_host(cfg):
+    url = cfg.get("enrollUrl")
+    return isinstance(url, str) and url.startswith(BROWSER_STAGE_ENROLL_ORIGIN + "/")
+
+
+def browser_env(cfg):
+    """The sidecar env for this boot. Writes (or, off staging, removes) the edge's runDir copy."""
+    path = _run_file(cfg, BROWSER_CAPABILITY)
+    if not browser_stage_host(cfg):
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return {"EZIL_WORKER_BROWSER_MCP_TOKEN": "", "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": "",
+                "EZIL_WORKER_BROWSER_CONTROL": ""}
+    token = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+    _write_private_atomic(path, token.encode())
+    # No EZIL_WORKER_BROWSER_CONTROL: the generic read/navigate/click/type surface stays closed on AWS.
+    return {"EZIL_WORKER_BROWSER_MCP_TOKEN": token, "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": BROWSER_STAGE_ORIGIN,
+            "EZIL_WORKER_BROWSER_CONTROL": ""}
+
+
+def read_browser_capability(cfg):
+    """This boot's capability, or None (not a staging host, no desktop spec yet, or malformed)."""
+    if not browser_stage_host(cfg):
+        return None
+    try:
+        with open(_run_file(cfg, BROWSER_CAPABILITY), "rb") as f:
+            token = f.read(64).decode("ascii")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return token if BROWSER_CAPABILITY_RE.fullmatch(token) else None
 
 
 def write_desktop_config(cfg, c):
@@ -202,10 +254,10 @@ def read_ice_state(cfg):
         return "none"
 
 
-def ai_configured(cfg):
+def ai_configured(cfg, key="configured"):
     try:
         with open(_run_file(cfg, AI_STATE), encoding="utf-8") as f:
-            return json.load(f).get("configured") is True
+            return json.load(f).get(key) is True
     except (OSError, ValueError, AttributeError, Refused):
         return False
 
@@ -562,7 +614,11 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None):
     # supply these; neither the lease nor the desktop filesystem is a token source.
     ai = desktop_config.get("ai") if desktop_config is not None else None
     env = set_env(env, {"EZIL_AI_BASE_URL": ai["baseUrl"] if ai else "",
-                        "EZIL_AI_PROXY_TOKEN": ai["proxyToken"] if ai else ""})
+                        "EZIL_AI_PROXY_TOKEN": ai["proxyToken"] if ai else "",
+                        "EZIL_EDITOR_BRIDGE_TOKEN": ai.get("editorToken", "") if ai else "",
+                        "EZIL_PROFILE_EDITOR_BOOT_TOKEN": ai.get("profileEditorToken", "") if ai else ""})
+    env = set_env(env, browser_env(cfg) if mode == "desktop" else {
+        "EZIL_WORKER_BROWSER_MCP_TOKEN": "", "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": "", "EZIL_WORKER_BROWSER_CONTROL": ""})
     args = (["/bin/bash", "-c", "DESKTOP_MODE=neko bash /usr/local/bin/start-desktop.sh"] if mode == "desktop"
             else ["/bin/sleep", "infinity"])
     dm = cfg.dataMount
@@ -619,7 +675,8 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None):
     bundle = _run_file(cfg, "bundle")
     os.makedirs(bundle, mode=0o700, exist_ok=True)
     _write_private_atomic(os.path.join(bundle, "config.json"), json.dumps(spec, indent=1).encode())
-    _write_private_atomic(_run_file(cfg, AI_STATE), json.dumps({"configured": bool(ai)}).encode())
+    _write_private_atomic(_run_file(cfg, AI_STATE), json.dumps(
+        {"configured": bool(ai), "profileEditor": bool(ai and ai.get("profileEditorToken"))}).encode())
     return bundle
 
 
