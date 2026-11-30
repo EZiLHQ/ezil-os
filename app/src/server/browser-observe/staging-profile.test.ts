@@ -12,8 +12,8 @@ const target = { sandboxId: 'guac-2222222222224222-1111111111114111', binding: '
 const input = { action: { kind: 'open_profile_builder' }, requestId: '33333333-3333-4333-8333-333333333333' };
 const fetcher = vi.fn<typeof fetch>();
 const verify = vi.fn(async () => principal);
-const request = () => new Request(BROWSER_STAGING_OS + '/api/mcp/browser-sessions/' + computerId + '/observe', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input),
+const request = (payload: unknown = input) => new Request(BROWSER_STAGING_OS + '/api/mcp/browser-sessions/' + computerId + '/observe', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
 });
 
 beforeEach(() => {
@@ -50,6 +50,34 @@ describe('staging first-party desktop browser dispatch', () => {
             method: 'POST', path, body: String(init!.body),
         })).toMatchObject({ ok: true, claims: { sandboxId: target.sandboxId, userId: principal.userId, computerId, provider: 'cloudflare' } });
     });
+    it('signs first-party public navigation and reads on the existing staging Worker path', async () => {
+        const browserSessionId = 'a'.repeat(43);
+        const page = { ok: true, observed: 'public_page', browserSessionId,
+            expiresAt: new Date(Date.now() + 120_000).toISOString(), url: 'https://example.com/' + 's'.repeat(350),
+            title: 'Example Domain', text: '頁'.repeat(600) };
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(2048);
+        const actions = [
+            { action: { kind: 'open_public_url', url: 'https://example.com/?view=all' }, requestId: input.requestId },
+            { action: { kind: 'read_public_page' }, browserSessionId },
+        ];
+        for (const action of actions) {
+            fetcher.mockResolvedValueOnce(Response.json(page));
+            expect((await stagingBrowserObserve(request(action), verify)).status).toBe(400);
+            const response = await stagingProfileBrowserOpen(request(action), verify);
+            expect(response.status).toBe(200);
+            expect(await response.json()).toEqual(page);
+            const [url, init] = fetcher.mock.lastCall!;
+            const path = '/sandbox/' + target.sandboxId + '/browser-observe';
+            expect(String(url)).toBe(BROWSER_STAGING_WORKER + path);
+            expect(JSON.parse(String(init!.body))).toEqual({ binding: target.binding, ...action });
+            expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), 'test-secret', {
+                method: 'POST', path, body: String(init!.body),
+            })).toMatchObject({ ok: true, claims: { sandboxId: target.sandboxId, userId: principal.userId, computerId } });
+        }
+        fetcher.mockResolvedValueOnce(new Response(' '.repeat(8193) + JSON.stringify(page)));
+        expect((await stagingProfileBrowserOpen(request(actions[1]), verify)).status).toBe(503);
+    });
+
     it.each([
         ['EZIL_DELEGATED_BROWSER_OPEN_URL', 'disabled'], ['EZIL_DELEGATION_AUDIENCE', 'https://os.ezil.work'],
         ['EZIL_BROWSER_TEST_ALLOWED_ORIGINS', PROFILE_BROWSER_ORIGIN + '.example'],

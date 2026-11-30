@@ -1,7 +1,7 @@
 import { mintPreviewTokenV2, PREVIEW_TOKEN_V2_HEADER } from '@/server/lib/compute/preview-token-v2';
 
 import { browserTestOrigins } from '../browser-open/contract';
-import { PROFILE_BROWSER_ORIGIN, BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
+import { PROFILE_BROWSER_ORIGIN, BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_PUBLIC_RESULT_MAX_BYTES, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
 import { handleBrowserObserve, readSmallBody } from './receiver';
 import { resolveCloudflareBrowserTarget } from './target';
 
@@ -49,7 +49,10 @@ function stagingBrowserReceiver(request: Request, verify: Verify, profileOpen: b
                 void response.body?.cancel().catch(() => {});
                 return { ok: false, error: "browser_unavailable" };
             }
-            return JSON.parse(await readSmallBody(response, !profileOpen && 'action' in input ? BROWSER_UI_RESULT_MAX_BYTES : 2048)) as unknown;
+            const kind = 'action' in input ? input.action.kind : undefined;
+            const limit = profileOpen && (kind === 'open_public_url' || kind === 'read_public_page')
+                ? BROWSER_PUBLIC_RESULT_MAX_BYTES : !profileOpen && kind ? BROWSER_UI_RESULT_MAX_BYTES : 2048;
+            return JSON.parse(await readSmallBody(response, limit)) as unknown;
         },
     });
 }
