@@ -7,9 +7,12 @@ import { rebaseSetup, releasedPoolSetup } from './aws-rebase.test-support';
 import { applyLifecycleReceipt } from './aws-receipts';
 import { readPlacement } from './placement';
 
+// The disabled-rollout test reads persisted jobs without issuing a billable operation.
+vi.mock('@/server/billing/deps', () => ({ getBillingDeps: vi.fn() }));
+
 function setup() {
     const s = rebaseSetup();
-    const advance = (overrides: { ownerUserId?: string; allowStart?: boolean; canBoot?: () => Promise<boolean> } = {}) =>
+    const advance = (overrides: { ownerUserId?: string; allowStart?: boolean; expectedJobId?: string; bindJob?: (id: string) => Promise<void>; canBoot?: () => Promise<boolean> } = {}) =>
         handleImageRebase(s.deps, { schemaVersion: 1, operation: 'prepare', computerId: s.source.computerId, jobId: null },
             { ownerUserId: s.owner, allowStart: true, canBoot: async () => true, ...overrides });
     return { ...s, advanceClock: s.advance, advance };
@@ -117,6 +120,25 @@ describe('automatic image updates on owner open', () => {
         expect(s.started).toHaveLength(2);
     });
 
+    it('binds a mobile start before dispatch and restarts only that exact source epoch and target', async () => {
+        const s = setup();
+        let bound: string | undefined;
+        const first = await s.advance({ bindJob: async id => {
+            bound = id;
+            expect(s.fake.imageJobs).toHaveLength(0);
+            throw new Error('simulated process interruption');
+        } });
+        expect(first.body.eligible).toBe(false);
+        expect(bound).toBeTruthy();
+        expect(s.started).toHaveLength(0);
+        expect((await s.advance({ expectedJobId: '00000000-0000-4000-a000-000000000001' })).body.failureCode).toBe('source_identity_mismatch');
+        expect(s.started).toHaveLength(0);
+        expect((await s.advance({ expectedJobId: bound })).body).toMatchObject({ jobId: bound, phase: 'fencing' });
+        expect((await s.advance({ expectedJobId: '00000000-0000-4000-a000-000000000001' })).body.failureCode).toBe('source_identity_mismatch');
+        expect((await s.advance({ expectedJobId: bound, ownerUserId: '00000000-0000-4000-a000-000000000002' })).body.eligible).toBe(false);
+        expect(s.started).toHaveLength(1);
+    });
+
     async function dispatched() {
         const s = setup();
         await s.advance();
@@ -142,6 +164,28 @@ describe('automatic image updates on owner open', () => {
         expect(s.started).toHaveLength(2);
         expect(s.deps.meter!.ready).toHaveBeenCalledTimes(1);
         expect(await s.store.launchedForVerification()).toEqual([]);
+        const completed = await s.advance({ expectedJobId: job!.jobId });
+        expect(completed.body).toMatchObject({ eligible: true, phase: 'succeeded', jobId: job!.jobId });
+        expect(s.started).toHaveLength(2);
+    });
+
+    it('settles only a tracked job for its owner after staged automatic admission is switched off', async () => {
+        vi.stubEnv('EZIL_AWS_ENROLL_URL', 'https://os-staging.ezil.work/api/compute/aws/enroll');
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '0');
+        try {
+            const { advanceStagingImageJob } = await import('./aws-auto-update');
+            const s = setup();
+            const { jobId } = (await s.advance()).body;
+            const read = (owner: string) => advanceStagingImageJob(s.fake.db, s.source.computerId, owner, true, { expectedJobId: jobId! });
+            expect(await read(s.owner)).toMatchObject({ status: 403, body: { failureCode: 'operator_required' } });
+            expect(await read('00000000-0000-4000-a000-000000000002')).toMatchObject({ body: { jobId: null, phase: null } });
+            const t = await dispatched();
+            const tracked = () => advanceStagingImageJob(t.fake.db, t.source.computerId, t.owner, false, { expectedJobId: t.job.jobId });
+            expect(await tracked()).toMatchObject({ status: 202, body: { eligible: false } });
+            await t.run('verify', t.job.jobId);
+            expect(await tracked()).toMatchObject({ status: 200, body: { eligible: true, phase: 'succeeded' } });
+            expect(t.started).toHaveLength(2);
+        } finally { vi.unstubAllEnvs(); }
     });
 
     it('continues observing a dispatched launch if billing now refuses another dispatch', async () => {

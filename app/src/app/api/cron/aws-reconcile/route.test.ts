@@ -3,6 +3,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { defaultAwsCollaborators } from '@/server/api/routers/compute-dispatch';
 import { db } from '@/server/db';
+import { reconcileProfileImageStarts } from '@/server/computer-start/profile-image-start';
 import { verifyLaunchedStagingImageUpdates } from '@/server/lib/compute/aws-auto-update';
 import { createPoolDeps } from '@/server/lib/compute/aws-pool-runtime';
 import { runAwsBackgroundReconcile } from '@/server/lib/compute/aws-receipts';
@@ -10,6 +11,7 @@ import { GET, maxDuration } from './route';
 
 const mockEnv = vi.hoisted(() => ({ CRON_SECRET: undefined as string | undefined }));
 vi.mock('@/env', () => ({ env: mockEnv }));
+vi.mock('@/server/computer-start/profile-image-start', () => ({ reconcileProfileImageStarts: vi.fn() }));
 vi.mock('@/server/db', () => ({ db: {} }));
 vi.mock('@/server/api/routers/compute-dispatch', () => ({ defaultAwsCollaborators: vi.fn() }));
 vi.mock('@/server/lib/compute/aws-auto-update', () => ({ verifyLaunchedStagingImageUpdates: vi.fn() }));
@@ -24,6 +26,7 @@ const untouched = () => {
     expect(createPoolDeps).not.toHaveBeenCalled();
     expect(runAwsBackgroundReconcile).not.toHaveBeenCalled();
     expect(verifyLaunchedStagingImageUpdates).not.toHaveBeenCalled();
+    expect(reconcileProfileImageStarts).not.toHaveBeenCalled();
 };
 
 beforeEach(() => {
@@ -92,6 +95,7 @@ describe('GET /api/cron/aws-reconcile', () => {
         vi.stubEnv('EZIL_AWS_AUTO_REBASE', '0');
         await GET(request('Bearer cron'));
         expect(verifyLaunchedStagingImageUpdates).toHaveBeenCalledExactlyOnceWith(db);
+        expect(reconcileProfileImageStarts).toHaveBeenCalledExactlyOnceWith(db);
     });
 
     it('propagates a failed pass so the timer client (curl -f) reports it', async () => {

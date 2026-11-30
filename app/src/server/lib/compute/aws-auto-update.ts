@@ -5,8 +5,8 @@ import { automaticImageUpdateWait, type AutomaticImageUpdateWait } from './aws-a
 import { sharedAwsSdkCollaborators } from './aws-clients';
 import { automaticImageUpdateCohortIncludes, instanceTypeForTier, readAwsAdmissionConfig, readAwsEnrollUrl } from './aws-config';
 import { imageDesktopHealthy } from './aws-rebase-health';
-import { handleImageRebase, isAutomaticImageJob, type ImageRebaseDeps } from './aws-rebase-orchestrator';
-import { createImageJobStore } from './aws-rebase-store';
+import { handleImageRebase, isAutomaticImageJob, type ImageRebaseDeps, type ImageRebaseResponse } from './aws-rebase-orchestrator';
+import { createImageJobStore, isTerminalImageJob } from './aws-rebase-store';
 import type { PlacementDb } from './placement';
 import { plusPlanIds, resolveEntitlement, tierForEntitlement } from './tier';
 
@@ -40,14 +40,33 @@ export async function verifyLaunchedStagingImageUpdates(db: PlacementDb) {
 
 export async function advanceStagingImageUpdate(db: PlacementDb, computerId: string, ownerUserId: string,
     allowStart: boolean): Promise<AutomaticImageUpdateWait | null> {
+    const result = await advanceStagingImageJob(db, computerId, ownerUserId, allowStart);
+    return result ? automaticImageUpdateWait(result) : null;
+}
+
+export async function advanceStagingImageJob(db: PlacementDb, computerId: string, ownerUserId: string, allowStart: boolean,
+    tracking?: { expectedJobId?: string; bindJob?: (jobId: string) => Promise<void> }): Promise<ImageRebaseResponse | null> {
     const env = process.env;
-    if (env.EZIL_AWS_AUTO_REBASE !== '1' || !isStaging() || !automaticImageUpdateCohortIncludes(computerId, env)) return null;
+    if (!isStaging()) return null;
     const admission = readAwsAdmissionConfig(env);
-    if (!admission.enabled || admission.killSwitch) return null;
+    if (env.EZIL_AWS_AUTO_REBASE !== '1' || !automaticImageUpdateCohortIncludes(computerId, env) || !admission.enabled || admission.killSwitch) {
+        // A rollout change cannot authorize a dispatch. A bound control can still report the truth about its
+        // own previously launched computer, including a terminal verification by the existing minute sweep.
+        if (!tracking?.expectedJobId) return null;
+        const job = await createImageJobStore(db, env).read(tracking.expectedJobId);
+        const belongs = job && job.computerId === computerId && job.ownerUserId === ownerUserId && isAutomaticImageJob(job);
+        const terminal = belongs && (isTerminalImageJob(job.phase) || job.phase === 'failed');
+        const willVerify = belongs && job.launchDocument && !job.recoveryDocument;
+        return { status: terminal ? 200 : willVerify ? 202 : 403, body: {
+            schemaVersion: 1, computerId, jobId: belongs ? job.jobId : null, phase: belongs ? job.phase : null,
+            eligible: Boolean(terminal && job.phase === 'succeeded'),
+            failureCode: terminal ? job.failureCode : willVerify ? null : 'operator_required',
+        } };
+    }
     const engine = dependencies(db);
     if (!engine) return null;
     const result = await handleImageRebase(engine, { schemaVersion: 1, operation: 'prepare', computerId, jobId: null }, {
-        ownerUserId, allowStart,
+        ownerUserId, allowStart, ...tracking,
         canBoot: async p => {
             const deps = getBillingDeps();
             const entitlement = await resolveEntitlement(ownerUserId, billingV2EntitlementReader(() => deps));
@@ -60,9 +79,9 @@ export async function advanceStagingImageUpdate(db: PlacementDb, computerId: str
     });
     const { body } = result;
     if (body.failureCode && body.failureCode !== 'desktop_unhealthy') {
-        console.warn('[aws-auto-update] Code open', { phase: body.phase, reason: body.failureCode });
+        console.warn('[aws-auto-update] owner open', { phase: body.phase, reason: body.failureCode });
         if (allowStart && body.jobId === null && body.failureCode === 'image_job_conflict')
-            return advanceStagingImageUpdate(db, computerId, ownerUserId, false);
+            return advanceStagingImageJob(db, computerId, ownerUserId, false, tracking);
     }
-    return automaticImageUpdateWait(result);
+    return result;
 }

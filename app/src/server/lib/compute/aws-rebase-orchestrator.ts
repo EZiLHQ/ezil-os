@@ -49,6 +49,9 @@ const failure = (error: unknown): Code | null => error instanceof Error && (IMAG
 interface AutomaticOpen {
     ownerUserId: string;
     allowStart: boolean;
+    /** A Profile Builder control may resume only its own immutable job, including across process replacement. */
+    expectedJobId?: string;
+    bindJob?: (jobId: string) => Promise<void>;
     canBoot: (p: ImagePlacement) => Promise<boolean>;
 }
 
@@ -92,8 +95,22 @@ export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, aut
             if (p.ownerUserId !== automatic.ownerUserId || input.operation !== 'prepare'
                 || input.jobId !== null || input.sourceRetirementExecutionArn !== undefined) return reply(409, false);
             const job = inspected.job;
+            if (automatic.expectedJobId && job?.jobId !== automatic.expectedJobId) {
+                const previous = await deps.store.read(automatic.expectedJobId);
+                if (previous && previous.computerId === p.computerId && previous.ownerUserId === p.ownerUserId
+                    && isAutomaticImageJob(previous) && isTerminalImageJob(previous.phase)) {
+                    j = previous;
+                    return reply(200, previous.phase === 'succeeded');
+                }
+                if (job || previous) return reply(409, false, 'source_identity_mismatch');
+            }
             if (job) {
-                if (!isAutomaticImageJob(job) || job.recoveryDocument || job.phase === 'failed') return reply(409, false);
+                if (!isAutomaticImageJob(job) || job.recoveryDocument) return automatic.expectedJobId ? reply(403, false, 'operator_required') : reply(409, false);
+                if (job.phase === 'failed') {
+                    if (automatic.expectedJobId === job.jobId) j = job;
+                    return reply(409, false);
+                }
+                await automatic.bindJob?.(job.jobId);
                 if (job.launchDocument) {
                     // Billing can prevent a new dispatch, but verification must settle an already launched computer.
                     const canDispatch = job.phase !== 'unconfirmed' && await automatic.canBoot(p);
@@ -101,13 +118,14 @@ export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, aut
                 } else {
                     const canDispatch = job.phase !== 'unconfirmed' && await automatic.canBoot(p);
                     if (job.phase === 'snapshot_ready') {
-                        if (!canDispatch) return reply(409, false);
+                        if (!canDispatch) return automatic.expectedJobId ? reply(403, false, 'authority_revoked') : reply(409, false);
                         input = { ...input, operation: 'launch' };
                     } else if (!canDispatch) input = { ...input, operation: 'verify' };
                 }
             } else {
-                if (!automatic.allowStart || p.state !== 'STOPPED' || p.lifecycleJobId || !await automatic.canBoot(p))
-                    return reply(409, false);
+                if (!automatic.allowStart) return reply(409, false);
+                if (p.state !== 'STOPPED' || p.lifecycleJobId) return reply(409, false, automatic.expectedJobId ? 'source_identity_mismatch' : null);
+                if (!await automatic.canBoot(p)) return automatic.expectedJobId ? reply(403, false, 'authority_revoked') : reply(409, false);
             }
         }
         if (input.operation !== 'recover') j = inspected.job;
@@ -248,6 +266,10 @@ export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, aut
                     : r.retired ? { retiredSource: { releaseExecutionArn: r.retired.releaseExecutionArn } }
                     : r.dedicated ? { releasedDedicatedHost: { imageJobId: r.dedicated.imageJobId, provisionDigest: r.dedicated.provisionDigest,
                         provisionExecutionArn: r.dedicated.provisionExecutionArn, releaseExecutionArn: r.dedicated.releaseExecutionArn } } : {}) });
+            // Persist the association before reservation/dispatch. If this process stops here the owner-scoped
+            // control can retry this exact source epoch and target, never a later upgrade on the same computer.
+            if (automatic?.expectedJobId && id !== automatic.expectedJobId) return reply(409, false, 'source_identity_mismatch');
+            await automatic?.bindJob?.(id);
             j = await deps.store.reserve(newReservedImageJob({ preparation: prep, ownerUserId: p.ownerUserId,
                 sourceRelease: r.source, targetRelease: r.target }), r.repository, Boolean(automatic), retainedPin);
         }

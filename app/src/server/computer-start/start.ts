@@ -29,6 +29,7 @@ import {
     type ControlCaller, type StartRow, type StartStatus,
 } from '@/server/agent-session/control-store';
 import { SessionStoreError, type SessionDb, type SqlExecutor } from '@/server/agent-session/store';
+import { ImageJobConflictError } from '@/server/lib/compute/placement';
 
 export interface StartRoute {
     kind: 'cloudflare' | 'aws-ec2';
@@ -92,6 +93,11 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
     if (!recorded.created) return startControlView(recorded.row);
     const id = String(recorded.row.id);
 
+    const advanceUpdate = async (allowStart: boolean) => {
+        if (!prepareProfileEditor || process.env.EZIL_AWS_AUTO_REBASE !== '1') return null;
+        const { advanceProfileImageStart } = await import('./profile-image-start');
+        return advanceProfileImageStart(db, { id, userId: caller.userId, computerId: input.computerId }, allowStart);
+    };
     let pinned: StartRoute;
     let editorReason: string | null = null;
     let editorGeneration: 0 | 1 | undefined;
@@ -114,6 +120,10 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
             editorGeneration = editor.generation;
         }
     } catch (error) {
+        if (error instanceof ImageJobConflictError) {
+            const update = await advanceUpdate(false);
+            if (update) return update;
+        }
         // Nothing was booted yet. Record it, and answer it as a value (the caller's retry would only repeat it).
         console.error('[computer.start] refused before boot', { computerId: input.computerId, error: error instanceof Error ? error.name : 'error' });
         return await finish(db, id, 'failed', 'start_error');
@@ -140,7 +150,20 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
             clearTimeout(timer);
         }
     }
-    const booted = await port.boot(pinned);
+    let booted: BootOutcome;
+    try {
+        booted = await port.boot(pinned);
+    } catch (error) {
+        if (error instanceof ImageJobConflictError) {
+            const update = await advanceUpdate(false);
+            if (update) return update;
+        }
+        throw error;
+    }
+    if (booted.state === 'failed' && booted.reason === 'computer_rebase_required') {
+        const update = await advanceUpdate(true);
+        if (update) return update;
+    }
     if (booted.state === 'running') return finish(db, id, 'running', editorReason);
     if (booted.state === 'starting') return finish(db, id, 'starting', editorReason);
     return finish(db, id, 'failed', codeOf(booted.reason, 'start_failed'));

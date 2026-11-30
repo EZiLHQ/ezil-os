@@ -29,6 +29,8 @@ const WORKER_SECRET = 'worker-secret-for-tests-only';
 
 const h = vi.hoisted(() => ({ db: undefined as unknown, cookieUser: null as { id: string } | null, port: undefined as unknown }));
 
+const advanceImage = vi.hoisted(() => vi.fn());
+vi.mock('@/server/lib/compute/aws-auto-update', () => ({ advanceStagingImageJob: advanceImage }));
 vi.mock('server-only', () => ({}));
 vi.mock('@/env', () => ({ env: {} }));
 vi.mock('@/server/db', () => ({ get db() { return h.db; } }));
@@ -231,6 +233,48 @@ describe.skipIf(!URL_)('EZiL MCP session controls on Postgres', () => {
             calls.length = 0;
             expect(await run(key)).toEqual(first);
             expect(calls).toEqual([]);
+        });
+
+        it('recovers a first-party AWS image update with one bound job, a real durable row and a later signed replay', async () => {
+            const { startComputer } = await import('@/server/computer-start/start');
+            const { reconcileProfileImageStarts } = await import('@/server/computer-start/profile-image-start');
+            vi.stubEnv('EZIL_AWS_ENROLL_URL', 'https://os-staging.ezil.work/api/compute/aws/enroll');
+            vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+            const job = randomUUID(), key = randomUUID();
+            const caller = { userId: alice, clientId: 'https://universe-staging.ezil.work' };
+            const input = { computerId: ids.a1, idempotencyKey: key };
+            const run = () => startComputer(h.db as never, h.port as StartPort, caller, input, async () => ({ allowed: true }));
+            port.instanceType = port.pinnedInstanceType = 'm6i.large';
+            port.pinnedKind = 'aws-ec2';
+            port.boot = { state: 'failed', reason: 'computer_rebase_required' };
+            advanceImage.mockReset().mockImplementation(async (_db, computer, owner, allowStart, tracking) => {
+                expect({ computer, owner, allowStart }).toEqual({ computer: ids.a1, owner: alice, allowStart: true });
+                await tracking.bindJob(job);
+                const phase = tracking.expectedJobId === job ? 'succeeded' : 'fencing';
+                return { status: phase === 'succeeded' ? 200 : 202, body: { jobId: job, phase, eligible: true } };
+            });
+            // Ordinary MCP callers retain the provider refusal and never authorize a refresh.
+            expect((await startComputer(h.db as never, h.port as StartPort, { userId: alice, clientId: CLIENT },
+                { ...input, idempotencyKey: randomUUID() })).reason).toBe('computer_rebase_required');
+            expect(advanceImage).not.toHaveBeenCalled();
+            const pending = await run();
+            expect(pending).toMatchObject({ status: 'starting', reason: 'computer_updating' });
+            expect(JSON.stringify(pending)).not.toContain(job);
+            expect(await run()).toEqual(pending);
+            expect(advanceImage).toHaveBeenCalledTimes(1);
+            vi.stubEnv('EZIL_AWS_ENROLL_URL', 'https://os.example/api/compute/aws/enroll');
+            await reconcileProfileImageStarts(h.db as never);
+            expect(advanceImage).toHaveBeenCalledTimes(1);
+            vi.stubEnv('EZIL_AWS_ENROLL_URL', 'https://os-staging.ezil.work/api/compute/aws/enroll');
+            await reconcileProfileImageStarts(h.db as never);
+            expect(await run()).toMatchObject({ id: pending.id, status: 'running', reason: null });
+            expect(advanceImage).toHaveBeenCalledTimes(2);
+            advanceImage.mockReset().mockResolvedValue({ status: 409, body: { jobId: null, phase: null, eligible: false, failureCode: 'source_digest_unknown' } });
+            const unknown = await startComputer(h.db as never, h.port as StartPort, caller,
+                { ...input, idempotencyKey: randomUUID() }, async () => ({ allowed: true }));
+            expect(unknown).toMatchObject({ status: 'failed', reason: 'source_digest_unknown' });
+            await reconcileProfileImageStarts(h.db as never);
+            expect(advanceImage).toHaveBeenCalledTimes(1);
         });
 
         it('is idempotent: a retry returns the original row and runs nothing, whatever has changed since', async () => {

@@ -1,6 +1,7 @@
 import { env } from '@/env';
 import { defaultAwsCollaborators } from '@/server/api/routers/compute-dispatch';
 import { db } from '@/server/db';
+import type { SessionDb } from '@/server/agent-session/store';
 import { isAwsComputersEnabled, readAwsEnrollUrl } from '@/server/lib/compute/aws-config';
 import { createPoolDeps } from '@/server/lib/compute/aws-pool-runtime';
 import { runAwsBackgroundReconcile } from '@/server/lib/compute/aws-receipts';
@@ -43,7 +44,9 @@ async function verifyStagingUpdates(db: PlacementDb) {
     if (readAwsEnrollUrl(process.env) !== 'https://os-staging.ezil.work/api/compute/aws/enroll') return;
     try {
         const { verifyLaunchedStagingImageUpdates } = await import('@/server/lib/compute/aws-auto-update');
+        const { reconcileProfileImageStarts } = await import('@/server/computer-start/profile-image-start');
         await verifyLaunchedStagingImageUpdates(db);
+        await reconcileProfileImageStarts(db as unknown as SessionDb);
     } catch {
         console.warn('[aws-auto-update] background verification unavailable');
     }
