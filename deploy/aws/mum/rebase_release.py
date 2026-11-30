@@ -762,6 +762,17 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'lib/ezil_host/standalone_git_runtime.py':('100644 2996b5a7703b03bb4d73708ca169e422cf990965','100644 6791c5a6e5238cb4df2121b8bf47ab9b0a137b75'),
         'test/test_standalone_git.py':('100644 a406d07d8c9ddc30800bc7f001be1929bdc91beb','100644 f613fb8458a16418c23680492991c48a50252837'),
     }),
+    # Staging 1.0.63 99f37bca to the composed private-workbench editor token and app-origin-gated browser sidecar route (27e328f9).
+    ('2133b294aad918806c29bcf750a726d5dfc4d0f4','1b54490aa049b75aba29f17918ea57a223690e64',{
+        'lib/ezil_host/agent.py':('100644 64d6d21edeca13abe8a41e8b9b95c706bf6b0489','100644 92a9d6173414b085aeb75719ffdef55c9d9ccd1b'),
+        'lib/ezil_host/desktop.py':('100644 9ab8796b6a1418d1fe5de624d341f8616168fe78','100644 1cfca31d2fa6b2ca14e264ec17f9a8265478283f'),
+        'lib/ezil_host/edge.py':('100644 bca17d8ca5af8c84f01ad766d9140f066b7bf0d9','100644 3217bb20d4945810f03e10f82ac4cef96cad9e41'),
+        'lib/ezil_host/pool.py':('100644 67140987cff0e97da366995efd2a1de9eef41237','100644 f7291417cc4621749c38874592f648cdef3ee9c2'),
+        'test/run-offline.py':('100644 0b33c046c1784ba3251db91a246ad333dfa2107b','100644 a9afd464539a252cc7d45a52e2669bc38e768e91'),
+        'test/test-edge.sh':('100755 7c4eed2c53741574515e0a46e0ac5c97d12dfd06','100755 c962d3474fd0d5edd25620c5febe7e9ced9586d3'),
+        'test/test_edge_browser.py':(None,'100644 67c2aa70412020005af8690913c8fdd96532d2fe'),
+        'test/test_ice.py':('100644 a88ac32df6ecf04f5324261a16fb9d3fdde688c3','100644 513e11f997a8e1e7933a5d784bf9db2019b1cce7'),
+    }),
 )
 
 

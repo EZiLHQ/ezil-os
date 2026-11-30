@@ -66,8 +66,9 @@ class SourceCapacityTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.repo, (self.cap46, self.cap45, self.cap44, self.cap43, self.cap42, self.cap41, self.cap40, self.cap39, self.cap38, self.cap37, self.cap36, self.cap35, self.cap34, self.cap33, self.cap32, self.cap27, self.cap26, self.twice, self.absent) = source_repo(
+        self.repo, (self.cap47, self.cap46, self.cap45, self.cap44, self.cap43, self.cap42, self.cap41, self.cap40, self.cap39, self.cap38, self.cap37, self.cap36, self.cap35, self.cap34, self.cap33, self.cap32, self.cap27, self.cap26, self.twice, self.absent) = source_repo(
             Path(temporary.name),
+            'export const REBASE_RELEASE_REGISTRY_CAPACITY = 47;',
             'export const REBASE_RELEASE_REGISTRY_CAPACITY = 46;',
             'export const REBASE_RELEASE_REGISTRY_CAPACITY = 45;',
             'export const REBASE_RELEASE_REGISTRY_CAPACITY = 44;',
@@ -111,9 +112,9 @@ class SourceCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cannot read the live release registry'):
             release.require_reader_capacity(34, self.cap33, self.repo)
 
-    def test_this_checkout_declares_forty_six_and_ed7_thirty_two(self):
+    def test_this_checkout_declares_forty_seven_and_ed7_thirty_two(self):
         text = (REPO / release.CAPACITY_SOURCE).read_text()
-        self.assertEqual(release.CAPACITY_DECLARATION.findall(text), ['46'])
+        self.assertEqual(release.CAPACITY_DECLARATION.findall(text), ['47'])
         self.assertEqual(release.source_reader_capacity(AGENT_ED7, REPO)[0], 32)
         with self.assertRaisesRegex(ValueError, 'cannot read the live release registry'):
             release.require_reader_capacity(33, AGENT_ED7, REPO)
@@ -161,7 +162,7 @@ class SourceCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'running app reader capacity is below'):
             release.require_runtime_capacity({'readerCapacity': 37}, 38)
 
-    def test_forty_six_requires_a_matched_source_and_running_reader_and_refuses_forty_seven(self):
+    def test_forty_seven_requires_a_matched_source_and_running_reader_and_refuses_forty_eight(self):
         self.assertEqual(release.require_reader_capacity(43, self.cap43, self.repo)['capacity'], 43)
         release.require_runtime_capacity({'readerCapacity': 43}, 43)
         self.assertEqual(release.require_reader_capacity(44, self.cap44, self.repo)['capacity'], 44)
@@ -170,7 +171,9 @@ class SourceCapacityTests(unittest.TestCase):
         release.require_runtime_capacity({'readerCapacity': 45}, 45)
         self.assertEqual(release.require_reader_capacity(46, self.cap46, self.repo)['capacity'], 46)
         release.require_runtime_capacity({'readerCapacity': 46}, 46)
-        for count, source, running in ((39, self.cap38, 38), (40, self.cap39, 39), (41, self.cap40, 40), (42, self.cap41, 41), (43, self.cap42, 42), (44, self.cap43, 43), (45, self.cap44, 44), (46, self.cap45, 45), (47, self.cap46, 46)):
+        self.assertEqual(release.require_reader_capacity(47, self.cap47, self.repo)['capacity'], 47)
+        release.require_runtime_capacity({'readerCapacity': 47}, 47)
+        for count, source, running in ((39, self.cap38, 38), (40, self.cap39, 39), (41, self.cap40, 40), (42, self.cap41, 41), (43, self.cap42, 42), (44, self.cap43, 43), (45, self.cap44, 44), (46, self.cap45, 45), (47, self.cap46, 46), (48, self.cap47, 47)):
             with self.subTest(count=count):
                 with self.assertRaisesRegex(ValueError, 'cannot read the live release registry'):
                     release.require_reader_capacity(count, source, self.repo)
@@ -362,7 +365,7 @@ class StandaloneHostAbiTests(unittest.TestCase):
 
 
 HOST_ABI_FIXTURE = HERE / 'host-abi-predecessors.json'
-HOST_ABI_FIXTURE_TREES = 9
+HOST_ABI_FIXTURE_TREES = 10
 HOST_ABI_FIXTURE_MAX_FILES = 256
 HOST_ABI_PATH_PART = re.compile(r'[A-Za-z0-9._-]{1,128}')
 HOST_ABI_ENTRY = re.compile(r'(100644|100755) ([0-9a-f]{40})')
@@ -418,12 +421,14 @@ class DirectedHostAbiTests(unittest.TestCase):
     PREVIOUS = '96ff8e224443e0d684cb99e808a903235f2def11'
     DEPLOYED_R157 = 'b7700d49c946157cd75c862bce867caf7fd08810'
     DEPLOYED_R160 = 'fed9ba92a6bdf6fd956e1cf172d550d9fc4a67a7'
-    TARGET = '2133b294aad918806c29bcf750a726d5dfc4d0f4'
+    DEPLOYED_1063 = '2133b294aad918806c29bcf750a726d5dfc4d0f4'
+    TARGET = '1b54490aa049b75aba29f17918ea57a223690e64'
     PREDECESSORS = {PREVIOUS: 'S 0c113cb4 standalone Git edge/history/resilience host',
                     'c87c304c42e1ce02164f5e3ea8d0e6f0eee24a9d': 'stage 1f4712c4 and 6a187841',
                     '7a35e4c5ec543abe83b9bccc8c6e5af815e02247': 'main 9ca8b3c0',
                     DEPLOYED_R157: '20a02206, deployed staging R157',
                     DEPLOYED_R160: '9d40705a, deployed staging R160 recipe 1.0.62',
+                    DEPLOYED_1063: '99f37bca, deployed staging recipe 1.0.63 (ami-062852257d8f3eec4)',
                     # The deployed staging predecessor (R151): the closed diagnostics without the full-marker host_ready.
                     'f3a5a1ba954c56ab31aa0c844cb5719c88905dfc': 'f27ddff7 deployed staging R151'}
     # The deployed predecessor's standalone_git.py (two-field guard stamp, 1024/4096 read limits).
@@ -514,7 +519,8 @@ class DirectedHostAbiTests(unittest.TestCase):
                           ('7a35e4c5ec543abe83b9bccc8c6e5af815e02247', self.DEPLOYED_R157, 9),
                           ('f3a5a1ba954c56ab31aa0c844cb5719c88905dfc', self.DEPLOYED_R157, 8),
                           (self.DEPLOYED_R157, self.DEPLOYED_R160, 3),
-                          (self.DEPLOYED_R160, self.TARGET, 7)])
+                          (self.DEPLOYED_R160, self.DEPLOYED_1063, 7),
+                          (self.DEPLOYED_1063, self.TARGET, 8)])
         for source, target, delta in self.maps():
             old, new = self.files(source), self.files(target)
             self.assertEqual({n: (old.get(n), new.get(n)) for n in old.keys() | new.keys() if old.get(n) != new.get(n)}, delta)
@@ -592,7 +598,8 @@ class DirectedHostAbiTests(unittest.TestCase):
         self.assertEqual(release.host_agent_tree_id(head, self.repo), self.TARGET)
         anchors = {self.PREVIOUS: self.commit(self.files(self.PREVIOUS)),
                    self.DEPLOYED_R157: self.commit(self.files(self.DEPLOYED_R157)),
-                   self.DEPLOYED_R160: self.commit(self.files(self.DEPLOYED_R160)), self.TARGET: head}
+                   self.DEPLOYED_R160: self.commit(self.files(self.DEPLOYED_R160)),
+                   self.DEPLOYED_1063: self.commit(self.files(self.DEPLOYED_1063)), self.TARGET: head}
         for source, target, delta in self.maps():
             baked, deployed = anchors[target], self.commit(self.files(source))
             with self.subTest(source=source, target=target):
@@ -881,7 +888,7 @@ class RealHttpProbeTests(unittest.TestCase):
 
 class LegacyGcParityTests(unittest.TestCase):
     def test_frozen_gc_stays_a_thirty_two_record_tool(self):
-        self.assertEqual((TOOL.RELEASE_REGISTRY_CAPACITY, TOOL.ACTIVE_REGISTRY_CAPACITY), (32, 46))
+        self.assertEqual((TOOL.RELEASE_REGISTRY_CAPACITY, TOOL.ACTIVE_REGISTRY_CAPACITY), (32, 47))
         self.assertEqual(TOOL.LEGACY_REGISTRY_CAPACITY, {'mum': 32, 'prd': 26})
         self.assertEqual(gc.tool.legacy_registry_capacity(), 32)
         self.assertEqual(gc.tool.RELEASE_REGISTRY_CAPACITY, 32)
