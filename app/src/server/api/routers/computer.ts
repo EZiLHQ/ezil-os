@@ -277,7 +277,8 @@ export const computerRouter = createTRPCRouter({
     /**
      * Start (not open) one of the person's computers, for the EZiL MCP (`ezil:computers:start`): a normal start with a
      * durable idempotent row, the allowance checked before anything boots, and no plan, size or billing change.
-     * It never returns a desktop or preview URL (`../../computer-start/start.ts`).
+     * It never returns a desktop or preview URL (`../../computer-start/start.ts`). The wire input never carries an editor
+     * request: only the verified Universe presenter's context can add `forEditor`.
      */
     start: protectedProcedure
         .input(z.object({ computerId: z.string().uuid(), idempotencyKey: z.string().uuid() }).strict())
@@ -288,7 +289,8 @@ export const computerRouter = createTRPCRouter({
             // Loaded on use: the port pulls in billing and the providers, which validate the server env at import.
             const { startPort } = await import('@/server/computer-start/port');
             return startComputer(ctx.db as unknown as SessionDb, startPort(ctx.db, { userId: ctx.user.id, computerId: input.computerId }),
-                { userId: ctx.user.id, clientId: clientOf(ctx) }, input, ctx.prepareProfileEditor);
+                { userId: ctx.user.id, clientId: clientOf(ctx) }, ctx.profileForEditor === true ? { ...input, forEditor: true } : input,
+                ctx.prepareProfileEditor);
         })),
 
     /**

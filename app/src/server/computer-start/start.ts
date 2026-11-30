@@ -39,8 +39,16 @@ export interface StartRoute {
 }
 
 export type BootOutcome = { state: 'running' } | { state: 'starting' } | { state: 'failed'; reason: string };
-export type ProfileEditorAdmission = { allowed: true; generation?: 0 | 1; reason?: 'aws_static_editor_targets_only' } | { allowed: false; reason: string };
-export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind']) => Promise<ProfileEditorAdmission>;
+/** An AWS grant binds the live tunnel epoch, so it is asked for only after the boot answers running. */
+export type EditorRunningAdmission = { state: 'admitted' } | { state: 'pending' } | { state: 'refused'; reason: string };
+export type ProfileEditorAdmission = {
+    allowed: true; generation?: 0 | 1; reason?: 'aws_static_editor_targets_only';
+    /** AWS only. Until it admits, the row reads `starting` + `editor_admission_pending`, never admitted. */
+    afterRunning?: () => Promise<EditorRunningAdmission>;
+} | { allowed: false; reason: string };
+export const EDITOR_ADMISSION_PENDING = 'editor_admission_pending';
+/** `forEditor`: the verified presenter's signed, explicit private workbench request. Never read from a wire input. */
+export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind'], request: { forEditor: boolean }) => Promise<ProfileEditorAdmission>;
 export type GateOutcome = { allowed: true } | { allowed: false; reason: string };
 
 export interface StartPort {
@@ -77,8 +85,13 @@ async function readStart(db: SqlExecutor, id: string): Promise<StartRow> {
 }
 
 export async function startComputer(db: SessionDb, port: StartPort, caller: ControlCaller,
-    input: { computerId: string; idempotencyKey: string }, prepareProfileEditor?: PrepareProfileEditor): Promise<StartRow> {
-    const inputDigest = createHash('sha256').update(JSON.stringify({ computerId: input.computerId.toLowerCase() })).digest('hex');
+    input: { computerId: string; idempotencyKey: string; forEditor?: true }, prepareProfileEditor?: PrepareProfileEditor): Promise<StartRow> {
+    // Only the presenter's admission can honor an editor request: without it the flag is refused, never dropped.
+    if (input.forEditor === true && !prepareProfileEditor) throw new SessionStoreError('BAD_REQUEST');
+    // The explicit request is part of what the key promises (same key, other flag: CONFLICT). A plain start keeps its digest.
+    const computerId = input.computerId.toLowerCase();
+    const inputDigest = createHash('sha256').update(JSON.stringify(input.forEditor === true ? { computerId, forEditor: true } : { computerId }))
+        .digest('hex');
     const recorded = await db.transaction(async (tx) => {
         const replay = await replayControl(tx, caller, PROCEDURE_OF.start, input.idempotencyKey, inputDigest);
         if (replay) return { created: false, row: replay };
@@ -101,6 +114,7 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
     let pinned: StartRoute;
     let editorReason: string | null = null;
     let editorGeneration: 0 | 1 | undefined;
+    let afterRunning: (() => Promise<EditorRunningAdmission>) | undefined;
     try {
         const route = await port.route(false);
         if (route.moving) return await finish(db, id, 'failed', 'computer_move_in_progress');
@@ -114,10 +128,11 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
             return await finish(db, id, 'failed', 'route_changed');
         }
         if (prepareProfileEditor) {
-            const editor = await prepareProfileEditor(input.computerId, pinned.kind);
+            const editor = await prepareProfileEditor(input.computerId, pinned.kind, { forEditor: input.forEditor === true });
             if (!editor.allowed) return await finish(db, id, 'failed', codeOf(editor.reason, 'editor_admission_unavailable'));
             editorReason = editor.reason ?? null;
             editorGeneration = editor.generation;
+            afterRunning = editor.afterRunning;
         }
     } catch (error) {
         if (error instanceof ImageJobConflictError) {
@@ -150,6 +165,8 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
             clearTimeout(timer);
         }
     }
+    // A lost process leaves an editor start pending, never readable as admitted.
+    if (afterRunning) await finish(db, id, 'starting', EDITOR_ADMISSION_PENDING);
     let booted: BootOutcome;
     try {
         booted = await port.boot(pinned);
@@ -164,8 +181,14 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
         const update = await advanceUpdate(true);
         if (update) return update;
     }
-    if (booted.state === 'running') return finish(db, id, 'running', editorReason);
-    if (booted.state === 'starting') return finish(db, id, 'starting', editorReason);
+    if (booted.state === 'running') {
+        if (!afterRunning) return finish(db, id, 'running', editorReason);
+        // The computer runs either way; only the explicit request's own answer says whether its editor was admitted.
+        const editor = await afterRunning().catch((): EditorRunningAdmission => ({ state: 'refused', reason: 'editor_admission_unavailable' }));
+        if (editor.state === 'pending') return finish(db, id, 'starting', EDITOR_ADMISSION_PENDING);
+        return finish(db, id, 'running', editor.state === 'admitted' ? null : codeOf(editor.reason, 'editor_admission_unavailable'));
+    }
+    if (booted.state === 'starting') return finish(db, id, 'starting', afterRunning ? EDITOR_ADMISSION_PENDING : editorReason);
     return finish(db, id, 'failed', codeOf(booted.reason, 'start_failed'));
 }
 

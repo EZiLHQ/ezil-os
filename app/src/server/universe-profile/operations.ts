@@ -7,6 +7,7 @@
  * Free of `@/server/db` and `@/env`: the procedure caller and the browser receivers are injected (./dispatch.ts).
  */
 import { z } from 'zod';
+import { CLOUDFLARE_WAKE_DISPATCHED } from '../agent-session/control-store';
 import { BROWSER_STAGING_OS, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_URL, profilePublicUrl, sessionId,
     type ProfileBrowserRequest } from '../browser-observe/contract';
 import { parseBrowserTestUrl } from '../browser-open/contract';
@@ -16,7 +17,8 @@ const uuid = z.string().uuid();
 export const OPERATIONS = {
     'computer.ensure': { mutating: true, input: z.object({}).strict() },
     'computer.status': { mutating: false, input: z.object({ computerId: uuid }).strict() },
-    'computer.start': { mutating: true, input: z.object({ computerId: uuid }).strict() },
+    // `forEditor`: the builder's explicit, signed request for the private workbench (universe-profile-agent-v1).
+    'computer.start': { mutating: true, input: z.object({ computerId: uuid, forEditor: z.literal(true).optional() }).strict() },
     'editor.status': { mutating: false, input: z.object({ computerId: uuid }).strict() },
     'editor.chat.open': { mutating: true, input: z.object({ computerId: uuid }).strict() },
     'editor.chat.send': { mutating: true, input: z.object({ sessionId: uuid, text: z.string().min(1).max(16_384) }).strict() },
@@ -33,8 +35,10 @@ export const OPERATIONS = {
 export type OperationName = keyof typeof OPERATIONS;
 export const isOperation = (op: unknown): op is OperationName => typeof op === 'string' && Object.hasOwn(OPERATIONS, op);
 
+/** Presenter-only call context: never part of the procedure's own (strict) wire input. */
+export interface ProcedureOptions { forEditor: true }
 /** One procedure call as the builder, through the router's delegation gate (exactly this procedure and type). */
-export type ProcedureCall = (procedure: string, type: 'query' | 'mutation', input?: unknown) => Promise<unknown>;
+export type ProcedureCall = (procedure: string, type: 'query' | 'mutation', input?: unknown, options?: ProcedureOptions) => Promise<unknown>;
 /** The existing browser receivers' JSON answer and HTTP status. */
 export interface ReceiverReply { status: number; body: unknown }
 
@@ -63,6 +67,34 @@ export class OperationError extends Error {
     }
 }
 
+/**
+ * An explicit editor start's answer, from its recorded row only. Admitted is exactly a start that ran (or, on Cloudflare,
+ * was dispatched) after the Worker granted; a start still in flight, or any other reason, never reads as admitted.
+ * `pending`: re-issue the explicit start under a NEW key once the computer runs; the same key replays this row.
+ */
+export function editorAdmissionOf(status: string | null, reason: string | null): 'admitted' | 'pending' | 'none' {
+    if ((status === 'running' && reason === null) || (status === 'starting' && reason === CLOUDFLARE_WAKE_DISPATCHED)) return 'admitted';
+    return status === 'starting' || reason === 'editor_admission_pending' || reason === 'editor_runtime_upgrade_pending' ? 'pending' : 'none';
+}
+
+const EDITOR_NEXT_ACTION: Record<string, { kind: string; guidance: string }> = {
+    editor_owner_restart_required: {
+        kind: 'owner_stop_then_start', guidance: 'Save your work, stop your computer in EZiL OS, then request a fresh start in Profile Builder.',
+    },
+    // A running pre-upgrade Cloudflare boot: nothing was stopped or booted. Re-issue under a new key, at a bounded pace.
+    editor_runtime_upgrade_pending: {
+        kind: 'await_fresh_start',
+        guidance: 'Your computer is running an older session and nothing was stopped. The automatic editor is ready from its next fresh '
+            + 'start: after it stops on its own while idle, or whenever you stop it yourself.',
+    },
+    // Old AWS image (Worker 409 profile_editor_host_unsupported): this request's answer only; the computer runs as before.
+    editor_host_unsupported: {
+        kind: 'await_computer_update',
+        guidance: 'Your computer is running and your files are unchanged, but its system image is too old for the automatic editor. '
+            + 'It becomes available after your computer is updated to the current release; until then, open Code yourself.',
+    },
+};
+
 const record = (value: unknown): Record<string, unknown> =>
     value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const text = (value: unknown) => (typeof value === 'string' ? value : null);
@@ -86,9 +118,9 @@ export function procedureFailure(error: unknown): OperationError {
     }
 }
 
-async function call(deps: OperationDeps, procedure: string, type: 'query' | 'mutation', input?: unknown) {
+async function call(deps: OperationDeps, procedure: string, type: 'query' | 'mutation', input?: unknown, options?: ProcedureOptions) {
     try {
-        return record(await deps.call(procedure, type, input));
+        return record(await (options ? deps.call(procedure, type, input, options) : deps.call(procedure, type, input)));
     } catch (error) {
         throw procedureFailure(error);
     }
@@ -130,11 +162,15 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({ computer: { id: String(computer.id), name: text(computer.name) }, stage: text(progress.stage) ?? 'unavailable' });
         }
         case 'computer.start': {
-            const row = await call(deps, 'computer.start', 'mutation', { computerId: input.computerId, idempotencyKey: key });
-            return ok({ computerId: String(row.computerId), status: text(row.status), reason: text(row.reason),
-                ...(row.reason === 'editor_owner_restart_required' ? { nextAction: {
-                    kind: 'owner_stop_then_start', guidance: 'Save your work, stop your computer in EZiL OS, then request a fresh start in Profile Builder.',
-                } } : {}),
+            const forEditor = input.forEditor === true;
+            const row = await call(deps, 'computer.start', 'mutation', { computerId: input.computerId, idempotencyKey: key },
+                forEditor ? { forEditor: true } : undefined);
+            const status = text(row.status);
+            const reason = text(row.reason);
+            const next = reason === null ? undefined : EDITOR_NEXT_ACTION[reason];
+            return ok({ computerId: String(row.computerId), status, reason,
+                ...(forEditor ? { editorAdmission: editorAdmissionOf(status, reason) } : {}),
+                ...(next ? { nextAction: next } : {}),
             });
         }
         case 'editor.status': {
