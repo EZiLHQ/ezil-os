@@ -44,7 +44,7 @@ test('[chat-bridge] adds exactly its two hunks to the real workbench.js, inert b
         assert.ok(start > 0 && end > start);
         const method = patched.slice(start, end);
         assert.ok(method.includes(`let b=(${bridgeJs})({`), 'chat-bridge.js is inlined verbatim');
-        assert.ok(method.startsWith('_ezilChatBridge(){if(this.configurationService.getValue("ezil.chatBridge.enabled")!==!0||'), 'off unless the setting is true');
+        assert.ok(method.includes('settingEnabled:this.configurationService.getValue("ezil.chatBridge.enabled")===!0'), 'the packaged bridge receives an explicit owner-setting decision');
         assert.equal(count(patched, 'qe.registerCommand("_ezil.chatBridge.v1",'), 1);
         assert.equal(count(patched, R_CALL), 1);
 

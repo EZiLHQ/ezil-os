@@ -68,7 +68,7 @@ assert.equal('chat.defaultModel' in machine, false);
 assert.equal(machine['telemetry.telemetryLevel'], 'off');
 assert.equal(machine['github.copilot.chat.tools.viewImage.enabled'], false);
 assert.equal(machine['github.copilot.chat.virtualTools.threshold'], 64);
-assert.deepEqual(machine['terminal.integrated.env.linux'], { EZIL_AI_PROXY_TOKEN: null, EZIL_AI_BASE_URL: null, EZIL_EDITOR_BRIDGE_TOKEN: null });
+assert.deepEqual(machine['terminal.integrated.env.linux'], { EZIL_AI_PROXY_TOKEN: null, EZIL_AI_BASE_URL: null, EZIL_EDITOR_BRIDGE_TOKEN: null, EZIL_PROFILE_EDITOR_BOOT_TOKEN: null });
 assert.equal(machine['task.allowAutomaticTasks'], 'off');
 assert.equal(JSON.parse(fs.readFileSync(root + '/User/settings.json', 'utf8'))['task.allowAutomaticTasks'], 'off');
 assert(!Object.keys(machine).some(key => /auto.?approve/i.test(key)));
@@ -134,3 +134,10 @@ printf '{"editor.fontSize":17}' >"$root/fresh/User/settings.json"
 ezil_editor_prepare "$root/fresh" "$root/fresh-workspace"
 [ "$(cat "$root/fresh/User/settings.json")" = "$(printf '{"editor.fontSize":17,\n  "task.allowAutomaticTasks": "off"\n}')" ]
 printf 'Linux editor restore, checkpoint, locks, failure preservation, chat seeds and the task policy: passed\n'
+
+# An explicit remote opt-out survives defaults refresh, snapshot and cold restore.
+node -e 'const fs=require("node:fs"),p=process.argv[1],v=JSON.parse(fs.readFileSync(p));v["ezil.chatBridge.unattended"]=false;fs.writeFileSync(p,JSON.stringify(v))' "$user_data/Machine/settings.json"
+ezil_editor_prepare "$user_data" "$workspace"
+ezil_editor_capture "$user_data" "$workspace"
+ezil_editor_prepare "$root/private-restore" "$workspace"
+node -e 'const v=require(process.argv[1]);require("node:assert/strict").equal(v["ezil.chatBridge.unattended"],false)' "$root/private-restore/Machine/settings.json"

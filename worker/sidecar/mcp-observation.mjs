@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { createPublicWebTabs } from './public-web-tab.mjs';
+import { createProfileBuilderTab } from './profile-builder-tab.mjs';
 import { createBrowserTabSession } from './mcp-tab-session.mjs';
 import { discardRefs } from './mcp-tab-actions.mjs';
 
@@ -79,7 +81,8 @@ export function createMcpObservation (surface, { origin = UNIVERSE_STAGING_ORIGI
                 return knownHandoff ? { profileHeadingVisible: false } : null;
             }
             if (path !== '/builder/profile-builder') return null;
-            const heading = document.querySelector('main h1, [role="main"] h1');
+            const heading = document.querySelector('main h1, [role="main"] h1')
+                ?? (document.querySelector('#profileBuilderLayout #builderForm') && document.querySelector('.dashboard-header__left .title'));
             return { profileHeadingVisible: !!heading?.getClientRects().length };
         }, { origin, expected });
         if (!info || typeof info.profileHeadingVisible !== 'boolean' || page.isClosed()
@@ -87,10 +90,14 @@ export function createMcpObservation (surface, { origin = UNIVERSE_STAGING_ORIGI
         return { observed: expected, profileHeadingVisible: info.profileHeadingVisible, revision: before };
     }
 
+    const openProfile = createProfileBuilderTab(surface, sessions, { origin, now, pageKind, readPage });
+    const publicWeb = createPublicWebTabs(surface, { now, ...options });
     const ui = createBrowserTabSession(surface, sessions, revision, readPage, { ...options, now });
 
     async function observeBound (input, deadline, signal) {
         if (input && typeof input === 'object' && Object.hasOwn(input, 'action')) {
+            if (['open_public_url', 'read_public_page'].includes(input.action?.kind)) return publicWeb(input, deadline, signal);
+            if (input.action?.kind === 'open_profile_builder') return openProfile(input, deadline, signal);
             return ui(input, deadline, signal);
         }
         if (!input || typeof input !== 'object' || Array.isArray(input)

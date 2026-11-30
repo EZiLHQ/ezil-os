@@ -96,3 +96,89 @@ test('real CDP observes one owned fixture page without exposing form values or a
         await rm(profile, { recursive: true, force: true });
     }
 });
+
+test('a worker-authorized fixed opener delivers and retains only its own visible Profile Builder or sign-in tab', { skip: !CHROME }, async () => {
+    const { chromium } = await import('playwright-core');
+    const profile = await mkdtemp(join(tmpdir(), 'ezil-profile-tab-'));
+    const context = await chromium.launchPersistentContext(profile, {
+        executablePath: CHROME, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    });
+    let mode = 'profile';
+    let visits = 0;
+    let externalVisits = 0;
+    const external = createServer((_request, response) => { externalVisits++; response.end('external'); });
+    const elsewhere = await listen(external);
+    const target = createServer((request, response) => {
+        if (request.url === '/builder/profile-builder') {
+            visits++;
+            if (mode === 'signin' || mode === 'external') {
+                response.writeHead(302, { location: mode === 'signin' ? '/?role=builder&redirect=synthetic-private' : elsewhere });
+                return response.end();
+            }
+        }
+        response.writeHead(200, { 'content-type': 'text/html' });
+        response.end('<div class="dashboard-header__left"><h6 class="title">Profile Builder</h6></div><div id="profileBuilderLayout"><form id="builderForm"><input value="synthetic-private"></form></div>');
+    });
+    const origin = await listen(target);
+    const surface = { connect: async () => ({ contexts: () => [context] }) };
+    let time = Date.now();
+    const observe = createMcpObservation(surface, { origin, now: () => time });
+    const token = 't'.repeat(43);
+    const sidecar = createSidecarServer(surface, { observe, workerBrowserOpenToken: token, workerBrowserControl: false, profileBuilderOpen: true });
+    const endpoint = await listen(sidecar) + OBSERVE_PATH;
+    const binding = 'a'.repeat(64);
+    const otherBinding = 'b'.repeat(64);
+    const open = (requestId = crypto.randomUUID()) => ({ binding, requestId, action: { kind: 'open_profile_builder' } });
+    const send = (input, auth = token) => fetch(endpoint, { method: 'POST', headers: {
+        'content-type': 'application/json', authorization: 'Bearer ' + auth,
+    }, body: JSON.stringify(input) }).then(response => response.json());
+    try {
+        const original = context.pages()[0];
+        await original.goto(origin + '/unrelated');
+        const request = open();
+        assert.equal((await send(request, 'wrong')).ok, false);
+        assert.equal((await send({ ...request, action: { ...request.action, url: elsewhere } })).ok, false);
+        const [first, overlapping] = await Promise.all([send(request), send(request)]);
+        const result = first.ok ? first : overlapping;
+        assert.ok(result.ok, JSON.stringify([first, overlapping]));
+        assert.ok([first, overlapping].every(out => out.ok || out.error === 'browser_action_pending'));
+        assert.equal(context.pages().length, 2);
+        assert.equal(original.url(), origin + '/unrelated');
+        assert.equal(result.observed, 'profile_builder');
+        assert.equal(result.profileHeadingVisible, true);
+        assert.doesNotMatch(JSON.stringify(result), /synthetic-private|127\.0\.0\.1/);
+        assert.deepEqual(await send(request), result);
+        assert.deepEqual(await send({ ...request, binding: otherBinding }), { ok: false, error: 'browser_session_stale' });
+        assert.equal((await send(open())).browserSessionId, result.browserSessionId);
+        assert.equal(visits, 1);
+        const bound = { binding, browserSessionId: result.browserSessionId };
+        assert.deepEqual(await send(bound), result);
+        assert.deepEqual(await send({ ...bound, binding: otherBinding }), { ok: false, error: 'browser_session_stale' });
+        time += 120_001;
+        assert.deepEqual(await send(bound), { ok: false, error: 'browser_session_stale' });
+        const fresh = await send(open());
+        assert.notEqual(fresh.browserSessionId, result.browserSessionId);
+        assert.equal(context.pages().length, 2);
+        assert.equal(visits, 1);
+        const firstTab = context.pages().find(page => page !== original);
+        // The owner navigated away. Never replace or navigate that other page.
+        await firstTab.goto(origin + '/owner-work');
+        assert.equal((await send({ binding, browserSessionId: fresh.browserSessionId })).error, 'browser_session_stale');
+        mode = 'signin';
+        const signin = await send(open());
+        assert.equal(signin.observed, 'interactive_sign_in_required');
+        assert.equal(signin.profileHeadingVisible, false);
+        assert.doesNotMatch(JSON.stringify(signin), /redirect|synthetic-private/);
+        assert.equal(firstTab.url(), origin + '/owner-work');
+        assert.equal(original.url(), origin + '/unrelated');
+        assert.equal(context.pages().length, 3);
+        await context.pages().find(page => page !== firstTab && page !== original).close();
+        mode = 'external';
+        assert.equal((await send(open())).ok, false);
+        assert.equal(externalVisits, 0);
+    } finally {
+        sidecar.close(); target.close(); external.close();
+        await context.close();
+        await rm(profile, { recursive: true, force: true });
+    }
+});

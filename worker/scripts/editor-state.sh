@@ -70,7 +70,8 @@ seed_codeserver_machine_settings() {
   "terminal.integrated.env.linux": {
     "EZIL_AI_PROXY_TOKEN": null,
     "EZIL_AI_BASE_URL": null,
-    "EZIL_EDITOR_BRIDGE_TOKEN": null
+    "EZIL_EDITOR_BRIDGE_TOKEN": null,
+    "EZIL_PROFILE_EDITOR_BOOT_TOKEN": null
   },
   "github.copilot.chat.tools.viewImage.enabled": false,
   "github.copilot.chat.virtualTools.threshold": 64,
@@ -78,7 +79,9 @@ seed_codeserver_machine_settings() {
 }
 CODESERVER_MACHINE_SETTINGS_JSON
   then
-    mv -f "$temporary" "$dst" && return 0
+    if node "$(dirname "${BASH_SOURCE[0]}")/profile-workbench-request.cjs" seed "$dst" "$2" "$temporary"; then
+      mv -f "$temporary" "$dst" && return 0
+    fi
   fi
   rm -f "$temporary"
   return 1
@@ -398,7 +401,7 @@ ezil_editor_prepare() (
   mkdir -p "$user_data" || exit 1
   exec 8>"$user_data/.ezil-state.lock" || exit 1
   flock -w 10 8 || exit 1
-  seed_codeserver_machine_settings "$user_data" || exit 1
+  seed_codeserver_machine_settings "$user_data" "${EZIL_EDITOR_STATE_DIR:-$workspace/.ezil}/private-code-opt-outs.json" || exit 1
   seed_codeserver_chat_models "$user_data" || exit 1
   seed_blocked_ai_hosts || true
   ezil_editor_drop_copilot_session_index "$user_data" || true
@@ -471,6 +474,7 @@ ezil_editor_capture() (
       fi
     fi
   done
+  node "$(dirname "${BASH_SOURCE[0]}")/profile-workbench-request.cjs" capture "$user_data/Machine/settings.json" "$state_dir/private-code-opt-outs.json" || exit 1
   ids="$( { cat "$state_dir/extensions.txt" 2>/dev/null || true; ezil_editor_extension_ids "${CODE_SERVER_EXTENSIONS_DIR:-/tmp/code-server-extensions}"; } \
     | grep -E '^[A-Za-z0-9][A-Za-z0-9_-]*\.[A-Za-z0-9][A-Za-z0-9_.-]*$' | sort -u || true)"
   if [ -n "$ids" ] && [ "$ids" != "$(cat "$state_dir/extensions.txt" 2>/dev/null || true)" ]; then

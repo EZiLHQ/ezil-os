@@ -14,21 +14,11 @@
 # ── Fail closed ─────────────────────────────────────────────────────────────
 # Nothing starts unless every one of these holds, re-checked on every launch
 # and every CONSENT_RECHECK_S while running:
-#   1. boot authorization: EZIL_EDITOR_BRIDGE_TOKEN is this boot's 64-hex
-#      editor-bridge token. The Worker derives it from the boot nonce only for
-#      a computer it explicitly admits (worker/src/editor-bridge.ts), and a
-#      restart rotates it. Its VALUE is never read, logged or passed on: the
-#      extension host inside code-server already has it; the browser does not.
-#   2. the sync route: EZIL_AI_BASE_URL (the extension derives the code host's
-#      sync URL from it); without it the extension never syncs, so a window
-#      would be pointless.
-#   3. owner consent, persisted in the owner's own editor settings
-#      (<user-data-dir>/User/settings.json, restored per owner by
-#      editor-state.sh): BOTH `ezil.chatBridge.enabled` (the bridge itself)
-#      AND `ezil.chatBridge.unattended` (this private workbench) must be
-#      exactly `true`. Both default to false. JSONC is accepted, as the editor
-#      accepts it.
-#   4. an operator kill switch: EZIL_UNATTENDED_WORKBENCH=off disables it.
+#   1. a per-boot credential for this computer and its code host;
+#   2. both persisted owner settings enabled, or a staging Profile Assistant
+#      request verified by the Worker for this boot and the signed-in owner;
+#   3. no explicit opt-out in either remote or user settings;
+#   4. the operator switch EZIL_UNATTENDED_WORKBENCH is on.
 # Consent withdrawn while running stops ONLY this window; code-server, the
 # terminal and any window the person has open are never touched.
 #
@@ -90,44 +80,21 @@ find_browser() {
   return 1
 }
 
-# Consent: both keys exactly `true` in the owner's settings file. A missing or
-# unreadable file, a parse failure, or any other value is "no". Comments and
-# trailing commas are tolerated the way the editor tolerates them.
-opted_in() {
-  local node="$1" file="$USER_DATA_DIR/User/settings.json"
-  [ -f "$file" ] || return 1
-  "$node" -e '
-    const fs = require("node:fs");
-    let text;
-    try { text = fs.readFileSync(process.argv[1], "utf8"); } catch { process.exit(1); }
-    // Strip // and /* */ comments outside strings, then trailing commas.
-    let out = "", inString = false, quote = "", i = 0;
-    while (i < text.length) {
-      const c = text[i], n = text[i + 1];
-      if (inString) { out += c; if (c === "\\") { out += n ?? ""; i += 2; continue; } if (c === quote) inString = false; i++; continue; }
-      if (c === "\"" || c === "\x27") { inString = true; quote = c; out += c; i++; continue; }
-      if (c === "/" && n === "/") { while (i < text.length && text[i] !== "\n") i++; continue; }
-      if (c === "/" && n === "*") { i += 2; while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i++; i += 2; continue; }
-      out += c; i++;
-    }
-    out = out.replace(/,\s*([}\]])/g, "$1");
-    let settings;
-    try { settings = JSON.parse(out); } catch { process.exit(1); }
-    if (!settings || typeof settings !== "object" || Array.isArray(settings)) process.exit(1);
-    process.exit(settings["ezil.chatBridge.enabled"] === true && settings["ezil.chatBridge.unattended"] === true ? 0 : 1);
-  ' "$file" 2>/dev/null
-}
-
+# The helper reads ordinary and remote settings. A signed staging request is temporary
+# authorization to open the private window; an explicit owner opt-out takes precedence.
+GRANT_CHECK="$(dirname "${BASH_SOURCE[0]}")/profile-workbench-request.cjs"
+PRIVATE_MODE=""
 # Decision only; never starts anything. Sets DECISION, and BROWSER_BIN / NODE_BIN on success.
 DECISION=""
 decide() {
   case "$(printf '%s' "${EZIL_UNATTENDED_WORKBENCH:-on}" | tr '[:upper:]' '[:lower:]' | tr -d ' ')" in
     off|false|0|disabled|no) DECISION=disabled; return 1 ;;
   esac
-  if ! [[ "${EZIL_EDITOR_BRIDGE_TOKEN:-}" =~ ^[0-9a-f]{64}$ ]]; then DECISION=no_boot_authorization; return 1; fi
+  if ! [[ "${EZIL_EDITOR_BRIDGE_TOKEN:-}" =~ ^[0-9a-f]{64}$ || "${EZIL_PROFILE_EDITOR_BOOT_TOKEN:-}" =~ ^[0-9a-f]{64}$ ]]; then DECISION=no_boot_authorization; return 1; fi
   if [ -z "${EZIL_AI_BASE_URL:-}" ]; then DECISION=no_sync_route; return 1; fi
   if ! NODE_BIN="$(find_node)"; then DECISION=no_node; return 1; fi
-  if ! opted_in "$NODE_BIN"; then DECISION=not_opted_in; return 1; fi
+  PRIVATE_MODE="$("$NODE_BIN" "$GRANT_CHECK" "$USER_DATA_DIR" "$PROFILE_DIR" "$MODE" "${1:-}" 2>/dev/null)" || PRIVATE_MODE=off
+  case "$PRIVATE_MODE" in owner|request) ;; *) DECISION=not_opted_in; return 1 ;; esac
   if ! BROWSER_BIN="$(find_browser)"; then DECISION=no_browser; return 1; fi
   DECISION=authorized
   return 0
@@ -156,7 +123,7 @@ launch_window() {
     identity=(setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs)
   fi
   local url
-  url="$("$NODE_BIN" -e 'const u=new URL("http://127.0.0.1:"+process.argv[1]);u.searchParams.set("folder",process.argv[2]);u.searchParams.set("ezilPrivateCode","1");process.stdout.write(u.href)' "$CODE_SERVER_PORT" "$WORKSPACE_ROOT")" || return 1
+  url="$("$NODE_BIN" -e 'const u=new URL("http://127.0.0.1:"+process.argv[1]);u.searchParams.set("folder",process.argv[2]);u.searchParams.set("ezilPrivateCode","1");if(process.argv[3]==="request")u.searchParams.set("ezilProfileAgent","1");process.stdout.write(u.href)' "$CODE_SERVER_PORT" "$WORKSPACE_ROOT" "$PRIVATE_MODE")" || return 1
   # `env -i`: the window inherits nothing — not the bridge token, not the AI
   # proxy token, not DISPLAY. `setsid`: its own process group, so every Chrome
   # child goes with it on stop.
@@ -210,6 +177,7 @@ run() {
       [ -f "$SHUTDOWN_FLAG" ] && { log "stopping: desktop shutdown"; exit 0; }
       sleep 0.5
     done
+    local launch_mode="$PRIVATE_MODE"
     launch_window || { log "stopping: profile directory not writable"; exit 1; }
     log "window up (attempt $((attempt + 1)))"
     local started_s rc
@@ -219,7 +187,7 @@ run() {
       sleep "$CONSENT_RECHECK_S" &
       wait $! 2>/dev/null
       [ -f "$SHUTDOWN_FLAG" ] && { log "stopping: desktop shutdown"; stop_window; exit 0; }
-      if ! decide; then log "stopping: no longer authorized ($DECISION)"; stop_window; break; fi
+      if ! decide "$launch_mode" || [ "$PRIVATE_MODE" != "$launch_mode" ]; then log "stopping: no longer authorized ($DECISION)"; stop_window; break; fi
     done
     if [ -n "$WINDOW_PGID" ]; then wait "$WINDOW_PGID" 2>/dev/null; rc=$?; else rc=0; fi
     WINDOW_PGID=""

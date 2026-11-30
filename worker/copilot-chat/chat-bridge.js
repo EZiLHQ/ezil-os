@@ -42,11 +42,15 @@
         : (typeof navigator === 'object' && navigator && typeof navigator.userAgent === 'string' ? navigator.userAgent : '');
     const href = deps.href || (typeof location === 'object' ? location.href : '');
     let unattended = false;
+    let profileAgent = false;
     try {
         const url = new URL(href);
         unattended = /\bHeadlessChrome\//.test(userAgent) && url.hostname === '127.0.0.1'
             && url.protocol === 'http:' && url.port === '8443' && url.searchParams.get('ezilPrivateCode') === '1';
+        profileAgent = unattended && url.searchParams.get('ezilProfileAgent') === '1';
     } catch { /* A normal workbench may have no web location. */ }
+
+    if (deps.settingEnabled === false && !profileAgent) return null;
 
     let owner = null;
     let disposed = false;
@@ -582,7 +586,7 @@
         try {
             switch (request.op) {
                 case 'hello':
-                    return { ok: true, protocol: PROTOCOL, closeSession: true, owner: owner && { id: owner.id, epoch: owner.epoch }, workspaceFolders: deps.workspaceFolders(), unattended };
+                    return { ok: true, protocol: PROTOCOL, closeSession: true, owner: owner && { id: owner.id, epoch: owner.epoch }, workspaceFolders: deps.workspaceFolders(), unattended, ...(profileAgent ? { profileAgent: true } : {}) };
                 case 'claim': {
                     if (!OWNER.test(request.ownerId) || !Number.isSafeInteger(request.epoch) || request.epoch < 1) return fail('bad_request');
                     if (owner && (request.epoch < owner.epoch || (request.epoch === owner.epoch && request.ownerId !== owner.id))) {
