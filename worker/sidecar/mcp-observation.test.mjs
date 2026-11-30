@@ -182,3 +182,73 @@ test('a worker-authorized fixed opener delivers and retains only its own visible
         await rm(profile, { recursive: true, force: true });
     }
 });
+
+test('public click, type and capture need the worker capability and leave the sidecar only in their closed shapes', async () => {
+    const token = 'k'.repeat(43);
+    const calls = [];
+    let answer = () => ({ ok: false, error: 'browser_unavailable' });
+    const observe = async input => { calls.push(input); return answer(input); };
+    const options = { observe, browserOpen: async () => ({ ok: false }), workerBrowserOpenToken: token, workerBrowserControl: false };
+    const sidecar = createSidecarServer({ allSecrets: async () => { throw new Error('public replies never collect secrets'); } },
+        { ...options, profileBuilderOpen: true });
+    const closed = createSidecarServer({}, { ...options, profileBuilderOpen: false });
+    const endpoint = await listen(sidecar) + OBSERVE_PATH;
+    const closedEndpoint = await listen(closed) + OBSERVE_PATH;
+    const binding = 'a'.repeat(64);
+    const browserSessionId = 'S'.repeat(43);
+    const click = { binding, browserSessionId, requestId: crypto.randomUUID(), action: { kind: 'click_public_element', ref: 'e1' } };
+    const type = { ...click, action: { kind: 'type_public_element', ref: 'e2', text: 'docs search' } };
+    const capture = { binding, browserSessionId, action: { kind: 'capture_public_page' } };
+    const send = async (input, auth = token, url = endpoint) => {
+        const response = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json',
+            ...(auth && { authorization: 'Bearer ' + auth }) }, body: JSON.stringify(input) });
+        return { status: response.status, body: await response.json() };
+    };
+    const page = { ok: true, observed: 'public_page', browserSessionId: 'R'.repeat(43), expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        url: 'https://example.org/docs', title: 'Docs', text: 'Visible docs' };
+    const elements = [{ ref: 'e1', kind: 'link', label: 'Guide' }, { ref: 'e2', kind: 'text_input', label: 'Search docs' }];
+    const image = { mime: 'image/jpeg', data: '/9j/2Q==' };
+    try {
+        for (const input of [click, type, capture]) {
+            assert.deepEqual(await send(input, null), { status: 401, body: { ok: false, error: 'browser_unavailable' } });
+            assert.deepEqual(await send(input, 'x'.repeat(43)), { status: 401, body: { ok: false, error: 'browser_unavailable' } });
+            assert.deepEqual(await send(input, token, closedEndpoint), { status: 401, body: { ok: false, error: 'browser_unavailable' } });
+        }
+        assert.equal(calls.length, 0);
+        answer = () => ({ ...page, elements: elements.map(item => ({ ...item, href: 'https://example.org/guide' })), image, query: 'q=docs' });
+        for (const input of [click, type]) {
+            assert.deepEqual(await send(input), { status: 200, body: { ...page, elements } });
+            assert.deepEqual(calls.at(-1), input);
+        }
+        answer = () => ({ ...page, browserSessionId, image, text: 'Visible docs', elements });
+        const { text: _text, ...shot } = { ...page, browserSessionId, image };
+        assert.deepEqual(await send(capture), { status: 200, body: shot });
+        assert.deepEqual(calls.at(-1), capture);
+        answer = () => ({ ...page, elements });
+        assert.deepEqual((await send(capture)).body, { ok: false, error: 'browser_unavailable' });
+        answer = () => ({ ...page, image });
+        assert.deepEqual((await send(click)).body, { ok: false, error: 'browser_unavailable' });
+        for (const error of ['browser_element_unavailable', 'browser_action_unavailable', 'browser_session_stale']) {
+            answer = () => ({ ok: false, error, detail: '/private/path' });
+            assert.deepEqual((await send(type)).body, { ok: false, error });
+        }
+        answer = () => ({ ok: false, error: 'private_failure' });
+        assert.deepEqual((await send(capture)).body, { ok: false, error: 'browser_unavailable' });
+    } finally { sidecar.close(); closed.close(); }
+});
+
+test('the observer routes the public element actions to the isolated public tab, never the desktop tab', async () => {
+    let connects = 0;
+    const observe = createMcpObservation({ connect: async () => { connects++; throw new Error('offline'); } });
+    const binding = 'b'.repeat(64);
+    const browserSessionId = 'Q'.repeat(43);
+    const requestId = crypto.randomUUID();
+    for (const action of [{ kind: 'click_public_element', ref: 'e3' }, { kind: 'type_public_element', ref: 'e3', text: 'query' }]) {
+        // An unknown public handle is stale before any browser work; the desktop tab session would refuse the shape instead.
+        assert.deepEqual(await observe({ binding, browserSessionId, requestId, action }), { ok: false, error: 'browser_session_stale' });
+    }
+    assert.deepEqual(await observe({ binding, browserSessionId, action: { kind: 'capture_public_page' } }), { ok: false, error: 'browser_session_stale' });
+    assert.deepEqual(await observe({ binding, browserSessionId, requestId, action: { kind: 'capture_public_page' } }),
+        { ok: false, error: 'browser_invalid_request' });
+    assert.equal(connects, 0);
+});

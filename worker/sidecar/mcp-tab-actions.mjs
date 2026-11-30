@@ -5,12 +5,15 @@ const QA_ORIGIN = 'https://os-staging.ezil.work';
 const QA_PATH = '/browser-mcp-fixture.html';
 const PUBLIC = new Set(['https://example.com', 'https://example.org', 'https://example.net']);
 const CRITICAL = /(?:^|[\/_-])(?:accounts?|admin|auth|billing|checkouts?|download|login|logout|oauth|payments?|private|profile|settings|tokens?)(?=$|[\/_-])/i;
-const CONTROL_TEXT = /^[\p{L}\p{N} .,!?'_-]{1,80}$/u;
+export const CONTROL_TEXT = /^[\p{L}\p{N} .,!?'_-]{1,80}$/u;
+/** Field and control names that suggest credentials, contact or payment data. Page functions are
+ *  serialized, so each caller passes this source into its page and builds the expression there. */
+export const SENSITIVE_FIELD_TERMS = 'address|auth|billing|card|checkout|confirm|credit|delete|email|login|pass(?:word|key|code)?|pay|pin|save|secret|sign[\\s_-]?(?:in|out|up)|submit|token|verification';
 const ID = /^[A-Za-z0-9_-]{43}$/;
 const REF = /^[A-Za-z0-9_-]{22}$/;
 const REQUEST = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const PAGE_LIMIT = 16;
-const FRAME_LIMIT = 60_000;
+export const FRAME_LIMIT = 60_000;
 const DOCUMENT_POLICY = { name: 'Content-Security-Policy', value: "sandbox allow-scripts allow-same-origin; form-action 'none'" };
 
 export function validUiInput (value) {
@@ -83,7 +86,7 @@ function cleanLabel (value, max) {
 
 /** Re-evaluate this exact ElementHandle on the approved document before any event. */
 async function describe (element, permitted) {
-    const surface = await element.evaluate(node => {
+    const surface = await element.evaluate((node, sensitive) => {
         if (!(node instanceof HTMLElement) || node.ownerDocument !== document || !node.isConnected
             || node.closest('form,[inert],[aria-hidden="true"],[aria-disabled="true"],[role="dialog"]')
             || node.matches(':disabled') || node.getAttribute('aria-disabled') === 'true') return null;
@@ -94,7 +97,7 @@ async function describe (element, permitted) {
         const label = node.getAttribute('aria-label') || Array.from(node.labels ?? [], x => x.textContent).join(' ')
             || node.getAttribute('placeholder') || node.innerText;
         const text = (label ?? '') + ' ' + [node.id, node.getAttribute('name'), node.getAttribute('autocomplete')].join(' ');
-        if (/\b(?:address|auth|billing|card|checkout|confirm|credit|delete|email|login|pass(?:word|key|code)?|pay|pin|save|secret|sign[\s_-]?(?:in|out|up)|submit|token|verification)\b/i.test(text)) return null;
+        if (new RegExp('\\b(?:' + sensitive + ')\\b', 'i').test(text)) return null;
         if (node instanceof HTMLButtonElement && node.getAttribute('type')?.toLowerCase() === 'button') return { kind: 'button', label };
         if (node instanceof HTMLAnchorElement && node.href && !node.hasAttribute('download') && (!node.target || node.target === '_self')) {
             return { kind: 'link', label, href: node.href };
@@ -103,7 +106,7 @@ async function describe (element, permitted) {
             return { kind: 'text_input', label, maxLength: node.maxLength };
         }
         return null;
-    }).catch(() => null);
+    }, SENSITIVE_FIELD_TERMS).catch(() => null);
     if (!surface) return null;
     if (surface.href && !permitted(surface.href)) return null;
     const label = cleanLabel(surface.label, 80);
@@ -115,6 +118,16 @@ export async function discardRefs (refs) {
     const handles = Array.from(refs.values(), item => item.element);
     refs.clear();
     await Promise.all(handles.map(handle => handle.dispose().catch(() => {})));
+}
+
+/** The visible viewport only, or null. The caller enforces FRAME_LIMIT on the decoded bytes. */
+export function maskedViewportJpeg (page) {
+    return page.screenshot({
+        type: 'jpeg', quality: 36, scale: 'css', caret: 'hide', timeout: 1800,
+        // Suppress editable values and every embedded application's pixels, regardless of origin.
+        mask: [page.locator('input, textarea, [contenteditable], select, iframe, object, embed')],
+        maskColor: '#64748b',
+    }).catch(() => null);
 }
 
 export async function readPublicTab (page, permitted, { includeFrame = false, collectElements = true } = {}) {
@@ -135,12 +148,7 @@ export async function readPublicTab (page, permitted, { includeFrame = false, co
                 else await handle.dispose().catch(() => {});
             }
         } else if (includeFrame) {
-            const screenshot = await page.screenshot({
-                type: 'jpeg', quality: 36, scale: 'css', caret: 'hide', timeout: 1800,
-                // Suppress editable values and every embedded application's pixels, regardless of origin.
-                mask: [page.locator('input, textarea, [contenteditable], select, iframe, object, embed')],
-                maskColor: '#64748b',
-            }).catch(() => null);
+            const screenshot = await maskedViewportJpeg(page);
             if (screenshot && screenshot.length > 0 && screenshot.length <= FRAME_LIMIT) {
                 viewerFrame = { mimeType: 'image/jpeg', base64: screenshot.toString('base64') };
             }
