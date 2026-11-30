@@ -7931,6 +7931,27 @@ async function aiProxyBootEnv(env: Env, hostname: string, sandboxId: string, non
   };
 }
 
+// First-party signed operations have their own closed shape and cannot be used as general desktop commands.
+function validPublicWebBody(value: object): boolean {
+  const input = value as Record<string, unknown>;
+  const action = input.action as Record<string, unknown>;
+  if (!action || typeof input.binding !== 'string' || !/^[0-9a-f]{64}$/.test(input.binding)) return false;
+  const previous = input.browserSessionId;
+  if (previous !== undefined && (typeof previous !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(previous))) return false;
+  if (action.kind === 'read_public_page') return previous !== undefined && Object.keys(input).length === 3 && Object.keys(action).length === 1;
+  if (action.kind !== 'open_public_url' || Object.keys(input).length !== (previous ? 4 : 3) || Object.keys(action).length !== 2
+    || typeof input.requestId !== 'string' || !BROWSER_OPEN_UUID.test(input.requestId) || typeof action.url !== 'string'
+    || action.url.length > 2048 || !/^https?:\/\//i.test(action.url) || /[\s\\\x00-\x1f\x7f]/u.test(action.url)
+    || (action.url.split('://')[1] ?? '').split(/[/?#]/)[0]?.includes('@')) return false;
+  try {
+    const url = new URL(action.url);
+    return !url.port && !url.username && !url.password && url.hostname.length <= 253 && url.hostname.includes('.')
+      && url.hostname.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+      && !/^\d+(?:\.\d+){3}$/.test(url.hostname)
+      && !/(?:^|\.)(?:localhost|localdomain|local|lan|internal|intranet|home|corp|test|invalid|onion|arpa|ezil\.work)$/.test(url.hostname);
+  } catch { return false; }
+}
+
 const BROWSER_OPEN_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 async function handleBrowserOpen(request: Request, env: Env, url: URL, target: string): Promise<Response> {
@@ -8474,8 +8495,15 @@ const worker = {
         }
         const modern = Object.hasOwn(parsed, 'action');
         const action = 'action' in parsed ? parsed.action : null;
-        const profileOpen = !!action && typeof action === 'object' && 'kind' in action && action.kind === 'open_profile_builder';
-        if (profileOpen) {
+        const kind = action && typeof action === 'object' && 'kind' in action ? action.kind : null;
+        const publicWeb = kind === 'open_public_url' || kind === 'read_public_page';
+        const profileOpen = kind === 'open_profile_builder';
+        if (publicWeb) {
+          if (!profileOpenEnabled) return json({ ok: false, error: 'browser_unavailable' }, 404);
+          if (request.headers.get('content-type') !== 'application/json' || !validPublicWebBody(parsed)) {
+            return json({ ok: false, error: 'browser_invalid_request' }, 400);
+          }
+        } else if (profileOpen && action && typeof action === 'object') {
           if (!profileOpenEnabled) return json({ ok: false, error: 'browser_unavailable' }, 404);
           // No caller-supplied URL, source tab, selectors or other public control parameters cross this boundary.
           if (request.headers.get('content-type') !== 'application/json' || Object.keys(parsed).length !== 3
@@ -8493,7 +8521,7 @@ const worker = {
         const upstream = await withDeadline(openSandbox(env, target).observeExistingBrowser(body, deadline, capability ?? undefined), 8_000, 'browser.observe');
         const remaining = deadline - Date.now();
         if (remaining <= 0) return json({ ok: false, error: 'browser_unavailable' }, 503);
-        const bytes = await withDeadline(readBoundedBody(upstream, modern && !profileOpen ? 96_000 : 2048), remaining, 'browser.observe.body');
+        const bytes = await withDeadline(readBoundedBody(upstream, publicWeb ? 8192 : modern && !profileOpen ? 96_000 : 2048), remaining, 'browser.observe.body');
         if (bytes === 'too_large') throw new Error('browser_oversized');
         return new Response(bytes, { status: upstream.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
       } catch {

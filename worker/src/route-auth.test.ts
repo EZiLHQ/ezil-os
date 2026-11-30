@@ -1780,6 +1780,27 @@ describe('delegated Browser observation Worker route', () => {
     expect(calls.startProcess).toHaveLength(0);
   });
 
+  it('passes public pages and bound reads only under the owner-scoped staging capability', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    const env = { ...environment(binding), SANDBOX_MCP_BROWSER_OPEN: 'on', EZIL_BROWSER_TEST_ALLOWED_ORIGINS: 'https://universe-staging.ezil.work' };
+    const bound = 'a'.repeat(64);
+    const handle = 'H'.repeat(43);
+    const opener = { binding: bound, requestId: '5da1234a-cfb1-42b1-9951-a2d98376927c', action: { kind: 'open_public_url', url: 'https://example.com/page' } };
+    const read = { binding: bound, browserSessionId: handle, action: { kind: 'read_public_page' } };
+    const send = async (data: unknown) => worker.fetch(await signed({}, JSON.stringify(data)), env);
+    for (const url of ['javascript:alert(1)', 'http://127.0.0.1', 'http://0x7f000001', 'https://foo.internal', 'https://os-staging.ezil.work',
+      'https://not.example:8443', 'https://user:pass@example.com']) {
+      expect((await send({ ...opener, action: { ...opener.action, url } })).status).toBe(400);
+    }
+    expect((await send({ ...read, browserSessionId: undefined })).status).toBe(400);
+    expect((await send({ ...read, arbitrary: true })).status).toBe(400);
+    expect((await worker.fetch(await signed({}, JSON.stringify(opener)), environment(binding))).status).toBe(404);
+    expect((await worker.fetch(await signed({ userId: '11111111-1111-4111-8111-111111111111' }, JSON.stringify(opener)), env)).status).toBe(401);
+    expect(calls.browserObservations).toHaveLength(0);
+    for (const data of [opener, { ...opener, browserSessionId: handle }, read]) expect((await send(data)).status).toBe(200);
+    expect(calls.browserObservations.map(call => call.hasCapability)).toEqual([true, true, true]);
+  });
+
   it('refuses legacy auth, unrelated owners, AWS, oversized input and a closed gate', async () => {
     const { binding, calls } = fakeSandboxNamespace({});
     const env = environment(binding);
