@@ -288,6 +288,25 @@ class EdgeBrowser(unittest.TestCase):
                 out = self.send()
                 self.assertTrue(out.startswith(b"HTTP/1.1 503") and b"browser_unavailable" in out, out[:80])
 
+    def test_a_capture_sized_answer_is_relayed_and_anything_over_96_kib_is_503(self):
+        def answer(size):
+            payload = {"ok": True, "observed": "public_page", "image": {"mime": "image/jpeg", "data": ""}}
+            payload["image"]["data"] = "A" * (size - len(json.dumps(payload, separators=(",", ":"))))
+            data = json.dumps(payload, separators=(",", ":")).encode()
+            self.assertEqual(len(data), size)
+            return payload, (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                             + str(size).encode() + b"\r\n\r\n" + data)
+        self.assertEqual(edge.MAX_BROWSER_RESPONSE, 98304)
+        for size in (16385, 90000, 98304):
+            with self.subTest(size=size):
+                payload, self.sidecar.answer = answer(size)
+                out = self.send()
+                self.assertTrue(out.startswith(b"HTTP/1.1 200"), out[:80])
+                self.assertEqual(json.loads(out.split(b"\r\n\r\n", 1)[1]), payload)
+        _, self.sidecar.answer = answer(98305)
+        out = self.send()
+        self.assertTrue(out.startswith(b"HTTP/1.1 503") and b"browser_unavailable" in out, out[:80])
+
     def test_sidecar_401_is_relayed_and_down_sidecar_is_503(self):
         self.sidecar.answer = (b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 45\r\n\r\n"
                                b'{"ok": false, "error": "browser_unavailable"}')

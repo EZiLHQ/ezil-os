@@ -97,7 +97,8 @@ BROWSER_RE = re.compile(r"^/__ezil/control/profile-browser/([0-9a-f]{64})$")
 BROWSER_SIDECAR_PORT = 9223
 BROWSER_SIDECAR_PATH = "/internal/mcp-browser-observe"
 MAX_BROWSER_BODY = 4096
-MAX_BROWSER_RESPONSE = 16384
+# A public page projection stays under 16 KiB; only a public tab capture (one masked JPEG) needs up to 96 KiB.
+MAX_BROWSER_RESPONSE = 98304
 BROWSER_TIMEOUT = 9
 
 STREAM_BLOCK = 65536
@@ -676,7 +677,7 @@ class Edge:
         """POST /__ezil/control/profile-browser/<sha256>: exactly Content-Length bytes (1..4096, no
         chunking) hashing to the signed digest, sent as a fresh request to the desktop's sidecar on
         its fixed port and path with this boot's capability. Caller headers are never forwarded.
-        Answers the sidecar's 200/401 JSON object (at most 16 KiB), else 503 browser_unavailable."""
+        Answers the sidecar's 200/401 JSON object (at most 96 KiB), else 503 browser_unavailable."""
         cl, te = head.get("content-length"), head.get("transfer-encoding")
         if head.method != "POST" or query:
             _reply(client, 404, {"ok": False, "error": "not_found"})
