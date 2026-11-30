@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 
 import { describe, expect, it, vi } from 'vitest';
 
-import { MAX_RESULT_TEXT, NO_EDITOR_ANSWER, OPERATIONS, runOperation, type OperationDeps } from './operations';
+import { CLOUDFLARE_WAKE_DISPATCHED } from '../agent-session/control-store';
+import { editorAdmissionOf, MAX_RESULT_TEXT, NO_EDITOR_ANSWER, OPERATIONS, runOperation, type OperationDeps } from './operations';
 
 const COMPUTER = '00000000-0000-4000-8000-0000000000c1';
 const SESSION = '00000000-0000-4000-8000-0000000000s1'.replace('s', 'a');
@@ -42,11 +43,36 @@ describe('Universe profile operations', () => {
             .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null } });
         expect(call).toHaveBeenLastCalledWith('computer.start', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY });
         expect(await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value))
-            .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null } });
+            .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null, editorAdmission: 'admitted' } });
         expect(call).toHaveBeenLastCalledWith('computer.start', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY }, { forEditor: true });
         const input = OPERATIONS['computer.start'].input;
         expect(input.safeParse({ computerId: COMPUTER, forEditor: true }).success).toBe(true);
         for (const forEditor of [false, 'true', 1, null]) expect(input.safeParse({ computerId: COMPUTER, forEditor }).success).toBe(false);
+    });
+
+    it('reads an explicit editor start as admitted only from a finished admitted row, never from one in flight', async () => {
+        const table: [string, string | null, 'admitted' | 'pending' | 'none'][] = [
+            ['running', null, 'admitted'],
+            ['starting', CLOUDFLARE_WAKE_DISPATCHED, 'admitted'],
+            ['starting', null, 'pending'],
+            ['starting', 'editor_admission_pending', 'pending'],
+            ['failed', 'editor_runtime_upgrade_pending', 'pending'],
+            ['running', 'editor_host_unsupported', 'none'],
+            ['running', 'editor_owner_restart_required', 'none'],
+            ['running', 'editor_admission_refused', 'none'],
+            ['running', 'editor_admission_unavailable', 'none'],
+            ['running', 'aws_static_editor_targets_only', 'none'],
+            ['failed', 'editor_owner_restart_required', 'none'],
+            ['failed', 'editor_default_computer_required', 'none'],
+            ['failed', 'start_failed', 'none'],
+            ['refused_allowance', 'billing_no_plan', 'none'],
+        ];
+        for (const [status, reason, expected] of table) expect([status, reason, editorAdmissionOf(status, reason)]).toEqual([status, reason, expected]);
+        for (const [reason, kind] of [['editor_host_unsupported', 'await_computer_update'], ['editor_runtime_upgrade_pending', 'await_fresh_start'],
+            ['editor_owner_restart_required', 'owner_stop_then_start']]) {
+            const { value } = deps({ 'computer.start': { computerId: COMPUTER, status: 'running', reason } });
+            expect((await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value)).body).toMatchObject({ reason, nextAction: { kind } });
+        }
     });
 
     it('ensures the default computer through getOrCreateDefault', async () => {

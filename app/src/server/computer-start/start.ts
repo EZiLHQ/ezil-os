@@ -38,7 +38,14 @@ export interface StartRoute {
 }
 
 export type BootOutcome = { state: 'running' } | { state: 'starting' } | { state: 'failed'; reason: string };
-export type ProfileEditorAdmission = { allowed: true; generation?: 0 | 1; reason?: 'aws_static_editor_targets_only' } | { allowed: false; reason: string };
+/** An AWS grant binds the live tunnel epoch, so it is asked for only after the boot answers running. */
+export type EditorRunningAdmission = { state: 'admitted' } | { state: 'pending' } | { state: 'refused'; reason: string };
+export type ProfileEditorAdmission = {
+    allowed: true; generation?: 0 | 1; reason?: 'aws_static_editor_targets_only';
+    /** AWS only. Until it admits, the row reads `starting` + `editor_admission_pending`, never admitted. */
+    afterRunning?: () => Promise<EditorRunningAdmission>;
+} | { allowed: false; reason: string };
+export const EDITOR_ADMISSION_PENDING = 'editor_admission_pending';
 /** `forEditor`: the verified presenter's signed, explicit private workbench request. Never read from a wire input. */
 export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind'], request: { forEditor: boolean }) => Promise<ProfileEditorAdmission>;
 export type GateOutcome = { allowed: true } | { allowed: false; reason: string };
@@ -101,6 +108,7 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
     let pinned: StartRoute;
     let editorReason: string | null = null;
     let editorGeneration: 0 | 1 | undefined;
+    let afterRunning: (() => Promise<EditorRunningAdmission>) | undefined;
     try {
         const route = await port.route(false);
         if (route.moving) return await finish(db, id, 'failed', 'computer_move_in_progress');
@@ -118,6 +126,7 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
             if (!editor.allowed) return await finish(db, id, 'failed', codeOf(editor.reason, 'editor_admission_unavailable'));
             editorReason = editor.reason ?? null;
             editorGeneration = editor.generation;
+            afterRunning = editor.afterRunning;
         }
     } catch (error) {
         // Nothing was booted yet. Record it, and answer it as a value (the caller's retry would only repeat it).
@@ -146,9 +155,17 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
             clearTimeout(timer);
         }
     }
+    // A lost process leaves an editor start pending, never readable as admitted.
+    if (afterRunning) await finish(db, id, 'starting', EDITOR_ADMISSION_PENDING);
     const booted = await port.boot(pinned);
-    if (booted.state === 'running') return finish(db, id, 'running', editorReason);
-    if (booted.state === 'starting') return finish(db, id, 'starting', editorReason);
+    if (booted.state === 'running') {
+        if (!afterRunning) return finish(db, id, 'running', editorReason);
+        // The computer runs either way; only the explicit request's own answer says whether its editor was admitted.
+        const editor = await afterRunning().catch((): EditorRunningAdmission => ({ state: 'refused', reason: 'editor_admission_unavailable' }));
+        if (editor.state === 'pending') return finish(db, id, 'starting', EDITOR_ADMISSION_PENDING);
+        return finish(db, id, 'running', editor.state === 'admitted' ? null : codeOf(editor.reason, 'editor_admission_unavailable'));
+    }
+    if (booted.state === 'starting') return finish(db, id, 'starting', afterRunning ? EDITOR_ADMISSION_PENDING : editorReason);
     return finish(db, id, 'failed', codeOf(booted.reason, 'start_failed'));
 }
 

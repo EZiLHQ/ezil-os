@@ -38,6 +38,7 @@ type Placement = { provider: string; store: string; record: Record<string, unkno
 const h = vi.hoisted(() => ({
     db: undefined as unknown, cookieUser: null as { id: string } | null, port: undefined as unknown,
     placement: undefined as unknown as (db: unknown, computerId: string, owner?: string) => Promise<Placement>,
+    provider: undefined as unknown as () => Promise<string | null>,
 }));
 
 vi.mock('server-only', () => ({}));
@@ -58,6 +59,7 @@ vi.mock('@/server/auth/auth0', async (original) => ({
 vi.mock('@/server/lib/compute/placement', async (original) => ({
     ...await original<typeof import('@/server/lib/compute/placement')>(),
     readPlacement: (db: unknown, computerId: string, owner?: string) => h.placement(db, computerId, owner),
+    readPlacementProvider: () => h.provider(),
 }));
 
 const URL_ = process.env.DELEGATION_TEST_DATABASE_URL;
@@ -91,26 +93,33 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
     // The fake start port and the Worker, recording one ordered trace.
     const calls: string[] = [];
     const admissions: { url: string; body: string; auth: string | null }[] = [];
-    const port = { kind: 'cloudflare' as 'cloudflare' | 'aws-ec2', provider: 'cloudflare', generation: 0 };
+    const port = { kind: 'cloudflare' as 'cloudflare' | 'aws-ec2', provider: 'cloudflare', generation: 0, leaseEpoch: 0, state: 'STOPPED',
+        boot: 'running' as 'running' | 'starting', onBoot: undefined as undefined | (() => Promise<void>) };
+    const replies: (() => Response)[] = [];
     const resetPort = () => {
-        Object.assign(port, { kind: 'cloudflare', provider: 'cloudflare', generation: 0 });
+        Object.assign(port, { kind: 'cloudflare', provider: 'cloudflare', generation: 0, leaseEpoch: 0, state: 'STOPPED', boot: 'running', onBoot: undefined });
         calls.length = 0;
         admissions.length = 0;
+        replies.length = 0;
         h.placement = async (_db, computerId, owner) => ({ provider: port.provider, store: '', record: {
-            computerId, ownerUserId: owner, provider: port.provider, generation: port.generation, leaseEpoch: 0, state: 'STOPPED' } });
+            computerId, ownerUserId: owner, provider: port.provider, generation: port.generation, leaseEpoch: port.leaseEpoch, state: port.state } });
+        h.provider = async () => port.provider;
     };
+    /** An AWS computer whose boot replaces its epoch: only the post-boot placement can be admitted. */
+    const aws = () => Object.assign(port, { kind: 'aws-ec2', provider: 'aws-ec2', generation: 2, leaseEpoch: 3, state: 'STOPPED', boot: 'running',
+        onBoot: async () => { Object.assign(port, { generation: 3, leaseEpoch: 4, state: 'RUNNING' }); } });
     h.port = {
         route: async (pin: boolean) => {
             calls.push(`route:${pin}`);
             return { kind: port.kind, instanceType: port.kind === 'aws-ec2' ? 'm7i.large' : null, moving: false };
         },
         gate: async () => { calls.push('gate'); return { allowed: true }; },
-        boot: async () => { calls.push('boot'); return { state: 'running' }; },
+        boot: async () => { calls.push('boot'); await port.onBoot?.(); return { state: port.boot }; },
     } satisfies StartPort;
     const worker = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
         calls.push('worker');
         admissions.push({ url: String(url), body: String(init?.body), auth: new Headers(init?.headers).get('x-ezil-auth') });
-        return Response.json({ ok: true, expiresAt: Date.now() + 3_600_000, requiresRestart: false });
+        return replies.shift()?.() ?? Response.json({ ok: true, expiresAt: Date.now() + 3_600_000, requiresRestart: false });
     });
 
     /** One Universe op, presented for `sub` exactly as Universe staging signs it. */
@@ -215,7 +224,7 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         port.generation = 1;
         const key = randomUUID();
         const first = await tool('computer.start', { computerId: ids.a1, forEditor: true }, key);
-        expect(first).toEqual({ status: 200, body: { computerId: ids.a1, status: 'running', reason: null } });
+        expect(first).toEqual({ status: 200, body: { computerId: ids.a1, status: 'running', reason: null, editorAdmission: 'admitted' } });
         expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker', 'boot']);
         const path = `/sandbox/${sandboxOf(alice, ids.a1)}/profile-editor-admission`;
         expect(admissions).toEqual([{ url: WORKER + path, body: AGENT, auth: expect.any(String) }]);
@@ -267,13 +276,88 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         expect(worker).not.toHaveBeenCalled();
     });
 
-    it('an AWS computer starts as before and says no dynamic grant was issued, even with a connected editor', async () => {
-        Object.assign(port, { kind: 'aws-ec2', provider: 'aws-ec2' });
-        await connectEditor(ids.a1);
+    it('AWS: admitted only after the boot, on the epoch the boot produced; until then pending, never admitted', async () => {
+        aws();
+        let during: unknown;
+        const key = randomUUID();
+        port.onBoot = async () => {
+            during = (await rowsFor(key))[0];
+            Object.assign(port, { generation: 3, leaseEpoch: 4, state: 'RUNNING' });
+        };
+        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, key)).body)
+            .toEqual({ computerId: ids.a1, status: 'running', reason: null, editorAdmission: 'admitted' });
+        expect(calls).toEqual(['route:false', 'gate', 'route:true', 'boot', 'worker']);
+        // A process lost mid-boot leaves this row: pending, never admitted.
+        expect(during).toMatchObject({ status: 'starting', reason: 'editor_admission_pending' });
+        const path = `/sandbox/${sandboxOf(alice, ids.a1)}/profile-editor-admission`;
+        expect(admissions.map(({ url, body }) => [url, body])).toEqual([[WORKER + path, AGENT]]);
+        expect(await verifyPreviewTokenV2(admissions[0]!.auth, SECRET, { method: 'POST', path, body: AGENT })).toMatchObject({
+            ok: true, claims: { userId: alice, computerId: ids.a1, provider: 'aws-ec2', store: '', generation: 3, leaseEpoch: 4 } });
+
+        // Still booting: pending with no Worker call. A tunnel epoch not yet live (502): pending.
+        aws();
+        port.boot = 'starting';
+        port.onBoot = undefined;
         expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body)
-            .toMatchObject({ status: 'running', reason: 'aws_static_editor_targets_only' });
-        expect(calls).toEqual(['route:false', 'gate', 'route:true', 'boot']);
-        expect(worker).not.toHaveBeenCalled();
+            .toMatchObject({ status: 'starting', reason: 'editor_admission_pending', editorAdmission: 'pending' });
+        aws();
+        replies.push(() => Response.json({ ok: false, error: 'aws_origin_unavailable' }, { status: 502 }));
+        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body)
+            .toMatchObject({ status: 'starting', reason: 'editor_admission_pending', editorAdmission: 'pending' });
+        expect(admissions).toHaveLength(2);
+    });
+
+    it('AWS on an old image: only the explicit answer says so; the computer runs, and generic starts keep their receipt and dispatch', async () => {
+        aws();
+        replies.push(() => Response.json({ ok: false, error: 'profile_editor_host_unsupported' }, { status: 409 }));
+        const key = randomUUID();
+        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, key)).body).toEqual({
+            computerId: ids.a1, status: 'running', reason: 'editor_host_unsupported', editorAdmission: 'none',
+            nextAction: { kind: 'await_computer_update', guidance: expect.any(String) } });
+        expect(await tool('computer.start', { computerId: ids.a1, forEditor: true }, key)).toMatchObject({ body: { reason: 'editor_host_unsupported' } });
+        expect(admissions).toHaveLength(1);
+
+        // The attended presenter start and the EZiL MCP start: their old answers and digests, no AWS private admission.
+        calls.length = 0;
+        const plain = randomUUID();
+        aws();
+        await connectEditor(ids.a1);
+        expect((await tool('computer.start', { computerId: ids.a1 }, plain)).body).toEqual({ computerId: ids.a1, status: 'running', reason: null });
+        aws();
+        await disconnectEditor(ids.a1);
+        expect((await tool('computer.start', { computerId: ids.a1 }, randomUUID())).body)
+            .toEqual({ computerId: ids.a1, status: 'running', reason: 'aws_static_editor_targets_only' });
+        aws();
+        const mcpKey = randomUUID();
+        expect((await trpcStart({ computerId: ids.a1, idempotencyKey: mcpKey }, 'mcp')).data).toMatchObject({ status: 'running', reason: null });
+        expect(calls).toEqual(['route:false', 'gate', 'route:true', 'boot', 'route:false', 'gate', 'route:true', 'boot', 'route:false', 'gate', 'route:true', 'boot']);
+        expect(admissions).toHaveLength(1);
+        expect((await rowsFor(plain))[0]).toMatchObject({ input_digest: digest({ computerId: ids.a1 }) });
+        expect((await rowsFor(mcpKey))[0]).toMatchObject({ client_id: CLIENT, input_digest: digest({ computerId: ids.a1 }) });
+    });
+
+    it('a running pre-upgrade Cloudflare boot: the explicit request is pending and boots nothing; a later new-key request admits it cold', async () => {
+        port.state = 'RUNNING';
+        replies.push(() => Response.json({ ok: true, expiresAt: Date.now() + 3_600_000, requiresRestart: true }));
+        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body).toEqual({
+            computerId: ids.a1, status: 'failed', reason: 'editor_runtime_upgrade_pending', editorAdmission: 'pending',
+            nextAction: { kind: 'await_fresh_start', guidance: expect.any(String) } });
+        // Metadata only: routing, the allowance read, the pin and the admission. Nothing woken, booted, restarted or metered.
+        expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker']);
+
+        // The attended path keeps its owner action for the same Worker answer.
+        calls.length = 0;
+        replies.push(() => Response.json({ ok: true, expiresAt: Date.now() + 3_600_000, requiresRestart: true }));
+        expect((await tool('computer.start', { computerId: ids.a1 }, randomUUID())).body).toMatchObject({
+            status: 'failed', reason: 'editor_owner_restart_required', nextAction: { kind: 'owner_stop_then_start' } });
+        expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker']);
+
+        // Once the idle flush stopped it, the next explicit attempt (a new key) is admitted before its cold boot.
+        calls.length = 0;
+        port.state = 'STOPPED';
+        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body)
+            .toMatchObject({ status: 'running', reason: null, editorAdmission: 'admitted' });
+        expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker', 'boot']);
     });
 
     it('MCP and SDK callers cannot carry the flag, and their default start never asks for an editor', async () => {
