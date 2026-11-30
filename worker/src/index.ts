@@ -8001,7 +8001,17 @@ function validPublicWebBody(value: object): boolean {
   if (!action || typeof input.binding !== 'string' || !/^[0-9a-f]{64}$/.test(input.binding)) return false;
   const previous = input.browserSessionId;
   if (previous !== undefined && (typeof previous !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(previous))) return false;
-  if (action.kind === 'read_public_page') return previous !== undefined && Object.keys(input).length === 3 && Object.keys(action).length === 1;
+  if (action.kind === 'read_public_page' || action.kind === 'capture_public_page') {
+    return previous !== undefined && Object.keys(input).length === 3 && Object.keys(action).length === 1;
+  }
+  if (action.kind === 'click_public_element' || action.kind === 'type_public_element') {
+    // Refs are the sidecar's own per-handle e1..e16; typed text is the fixed control-text rule, never a selector or URL.
+    const typing = action.kind === 'type_public_element';
+    return previous !== undefined && Object.keys(input).length === 4 && Object.keys(action).length === (typing ? 3 : 2)
+      && typeof input.requestId === 'string' && BROWSER_OPEN_UUID.test(input.requestId)
+      && typeof action.ref === 'string' && PUBLIC_WEB_REF.test(action.ref)
+      && (!typing || (typeof action.text === 'string' && PUBLIC_WEB_TEXT.test(action.text)));
+  }
   if (action.kind !== 'open_public_url' || Object.keys(input).length !== (previous ? 4 : 3) || Object.keys(action).length !== 2
     || typeof input.requestId !== 'string' || !BROWSER_OPEN_UUID.test(input.requestId) || typeof action.url !== 'string'
     || action.url.length > 2048 || !/^https?:\/\//i.test(action.url) || /[\s\\\x00-\x1f\x7f]/u.test(action.url)
@@ -8016,6 +8026,12 @@ function validPublicWebBody(value: object): boolean {
 }
 
 const BROWSER_OPEN_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PUBLIC_WEB_REF = /^e(?:[1-9]|1[0-6])$/;
+const PUBLIC_WEB_TEXT = /^[\p{L}\p{N} .,!?'_-]{1,80}$/u;
+const PUBLIC_WEB_ACTIONS = new Set(['open_public_url', 'read_public_page', 'click_public_element', 'type_public_element', 'capture_public_page']);
+/** Sidecar reply caps: a page projection, or the one masked viewport JPEG a capture carries. */
+const PUBLIC_WEB_REPLY_MAX_BYTES = 16_384;
+const PUBLIC_WEB_CAPTURE_MAX_BYTES = 98_304;
 
 async function handleBrowserOpen(request: Request, env: Env, url: URL, target: string): Promise<Response> {
   if (env.SANDBOX_MCP_BROWSER_OPEN !== 'on' || !env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS?.trim()
@@ -8575,7 +8591,7 @@ const worker = {
         const modern = Object.hasOwn(parsed, 'action');
         const action = 'action' in parsed ? parsed.action : null;
         const kind = action && typeof action === 'object' && 'kind' in action ? action.kind : null;
-        const publicWeb = kind === 'open_public_url' || kind === 'read_public_page';
+        const publicWeb = typeof kind === 'string' && PUBLIC_WEB_ACTIONS.has(kind);
         const profileOpen = kind === 'open_profile_builder';
         const fixedRead = !modern && Object.keys(parsed).length === 2 && 'binding' in parsed && typeof parsed.binding === 'string'
           && /^[a-f0-9]{64}$/.test(parsed.binding) && 'browserSessionId' in parsed && typeof parsed.browserSessionId === 'string'
@@ -8630,7 +8646,9 @@ const worker = {
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) return json({ ok: false, error: 'browser_unavailable' }, 503);
-        const bytes = await withDeadline(readBoundedBody(upstream, publicWeb ? 8192 : modern && !profileOpen ? 96_000 : 2048, isAws), remaining, 'browser.observe.body');
+        const limit = kind === 'capture_public_page' ? PUBLIC_WEB_CAPTURE_MAX_BYTES : publicWeb ? PUBLIC_WEB_REPLY_MAX_BYTES
+          : modern && !profileOpen ? 96_000 : 2048;
+        const bytes = await withDeadline(readBoundedBody(upstream, limit, isAws), remaining, 'browser.observe.body');
         if (bytes === 'too_large') throw new Error('browser_oversized');
         return new Response(bytes, { status: upstream.status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
       } catch {

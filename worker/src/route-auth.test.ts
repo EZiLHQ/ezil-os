@@ -1817,6 +1817,46 @@ describe('delegated Browser observation Worker route', () => {
     expect(calls.browserObservations.map(call => call.hasCapability)).toEqual([true, true, true]);
   });
 
+  it('passes the exact public click, type and capture shapes and refuses every near miss before dispatch', async () => {
+    const { binding, calls } = fakeSandboxNamespace({});
+    const env = { ...environment(binding), SANDBOX_MCP_BROWSER_OPEN: 'on', EZIL_BROWSER_TEST_ALLOWED_ORIGINS: 'https://universe-staging.ezil.work' };
+    const base = { binding: 'a'.repeat(64), browserSessionId: 'H'.repeat(43), requestId: '5da1234a-cfb1-42b1-9951-a2d98376927c' };
+    const click = { ...base, action: { kind: 'click_public_element', ref: 'e16' } };
+    const type = { ...base, action: { kind: 'type_public_element', ref: 'e1', text: "Héllo, docs search!" } };
+    const capture = { binding: base.binding, browserSessionId: base.browserSessionId, action: { kind: 'capture_public_page' } };
+    const send = async (data: unknown, config: Record<string, unknown> = env) => worker.fetch(await signed({}, JSON.stringify(data)), config);
+    for (const bad of [
+      { ...click, requestId: undefined }, { ...click, browserSessionId: undefined }, { ...click, extra: 1 }, { ...click, requestId: 'x' },
+      ...['e0', 'e17', 'e01', 'E1', 'e1 ', '', 'a'.repeat(22), 1].map(ref => ({ ...click, action: { ...click.action, ref } })),
+      { ...click, action: { ...click.action, text: 'x' } }, { ...click, action: { ...click.action, url: 'https://example.com/' } },
+      { ...type, action: { kind: 'type_public_element', ref: 'e1' } },
+      ...['', 'x'.repeat(81), 'line\nbreak', '<b>', 'a/b', 'https://example.com', 7].map(text => ({ ...type, action: { ...type.action, text } })),
+      { ...capture, requestId: base.requestId }, { ...capture, browserSessionId: undefined }, { ...capture, action: { ...capture.action, ref: 'e1' } },
+    ]) expect((await send(bad)).status, JSON.stringify(bad)).toBe(400);
+    // The generic desktop-tab click stays behind its own closed control gate.
+    expect((await send({ ...click, action: { kind: 'click', ref: 'e1' } })).status).toBe(404);
+    for (const data of [click, type, capture]) expect((await send(data, environment(binding))).status).toBe(404);
+    expect(calls.browserObservations).toHaveLength(0);
+    for (const data of [click, type, capture]) expect((await send(data)).status).toBe(200);
+    expect(calls.browserObservations.map(call => [JSON.parse(call.body).action.kind, call.hasCapability])).toEqual([
+      ['click_public_element', true], ['type_public_element', true], ['capture_public_page', true]]);
+  });
+
+  it('caps a public page reply at 16 KiB and only a capture reply at 96 KiB', async () => {
+    const env = { SANDBOX_MCP_BROWSER_OPEN: 'on', EZIL_BROWSER_TEST_ALLOWED_ORIGINS: 'https://universe-staging.ezil.work' };
+    const base = { binding: 'a'.repeat(64), browserSessionId: 'H'.repeat(43) };
+    const click = { ...base, requestId: '5da1234a-cfb1-42b1-9951-a2d98376927c', action: { kind: 'click_public_element', ref: 'e1' } };
+    const capture = { ...base, action: { kind: 'capture_public_page' } };
+    const reply = (size: number) => () => new Response('{' + ' '.repeat(size - 2) + '}', { headers: { 'content-type': 'application/json' } });
+    for (const [data, size, status] of [[click, 16_384, 200], [click, 16_385, 503], [capture, 98_304, 200], [capture, 98_305, 503],
+      [{ ...base, action: { kind: 'read_public_page' } }, 16_385, 503]] as const) {
+      const { binding } = fakeSandboxNamespace({ containerResponse: reply(size) });
+      const answer = await worker.fetch(await signed({}, JSON.stringify(data)), { ...environment(binding), ...env });
+      expect(answer.status, `${data.action.kind} ${size}`).toBe(status);
+      if (status === 200) expect((await answer.arrayBuffer()).byteLength).toBe(size);
+    }
+  });
+
   const hostKey = new Uint8Array(32).fill(23);
   const awsClaims = { provider: 'aws-ec2' as const, generation: 4, leaseEpoch: 7 };
   const current = { ...awsClaims, sandboxId: SANDBOX_NAME, computerId: claims.computerId,
@@ -1825,6 +1865,9 @@ describe('delegated Browser observation Worker route', () => {
   const open = { ...fixed, action: { kind: 'open_public_url', url: 'https://example.com/?view=brief' } };
   const fixedRead = { binding: fixed.binding, browserSessionId: 'H'.repeat(43) };
   const read = { ...fixedRead, action: { kind: 'read_public_page' } };
+  const click = { ...fixedRead, requestId: fixed.requestId, action: { kind: 'click_public_element', ref: 'e2' } };
+  const type = { ...fixedRead, requestId: fixed.requestId, action: { kind: 'type_public_element', ref: 'e3', text: 'docs search' } };
+  const capture = { ...fixedRead, action: { kind: 'capture_public_page' } };
   function awsEnv(binding: unknown, record: unknown = current) {
     return { ...environment(binding), AWS_ROUTING_ENABLED: 'on', SANDBOX_MCP_BROWSER_OPEN: 'on',
       SANDBOX_MCP_BROWSER_OBSERVE: 'off', EZIL_BROWSER_TEST_ALLOWED_ORIGINS: 'https://universe-staging.ezil.work',
@@ -1852,7 +1895,7 @@ describe('delegated Browser observation Worker route', () => {
       return Response.json(result, { headers: { 'x-sensitive': 'hidden' } });
     }) as typeof fetch;
     try {
-      for (const command of [open, { ...open, browserSessionId: fixedRead.browserSessionId }, read, fixed, fixedRead]) {
+      for (const command of [open, { ...open, browserSessionId: fixedRead.browserSessionId }, read, fixed, fixedRead, click, type, capture]) {
         const raw = JSON.stringify(command, null, 1);
         const answer = await worker.fetch(await signed(awsClaims, raw), awsEnv(binding));
         expect(answer.status).toBe(200);
@@ -1865,7 +1908,7 @@ describe('delegated Browser observation Worker route', () => {
         expect(await verifyGatewayHeader(req.headers.get(AWS_GATEWAY_HEADER), hostKey, current, 'POST', path, Math.floor(Date.now() / 1000)))
           .toEqual({ ok: true });
       }
-      expect(fetched).toHaveLength(5);
+      expect(fetched).toHaveLength(8);
       expect(calls.browserObservations).toHaveLength(0);
     } finally { globalThis.fetch = realFetch; }
   });
@@ -1902,13 +1945,20 @@ describe('delegated Browser observation Worker route', () => {
   it('refuses an oversize or redirected AWS browser response without exposing the origin response', async () => {
     const { binding } = fakeSandboxNamespace({});
     const realFetch = globalThis.fetch;
+    const sized = (size: number) => new Response('{' + ' '.repeat(size - 2) + '}', { headers: { 'content-type': 'application/json' } });
     try {
-      for (const response of [new Response('s'.repeat(8193), { headers: { 'content-type': 'application/json' } }),
-        new Response('private host response'), Response.redirect('https://example.com/', 302)]) {
+      for (const [command, response] of [[open, sized(16_385)], [click, sized(16_385)], [capture, sized(98_305)],
+        [open, new Response('private host response')], [open, Response.redirect('https://example.com/', 302)]] as const) {
         globalThis.fetch = (async () => response) as typeof fetch;
-        const answer = await worker.fetch(await signed(awsClaims, JSON.stringify(open)), awsEnv(binding));
+        const answer = await worker.fetch(await signed(awsClaims, JSON.stringify(command)), awsEnv(binding));
         expect(answer.status).toBe(503);
         expect(await answer.json()).toEqual({ ok: false, error: 'internal_error' });
+      }
+      for (const [command, size] of [[type, 16_384], [capture, 90_000]] as const) {
+        globalThis.fetch = (async () => sized(size)) as typeof fetch;
+        const answer = await worker.fetch(await signed(awsClaims, JSON.stringify(command)), awsEnv(binding));
+        expect(answer.status).toBe(200);
+        expect((await answer.arrayBuffer()).byteLength).toBe(size);
       }
     } finally { globalThis.fetch = realFetch; }
   });
