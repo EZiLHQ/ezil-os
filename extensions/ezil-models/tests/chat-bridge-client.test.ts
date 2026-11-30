@@ -195,6 +195,36 @@ describe('protocol 2 is used only when OS and the workbench both speak it', () =
         ]);
     });
 
+    test.each([
+        { workbench: true, server: true, mismatch: false },
+        { workbench: true, server: true, mismatch: true },
+        { workbench: false, server: true, mismatch: false },
+        { workbench: true, server: false, mismatch: false },
+    ])('receives a close receipt for one target only when both sides support close (%j)', async ({ workbench, server, mismatch }) => {
+        const delivery = { operationId: OP, attemptId: ATTEMPT, deliverWithinMs: 5000, kind: 'close', sessionResource: S1 };
+        const replies = [self(2), self(2, [delivery]), self(2)].map(reply => ({ ...reply, closeSession: server }));
+        const { client, bodies, calls } = harness(replies, r => {
+            if (r.op === 'hello') return { ok: true, protocol: 2, closeSession: workbench };
+            if (r.op === 'close') return { ok: true, status: 'closed', kind: 'close', commandId: OP,
+                sessionResource: mismatch ? NEW : S1, observedAt: 10 };
+        });
+        await client.tick(); await client.tick(); await client.tick();
+        expect(bodies[0]).not.toHaveProperty('closeSession');
+        expect(bodies[1]!.closeSession).toBe(workbench && server ? true : undefined);
+        expect(calls.some(call => call.op === 'cancel')).toBe(false);
+        const closes = calls.filter(call => call.op === 'close');
+        if (workbench && server) {
+            expect(closes).toHaveLength(1);
+            expect(closes[0]).toMatchObject({ ownerId: 'ext.p2', epoch: 1, sessionResource: S1, commandId: OP });
+        } else {
+            expect(closes).toHaveLength(0);
+        }
+        const expected = !workbench || !server ? { status: 'rejected', reason: 'editor_close_unsupported' }
+            : mismatch ? { status: 'uncertain', reason: 'close_readback_mismatch' }
+            : { status: 'closed', sessionResource: S1, observedAt: 10 };
+        expect(bodies[2]!.reports).toEqual([{ operationId: OP, attemptId: ATTEMPT, ...expected }]);
+    });
+
     test('no chat widget: the catalog is unavailable with a reason, never an empty list', async () => {
         const { client, bodies } = harness([self(2), self(2)], (r) => (r.op === 'models' ? { ok: true, status: 'unavailable', reason: 'no_chat_widget' } : undefined));
         await client.tick(); await client.tick();

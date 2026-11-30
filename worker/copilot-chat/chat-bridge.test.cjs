@@ -15,7 +15,7 @@ const submit = (w, n, extra = {}) => w.bridge.handle({ op: 'submit', ownerId: 'o
 
 test('hello and sessions describe this workbench and each open session\'s selected model', async () => {
     const w = world();
-    assert.deepEqual(await w.bridge.handle({ op: 'hello' }), { ok: true, protocol: 2, owner: null, workspaceFolders: ['vscode-remote://remote/workspace'], unattended: false });
+    assert.deepEqual(await w.bridge.handle({ op: 'hello' }), { ok: true, protocol: 2, closeSession: true, owner: null, workspaceFolders: ['vscode-remote://remote/workspace'], unattended: false });
     assert.deepEqual(await w.bridge.handle({ op: 'sessions' }), { ok: false, error: 'no_owner' });
     await claimed(w);
     const listed = await w.bridge.handle({ op: 'sessions', ...OWNER });
@@ -324,6 +324,67 @@ test('a response that ends with the model\'s error is reported failed, not compl
 
 // ── Protocol 2: models, create, setModel ────────────────────────────────────────────────────────────────────────
 const control = (w, op, n, extra = {}) => w.bridge.handle({ op, ...OWNER, commandId: CMD(n), deliverWithinMs: 60000, ...extra });
+
+test('close targets an inactive chat editor by resource and keeps history, the panel, and the neighboring tab', async () => {
+    const w = world();
+    await claimed(w);
+    const first = await control(w, 'create', 1);
+    const second = await control(w, 'create', 2);
+    const history = [{ id: 'previous-turn', message: { text: 'hello' } }];
+    w.models.get('new1').requests = history;
+    const close = () => control(w, 'close', 3, { sessionResource: first.sessionResource });
+    const result = await close();
+    assert.deepEqual(result, { ok: true, kind: 'close', status: 'closed', commandId: CMD(3),
+        sessionResource: first.sessionResource, observedAt: 1700000000000, reason: null, model: null, requestCount: 1 });
+    assert.deepEqual(await close(), { ...result, duplicate: true });
+    assert.deepEqual(await w.bridge.handle({ op: 'command', ...OWNER, commandId: CMD(3) }), result);
+    assert.equal((await control(w, 'close', 3, { sessionResource: second.sessionResource })).error, 'command_conflict');
+    assert.deepEqual(w.calls.closed, [{ id: 'new1', options: { preserveFocus: true } }]);
+    assert.equal(w.models.get('new1').getRequests(), history);
+    assert.deepEqual(w.open, ['s1', 'new2']);
+    assert.deepEqual(w.calls.cancel, []);
+});
+
+test('close refuses panel, missing and busy targets and stale owners without touching a tab', async () => {
+    const w = world();
+    await claimed(w);
+    const made = await control(w, 'create', 1);
+    const close = (resource, extra) => control(w, 'close', 2, { sessionResource: resource, ...extra });
+    assert.equal((await close('vscode-chat-session://local/s1')).status, 'unsupported_session');
+    assert.equal((await close('vscode-chat-session://local/s2')).status, 'not_open');
+    assert.equal((await close('vscode-chat-session://local/missing')).status, 'unknown_session');
+    assert.equal((await close(made.sessionResource, { epoch: 0 })).error, 'stale_owner');
+    const model = w.models.get('new1');
+    model.requestInProgress.value = true;
+    assert.equal((await close(made.sessionResource)).status, 'busy');
+    model.requestInProgress.value = false;
+    w.widget('new1').getInput = () => 'a draft';
+    assert.equal((await close(made.sessionResource)).status, 'busy');
+    w.widget('new1').getInput = () => '';
+    w.editorGroup.editors[0].showConfirm = () => true;
+    assert.equal((await close(made.sessionResource)).status, 'busy');
+    assert.deepEqual(w.calls.closed, []);
+});
+
+test('close requires positive tab readback and records ambiguous delivery only once', async () => {
+    for (const outcome of ['no readback', 'refused', 'exception']) {
+        const w = world();
+        await claimed(w);
+        const { sessionResource } = await control(w, 'create', 1);
+        let calls = 0;
+        w.editorGroup.closeEditor = async () => {
+            calls++;
+            if (outcome === 'exception') throw new Error('lost editor');
+            return outcome !== 'refused';
+        };
+        const request = () => control(w, 'close', 2, { sessionResource });
+        const result = await request();
+        assert.equal(result.status, outcome === 'refused' ? 'failed' : 'uncertain');
+        assert.equal(result.observedAt, null);
+        assert.deepEqual(await request(), { ...result, duplicate: true });
+        assert.equal(calls, 1);
+    }
+});
 
 test('models: exactly what the picker offers (user-selectable only), fenced; unavailable without a chat widget', async () => {
     const w = world();
