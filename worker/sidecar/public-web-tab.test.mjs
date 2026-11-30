@@ -54,12 +54,12 @@ test('public projection rejects private URL/overlong content and strips unknown 
 });
 
 const CHROME = process.env.EZIL_TEST_CHROMIUM;
-async function openChrome () {
+async function openChrome (testFlags = []) {
     const { BrowserSurface } = await import('./browser.mjs');
     const profile = await mkdtemp(join(tmpdir(), 'ezil-public-web-'));
     const child = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking',
         '--disable-component-update', '--no-first-run', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
-        '--user-data-dir=' + profile, 'about:blank'], { stdio: 'ignore' });
+        '--user-data-dir=' + profile, ...testFlags, 'about:blank'], { stdio: 'ignore' });
     async function close () {
         if (child.exitCode === null && child.signalCode === null) { const done = once(child, 'exit'); child.kill('SIGTERM'); await done; }
         await rm(profile, { recursive: true, force: true });
@@ -77,7 +77,11 @@ async function openChrome () {
 }
 
 test('real Chromium retains an isolated public tab, follows redirects and reads only that tab across URLs', { skip: !CHROME }, async () => {
-    const { browser, surface, close } = await openChrome();
+    // Chrome's HTTPS-first mode blocks cleartext navigations to these synthetic origins. Only
+    // this test's local HTTP responder serves them. The live public egress test uses stock Chrome.
+    const { browser, surface, close } = await openChrome([
+        '--unsafely-treat-insecure-origin-as-secure=http://first.example.org,http://second.example.org',
+    ]);
     // Only the disposable fixture's HTTP responses are synthesized; navigation, isolation and observations run in Chromium.
     const proxy = createServer((req, res) => {
         const url = new URL(req.url);
