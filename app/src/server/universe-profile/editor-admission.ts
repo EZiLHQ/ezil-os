@@ -52,7 +52,8 @@ async function admitRunningAws(db: typeof database, userId: string, computerId: 
         provider: 'aws-ec2', store: '', generation: record.generation, leaseEpoch: record.leaseEpoch,
     }, PROFILE_EDITOR_PURPOSE.agent);
     if (answer.receipt) return answer.receipt.requiresRestart ? { state: 'refused', reason: 'editor_owner_restart_required' } : { state: 'admitted' };
-    if (answer.status === 502 && answer.error === 'aws_origin_unavailable') return { state: 'pending' };
+    // Not live yet (502), or the origin still starting / briefly unavailable (503): a later explicit start retries.
+    if ((answer.status === 502 && answer.error === 'aws_origin_unavailable') || answer.status === 503) return { state: 'pending' };
     if (answer.status === 409 && answer.error === 'profile_editor_host_unsupported') return { state: 'refused', reason: 'editor_host_unsupported' };
     return { state: 'refused', reason: answer.status === 403 ? 'editor_admission_refused' : 'editor_admission_unavailable' };
 }
