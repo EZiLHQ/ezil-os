@@ -58,6 +58,8 @@ export function createPublicWebTabs (surface, { now = Date.now, makeProxy = crea
     }
 
     async function allocate (binding) {
+        await Promise.all([...tabs].filter(tab => tab.id && tab.expires <= now())
+            .map(tab => tab.context.close().catch(() => {})));
         if (tabs.size + reservations >= 4) throw new Error('capacity');
         reservations++;
         let proxy, context;
@@ -74,9 +76,10 @@ export function createPublicWebTabs (surface, { now = Date.now, makeProxy = crea
                 return route.continue();
             });
             const page = await context.newPage();
-            const tab = { binding, page, context, href: null, id: null, expires: 0 };
+            const tab = { binding, page, context, href: null, id: null, expires: 0, timer: null };
             context.on('page', other => { if (other !== page) void other.close().catch(() => {}); });
             context.once('close', () => {
+                clearTimeout(tab.timer);
                 tabs.delete(tab);
                 if (tab.id) handles.delete(tab.id);
                 proxy.close();
@@ -124,6 +127,7 @@ export function createPublicWebTabs (surface, { now = Date.now, makeProxy = crea
         try {
             tab = current ?? await allocate(binding);
             // Revoke the old snapshot before navigation; a failed navigation cannot expose stale page text.
+            clearTimeout(tab.timer);
             if (tab.id) handles.delete(tab.id);
             tab.id = null;
             const remaining = deadline - Date.now();
@@ -137,6 +141,8 @@ export function createPublicWebTabs (surface, { now = Date.now, makeProxy = crea
             tab.href = final.href;
             tab.expires = now() + LIFE;
             handles.set(tab.id, tab);
+            tab.timer = setTimeout(() => { void tab.context.close().catch(() => {}); }, LIFE);
+            tab.timer.unref();
             return (run.result = await read(tab, deadline));
         } catch { return (run.result = fail('browser_page_unavailable')); }
         finally {

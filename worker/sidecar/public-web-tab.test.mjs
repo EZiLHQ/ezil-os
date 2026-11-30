@@ -92,7 +92,9 @@ test('real Chromium retains an isolated public tab, follows redirects and reads 
     try {
         const [owned] = browser.contexts()[0].pages();
         await owned.setContent('<title>Other owner tab</title>');
+        let clock = Date.now();
         const open = createPublicWebTabs(surface, {
+            now: () => clock,
             makeProxy: async () => ({ url: 'http://127.0.0.1:' + proxy.address().port, close () {} }),
         });
         const binding = 'a'.repeat(64);
@@ -115,6 +117,21 @@ test('real Chromium retains an isolated public tab, follows redirects and reads 
         assert.equal((await run({ ...read(second.browserSessionId), binding: 'b'.repeat(64) })).error, 'browser_session_stale');
         assert.equal((await run(navigate('http://first.example.org/blocked', second.browserSessionId))).ok, false);
         assert.equal((await run(read(second.browserSessionId))).ok, false);
+        assert.equal(await owned.title(), 'Other owner tab');
+        // Successful requests without a prior handle allocate separate leases. After expiry
+        // those contexts must free up the four available slots even if nobody reads them again.
+        const leases = [];
+        for (let i = 0; i < 4; i++) {
+            const lease = await run(navigate('http://first.example.org/fresh'));
+            assert.equal(lease.ok, true);
+            leases.push(lease.browserSessionId);
+        }
+        assert.equal(browser.contexts().length, 5);
+        assert.equal((await run(navigate('http://first.example.org/at-capacity'))).ok, false);
+        clock += 120_001;
+        assert.equal((await run(navigate('http://first.example.org/new'))).ok, true);
+        assert.equal(browser.contexts().length, 2);
+        for (const lease of leases) assert.equal((await run(read(lease))).error, 'browser_session_stale');
         assert.equal(await owned.title(), 'Other owner tab');
     } finally { await close(); proxy.closeAllConnections(); proxy.close(); }
 });
