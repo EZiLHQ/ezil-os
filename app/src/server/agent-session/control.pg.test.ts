@@ -233,7 +233,7 @@ describe.skipIf(!URL_)('EZiL MCP session controls on Postgres', () => {
             expect(calls).toEqual([]);
         });
 
-        it('an editor start: billing and pin first, then admission (v2) beside the owner credential; a failed credential boots nothing', async () => {
+        it('an editor start: billing and pin first, then the editor admission beside the owner credential; a failed credential boots nothing', async () => {
             const { startComputer } = await import('@/server/computer-start/start');
             const prepare = vi.fn(async (_computerId: string, _provider: string, forEditor: boolean) => {
                 calls.push(`editor-admission:${forEditor}`);

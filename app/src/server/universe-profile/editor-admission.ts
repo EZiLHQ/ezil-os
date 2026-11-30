@@ -42,8 +42,9 @@ export async function admitProfileEditor(db: typeof database, userId: string, id
         const generation = record.generation as 0 | 1;
         const sandboxId = deriveGuacamoleSandboxId(userId, computerId);
         const path = '/sandbox/' + sandboxId + '/profile-editor-admission';
-        // v2 asks the Worker for a boot-scoped chat bridge as well (receipts os-editor-enrollment-contract.md); a plain start stays v1.
-        const body = `{"purpose":"universe-profile-editor-${forEditor ? 'v2' : 'v1'}"}`;
+        // An editor start asks for the private automatic-editor grant (receipts profile-os-20261130/automatic-editor-aws.md);
+        // a plain start keeps the original admission.
+        const body = `{"purpose":"${forEditor ? 'universe-profile-agent-v1' : 'universe-profile-editor-v1'}"}`;
         const signature = mintPreviewTokenV2(secret, {
             ts: Date.now(), sandboxId, computerId, userId, provider: 'cloudflare', store: '', generation, leaseEpoch: 0,
         }, { method: 'POST', path, body });
