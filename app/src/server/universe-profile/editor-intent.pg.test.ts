@@ -305,6 +305,13 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body)
             .toMatchObject({ status: 'starting', reason: 'editor_admission_pending', editorAdmission: 'pending' });
         expect(admissions).toHaveLength(2);
+
+        // A placement read that fails after the boot: the computer runs, its editor is not admitted.
+        aws();
+        port.onBoot = async () => { h.placement = async (_db, computerId) => { throw new PlacementOwnerError(computerId); }; };
+        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body)
+            .toMatchObject({ status: 'running', reason: 'editor_admission_unavailable', editorAdmission: 'none' });
+        expect(admissions).toHaveLength(2);
     });
 
     it('AWS on an old image: only the explicit answer says so; the computer runs, and generic starts keep their receipt and dispatch', async () => {
