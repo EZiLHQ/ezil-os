@@ -23,6 +23,7 @@ import {
   isAwsOriginFresh,
   isRoutableSandboxId,
   resolveAwsOriginZone,
+  type AwsProfileGrant,
   type AwsTunnelRecord,
   type FetchLike,
 } from './aws-origin';
@@ -408,6 +409,25 @@ export function createAwsTunnelService(deps: AwsTunnelServiceDeps) {
         ...(next.expiresAt === undefined ? {} : { restartPushExpiresAt: next.expiresAt }) });
       return at;
     }),
+    // Internal Worker RPC only (./aws-profile-editor). Stores OS's signed private-workbench grant on
+    // THIS epoch's record, so a fence or the next epoch's create drops it. A replay cannot shorten
+    // it; another full identity cannot take it over (the sandbox name is a truncated prefix pair).
+    // Answers the stored end, or null when refused.
+    profileGrant: (grant: AwsProfileGrant): Promise<number | null> => serial(async () => {
+      if (!Number.isSafeInteger(grant.expiresAt) || grant.expiresAt <= 0) return null;
+      const rec = await liveRecord();
+      if (!rec || !rec.originVerified || rec.computerId !== grant.computerId || rec.sandboxId !== grant.sandboxId
+        || rec.generation !== grant.generation || rec.leaseEpoch !== grant.leaseEpoch) return null;
+      const prior = rec.profileGrant;
+      if (prior && (prior.userId !== grant.userId || prior.computerId !== grant.computerId)) return null;
+      const same = !!prior && prior.sandboxId === grant.sandboxId && prior.generation === grant.generation
+        && prior.leaseEpoch === grant.leaseEpoch && prior.store === grant.store;
+      if (prior && !same && prior.expiresAt >= grant.expiresAt) return null;
+      const expiresAt = Math.max(same ? prior.expiresAt : 0, grant.expiresAt);
+      await deps.storage.put(RECORD_KEY, { ...rec, profileGrant: { userId: grant.userId, computerId: grant.computerId,
+        sandboxId: grant.sandboxId, generation: grant.generation, leaseEpoch: grant.leaseEpoch, store: grant.store, expiresAt } });
+      return expiresAt;
+    }),
     // Keep unverified records available to the open path's explicit verdict check.
     get: (): Promise<AwsTunnelRecord | null> => serial(async () => {
       const rec = await liveRecord();
@@ -556,7 +576,7 @@ export interface AwsTunnelEnv {
 }
 
 /** Internal protocol between the Worker and its registry object (never exposed to clients). */
-export const REGISTRY_PATHS = { create: '/create', remove: '/remove', get: '/get', getForBrowser: '/get-for-browser', verifyOrigin: '/verify-origin', aiNonce: '/ai-nonce', restartPush: '/restart-push' } as const;
+export const REGISTRY_PATHS = { create: '/create', remove: '/remove', get: '/get', getForBrowser: '/get-for-browser', verifyOrigin: '/verify-origin', aiNonce: '/ai-nonce', restartPush: '/restart-push', profileGrant: '/profile-grant' } as const;
 
 /**
  * One per sandbox (`idFromName(sandboxId)`). Classic Durable Object `fetch` interface, so
@@ -598,6 +618,10 @@ export class AwsTunnelRegistry {
       const at = await this.service.restartPush(b.generation, b.leaseEpoch, b.bootId, b.expectAt ?? null,
         { expiresAt: b.expiresAt, release: b.release === true });
       return reply({ status: at === null ? 409 : 200, body: { at } });
+    }
+    if (request.method === 'POST' && path === REGISTRY_PATHS.profileGrant) {
+      const expiresAt = await this.service.profileGrant(await request.json() as AwsProfileGrant);
+      return reply({ status: expiresAt === null ? 409 : 200, body: { expiresAt } });
     }
     if (request.method === 'GET' && path === REGISTRY_PATHS.get) {
       return new Response(JSON.stringify({ record: await this.service.get() }), { headers: { 'content-type': 'application/json' } });

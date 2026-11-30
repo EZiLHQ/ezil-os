@@ -92,7 +92,7 @@ export interface AwsDesktopConfig {
   /** The sandbox's derived neko credentials (32 hex each). */
   neko: { user: string; admin: string };
   /** Body-bound signed control delivery; no user JWT ever enters the host. */
-  ai?: { baseUrl: string; proxyToken: string; editorToken?: string };
+  ai?: { baseUrl: string; proxyToken: string; editorToken?: string; profileEditorToken?: string };
 }
 
 const isTurn = (u: string) => u.startsWith('turn:') || u.startsWith('turns:');
@@ -219,6 +219,12 @@ export interface AwsDesktopStatus {
   unit: string | null;
   /** The host restarted its desktop as often as it may within its window. */
   restartsExhausted: boolean;
+  /**
+   * Only from a host that accepts `ai.profileEditorToken` (older AMIs refuse the key, failing the
+   * whole push): never send it without this. `profileEditorConfigured`: the desktop spec carries it.
+   */
+  profileEditor?: true;
+  profileEditorConfigured?: boolean;
 }
 
 /** A desktop unit nothing will start again on its own: it exited (a crash) or failed. */
@@ -261,6 +267,7 @@ export async function readAwsDesktopStatus(
     unit: typeof d.unit === 'string' && UNIT_STATE.test(d.unit) ? d.unit : null,
     restartsExhausted: d.restartsExhausted === true,
     ...(typeof d.bootId === 'string' && /^[0-9a-f-]{36}$/.test(d.bootId) ? { bootId: d.bootId, aiConfigured: d.aiConfigured === true } : {}),
+    ...(d.profileEditor === true ? { profileEditor: true, profileEditorConfigured: d.profileEditorConfigured === true } as const : {}),
   };
 }
 
@@ -387,7 +394,8 @@ export interface AwsDesktopParams {
   nowMs: () => number;
   neko: { user: string; admin: string };
   mint: RelayMint;
-  aiConfig?: (bootId: string) => Promise<NonNullable<AwsDesktopConfig['ai']>>;
+  /** `privateCapable`: the host reported `profileEditor` in the status read for this very push. */
+  aiConfig?: (bootId: string, privateCapable: boolean) => Promise<NonNullable<AwsDesktopConfig['ai']>>;
   /**
    * The tunnel registry's compare-and-set on this host boot's push to its RUNNING desktop
    * (aws-tunnels.ts `restartPush`): applies only while the record still shows `expectAt` (the
@@ -404,7 +412,7 @@ async function pushDesktopConfig(p: AwsDesktopParams, status: AwsDesktopStatus):
   const minted = await p.mint(AbortSignal.timeout(20_000), 'boot');
   if (!minted) throw new RelayFailure('turn_unavailable');
   const config = buildAwsDesktopConfig(minted.servers, minted.expiresAt, p.neko, p.nowMs());
-  if (p.aiConfig && status.bootId) config.ai = await p.aiConfig(status.bootId);
+  if (p.aiConfig && status.bootId) config.ai = await p.aiConfig(status.bootId, status.profileEditor === true);
   const bounded: FetchLike = (url, init) => p.fetch(url, { ...init, signal: AbortSignal.timeout(AWS_DESKTOP_PUSH_TIMEOUT_MS) });
   let res: Response;
   try {

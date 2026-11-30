@@ -102,6 +102,19 @@ export interface AwsTunnelRecord {
   restartPushBootId?: string;
   restartPushExpiresAt?: number;
   restartPushAt?: number;
+  /** Staging: OS's signed owner request for a private Code workbench on THIS epoch (./aws-profile-editor). */
+  profileGrant?: AwsProfileGrant;
+}
+
+/** The full OS-signed AWS placement a private-workbench grant is bound to, and its end (ms). */
+export interface AwsProfileGrant {
+  userId: string;
+  computerId: string;
+  sandboxId: string;
+  generation: number;
+  leaseEpoch: number;
+  store: string;
+  expiresAt: number;
 }
 
 export function isAwsOriginFresh(record: AwsTunnelRecord, nowMs: number): boolean {

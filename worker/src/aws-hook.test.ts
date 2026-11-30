@@ -21,6 +21,7 @@ import { decodeControlKey, verifyGatewayHeader, type FetchLike } from './aws-ori
 import { AwsTunnelRegistry, verifyAwsTunnelOrigin, type TunnelStorage } from './aws-tunnels';
 import { deriveNekoCredentials, hmacSha256Hex, PREVIEW_TOKEN_PAYLOAD, mintPreviewCookie, mintPreviewTokenV2, type PreviewTokenV2Claims } from './hmac';
 import { deriveAiProxyToken } from './ai-proxy';
+import { deriveEditorBridgeToken, privateEditorNonce } from './editor-bridge';
 import { AWS_DESKTOP_CONFIG_APPLY_MS, sha256Hex } from './aws-ice';
 import { relayExpiryFor } from './relay-refresh';
 
@@ -97,14 +98,22 @@ interface FakeHost {
   codeUp?: boolean;
   /** neko's admin API (8181) not up yet: the edge's 502. */
   nekoDown?: boolean;
-  pushed?: { ai?: { baseUrl: string; proxyToken: string }; expiresAt: number; neko: { user: string; admin: string }; backend: Array<{ urls: string[] }> };
+  pushed?: { ai?: { baseUrl: string; proxyToken: string; editorToken?: string; profileEditorToken?: string }; expiresAt: number; neko: { user: string; admin: string }; backend: Array<{ urls: string[] }> };
   turnCalls: number; turnStatus?: number; bad: string[]; paths: string[];
+  /** An agent that accepts `ai.profileEditorToken`; otherwise an older AMI that refuses any other `ai` key. */
+  profileEditor?: boolean; profileEditorConfigured?: boolean;
+  /** The sandbox this host serves (default SID); OS bridge forwards it received. */
+  sid?: string; osCalls?: string[];
 }
 function installAwsHost(over: Partial<FakeHost> = {}): FakeHost {
   const h: FakeHost = { configured: false, desktop: 'absent', ice: 'none', relayExpiresAt: Date.now() + 1_200_000,
     screen: { width: 1280, height: 720 }, turnCalls: 0, bad: [], paths: [], ...over };
   const runtimeId = 'c'.repeat(32);
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (input instanceof Request && new URL(input.url).hostname === 'os-staging.ezil.work') {
+      (h.osCalls ??= []).push(`${input.method} ${new URL(input.url).pathname}`);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
     const url = new URL(String(input));
     const method = (init?.method ?? 'GET').toUpperCase();
     const headers = new Headers(init?.headers);
@@ -118,15 +127,21 @@ function installAwsHost(over: Partial<FakeHost> = {}): FakeHost {
         { urls: ['turn:turn.cloudflare.com:3478?transport=udp', 'turns:turn.cloudflare.com:443?transport=tcp'], username: 'tu', credential: 'tp' }] }, 201);
     }
     h.paths.push(`${method} ${url.pathname}`);
-    if (url.hostname !== `c-${SID}-g1-e2.${ORIGIN_ZONE}`) h.bad.push(`host ${url.hostname}`);
+    if (url.hostname !== `c-${h.sid ?? SID}-g1-e2.${ORIGIN_ZONE}`) h.bad.push(`host ${url.hostname}`);
     const v = await verifyGatewayHeader(headers.get('x-ezil-gw'), KEY, { computerId: CID, generation: 1, leaseEpoch: 2 }, method, url.pathname, Math.floor(Date.now() / 1000));
     if (!v.ok) { h.bad.push(`gw ${url.pathname} ${v.error}`); return j({ ok: false }, 401); }
     if (url.pathname.startsWith('/__ezil/control/restart-desktop/')) return j({ ok: true, state: 'restart_requested' });
     if (url.pathname === '/__p/8443/healthz') return h.codeUp ? j({ status: 'alive' }) : j({ ok: false, error: 'desktop_unreachable' }, 502);
     // Like the host: the held config's expiry once one was pushed (agent.py _desktop_status).
-    if (url.pathname === '/__ezil/control/desktop') return j({ ok: true, configured: h.configured, expiresAt: h.pushed?.expiresAt ?? null, desktop: h.desktop, ice: h.ice, bootId: h.bootId, aiConfigured: h.aiConfigured });
+    if (url.pathname === '/__ezil/control/desktop') return j({ ok: true, configured: h.configured, expiresAt: h.pushed?.expiresAt ?? null, desktop: h.desktop, ice: h.ice, bootId: h.bootId, aiConfigured: h.aiConfigured,
+      ...(h.profileEditor ? { profileEditor: true, profileEditorConfigured: h.profileEditorConfigured === true } : {}) });
     if (url.pathname.startsWith('/__ezil/control/ice/')) {
       if (url.pathname.slice(20) !== (await sha256Hex(body))) h.bad.push('digest');
+      // Like desktop.py validate_desktop_config: an older agent accepts exactly {baseUrl, proxyToken}.
+      const aiKeys = Object.keys((JSON.parse(body) as NonNullable<FakeHost['pushed']>).ai ?? {});
+      if (!aiKeys.every((k) => ['baseUrl', 'proxyToken', ...(h.profileEditor ? ['editorToken', 'profileEditorToken'] : [])].includes(k))) {
+        return j({ ok: false, error: 'ice_config_invalid' }, 409);
+      }
       h.pushed = JSON.parse(body);
       return j({ ok: true, state: 'accepted' });
     }
@@ -788,5 +803,95 @@ describe('AWS restart route registration', () => {
     expect((await worker.fetch(await signed('POST', path, body, claims({ leaseEpoch: 99 })), e)).status).toBe(502);
     expect((await worker.fetch(await signed('POST', path, JSON.stringify({ requestId: 'a'.repeat(64), action: 'exec' })), e)).status).toBe(400);
     expect(host.paths).toHaveLength(6);
+  });
+});
+
+describe('AWS private Code workbench (staging Profile Builder) through the real routes', () => {
+  const PUSER = '0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a';
+  const PSID = 'guac-0a0a0a0a0a0a4a0a-0b0b0b0b0b0b4b0b';
+  const BOOT = '11111111-1111-4111-8111-111111111111';
+  const pclaims = (over: Partial<PreviewTokenV2Claims> = {}) => claims({ userId: PUSER, sandboxId: PSID, ...over });
+  const stage = { AWS_ROUTING_ENABLED: '1', SANDBOX_NEKO_TURN_KEY_ID: 'turn-key-id', SANDBOX_NEKO_TURN_API_TOKEN: 'turn-api-token',
+    EZIL_PROFILE_EDITOR_ADMISSION: 'enabled', EZIL_OS_BRIDGE_URL: 'https://os-staging.ezil.work', EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'staging' };
+  const codeHost = `https://aws-8443-${PSID}-aws.ezil.work`;
+
+  /** Tunnel for this epoch, then one Code/desktop open that pushes this boot's config. */
+  async function boot(over: Record<string, unknown> = {}, host: Partial<FakeHost> = {}) {
+    const e = env({ ...stage, ...over });
+    const tunnel = JSON.stringify({ ...JSON.parse(tunnelBody), sandboxId: PSID });
+    expect((await worker.fetch(await signed('POST', '/internal/aws/tunnels', tunnel, pclaims()), e)).status).toBe(200);
+    const h = installAwsHost({ sid: PSID, bootId: BOOT, configured: true, desktop: 'running', ice: 'applied', aiConfigured: false, ...host });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', JSON.stringify({ userId: PUSER, projectId: CID }), pclaims()), e)).status).toBe(503);
+    const ns = (e as { AWS_TUNNELS: { get(id: string): AwsTunnelRegistry } }).AWS_TUNNELS;
+    const rec = (await (await ns.get(PSID).fetch(new Request('https://aws-tunnels/get'))).json() as { record: { aiProxyNonce: string } }).record;
+    return { e, h, nonce: rec.aiProxyNonce };
+  }
+  async function admit(e: unknown, purpose = 'universe-profile-agent-v1', c = pclaims()) {
+    const path = `/sandbox/${PSID}/profile-editor-admission`;
+    const raw = JSON.stringify({ purpose });
+    const token = await mintPreviewTokenV2(SECRET, c, { method: 'POST', path, body: raw });
+    const res = await worker.fetch(new Request(`https://api-desktop-staging.ezil.work${path}`, { method: 'POST', body: raw,
+      headers: { 'x-ezil-auth': token, 'content-type': 'application/json' } }), e as never);
+    return [res.status, await res.json()] as const;
+  }
+  const grantRead = (e: unknown, token: string) => worker.fetch(new Request(`${codeHost}/editor-bridge/v1/profile-grant`,
+    { headers: { authorization: `Bearer ${token}` } }), e as never);
+  const sync = (e: unknown, token: string, ownerId: string) => worker.fetch(new Request(`${codeHost}/editor-bridge/v1/sync`,
+    { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ ownerId }) }), e as never);
+
+  it('boot token at the trusted push, then GET and sync only after the OS-signed owner admission for this epoch', async () => {
+    const { e, h, nonce } = await boot({}, { profileEditor: true });
+    const token = await deriveEditorBridgeToken(SECRET, PSID, privateEditorNonce(nonce));
+    expect(h.pushed!.ai).toEqual({ baseUrl: `${codeHost}/ai/v1`, proxyToken: await deriveAiProxyToken(SECRET, PSID, nonce), profileEditorToken: token });
+    // Dormant: the token alone opens nothing.
+    expect((await grantRead(e, token)).status).toBe(404);
+    expect((await sync(e, token, 'unattended.agent-1')).status).toBe(404);
+
+    const t0 = Date.now();
+    const [status, first] = await admit(e);
+    expect(status).toBe(200);
+    expect(first).toMatchObject({ ok: true, requiresRestart: true });
+    expect((first as { expiresAt: number }).expiresAt).toBeGreaterThanOrEqual(t0 + 60 * 60_000 - 1_000);
+    h.profileEditorConfigured = true;
+    const [, again] = await admit(e);
+    expect(again).toMatchObject({ ok: true, requiresRestart: false });
+
+    const read = await grantRead(e, token);
+    expect([read.status, read.headers.get('cache-control')]).toEqual([200, 'no-store']);
+    expect(await read.json()).toEqual({ expiresAt: (again as { expiresAt: number }).expiresAt });
+    expect((await sync(e, token, 'unattended.agent-1')).status).toBe(200);
+    expect(h.osCalls).toEqual(['POST /api/editor-bridge/v1/sync']);
+    expect((await sync(e, token, 'window-1')).status).toBe(403);
+    // Neither the standard bridge token (not a static target) nor the AI token is accepted.
+    for (const other of [await deriveEditorBridgeToken(SECRET, PSID, nonce), await deriveAiProxyToken(SECRET, PSID, nonce)]) {
+      expect((await grantRead(e, other)).status).toBe(404);
+      expect((await sync(e, other, 'unattended.agent-1')).status).toBe(401);
+    }
+    expect(h.osCalls).toHaveLength(1);
+    expect(h.bad).toEqual([]);
+  });
+
+  it('refuses the attended purpose, other placements and a missing live epoch; nothing reaches the host or OS', async () => {
+    const { e, h } = await boot({}, { profileEditor: true });
+    const before = h.paths.length;
+    expect(await admit(e, 'universe-profile-editor-v1')).toEqual([403, { ok: false }]);
+    expect(await admit(e, 'universe-profile-agent-v1', pclaims({ leaseEpoch: 3 }))).toEqual([502, { ok: false, error: 'aws_origin_unavailable' }]);
+    expect(await admit(e, 'universe-profile-agent-v1', pclaims({ ts: Date.now() - 120_000 }))).toEqual([403, { ok: false }]);
+    expect(h.paths.length).toBe(before);
+    expect(h.osCalls ?? []).toEqual([]);
+  });
+
+  it('an older AMI host gets no token (its push still succeeds) and its admission is refused as unsupported', async () => {
+    const { e, h, nonce } = await boot();
+    expect(Object.keys(h.pushed!.ai!).sort()).toEqual(['baseUrl', 'proxyToken']);
+    expect(await admit(e)).toEqual([409, { ok: false, error: 'profile_editor_host_unsupported' }]);
+    expect((await grantRead(e, await deriveEditorBridgeToken(SECRET, PSID, privateEditorNonce(nonce)))).status).toBe(404);
+  });
+
+  it('with the staging flag off: no token, admission 404, bridge 404', async () => {
+    const { e, h, nonce } = await boot({ EZIL_PROFILE_EDITOR_ADMISSION: undefined }, { profileEditor: true });
+    expect(Object.keys(h.pushed!.ai!).sort()).toEqual(['baseUrl', 'proxyToken']);
+    expect(await admit(e)).toEqual([404, { ok: false }]);
+    expect((await grantRead(e, await deriveEditorBridgeToken(SECRET, PSID, privateEditorNonce(nonce)))).status).toBe(404);
   });
 });
