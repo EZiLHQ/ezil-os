@@ -292,3 +292,10 @@ export function fixtureReleaseRegistry46() {
     const release152 = { ...f.release151, amiId: 'ami-00000000000000046', recipeVersion: '1.0.52', createdAt: '2026-11-15T09:00:00.000Z' };
     return { ...f, release152, retained: [...f.retained, release152] };
 }
+
+/** Synthetic forty-seventh record extending the same retained prefix. */
+export function fixtureReleaseRegistry47() {
+    const f = fixtureReleaseRegistry46();
+    const release153 = { ...f.release152, amiId: 'ami-00000000000000047', recipeVersion: '1.0.53', createdAt: '2026-11-15T10:00:00.000Z' };
+    return { ...f, release153, retained: [...f.retained, release153] };
+}
