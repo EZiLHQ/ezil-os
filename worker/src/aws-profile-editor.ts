@@ -18,6 +18,9 @@ import { PROFILE_EDITOR_TTL_MS } from './profile-editor-admission';
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { 'cache-control': 'no-store' } });
 
+/** The admission's host status read: OS gives the whole call 5 s, so a slow host answers our 503, never OS's abort. */
+export const AWS_PROFILE_ADMISSION_STATUS_TIMEOUT_MS = 3_000;
+
 /**
  * The `ai` fields one config push adds for this boot's nonce: the dormant boot token, only while
  * the staging flag is on and only to a host that reported it accepts the key in the status read

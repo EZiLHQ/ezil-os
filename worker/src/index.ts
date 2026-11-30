@@ -77,7 +77,7 @@ import { awsPreviewSurface, awsRoutingEnabled, handleAwsBrowserHost, handleAwsPr
 import { AwsTunnelRegistry, lookupAwsTunnel, lookupAwsTunnelForBrowser, routeAwsTunnels, verifyAwsTunnelOrigin, REGISTRY_PATHS, type RegistryFor } from './aws-tunnels';
 // The streamed desktop's TURN relay on an AWS host (no inbound rule): config push + in-place renewal.
 import { awsCodeServerAnswers, awsRelayRefresh, awsScreenDesktop, ensureAwsDesktop, ensureAwsDesktopConfig, readAwsDesktopStatus, type RelayMint, type ScreenDesktop } from './aws-ice';
-import { awsPrivateEditorGrant, awsProfileEditorBootToken, handleAwsProfileEditorAdmission } from './aws-profile-editor';
+import { AWS_PROFILE_ADMISSION_STATUS_TIMEOUT_MS, awsPrivateEditorGrant, awsProfileEditorBootToken, handleAwsProfileEditorAdmission } from './aws-profile-editor';
 // Not exported from here: workerd treats every named export of the entry module as a handler.
 import { recoverableStalePreview } from './stale-preview';
 // Per-tab Code folder continuity: the lexical plan, the restored-folder compose and the URL guard (no filesystem).
@@ -4802,7 +4802,8 @@ async function handleAwsProfileAdmission(env: Env, request: Request, target: str
     const { record, zone } = aws;
     return await handleAwsProfileEditorAdmission({
       record, claims: verifiedV2Claims.get(request), nowMs: Date.now(),
-      readStatus: () => readAwsDesktopStatus(record, zone, (input, init) => fetch(input, init), Math.floor(Date.now() / 1000)),
+      readStatus: () => readAwsDesktopStatus(record, zone, (input, init) => fetch(input, init), Math.floor(Date.now() / 1000),
+        AWS_PROFILE_ADMISSION_STATUS_TIMEOUT_MS),
       storeGrant: async (grant) => {
         const res = await registry(record.sandboxId).fetch(new Request(`https://aws-tunnels${REGISTRY_PATHS.profileGrant}`, {
           method: 'POST', body: JSON.stringify(grant),

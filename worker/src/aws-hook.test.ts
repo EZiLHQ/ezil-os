@@ -104,6 +104,8 @@ interface FakeHost {
   profileEditor?: boolean; profileEditorConfigured?: boolean;
   /** The sandbox this host serves (default SID); OS bridge forwards it received. */
   sid?: string; osCalls?: string[];
+  /** The status read never answers (until the caller's own timeout aborts it). */
+  statusHang?: boolean;
 }
 function installAwsHost(over: Partial<FakeHost> = {}): FakeHost {
   const h: FakeHost = { configured: false, desktop: 'absent', ice: 'none', relayExpiresAt: Date.now() + 1_200_000,
@@ -133,6 +135,9 @@ function installAwsHost(over: Partial<FakeHost> = {}): FakeHost {
     if (url.pathname.startsWith('/__ezil/control/restart-desktop/')) return j({ ok: true, state: 'restart_requested' });
     if (url.pathname === '/__p/8443/healthz') return h.codeUp ? j({ status: 'alive' }) : j({ ok: false, error: 'desktop_unreachable' }, 502);
     // Like the host: the held config's expiry once one was pushed (agent.py _desktop_status).
+    if (url.pathname === '/__ezil/control/desktop' && h.statusHang) {
+      return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal!.reason)));
+    }
     if (url.pathname === '/__ezil/control/desktop') return j({ ok: true, configured: h.configured, expiresAt: h.pushed?.expiresAt ?? null, desktop: h.desktop, ice: h.ice, bootId: h.bootId, aiConfigured: h.aiConfigured,
       ...(h.profileEditor ? { profileEditor: true, profileEditorConfigured: h.profileEditorConfigured === true } : {}) });
     if (url.pathname.startsWith('/__ezil/control/ice/')) {
@@ -879,6 +884,15 @@ describe('AWS private Code workbench (staging Profile Builder) through the real 
     expect(await admit(e, 'universe-profile-agent-v1', pclaims({ ts: Date.now() - 120_000 }))).toEqual([403, { ok: false }]);
     expect(h.paths.length).toBe(before);
     expect(h.osCalls ?? []).toEqual([]);
+  });
+
+  it('a host whose status read hangs answers a retryable 503 inside OS\'s 5 s admission budget, storing nothing', async () => {
+    const { e, h, nonce } = await boot({}, { profileEditor: true });
+    h.statusHang = true;
+    const started = Date.now();
+    expect(await admit(e)).toEqual([503, { ok: false }]);
+    expect(Date.now() - started).toBeLessThan(4_500);
+    expect((await grantRead(e, await deriveEditorBridgeToken(SECRET, PSID, privateEditorNonce(nonce)))).status).toBe(404);
   });
 
   it('an older AMI host gets no token (its push still succeeds) and its admission is refused as unsupported', async () => {
