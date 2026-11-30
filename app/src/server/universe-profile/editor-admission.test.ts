@@ -109,7 +109,9 @@ describe('signed staging editor admission', () => {
             [Response.json({ ok: false }, { status: 502 }), { state: 'refused', reason: 'editor_admission_unavailable' }],
             [Response.json({ ok: false, error: 'profile_editor_host_unsupported' }, { status: 409 }), { state: 'refused', reason: 'editor_host_unsupported' }],
             [Response.json({ ok: false }, { status: 403 }), { state: 'refused', reason: 'editor_admission_refused' }],
-            [Response.json({ ok: false }, { status: 503 }), { state: 'refused', reason: 'editor_admission_unavailable' }],
+            [Response.json({ ok: false, error: 'aws_origin_starting' }, { status: 503 }), { state: 'pending' }],
+            [Response.json({ ok: false }, { status: 503 }), { state: 'pending' }],
+            [Response.json({ ok: false }, { status: 500 }), { state: 'refused', reason: 'editor_admission_unavailable' }],
             [Response.json({ ok: true, expiresAt: 1, requiresRestart: false }), { state: 'refused', reason: 'editor_admission_unavailable' }],
             [new Response('not json', { status: 200 }), { state: 'refused', reason: 'editor_admission_unavailable' }],
         ];
