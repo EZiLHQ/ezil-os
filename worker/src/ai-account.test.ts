@@ -5,7 +5,8 @@ import { readAiAccountBalance } from './ai-account';
 const owner = 'abcdef01-2345-6789-abcd-ef0123456789';
 const samePrefix = 'abcdef01-2345-6789-aaaa-aaaaaaaaaaaa';
 const sandboxId = 'guac-abcdef0123456789-fedcba9876543210';
-const credential = (sub: string, expires = Date.now() / 1000 + 3600) => ({
+const fixtureExpiry = Math.floor(Date.now() / 1000) + 3600;
+const credential = (sub: string, expires = fixtureExpiry) => ({
   boot: 'fixture-boot',
   creditsRelay: 'none' as const,
   token: 'e30.' + Buffer.from(JSON.stringify({ sub, exp: expires, role: 'authenticated' })).toString('base64url') + '.fixture',
