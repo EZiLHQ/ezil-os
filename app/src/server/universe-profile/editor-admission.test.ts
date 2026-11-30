@@ -104,7 +104,7 @@ describe('signed staging editor admission', () => {
         expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), secret, { method: 'POST', path: route, body: String(init!.body) }))
             .toMatchObject({ ok: true, claims: { userId, computerId, provider: 'aws-ec2', store: '', generation: 4, leaseEpoch: 9 } });
         const answers: [Response, unknown][] = [
-            [reply(true), { state: 'refused', reason: 'editor_owner_restart_required' }],
+            [reply(true), { state: 'refused', reason: 'editor_runtime_upgrade_pending' }],
             [Response.json({ ok: false, error: 'aws_origin_unavailable' }, { status: 502 }), { state: 'pending' }],
             [Response.json({ ok: false }, { status: 502 }), { state: 'refused', reason: 'editor_admission_unavailable' }],
             [Response.json({ ok: false, error: 'profile_editor_host_unsupported' }, { status: 409 }), { state: 'refused', reason: 'editor_host_unsupported' }],

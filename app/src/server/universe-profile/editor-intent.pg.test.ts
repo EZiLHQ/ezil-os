@@ -353,7 +353,7 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         expect((await rowsFor(mcpKey))[0]).toMatchObject({ client_id: CLIENT, input_digest: digest({ computerId: ids.a1 }) });
     });
 
-    it.each(['admitted', 'host_unsupported', 'ordinary'] as const)(
+    it.each(['admitted', 'host_unsupported', 'old_guest', 'ordinary'] as const)(
         'resumes a signed start and its original AWS image job after the request ends: %s', async outcome => {
         vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
         vi.stubEnv('EZIL_AWS_ENROLL_URL', OS + '/api/compute/aws/enroll');
@@ -401,14 +401,21 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             expect((await replay()).body).toMatchObject({ status: 'starting', editorAdmission: 'pending' });
             expect(admissions).toHaveLength(1);
         }
+        if (outcome === 'old_guest') {
+            replies.push(() => Response.json({ ok: true, expiresAt: Date.now() + 3_600_000, requiresRestart: true }));
+        }
         if (outcome === 'host_unsupported') {
             replies.push(() => Response.json({ error: 'profile_editor_host_unsupported' }, { status: 409 }));
         }
         await tick();
         const completed = await replay();
-        const expected = outcome === 'admitted' ? { reason: null, editorAdmission: 'admitted' }
-            : outcome === 'host_unsupported' ? { reason: 'editor_host_unsupported', editorAdmission: 'none' } : {};
-        expect(completed.body).toMatchObject({ status: 'running', ...expected });
+        const expected = {
+            admitted: { reason: null, editorAdmission: 'admitted' },
+            host_unsupported: { reason: 'editor_host_unsupported', editorAdmission: 'none' },
+            old_guest: { reason: 'editor_runtime_upgrade_pending', editorAdmission: 'pending', nextAction: { kind: 'await_fresh_start' } },
+            ordinary: {},
+        };
+        expect(completed.body).toMatchObject({ status: 'running', ...expected[outcome] });
         expect((await rowsFor(key))).toHaveLength(1);
         expect(calls.filter(call => call === 'boot')).toHaveLength(1);
         expect(firstDispatches).toBe(1);
