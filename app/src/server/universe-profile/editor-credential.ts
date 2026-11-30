@@ -15,8 +15,11 @@
 import type { AiCredentialPushResult } from '@/server/lib/ai-credential';
 import type { EnrollEditorCredential } from '@/server/computer-start/start';
 
-/** One budget for the whole chain, inside Universe's 10 s client timeout beside the admission call. */
-export const EDITOR_CREDENTIAL_BUDGET_MS = 6_000;
+/**
+ * One budget for the whole chain, no longer than the admission call beside it (5 s), so a cold editor start (row, gate
+ * and pin, this, then the 2 s early-boot race) stays inside Universe's 10 s client timeout.
+ */
+export const EDITOR_CREDENTIAL_BUDGET_MS = 5_000;
 
 export type MintOutcome = { ok: true; accessToken: string } | { ok: false; reason: 'ai_identity_mismatch' | 'ai_credential_unavailable' };
 
