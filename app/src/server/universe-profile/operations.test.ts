@@ -56,6 +56,7 @@ describe('Universe profile operations', () => {
             ['starting', CLOUDFLARE_WAKE_DISPATCHED, 'admitted'],
             ['starting', null, 'pending'],
             ['starting', 'editor_admission_pending', 'pending'],
+            ['starting', 'editor_runtime_upgrade_pending', 'pending'],
             ['failed', 'editor_runtime_upgrade_pending', 'pending'],
             ['running', 'editor_host_unsupported', 'none'],
             ['running', 'editor_owner_restart_required', 'none'],

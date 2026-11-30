@@ -21,6 +21,7 @@ import * as schema from '@/server/db/schema';
 import type { StartPort } from '@/server/computer-start/start';
 
 import { verifyPreviewTokenV2 } from '../../../../worker/src/hmac';
+import { CLOUDFLARE_WAKE_DISPATCHED } from '../agent-session/control-store';
 import { ensureTestSchema } from '../agent-session/pg-test-schema';
 import { bodyDigest, PRESENTER_AUDIENCE, PRESENTER_ISSUER, PRESENTER_TYPE, SUBJECT_ISSUER } from './presenter';
 
@@ -346,11 +347,18 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
     it('a running pre-upgrade Cloudflare boot: the explicit request is pending and boots nothing; a later new-key request admits it cold', async () => {
         port.state = 'RUNNING';
         replies.push(() => Response.json({ ok: true, expiresAt: Date.now() + 3_600_000, requiresRestart: true }));
-        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body).toEqual({
-            computerId: ids.a1, status: 'failed', reason: 'editor_runtime_upgrade_pending', editorAdmission: 'pending',
+        const key = randomUUID();
+        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, key)).body).toEqual({
+            computerId: ids.a1, status: 'starting', reason: 'editor_runtime_upgrade_pending', editorAdmission: 'pending',
             nextAction: { kind: 'await_fresh_start', guidance: expect.any(String) } });
         // Metadata only: routing, the allowance read, the pin and the admission. Nothing woken, booted, restarted or metered.
         expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker']);
+        // The pending row is inert: the cold-start sweep and its observer select only `cloudflare_wake_dispatched` rows.
+        // (The sweep itself is global, so running it here would claim other suites' rows in the shared database.)
+        const [row] = await rowsFor(key);
+        expect(row).toEqual({ client_id: PRESENTER_ISSUER, input_digest: digest({ computerId: ids.a1, forEditor: true }),
+            status: 'starting', reason: 'editor_runtime_upgrade_pending' });
+        expect(row!.reason).not.toBe(CLOUDFLARE_WAKE_DISPATCHED);
 
         // The attended path keeps its owner action for the same Worker answer.
         calls.length = 0;
