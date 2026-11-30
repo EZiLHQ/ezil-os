@@ -3,7 +3,7 @@ import {
     BROWSER_CONTROL_PROCEDURE, BROWSER_CONTROL_SCOPE, BROWSER_PAGE_PROCEDURE, BROWSER_PAGE_SCOPE,
     BROWSER_UI_REQUEST_MAX_BYTES, browserSessionRequest, browserObserveSuccess, browserRuntimeFailure,
     browserUiSuccess, browserUiFailure, profilePublicPageSuccess, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_PROCEDURE, profileBrowserRequest,
-    type BrowserSessionRequest, type BrowserUiRequest, type ProfileBrowserRequest,
+    type BrowserSessionRequest, type ProfileBrowserRequest,
 } from './contract';
 
 type Principal = { userId: string; clientId: string };
@@ -68,7 +68,7 @@ export async function handleBrowserObserve(request: Request, deps: Dependencies)
     } catch {
         return fail('browser_invalid_request', 400);
     }
-    const ui = 'action' in input ? input as BrowserUiRequest | ProfileBrowserRequest : null;
+    const ui = 'action' in input ? input as Extract<BrowserSessionRequest | ProfileBrowserRequest, { action: unknown }> : null;
     const modern = ui !== null;
     const publicOpen = deps.profileOpen && ui?.action.kind === 'open_public_url';
     const publicRead = deps.profileOpen && ui?.action.kind === 'read_public_page';

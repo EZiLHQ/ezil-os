@@ -210,9 +210,10 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
                     action: { kind: 'read_public_page' }, browserSessionId: String(input.browserSessionId),
                 }), publicPage);
             }
-            return receiverReply(await deps.browserObserve(String(input.computerId),
-                input.browserSessionId === undefined ? {} : { browserSessionId: String(input.browserSessionId) }),
-            body => ({
+            const fixed = input.browserSessionId === undefined
+                ? await deps.browserObserve(String(input.computerId), {})
+                : await deps.browserProfileOpen(String(input.computerId), { browserSessionId: String(input.browserSessionId) });
+            return receiverReply(fixed, body => ({
                 observed: text(body.observed), profileHeadingVisible: body.profileHeadingVisible === true,
                 browserSessionId: text(body.browserSessionId), expiresAt: text(body.expiresAt), universeIdentity: 'unverified',
             }));

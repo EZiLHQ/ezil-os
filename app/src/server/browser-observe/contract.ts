@@ -37,6 +37,7 @@ export const profileBrowserRequest = z.union([
         requestId, browserSessionId: sessionId.optional(),
     }).strict(),
     z.object({ action: z.object({ kind: z.literal('read_public_page') }).strict(), browserSessionId: sessionId }).strict(),
+    z.object({ browserSessionId: sessionId }).strict(),
 ]);
 export type ProfileBrowserRequest = z.infer<typeof profileBrowserRequest>;
 export const profilePublicPageSuccess = z.object({

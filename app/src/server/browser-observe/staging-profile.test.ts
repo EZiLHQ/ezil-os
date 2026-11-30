@@ -80,6 +80,21 @@ describe('staging first-party desktop browser dispatch', () => {
         expect((await stagingProfileBrowserOpen(request(actions[1]), verify)).status).toBe(503);
     });
 
+    it('signs the retained fixed-tab read as the first-party presenter on AWS, refusing detached or different handles', async () => {
+        const browserSessionId = 'f'.repeat(43);
+        const page = { ok: true, observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified',
+            browserSessionId, expiresAt: new Date(Date.now() + 120000).toISOString() };
+        vi.stubEnv('EZIL_DELEGATED_BROWSER_OBSERVE', 'disabled');
+        mocks.profileTarget.mockResolvedValue({ ...target, aws: { generation: 4, leaseEpoch: 9 } });
+        expect((await stagingProfileBrowserOpen(request({}), verify)).status).toBe(400);
+        fetcher.mockResolvedValueOnce(Response.json(page));
+        expect(await (await stagingProfileBrowserOpen(request({ browserSessionId }), verify)).json()).toEqual(page);
+        expect(JSON.parse(String(fetcher.mock.lastCall![1]!.body))).toEqual({ binding: target.binding, browserSessionId });
+        expect(mocks.target).not.toHaveBeenCalled();
+        fetcher.mockResolvedValueOnce(Response.json({ ...page, browserSessionId: 'x'.repeat(43) }));
+        expect((await stagingProfileBrowserOpen(request({ browserSessionId }), verify)).status).toBe(503);
+    });
+
     it('binds the AWS profile browser to the exact owner, computer, payload and current AWS lease', async () => {
         const browserSessionId = 'p'.repeat(43);
         const action = { action: { kind: 'read_public_page' }, browserSessionId };

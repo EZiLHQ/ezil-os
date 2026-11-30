@@ -147,6 +147,17 @@ describe('Universe profile operations', () => {
         expect((await runOperation('browser.observe', { computerId: COMPUTER }, null, value)).body)
             .toMatchObject({ observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' });
     });
+    it('reads a retained Profile Builder handle through the private presenter while preserving detached Cloudflare observe', async () => {
+        const { value } = deps({});
+        const browserSessionId = 'a'.repeat(43);
+        expect((await runOperation('browser.observe', { computerId: COMPUTER, browserSessionId }, null, value)).body)
+            .toMatchObject({ observed: 'profile_builder', browserSessionId });
+        expect(value.browserProfileOpen).toHaveBeenCalledWith(COMPUTER, { browserSessionId });
+        expect(value.browserObserve).not.toHaveBeenCalled();
+        await runOperation('browser.observe', { computerId: COMPUTER }, null, value);
+        expect(value.browserObserve).toHaveBeenCalledWith(COMPUTER, {});
+    });
+
     it('opens an owner-supplied public URL and binds the next navigation and read to the private tab', async () => {
         const browserSessionId = 'p'.repeat(43);
         const page = { observed: 'public_page', url: 'https://example.com/', title: 'Example Domain',
