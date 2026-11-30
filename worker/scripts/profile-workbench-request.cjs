@@ -50,13 +50,30 @@ async function decide(dir, env, fetchImpl = fetch, now = Date.now) {
   const url = statusUrl(env.EZIL_AI_BASE_URL);
   const token = env.EZIL_PROFILE_EDITOR_BOOT_TOKEN || '';
   if (!url || !/^[a-f0-9]{64}$/.test(token)) return { mode: 'off' };
-  const response = await fetchImpl(url, { headers: { authorization: 'Bearer ' + token }, redirect: 'error',
-    cache: 'no-store', signal: AbortSignal.timeout(3000) });
+  let response;
+  try {
+    response = await fetchImpl(url, { headers: { authorization: 'Bearer ' + token }, redirect: 'error',
+      cache: 'no-store', signal: AbortSignal.timeout(3000) });
+  } catch {
+    return { mode: 'unreachable' };
+  }
+  if (response.status === 429 || response.status >= 500) return { mode: 'unreachable' };
   if (response.status !== 200) return { mode: 'off' };
   const { expiresAt } = await response.json();
   const time = now();
   return Number.isSafeInteger(expiresAt) && expiresAt > time && expiresAt <= time + lifetime + 60_000
     ? { mode: 'request', expiresAt } : { mode: 'off' };
+}
+
+// A transient outage can interrupt an in-flight agent turn. Keep only the live window
+// that already received this grant, for at most 45 seconds after a successful check.
+function recentlyVerified(receipt, now = Date.now()) {
+  try {
+    const checkedAt = fs.statSync(receipt).mtimeMs;
+    const expiresAt = Number(fs.readFileSync(receipt, 'utf8'));
+    return checkedAt <= now + 1000 && checkedAt >= now - 45_000
+      && Number.isSafeInteger(expiresAt) && expiresAt > now && expiresAt <= now + lifetime + 60_000;
+  } catch { return false; }
 }
 
 // Platform defaults are regenerated on boot. Carry only explicit negative remote settings
@@ -99,9 +116,16 @@ function preserveMachineDenials(action, machine, saved, seed) {
 if (require.main === module && ['seed', 'capture'].includes(process.argv[2])) {
   preserveMachineDenials(...process.argv.slice(2));
 } else if (require.main === module) {
-  const [dir, stateDir, action] = process.argv.slice(2);
+  const [dir, stateDir, action, liveWindow] = process.argv.slice(2);
   const receipt = path.join(stateDir, 'profile-request-expires');
   decide(dir, process.env).catch(() => ({ mode: 'off' })).then(result => {
+    if (result.mode === 'unreachable') {
+      if (action === 'run' && liveWindow === 'request' && recentlyVerified(receipt)) {
+        process.stdout.write('request');
+        return;
+      }
+      result = {mode: 'off'};
+    }
     if (action === 'run') {
       // Only the root-owned supervisor directory contains this non-secret receipt. The Worker
       // separately verifies the current boot credential and signed owner grant on EVERY sync.
