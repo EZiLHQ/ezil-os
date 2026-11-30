@@ -10,9 +10,18 @@ export const BROWSER_STAGING_WORKER = 'https://api-desktop-staging.ezil.work';
 export const PROFILE_BROWSER_ORIGIN = 'https://universe-staging.ezil.work';
 export const PROFILE_BROWSER_URL = PROFILE_BROWSER_ORIGIN + '/builder/profile-builder';
 export const PROFILE_BROWSER_PROCEDURE = 'universeProfile.openBrowser';
-export const BROWSER_PUBLIC_RESULT_MAX_BYTES = 8192;
+/** Public tab reply caps (the Worker's are the same): a page projection, or the one capture that carries an image. */
+export const BROWSER_PUBLIC_RESULT_MAX_BYTES = 16_384;
+export const BROWSER_PUBLIC_CAPTURE_MAX_BYTES = 98_304;
 const requestId = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 export const sessionId = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+/** The public tab's own per-handle refs: never the desktop tab's 22-character refs. */
+export const publicElementRef = z.string().regex(/^e(?:[1-9]|1[0-6])$/);
+/** The sidecar's control-text rule. */
+export const publicControlText = z.string().min(1).max(80).regex(/^[\p{L}\p{N} .,!?'_-]+$/u);
+const publicLabel = z.string().min(1).max(80)
+    .refine(value => !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(value) && value === value.replace(/\s+/gu, ' ').trim());
+const base64Jpeg = z.string().min(4).max(80_000).regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/);
 
 /** Public DNS names only. The browser egress proxy independently checks DNS answers and pins each connection. */
 export function profilePublicUrl(value: string): URL | undefined {
@@ -37,17 +46,40 @@ export const profileBrowserRequest = z.union([
         requestId, browserSessionId: sessionId.optional(),
     }).strict(),
     z.object({ action: z.object({ kind: z.literal('read_public_page') }).strict(), browserSessionId: sessionId }).strict(),
+    // Element actions act on the retained tab's own handle and may rotate it; a capture is a read and never does.
+    z.object({
+        action: z.object({ kind: z.literal('click_public_element'), ref: publicElementRef }).strict(),
+        requestId, browserSessionId: sessionId,
+    }).strict(),
+    z.object({
+        action: z.object({ kind: z.literal('type_public_element'), ref: publicElementRef, text: publicControlText }).strict(),
+        requestId, browserSessionId: sessionId,
+    }).strict(),
+    z.object({ action: z.object({ kind: z.literal('capture_public_page') }).strict(), browserSessionId: sessionId }).strict(),
     z.object({ browserSessionId: sessionId }).strict(),
 ]);
 export type ProfileBrowserRequest = z.infer<typeof profileBrowserRequest>;
+const publicPageUrl = z.string().refine(value => {
+    const url = profilePublicUrl(value);
+    return !!url && url.origin + url.pathname === value;
+});
+export const profilePublicElements = z.array(z.object({
+    ref: publicElementRef, kind: z.enum(['link', 'text_input']), label: publicLabel,
+}).strict()).max(16).refine(list => new Set(list.map(item => item.ref)).size === list.length);
 export const profilePublicPageSuccess = z.object({
     ok: z.literal(true), observed: z.literal('public_page'), browserSessionId: sessionId,
     expiresAt: z.string().datetime({ precision: 3 }),
-    url: z.string().refine(value => {
-        const url = profilePublicUrl(value);
-        return !!url && url.origin + url.pathname === value;
-    }),
+    url: publicPageUrl,
     title: z.string().max(120), text: z.string().max(600),
+    // A sidecar from before element actions sends none; that page simply has nothing to act on.
+    elements: profilePublicElements.default([]),
+}).strict();
+/** The only public tab result that may carry an image: no page text, no elements. */
+export const profilePublicCaptureSuccess = z.object({
+    ok: z.literal(true), observed: z.literal('public_page'), browserSessionId: sessionId,
+    expiresAt: z.string().datetime({ precision: 3 }),
+    url: publicPageUrl, title: z.string().max(120),
+    image: z.object({ mime: z.literal('image/jpeg'), data: base64Jpeg }).strict(),
 }).strict();
 
 export const browserObserveRequest = z.object({ browserSessionId: sessionId.optional() }).strict();
@@ -139,5 +171,6 @@ export const browserUiSuccess = browserObserveSuccess.extend({
 export const browserUiFailure = z.object({
     ok: z.literal(false),
     error: z.enum(['browser_page_unavailable', 'browser_session_stale', 'browser_unavailable',
-        'browser_action_unavailable', 'browser_action_uncertain', 'browser_action_conflict', 'browser_action_pending']),
+        'browser_action_unavailable', 'browser_action_uncertain', 'browser_action_conflict', 'browser_action_pending',
+        'browser_element_unavailable']),
 }).strict();

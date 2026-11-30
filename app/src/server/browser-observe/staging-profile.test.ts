@@ -56,7 +56,7 @@ describe('staging first-party desktop browser dispatch', () => {
         const browserSessionId = 'a'.repeat(43);
         const page = { ok: true, observed: 'public_page', browserSessionId,
             expiresAt: new Date(Date.now() + 120_000).toISOString(), url: 'https://example.com/' + 's'.repeat(350),
-            title: 'Example Domain', text: '頁'.repeat(600) };
+            title: 'Example Domain', text: '頁'.repeat(600), elements: [{ ref: 'e1', kind: 'link', label: 'Guide' }] };
         expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(2048);
         const actions = [
             { action: { kind: 'open_public_url', url: 'https://example.com/?view=all' }, requestId: input.requestId },
@@ -76,8 +76,48 @@ describe('staging first-party desktop browser dispatch', () => {
                 method: 'POST', path, body: String(init!.body),
             })).toMatchObject({ ok: true, claims: { sandboxId: target.sandboxId, userId: principal.userId, computerId } });
         }
-        fetcher.mockResolvedValueOnce(new Response(' '.repeat(8193) + JSON.stringify(page)));
+        fetcher.mockResolvedValueOnce(new Response(' '.repeat(16_385) + JSON.stringify(page)));
         expect((await stagingProfileBrowserOpen(request(actions[1]), verify)).status).toBe(503);
+    });
+
+    it('signs public element actions and captures with a page cap of 16 KiB and a capture cap of 96 KiB', async () => {
+        const browserSessionId = 'a'.repeat(43);
+        const requestId = input.requestId;
+        const expiresAt = new Date(Date.now() + 120_000).toISOString();
+        const page = { ok: true, observed: 'public_page', browserSessionId: 'r'.repeat(43), expiresAt, url: 'https://example.com/search',
+            title: 'Search', text: 'Results', elements: [{ ref: 'e1', kind: 'link', label: 'Back home' }] };
+        const shot = { ok: true, observed: 'public_page', browserSessionId, expiresAt, url: 'https://example.com/', title: 'Example',
+            image: { mime: 'image/jpeg', data: 'A'.repeat(80_000) } };
+        const path = '/sandbox/' + target.sandboxId + '/browser-observe';
+        const padded = (value: unknown, size: number) => {
+            const body = JSON.stringify(value);
+            return new Response(' '.repeat(size - Buffer.byteLength(body)) + body);
+        };
+        for (const [action, reply, cap] of [
+            [{ action: { kind: 'click_public_element', ref: 'e2' }, requestId, browserSessionId }, page, 16_384],
+            [{ action: { kind: 'type_public_element', ref: 'e3', text: 'docs search' }, requestId, browserSessionId }, page, 16_384],
+            [{ action: { kind: 'capture_public_page' }, browserSessionId }, shot, 98_304],
+        ] as const) {
+            expect((await stagingBrowserObserve(request(action), verify)).status).toBe(400);
+            fetcher.mockResolvedValueOnce(padded(reply, cap));
+            const response = await stagingProfileBrowserOpen(request(action), verify);
+            expect(response.status).toBe(200);
+            expect(await response.json()).toEqual(reply);
+            const [url, init] = fetcher.mock.lastCall!;
+            expect(String(url)).toBe(BROWSER_STAGING_WORKER + path);
+            expect(JSON.parse(String(init!.body))).toEqual({ binding: target.binding, ...action });
+            expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), 'test-secret', {
+                method: 'POST', path, body: String(init!.body),
+            })).toMatchObject({ ok: true, claims: { sandboxId: target.sandboxId, userId: principal.userId, computerId } });
+            fetcher.mockResolvedValueOnce(padded(reply, cap + 1));
+            const over = await stagingProfileBrowserOpen(request(action), verify);
+            expect(over.status).toBe(503);
+            expect(await over.json()).toEqual({ ok: false,
+                error: action.action.kind === 'capture_public_page' ? 'browser_unavailable' : 'browser_action_uncertain' });
+        }
+        // A page action never gets the capture allowance.
+        fetcher.mockResolvedValueOnce(padded(page, 16_385));
+        expect((await stagingProfileBrowserOpen(request({ action: { kind: 'read_public_page' }, browserSessionId: page.browserSessionId }), verify)).status).toBe(503);
     });
 
     it('signs the retained fixed-tab read as the first-party presenter on AWS, refusing detached or different handles', async () => {
@@ -99,7 +139,7 @@ describe('staging first-party desktop browser dispatch', () => {
         const browserSessionId = 'p'.repeat(43);
         const action = { action: { kind: 'read_public_page' }, browserSessionId };
         const page = { ok: true, observed: 'public_page', browserSessionId,
-            expiresAt: new Date(Date.now() + 120_000).toISOString(), url: 'https://example.com/', title: 'Example', text: '' };
+            expiresAt: new Date(Date.now() + 120_000).toISOString(), url: 'https://example.com/', title: 'Example', text: '', elements: [] };
         mocks.profileTarget.mockResolvedValue({ ...target, aws: { generation: 4, leaseEpoch: 9 } });
         fetcher.mockResolvedValueOnce(Response.json(page));
         expect(await (await stagingProfileBrowserOpen(request(action), verify)).json()).toEqual(page);

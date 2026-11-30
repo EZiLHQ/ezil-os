@@ -1,11 +1,13 @@
 import { mintPreviewTokenV2, PREVIEW_TOKEN_V2_HEADER } from '@/server/lib/compute/preview-token-v2';
 
 import { browserTestOrigins } from '../browser-open/contract';
-import { PROFILE_BROWSER_ORIGIN, BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_PUBLIC_RESULT_MAX_BYTES, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
+import { PROFILE_BROWSER_ORIGIN, BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_PUBLIC_CAPTURE_MAX_BYTES,
+    BROWSER_PUBLIC_RESULT_MAX_BYTES, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
 import { handleBrowserObserve, readSmallBody } from './receiver';
 import { resolveCloudflareBrowserTarget, resolveProfileBrowserTarget, type BrowserTarget } from './target';
 
 type Verify = (headers: Headers, input: string, procedure: string, scope: string) => Promise<{ userId: string; clientId: string } | null>;
+const PUBLIC_PAGE_ACTIONS = new Set<string>(['open_public_url', 'read_public_page', 'click_public_element', 'type_public_element']);
 
 /**
  * The staging browser observe/control receiver with its Worker hop, for any caller that brings its own `verify`: the
@@ -52,8 +54,9 @@ function stagingBrowserReceiver(request: Request, verify: Verify, profileOpen: b
                 return { ok: false, error: "browser_unavailable" };
             }
             const kind = 'action' in input ? input.action.kind : undefined;
-            const limit = profileOpen && (kind === 'open_public_url' || kind === 'read_public_page')
-                ? BROWSER_PUBLIC_RESULT_MAX_BYTES : !profileOpen && kind ? BROWSER_UI_RESULT_MAX_BYTES : 2048;
+            const limit = profileOpen && kind === 'capture_public_page' ? BROWSER_PUBLIC_CAPTURE_MAX_BYTES
+                : profileOpen && kind && PUBLIC_PAGE_ACTIONS.has(kind) ? BROWSER_PUBLIC_RESULT_MAX_BYTES
+                    : !profileOpen && kind ? BROWSER_UI_RESULT_MAX_BYTES : 2048;
             return JSON.parse(await readSmallBody(response, limit)) as unknown;
         },
     });

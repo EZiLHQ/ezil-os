@@ -166,7 +166,8 @@ describe('first-party Profile Builder desktop opener', () => {
     const publicOpen = { action: { kind: 'open_public_url', url: 'https://example.com/?q=test' }, requestId };
     const publicRead = { action: { kind: 'read_public_page' }, browserSessionId };
     const page = { ok: true, observed: 'public_page', browserSessionId, expiresAt: safe.expiresAt,
-        url: 'https://example.com/', title: 'Example Domain', text: 'Visible text.' };
+        url: 'https://example.com/', title: 'Example Domain', text: 'Visible text.',
+        elements: [{ ref: 'e1', kind: 'link', label: 'More information' }, { ref: 'e2', kind: 'text_input', label: 'Search docs' }] };
 
     it('confines public page requests and results to the first-party presenter on its own placement', async () => {
         const d = { ...deps(), controlEnabled: true };
@@ -200,6 +201,92 @@ describe('first-party Profile Builder desktop opener', () => {
             expect(await (await handleBrowserObserve(request(JSON.stringify(publicRead)), d)).json())
                 .toEqual({ ok: false, error: 'browser_unavailable' });
         }
+    });
+
+    it('reads a page from a sidecar without element actions as a page with no elements', async () => {
+        const d = { ...deps(), profileOpen: true };
+        d.verify.mockResolvedValue(builder);
+        const legacy = { ok: true, observed: 'public_page', browserSessionId, expiresAt: safe.expiresAt,
+            url: page.url, title: page.title, text: page.text };
+        d.observe.mockResolvedValue(legacy);
+        expect(await (await handleBrowserObserve(request(JSON.stringify(publicRead)), d)).json()).toEqual({ ...legacy, elements: [] });
+    });
+
+    const click = { action: { kind: 'click_public_element', ref: 'e1' }, requestId, browserSessionId };
+    const type = { action: { kind: 'type_public_element', ref: 'e2', text: 'docs search' }, requestId, browserSessionId };
+    const capture = { action: { kind: 'capture_public_page' }, browserSessionId };
+    const rotated = { ...page, browserSessionId: 'r'.repeat(43), url: 'https://example.com/search' };
+    const shot = { ok: true, observed: 'public_page', browserSessionId, expiresAt: safe.expiresAt, url: 'https://example.com/',
+        title: 'Example Domain', image: { mime: 'image/jpeg', data: '/9j/2Q==' } };
+
+    it('binds public click and type as handle-rotating mutations and a capture as a same-handle read', async () => {
+        const d = { ...deps(), profileOpen: true };
+        d.verify.mockResolvedValue(builder);
+        for (const value of [click, type]) {
+            d.observe.mockResolvedValueOnce(rotated);
+            const raw = JSON.stringify(value);
+            const response = await handleBrowserObserve(request(raw), d);
+            expect(response.status).toBe(200);
+            expect(await response.json()).toEqual(rotated);
+            expect(d.verify).toHaveBeenLastCalledWith(expect.any(Headers), 'EZIL-UNIVERSE-PROFILE-BROWSER/1\nPOST\n' + path + '\n' + raw,
+                'universeProfile.openBrowser', '');
+            expect(d.observe).toHaveBeenLastCalledWith(builder, computer, target, value);
+        }
+        d.observe.mockResolvedValueOnce(shot);
+        expect(await (await handleBrowserObserve(request(JSON.stringify(capture)), d)).json()).toEqual(shot);
+        expect(d.observe).toHaveBeenLastCalledWith(builder, computer, target, capture);
+        // Only a capture carries an image, and a capture never rotates the handle or carries page text.
+        for (const [value, output, error] of [
+            [capture, { ...shot, browserSessionId: 'r'.repeat(43) }, 'browser_unavailable'],
+            [capture, page, 'browser_unavailable'],
+            [capture, { ...shot, text: 'Visible text.' }, 'browser_unavailable'],
+            [capture, { ...shot, elements: page.elements }, 'browser_unavailable'],
+            [capture, { ...shot, image: { mime: 'image/png', data: '/9j/2Q==' } }, 'browser_unavailable'],
+            [capture, { ...shot, image: { mimeType: 'image/jpeg', base64: '/9j/2Q==' } }, 'browser_unavailable'],
+            [capture, { ...shot, image: { mime: 'image/jpeg', data: 'A'.repeat(80_004) } }, 'browser_unavailable'],
+            [click, shot, 'browser_action_uncertain'],
+            [click, { ...rotated, image: shot.image }, 'browser_action_uncertain'],
+            [type, { ...rotated, elements: [{ ref: 'e17', kind: 'link', label: 'Over' }] }, 'browser_action_uncertain'],
+            [type, { ...rotated, elements: [{ ref: 'a'.repeat(22), kind: 'link', label: 'Desktop ref' }] }, 'browser_action_uncertain'],
+            [type, { ...rotated, elements: [{ ref: 'e1', kind: 'button', label: 'Button' }] }, 'browser_action_uncertain'],
+            [type, { ...rotated, elements: [{ ref: 'e1', kind: 'link', label: 'two  spaces' }] }, 'browser_action_uncertain'],
+            [type, { ...rotated, elements: [{ ref: 'e1', kind: 'link', label: 'A' }, { ref: 'e1', kind: 'link', label: 'B' }] }, 'browser_action_uncertain'],
+            [type, { ...rotated, elements: Array.from({ length: 17 }, (_, i) => ({ ref: 'e' + (i % 16 + 1), kind: 'link', label: 'L' })) }, 'browser_action_uncertain'],
+            [publicRead, { ...page, elements: [{ ref: 'e1', kind: 'link', label: 'Guide', href: 'https://example.com/guide' }] }, 'browser_unavailable'],
+        ] as const) {
+            d.observe.mockResolvedValueOnce(output);
+            const response = await handleBrowserObserve(request(JSON.stringify(value)), d);
+            expect(response.status, JSON.stringify(output).slice(0, 120)).toBe(503);
+            expect(await response.json()).toEqual({ ok: false, error });
+        }
+        d.observe.mockRejectedValueOnce(new Error('no reply'));
+        expect(await (await handleBrowserObserve(request(JSON.stringify(click)), d)).json()).toEqual({ ok: false, error: 'browser_action_uncertain' });
+        d.observe.mockRejectedValueOnce(new Error('no reply'));
+        expect(await (await handleBrowserObserve(request(JSON.stringify(capture)), d)).json()).toEqual({ ok: false, error: 'browser_unavailable' });
+        for (const error of ['browser_element_unavailable', 'browser_action_unavailable', 'browser_session_stale', 'browser_action_conflict']) {
+            d.observe.mockResolvedValueOnce({ ok: false, error });
+            const response = await handleBrowserObserve(request(JSON.stringify(type)), d);
+            expect(response.status).toBe(409);
+            expect(await response.json()).toEqual({ ok: false, error });
+        }
+        d.observe.mockResolvedValueOnce({ ok: false, error: 'browser_page_unavailable' });
+        expect((await handleBrowserObserve(request(JSON.stringify(click)), d)).status).toBe(404);
+    });
+
+    it('refuses malformed element actions and captures before verifying, and keeps them off the MCP routes', async () => {
+        const d = { ...deps(), profileOpen: true };
+        for (const value of [
+            { ...click, browserSessionId: undefined }, { ...click, requestId: undefined }, { ...click, extra: true },
+            ...['e0', 'e17', 'e01', 'E1', 'a'.repeat(22)].map(ref => ({ ...click, action: { ...click.action, ref } })),
+            { ...click, action: { ...click.action, text: 'x' } }, { ...type, action: { kind: 'type_public_element', ref: 'e2' } },
+            ...['', 'x'.repeat(81), 'line\nbreak', '<b>', 'a/b'].map(text => ({ ...type, action: { ...type.action, text } })),
+            { ...capture, requestId }, { action: capture.action }, { ...capture, action: { ...capture.action, ref: 'e1' } },
+        ]) expect((await handleBrowserObserve(request(JSON.stringify(value)), d)).status, JSON.stringify(value)).toBe(400);
+        const mcp = { ...deps(), controlEnabled: true };
+        for (const value of [click, type, capture]) expect((await handleBrowserObserve(request(JSON.stringify(value)), mcp)).status).toBe(400);
+        expect(d.verify).not.toHaveBeenCalled();
+        expect(mcp.verify).not.toHaveBeenCalled();
+        expect(d.observe).not.toHaveBeenCalled();
     });
 
     it('refuses malformed private actions before verifying or dispatching', async () => {
