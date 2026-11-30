@@ -5,7 +5,7 @@ import { buildAwsDesktopConfig, pushAwsDesktopConfig, readAwsDesktopStatus, type
 export interface RestartBootstrap {
   mint: RelayMint;
   neko: () => Promise<{ user: string; admin: string }>;
-  aiConfig: (bootId: string) => Promise<NonNullable<AwsDesktopConfig['ai']>>;
+  aiConfig: (bootId: string, privateCapable: boolean) => Promise<NonNullable<AwsDesktopConfig['ai']>>;
 }
 
 const reply = (ok: boolean, status: number) => Response.json({
@@ -56,7 +56,7 @@ export async function handleAwsRestart(request: Request, target: { record: AwsTu
     const minted = await bootstrap.mint(signal, 'boot');
     if (!minted) return reply(false, 503);
     const config = buildAwsDesktopConfig(minted.servers, minted.expiresAt, await bootstrap.neko(), Date.now());
-    config.ai = await bootstrap.aiConfig(status.bootId);
+    config.ai = await bootstrap.aiConfig(status.bootId, status.profileEditor === true);
     // Leave 90s to stop, 60s for startup validity and 30s for delivery/queueing.
     if (config.expiresAt <= Date.now() + 180_000) return reply(false, 503);
     const staged = await pushAwsDesktopConfig(r, target.zone, config, boundedFetch, Math.floor(Date.now() / 1000));

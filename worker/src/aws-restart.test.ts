@@ -128,6 +128,18 @@ it('expired host boot config is replaced before restart with signed fresh TURN, 
   expect(h.calls.every(c => c.init.signal === h.calls[0]!.init.signal)).toBe(true);
 });
 
+it.each([
+  ['an older AMI host', {}, false], ['a host that accepts the private boot token', { profileEditor: true, profileEditorConfigured: false }, true],
+])('restart passes %s capability from the same status read to the Chat factory', async (_, over, capable) => {
+  const h = bootstrapHost(() => hostStatus(over));
+  const seen: unknown[] = [];
+  const res = await restartHandler(await request(), target, [secret], h.fetch, {
+    ...bootstrap, aiConfig: async (boot, privateCapable) => { seen.push([boot, privateCapable]); return ai; },
+  }, now);
+  expect(res.status).toBe(202);
+  expect(seen).toEqual([[bootId, capable]]);
+});
+
 it('restart also replaces a currently valid boot config before it can expire during stop', async () => {
   const h = bootstrapHost(() => hostStatus({ configured: true, expiresAt: Date.now() + 70_000 }));
   expect((await restartHandler(await request(), target, [secret], h.fetch, bootstrap, now)).status).toBe(202);

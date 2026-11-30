@@ -28,6 +28,7 @@ import {
 } from './aws-ice';
 import { awsPreviewSurface, decodeControlKey, handleAwsPreview, verifyGatewayHeader, type AwsPreviewSurface, type AwsTunnelRecord, type FetchLike } from './aws-origin';
 import { createAwsTunnelService, type TunnelStorage } from './aws-tunnels';
+import { awsProfileEditorBootToken } from './aws-profile-editor';
 import type { IceServerEntry } from './desktop-mode';
 import { RELAY_CLOCK_MARGIN_MS, RelayFailure, relayExpiryFor } from './relay-refresh';
 import type { PreviewTokenV2Claims } from './hmac';
@@ -84,6 +85,9 @@ interface HostState {
   /** The host kernel's boot id and whether the running desktop has Chat's AI env (reported together). */
   bootId?: string;
   aiConfigured?: boolean;
+  /** A host whose agent accepts `ai.profileEditorToken`; undefined = an older AMI that refuses any other `ai` key. */
+  profileEditor?: boolean;
+  profileEditorConfigured?: boolean;
   /** code-server answers on 8443; otherwise the edge's 502 desktop_unreachable. */
   codeUp?: boolean;
   /** The host's clock for gw1 freshness (ms); NOW unless a test moves it. */
@@ -110,7 +114,8 @@ function fakeHost(over: Partial<HostState> = {}) {
     if (method === 'GET' && u.pathname === '/__ezil/control/desktop') {
       return j({ ok: true, configured: st.configured, expiresAt: st.expiresAt, desktop: st.desktop, ice: st.ice,
         ...(st.unit === undefined ? {} : { unit: st.unit, restartsExhausted: st.restartsExhausted === true }),
-        ...(st.bootId === undefined ? {} : { bootId: st.bootId, aiConfigured: st.aiConfigured === true }) });
+        ...(st.bootId === undefined ? {} : { bootId: st.bootId, aiConfigured: st.aiConfigured === true }),
+        ...(st.profileEditor === undefined ? {} : { profileEditor: st.profileEditor, profileEditorConfigured: st.profileEditorConfigured === true }) });
     }
     if (method === 'GET' && u.pathname === '/__p/8443/healthz') {
       return st.codeUp ? j({ status: 'alive', lastHeartbeat: NOW }) : j({ ok: false, error: 'desktop_unreachable' }, 502);
@@ -118,6 +123,10 @@ function fakeHost(over: Partial<HostState> = {}) {
     if (method === 'POST' && u.pathname.startsWith('/__ezil/control/ice/')) {
       if (u.pathname.slice('/__ezil/control/ice/'.length) !== (await sha256Hex(body ?? ''))) return j({ ok: false, error: 'ice_digest_mismatch' }, 400);
       if (st.pushError) return j({ ok: false, error: st.pushError }, 409);
+      // Like desktop.py validate_desktop_config: an older agent accepts exactly {baseUrl, proxyToken}.
+      const aiKeys = Object.keys((JSON.parse(body!) as AwsDesktopConfig).ai ?? {});
+      const allowed = st.profileEditor === true ? ['baseUrl', 'proxyToken', 'editorToken', 'profileEditorToken'] : ['baseUrl', 'proxyToken'];
+      if (!aiKeys.every((k) => allowed.includes(k))) return j({ ok: false, error: 'ice_config_invalid' }, 409);
       st.config = JSON.parse(body!) as AwsDesktopConfig;
       st.configured = true;
       st.expiresAt = st.config.expiresAt;
@@ -624,6 +633,39 @@ describe('ensureAwsDesktop: one config push per host boot while the host applies
     expect(await ask(NOW + AWS_DESKTOP_CONFIG_CLAIM_MS)).toEqual({ state: 'starting', reason: 'restart_scheduled' });
     expect(pushes()).toBe(1);
     expect(AWS_DESKTOP_PUSH_TIMEOUT_MS).toBeLessThanOrEqual(10_000);
+  });
+});
+
+describe('private workbench boot token: only to a host that reports it accepts the key', () => {
+  const BOOT = '11111111-1111-4111-8111-111111111111';
+  const capability: boolean[] = [];
+  const ai: NonNullable<AwsDesktopParams['aiConfig']> = async (_boot, privateCapable) => {
+    capability.push(privateCapable);
+    return { baseUrl: `https://aws-8443-${SID}-aws.preview.example.org/ai/v1`, proxyToken: 'f'.repeat(64),
+      ...await awsProfileEditorBootToken('secret', SID, 'nonce', privateCapable, true) };
+  };
+  const open = (h: ReturnType<typeof fakeHost>) => ensureAwsDesktopConfig({ record: record(), zone: ZONE, fetch: h.fetch, nowMs: () => NOW,
+    neko: NEKO, mint: mintOk().mint, aiConfig: ai });
+
+  it.each([[undefined, false], [true, true]])('host profileEditor=%p: token sent=%p, and the push is accepted', async (profileEditor, sent) => {
+    capability.length = 0;
+    const h = fakeHost({ bootId: BOOT, aiConfigured: false, profileEditor });
+    expect((await open(h)).state).toBe('starting');
+    expect(capability).toEqual([sent]);
+    expect('profileEditorToken' in h.st.config!.ai!).toBe(sent);
+  });
+  it('the older host really refuses the key, so the gate above is what keeps its Code open working', async () => {
+    const h = fakeHost({ bootId: BOOT, aiConfigured: false });
+    const forced: NonNullable<AwsDesktopParams['aiConfig']> = async (boot) => ai(boot, true);
+    await expect(ensureAwsDesktopConfig({ record: record(), zone: ZONE, fetch: h.fetch, nowMs: () => NOW, neko: NEKO,
+      mint: mintOk().mint, aiConfig: forced })).rejects.toMatchObject({ code: 'ice_config_invalid' });
+  });
+  it('the status read reports the capability only when the host sends exactly true', async () => {
+    const read = (over: Partial<HostState>) => readAwsDesktopStatus(record(), ZONE, fakeHost({ bootId: BOOT, ...over }).fetch, NOW / 1000);
+    expect(await read({})).not.toHaveProperty('profileEditor');
+    expect(await read({ profileEditor: false })).not.toHaveProperty('profileEditor');
+    expect(await read({ profileEditor: true, profileEditorConfigured: true })).toMatchObject({ profileEditor: true, profileEditorConfigured: true });
+    expect(await read({ profileEditor: true })).toMatchObject({ profileEditor: true, profileEditorConfigured: false });
   });
 });
 

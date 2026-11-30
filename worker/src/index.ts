@@ -76,7 +76,8 @@ import { getSandbox, proxyToSandbox, type Sandbox, type SandboxEnv } from '@clou
 import { awsPreviewSurface, awsRoutingEnabled, handleAwsBrowserHost, handleAwsPreview, parseAwsBrowserHost, resolveAwsOriginZone, type AwsTunnelRecord } from './aws-origin';
 import { AwsTunnelRegistry, lookupAwsTunnel, lookupAwsTunnelForBrowser, routeAwsTunnels, verifyAwsTunnelOrigin, REGISTRY_PATHS, type RegistryFor } from './aws-tunnels';
 // The streamed desktop's TURN relay on an AWS host (no inbound rule): config push + in-place renewal.
-import { awsCodeServerAnswers, awsRelayRefresh, awsScreenDesktop, ensureAwsDesktop, ensureAwsDesktopConfig, type RelayMint, type ScreenDesktop } from './aws-ice';
+import { awsCodeServerAnswers, awsRelayRefresh, awsScreenDesktop, ensureAwsDesktop, ensureAwsDesktopConfig, readAwsDesktopStatus, type RelayMint, type ScreenDesktop } from './aws-ice';
+import { AWS_PROFILE_ADMISSION_STATUS_TIMEOUT_MS, awsPrivateEditorGrant, awsProfileEditorBootToken, handleAwsProfileEditorAdmission } from './aws-profile-editor';
 // Not exported from here: workerd treats every named export of the entry module as a handler.
 import { recoverableStalePreview } from './stale-preview';
 // Per-tab Code folder continuity: the lexical plan, the restored-folder compose and the URL guard (no filesystem).
@@ -4784,10 +4785,42 @@ async function awsControlTarget(env: Env, request: Request, name: string, prefix
   return { record, zone };
 }
 
+/**
+ * `profile-editor-admission` for an AWS claim (./aws-profile-editor): this live, verified epoch
+ * only. Not live yet (502) and still starting (503) stay retryable for OS; nothing is woken.
+ */
+async function handleAwsProfileAdmission(env: Env, request: Request, target: string): Promise<Response> {
+  try {
+    const aws = await awsControlTarget(env, request, target, 'profile_editor');
+    if (aws instanceof Response) {
+      return aws.status === 502 || aws.status === 503
+        ? json({ ok: false, error: aws.status === 502 ? 'aws_origin_unavailable' : 'aws_origin_starting' }, aws.status)
+        : json({ ok: false }, 403);
+    }
+    const registry = awsRegistryFor(env);
+    if (!aws || !registry) return json({ ok: false, error: 'aws_origin_unavailable' }, 502);
+    const { record, zone } = aws;
+    return await handleAwsProfileEditorAdmission({
+      record, claims: verifiedV2Claims.get(request), nowMs: Date.now(),
+      readStatus: () => readAwsDesktopStatus(record, zone, (input, init) => fetch(input, init), Math.floor(Date.now() / 1000),
+        AWS_PROFILE_ADMISSION_STATUS_TIMEOUT_MS),
+      storeGrant: async (grant) => {
+        const res = await registry(record.sandboxId).fetch(new Request(`https://aws-tunnels${REGISTRY_PATHS.profileGrant}`, {
+          method: 'POST', body: JSON.stringify(grant),
+        }));
+        const { expiresAt } = await res.json() as { expiresAt: number | null };
+        return res.ok && typeof expiresAt === 'number' ? expiresAt : null;
+      },
+    });
+  } catch {
+    return json({ ok: false }, 503);
+  }
+}
+
 /** Same boot-bound Chat identity for preview bootstrap and an in-place restart. */
 function awsDesktopAiConfig(env: Env, record: AwsTunnelRecord) {
   const registry = awsRegistryFor(env);
-  return async (bootId: string) => {
+  return async (bootId: string, privateCapable: boolean) => {
     const secret = resolveNekoDerivationSecret(env);
     if (!secret) throw new RelayFailure('ai_proxy_not_configured');
     const res = await registry!(record.sandboxId).fetch(new Request(`https://aws-tunnels${REGISTRY_PATHS.aiNonce}`, {
@@ -4799,7 +4832,9 @@ function awsDesktopAiConfig(env: Env, record: AwsTunnelRecord) {
     return { baseUrl: `https://aws-${CODE_PREVIEW_PORT}-${record.sandboxId}-aws.${previewZone}/ai/v1`,
       proxyToken: await deriveAiProxyToken(secret, record.sandboxId, nonce),
       // Leave incumbent hosts' config unchanged unless this exact AWS ID is explicitly admitted.
-      ...(editorBridgeOrigin(env, 'aws-ec2', record.computerId) ? { editorToken: await deriveEditorBridgeToken(secret, record.sandboxId, nonce) } : {}) };
+      ...(editorBridgeOrigin(env, 'aws-ec2', record.computerId) ? { editorToken: await deriveEditorBridgeToken(secret, record.sandboxId, nonce) } : {}),
+      // Dormant until OS admits an owner request for this epoch (./aws-profile-editor).
+      ...await awsProfileEditorBootToken(secret, record.sandboxId, nonce, privateCapable, profileEditorEnabled(env)) };
   };
 }
 
@@ -8105,11 +8140,17 @@ function editorBridgeOrigin(env: Env, provider: EditorBridgeProvider, computerId
 
 /** `/editor-bridge/v1/sync` on an eligible code host verifies a distinct boot token before forwarding to OS. */
 async function handleEditorBridge(request: Request, env: Env, sandboxId: string, aws?: AwsTunnelRecord | null): Promise<Response> {
-  const osUrl = aws === undefined
+  let osUrl = aws === undefined
     ? resolveOsBridgeUrl(env.EZIL_OS_BRIDGE_URL, env.EZIL_EDITOR_BRIDGE_ENVIRONMENT)
     : editorBridgeOrigin(env, 'aws-ec2', aws?.computerId);
-  let nonce = aws?.aiProxyNonce ?? null;
+  // AWS: the standard boot token only for a statically listed computer (osUrl above).
+  let nonce = osUrl ? aws?.aiProxyNonce ?? null : null;
   let privateGrant: PrivateEditorGrant | null = null;
+  if (aws && profileEditorEnabled(env)) {
+    // AWS private workbench: this live epoch's own active grant, at the record's current boot nonce.
+    privateGrant = awsPrivateEditorGrant(aws, Date.now());
+    if (privateGrant) osUrl ??= resolveOsBridgeUrl(env.EZIL_OS_BRIDGE_URL, env.EZIL_EDITOR_BRIDGE_ENVIRONMENT);
+  }
   if (aws === undefined && osUrl && (env.EZIL_EDITOR_BRIDGE_TARGETS || profileEditorEnabled(env))) {
     // An unauthenticated sync on an unadmitted code host must not affect container keepalive.
     const sandbox = env.Sandbox.get(env.Sandbox.idFromName(sandboxId)) as unknown as Pick<EzilWorkspacePersistRpc, 'getEditorBridgeNonce' | 'getPrivateEditorGrant'>;
@@ -8444,8 +8485,9 @@ const worker = {
       if (url.origin !== PROFILE_EDITOR_WORKER || !profileEditorEnabled(env)) return json({ ok: false }, 404);
       const claims = verifiedV2Claims.get(request);
       const target = admission[1]!;
+      const aws = claims?.provider === 'aws-ec2' && claims.sandboxId === target;
       const binding = profileEditorBinding(claims, target);
-      if (!claims || !binding) return json({ ok: false }, 403);
+      if (!claims || (!binding && !aws)) return json({ ok: false }, 403);
       let forAgent = false;
       try {
         const raw = await readBoundedBody(request, 256);
@@ -8458,8 +8500,10 @@ const worker = {
         }
         forAgent = body.purpose === 'universe-profile-agent-v1';
       } catch { return json({ ok: false }, 400); }
+      // AWS supports only the private workbench; the attended bridge stays static-target only.
+      if (aws) return forAgent ? handleAwsProfileAdmission(env, request, target) : json({ ok: false }, 403);
       try {
-        if (await awsControlTarget(env, request, target, 'profile_editor')) return json({ ok: false }, 403);
+        if (!binding || await awsControlTarget(env, request, target, 'profile_editor')) return json({ ok: false }, 403);
         // The SDK openSandbox configures keepalive. Record this grant without starting anything.
         const sandbox = env.Sandbox.get(env.Sandbox.idFromName(target)) as unknown as Pick<EzilWorkspacePersistRpc, 'grantProfileEditorAdmission'>;
         const result = await sandbox.grantProfileEditorAdmission(binding, claims.ts, forAgent);
