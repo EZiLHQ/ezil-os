@@ -47,7 +47,7 @@ import { ERROR_CODES } from './contract.mjs';
 import { VERBS } from './verbs.mjs';
 import { redactDeep } from './redact.mjs';
 import { createMcpObservation, observationPayload, OBSERVE_PATH, UNIVERSE_STAGING_ORIGIN } from './mcp-observation.mjs';
-import { publicWebPayload } from './public-web-tab.mjs';
+import { PUBLIC_WEB_ACTIONS, publicWebPayload } from './public-web-tab.mjs';
 import { browserUiPayload } from './mcp-observation-payload.mjs';
 import { BROWSER_OPEN_PATH, CODE_BROWSER_OPEN_PATH, browserOpenFailure, createMcpBrowserOpen } from './mcp-browser-open.mjs';
 
@@ -96,7 +96,7 @@ export function createSidecarServer (surface, {
         // The observer's closed metadata has no page content. It must never
         // inspect passwords to redact a response.
         let safe;
-        if (kind === 'public-web') safe = publicWebPayload(payload);
+        if (kind === 'public-web' || kind === 'public-capture') safe = publicWebPayload(payload, { capture: kind === 'public-capture' });
         else if (kind === 'observation') safe = observationPayload(payload);
         else if (kind === 'browser-ui') safe = browserUiPayload(payload);
         // The open receipt is constructed from closed fields in the private
@@ -167,12 +167,14 @@ export function createSidecarServer (surface, {
             let modern = false;
             let profile = false;
             let publicWeb = false;
+            let capture = false;
             try {
                 const raw = await readBody(req, 4096);
                 const input = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw));
                 modern = input !== null && typeof input === 'object' && Object.hasOwn(input, 'action');
                 profile = modern && input.action?.kind === 'open_profile_builder';
-                publicWeb = modern && ['open_public_url', 'read_public_page'].includes(input.action?.kind);
+                publicWeb = modern && PUBLIC_WEB_ACTIONS.includes(input.action?.kind);
+                capture = publicWeb && input.action.kind === 'capture_public_page';
                 if (modern && (!((profile || publicWeb) ? profileBuilderOpen : workerBrowserControl) || !validBrowserOpenAuthorization(req.headers.authorization, workerBrowserOpenToken))) {
                     return respond(res, 401, { ok: false, error: 'browser_unavailable' }, 'browser-ui');
                 }
@@ -187,7 +189,7 @@ export function createSidecarServer (surface, {
                     }
                 }
             } catch { /* The closed error contains no input or provider data. */ }
-            if (publicWeb) return respond(res, 200, outcome, 'public-web');
+            if (publicWeb) return respond(res, 200, outcome, capture ? 'public-capture' : 'public-web');
             if (profile && outcome?.ok === false) return respond(res, 200, outcome, 'browser-ui');
             return respond(res, 200, outcome, modern && !profile ? 'browser-ui' : 'observation');
         }

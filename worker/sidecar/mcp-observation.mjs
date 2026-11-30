@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { createPublicWebTabs } from './public-web-tab.mjs';
+import { createPublicWebTabs, PUBLIC_WEB_ACTIONS } from './public-web-tab.mjs';
 import { createProfileBuilderTab } from './profile-builder-tab.mjs';
 import { createBrowserTabSession } from './mcp-tab-session.mjs';
 import { discardRefs } from './mcp-tab-actions.mjs';
@@ -96,7 +96,7 @@ export function createMcpObservation (surface, { origin = UNIVERSE_STAGING_ORIGI
 
     async function observeBound (input, deadline, signal) {
         if (input && typeof input === 'object' && Object.hasOwn(input, 'action')) {
-            if (['open_public_url', 'read_public_page'].includes(input.action?.kind)) return publicWeb(input, deadline, signal);
+            if (PUBLIC_WEB_ACTIONS.includes(input.action?.kind)) return publicWeb(input, deadline, signal);
             if (input.action?.kind === 'open_profile_builder') return openProfile(input, deadline, signal);
             return ui(input, deadline, signal);
         }
@@ -159,7 +159,8 @@ export function createMcpObservation (surface, { origin = UNIVERSE_STAGING_ORIGI
             return await Promise.race([
                 task,
                 new Promise(resolve => {
-                    const mutation = input?.action?.kind !== undefined && input.action.kind !== 'read';
+                    // A page capture is a read: it never navigates, rotates the handle or spends a ref.
+                    const mutation = input?.action?.kind !== undefined && !['read', 'capture_public_page'].includes(input.action.kind);
                     timer = setTimeout(() => resolve(failure(mutation ? 'browser_action_uncertain' : 'browser_unavailable')), READ_MS);
                 }),
             ]);
