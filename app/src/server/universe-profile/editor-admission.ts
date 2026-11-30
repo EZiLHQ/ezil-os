@@ -51,7 +51,9 @@ async function admitRunningAws(db: typeof database, userId: string, computerId: 
         sandboxId: deriveGuacamoleSandboxId(record.ownerUserId, record.computerId), computerId: record.computerId, userId: record.ownerUserId,
         provider: 'aws-ec2', store: '', generation: record.generation, leaseEpoch: record.leaseEpoch,
     }, PROFILE_EDITOR_PURPOSE.agent);
-    if (answer.receipt) return answer.receipt.requiresRestart ? { state: 'refused', reason: 'editor_owner_restart_required' } : { state: 'admitted' };
+    // A capable host may still be running the guest it launched before the profile flag was enabled.
+    // Its guarded idle stop permits a later signed start with a fresh boot credential.
+    if (answer.receipt) return answer.receipt.requiresRestart ? { state: 'refused', reason: 'editor_runtime_upgrade_pending' } : { state: 'admitted' };
     if (answer.status === 502 && answer.error === 'aws_origin_unavailable') return { state: 'pending' };
     if (answer.status === 409 && answer.error === 'profile_editor_host_unsupported') return { state: 'refused', reason: 'editor_host_unsupported' };
     return { state: 'refused', reason: answer.status === 403 ? 'editor_admission_refused' : 'editor_admission_unavailable' };

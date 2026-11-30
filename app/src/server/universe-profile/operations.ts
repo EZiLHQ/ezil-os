@@ -81,7 +81,7 @@ const EDITOR_NEXT_ACTION: Record<string, { kind: string; guidance: string }> = {
     editor_owner_restart_required: {
         kind: 'owner_stop_then_start', guidance: 'Save your work, stop your computer in EZiL OS, then request a fresh start in Profile Builder.',
     },
-    // A running pre-upgrade Cloudflare boot: nothing was stopped or booted. Re-issue under a new key, at a bounded pace.
+    // A supported host with a pre-upgrade guest can take a fresh signed request after its normal idle stop.
     editor_runtime_upgrade_pending: {
         kind: 'await_fresh_start',
         guidance: 'Your computer is running an older session and nothing was stopped. The automatic editor is ready from its next fresh '
