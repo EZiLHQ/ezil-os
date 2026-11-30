@@ -89,6 +89,13 @@ const sleep = (n: number) => new Promise<void>((resolve) => setTimeout(resolve, 
 /** Internal markers for work the staging sweeps may observe on behalf of an admitted owner. */
 export const CLOUDFLARE_WAKE_DISPATCHED = 'cloudflare_wake_dispatched';
 export const PROFILE_IMAGE_JOB_PREFIX = 'profile_aws_image:';
+export const EDITOR_ADMISSION_PENDING = 'editor_admission_pending';
+
+/** Only the fixed staging presenter accepts forEditor. Keep the original start digest for every ordinary caller. */
+export function computerStartDigest(id: string, forEditor = false): string {
+    const computerId = id.toLowerCase();
+    return digest(forEditor ? { computerId, forEditor: true } : { computerId });
+}
 
 export function startControlView(row: Record<string, unknown>): StartRow {
     const status = START_STATUSES.find(candidate => candidate === row.status);

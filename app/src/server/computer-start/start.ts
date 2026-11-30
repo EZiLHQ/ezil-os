@@ -18,14 +18,14 @@
  * DURING the boot leaves an admitted CF row available for recovery. The existing minute sweep observes readiness
  * without waking the computer again. A retry with the same key always reads the same operation.
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { clearTimeout, setTimeout } from 'node:timers';
 
 import { sql } from 'drizzle-orm';
 import { after } from 'next/server';
 
 import {
-    CLOUDFLARE_WAKE_DISPATCHED, insertControl, ownsComputer, PROCEDURE_OF, pruneControlSometimes, replayControl, startControlView,
+    CLOUDFLARE_WAKE_DISPATCHED, computerStartDigest, EDITOR_ADMISSION_PENDING, insertControl, ownsComputer, PROCEDURE_OF, pruneControlSometimes, replayControl, startControlView,
     type ControlCaller, type StartRow, type StartStatus,
 } from '@/server/agent-session/control-store';
 import { SessionStoreError, type SessionDb, type SqlExecutor } from '@/server/agent-session/store';
@@ -46,7 +46,6 @@ export type ProfileEditorAdmission = {
     /** AWS only. Until it admits, the row reads `starting` + `editor_admission_pending`, never admitted. */
     afterRunning?: () => Promise<EditorRunningAdmission>;
 } | { allowed: false; reason: string };
-export const EDITOR_ADMISSION_PENDING = 'editor_admission_pending';
 /** `forEditor`: the verified presenter's signed, explicit private workbench request. Never read from a wire input. */
 export type PrepareProfileEditor = (computerId: string, provider: StartRoute['kind'], request: { forEditor: boolean }) => Promise<ProfileEditorAdmission>;
 export type GateOutcome = { allowed: true } | { allowed: false; reason: string };
@@ -62,7 +61,7 @@ export interface StartPort {
     recordReady?(): Promise<BootOutcome>;
 }
 
-export type { StartRow } from '@/server/agent-session/control-store';
+export { EDITOR_ADMISSION_PENDING, type StartRow } from '@/server/agent-session/control-store';
 
 const CODE = /^[a-z0-9_]{1,64}$/;
 const codeOf = (value: string, fallback: string) => (CODE.test(value) ? value : fallback);
@@ -89,9 +88,7 @@ export async function startComputer(db: SessionDb, port: StartPort, caller: Cont
     // Only the presenter's admission can honor an editor request: without it the flag is refused, never dropped.
     if (input.forEditor === true && !prepareProfileEditor) throw new SessionStoreError('BAD_REQUEST');
     // The explicit request is part of what the key promises (same key, other flag: CONFLICT). A plain start keeps its digest.
-    const computerId = input.computerId.toLowerCase();
-    const inputDigest = createHash('sha256').update(JSON.stringify(input.forEditor === true ? { computerId, forEditor: true } : { computerId }))
-        .digest('hex');
+    const inputDigest = computerStartDigest(input.computerId, input.forEditor);
     const recorded = await db.transaction(async (tx) => {
         const replay = await replayControl(tx, caller, PROCEDURE_OF.start, input.idempotencyKey, inputDigest);
         if (replay) return { created: false, row: replay };

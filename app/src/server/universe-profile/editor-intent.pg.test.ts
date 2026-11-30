@@ -39,6 +39,7 @@ const h = vi.hoisted(() => ({
     db: undefined as unknown, cookieUser: null as { id: string } | null, port: undefined as unknown,
     placement: undefined as unknown as (db: unknown, computerId: string, owner?: string) => Promise<Placement>,
     provider: undefined as unknown as () => Promise<string | null>,
+    advanceImage: vi.fn<typeof import('@/server/lib/compute/aws-auto-update').advanceStagingImageJob>(),
 }));
 
 vi.mock('server-only', () => ({}));
@@ -48,6 +49,10 @@ vi.mock('@/utils/supabase/server', () => ({
     createClient: async () => ({ auth: { getUser: async () => ({ data: { user: h.cookieUser }, error: null }) } }),
 }));
 vi.mock('@/server/computer-start/port', () => ({ startPort: () => h.port }));
+vi.mock('@/server/lib/compute/aws-auto-update', async (original) => ({
+    ...await original<typeof import('@/server/lib/compute/aws-auto-update')>(),
+    advanceStagingImageJob: h.advanceImage,
+}));
 vi.mock('@/server/auth/auth0', async (original) => ({
     ...await original<typeof import('@/server/auth/auth0')>(),
     // Stands in for EZiL ID's RS256 check: a token names its subject, for Universe's client only.
@@ -94,7 +99,7 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
     const calls: string[] = [];
     const admissions: { url: string; body: string; auth: string | null }[] = [];
     const port = { kind: 'cloudflare' as 'cloudflare' | 'aws-ec2', provider: 'cloudflare', generation: 0, leaseEpoch: 0, state: 'STOPPED',
-        boot: 'running' as 'running' | 'starting', onBoot: undefined as undefined | (() => Promise<void>) };
+        boot: 'running' as 'running' | 'starting' | 'stale', onBoot: undefined as undefined | (() => Promise<void>) };
     const replies: (() => Response)[] = [];
     const resetPort = () => {
         Object.assign(port, { kind: 'cloudflare', provider: 'cloudflare', generation: 0, leaseEpoch: 0, state: 'STOPPED', boot: 'running', onBoot: undefined });
@@ -114,7 +119,11 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             return { kind: port.kind, instanceType: port.kind === 'aws-ec2' ? 'm7i.large' : null, moving: false };
         },
         gate: async () => { calls.push('gate'); return { allowed: true }; },
-        boot: async () => { calls.push('boot'); await port.onBoot?.(); return { state: port.boot }; },
+        boot: async () => {
+            calls.push('boot');
+            await port.onBoot?.();
+            return port.boot === 'stale' ? { state: 'failed', reason: 'computer_rebase_required' } : { state: port.boot };
+        },
     } satisfies StartPort;
     const worker = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
         calls.push('worker');
@@ -208,6 +217,7 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
         resetPort();
         worker.mockClear();
+        h.advanceImage.mockReset();
         vi.stubGlobal('fetch', worker);
         vi.spyOn(console, 'info').mockImplementation(() => {});
     });
@@ -341,6 +351,78 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         expect(admissions).toHaveLength(1);
         expect((await rowsFor(plain))[0]).toMatchObject({ input_digest: digest({ computerId: ids.a1 }) });
         expect((await rowsFor(mcpKey))[0]).toMatchObject({ client_id: CLIENT, input_digest: digest({ computerId: ids.a1 }) });
+    });
+
+    it.each(['admitted', 'host_unsupported', 'ordinary'] as const)(
+        'resumes a signed start and its original AWS image job after the request ends: %s', async outcome => {
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        vi.stubEnv('EZIL_AWS_ENROLL_URL', OS + '/api/compute/aws/enroll');
+        const { reconcileProfileImageStarts } = await import('@/server/computer-start/profile-image-start');
+        aws();
+        port.boot = 'stale';
+        port.onBoot = undefined;
+        const forEditor = outcome !== 'ordinary';
+        const key = randomUUID();
+        const jobId = randomUUID();
+        let healthy = false;
+        let firstDispatches = 0;
+        h.advanceImage.mockImplementation(async (_db, computerId, ownerId, _allowStart, tracking) => {
+            expect([computerId, ownerId]).toEqual([ids.a1, alice]);
+            if (tracking?.expectedJobId === undefined) {
+                firstDispatches++;
+                await tracking?.bindJob?.(jobId);
+            } else {
+                expect(tracking.expectedJobId).toBe(jobId);
+            }
+            return { status: healthy ? 200 : 202,
+                body: { schemaVersion: 1, computerId, jobId, phase: healthy ? 'succeeded' : 'verifying', eligible: healthy, failureCode: null } };
+        });
+        const input = forEditor ? { computerId: ids.a1, forEditor: true } : { computerId: ids.a1 };
+        const replay = () => tool('computer.start', input, key);
+        const tick = async () => {
+            // Move this one synthetic control past any retry delay without affecting another owner's work.
+            await client`UPDATE public.ezil_control_operations SET updated_at = now() - interval '2 minutes', not_before = NULL
+                WHERE user_id = ${alice}::uuid AND idempotency_key = ${key}`;
+            await reconcileProfileImageStarts(h.db as never);
+        };
+
+        const initial = await replay();
+        expect(initial.body).toMatchObject({ status: 'starting', reason: 'computer_updating', ...(forEditor ? { editorAdmission: 'pending' } : {}) });
+        expect(admissions).toHaveLength(0);
+        expect((await replay()).body).toEqual(initial.body);
+        expect(firstDispatches).toBe(1);
+
+        // The request and its closures are gone. Only the persisted operation and image job reach this tick.
+        healthy = true;
+        Object.assign(port, { state: 'RUNNING', generation: 7, leaseEpoch: 11 });
+        if (forEditor) {
+            replies.push(() => Response.json({ error: 'aws_origin_unavailable' }, { status: 502 }));
+            await tick();
+            expect((await replay()).body).toMatchObject({ status: 'starting', editorAdmission: 'pending' });
+            expect(admissions).toHaveLength(1);
+        }
+        if (outcome === 'host_unsupported') {
+            replies.push(() => Response.json({ error: 'profile_editor_host_unsupported' }, { status: 409 }));
+        }
+        await tick();
+        const completed = await replay();
+        const expected = outcome === 'admitted' ? { reason: null, editorAdmission: 'admitted' }
+            : outcome === 'host_unsupported' ? { reason: 'editor_host_unsupported', editorAdmission: 'none' } : {};
+        expect(completed.body).toMatchObject({ status: 'running', ...expected });
+        expect((await rowsFor(key))).toHaveLength(1);
+        expect(calls.filter(call => call === 'boot')).toHaveLength(1);
+        expect(firstDispatches).toBe(1);
+        expect(admissions).toHaveLength(forEditor ? 2 : 0);
+        const path = '/sandbox/' + sandboxOf(alice, ids.a1) + '/profile-editor-admission';
+        for (const admission of admissions) {
+            expect(admission).toMatchObject({ url: WORKER + path, body: AGENT });
+            expect(await verifyPreviewTokenV2(admission.auth, SECRET, { method: 'POST', path, body: AGENT })).toMatchObject({
+                ok: true, claims: { userId: alice, computerId: ids.a1, provider: 'aws-ec2', generation: 7, leaseEpoch: 11, store: '' },
+            });
+        }
+        await tick();
+        expect((await replay()).body).toEqual(completed.body);
+        expect(admissions).toHaveLength(forEditor ? 2 : 0);
     });
 
     it('a running pre-upgrade Cloudflare boot: the explicit request is pending and boots nothing; a later new-key request admits it cold', async () => {
