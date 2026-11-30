@@ -163,4 +163,54 @@ describe('first-party Profile Builder desktop opener', () => {
         const uncertain = await handleBrowserObserve(request(raw), d);
         expect(await uncertain.json()).toEqual({ ok: false, error: 'browser_action_uncertain' });
     });
+    const publicOpen = { action: { kind: 'open_public_url', url: 'https://example.com/?q=test' }, requestId };
+    const publicRead = { action: { kind: 'read_public_page' }, browserSessionId };
+    const page = { ok: true, observed: 'public_page', browserSessionId, expiresAt: safe.expiresAt,
+        url: 'https://example.com/', title: 'Example Domain', text: 'Visible text.' };
+
+    it('confines public page requests and results to the first-party presenter on its own placement', async () => {
+        const d = { ...deps(), controlEnabled: true };
+        for (const value of [publicOpen, publicRead]) {
+            expect((await handleBrowserObserve(request(JSON.stringify(value)), d)).status).toBe(400);
+        }
+        expect(d.verify).not.toHaveBeenCalled();
+        d.observe.mockResolvedValue(page);
+        expect((await handleBrowserObserve(request(JSON.stringify({ browserSessionId })), d)).status).toBe(503);
+        const privateDeps = { ...d, profileOpen: true };
+        expect((await handleBrowserObserve(request(JSON.stringify(publicRead)), privateDeps)).status).toBe(401);
+        d.verify.mockResolvedValue(builder);
+        d.target.mockResolvedValueOnce(null);
+        expect((await handleBrowserObserve(request(JSON.stringify(publicOpen)), privateDeps)).status).toBe(404);
+        d.target.mockResolvedValueOnce(target).mockResolvedValueOnce({ ...target, binding: 'b'.repeat(64) });
+        expect((await handleBrowserObserve(request(JSON.stringify(publicRead)), privateDeps)).status).toBe(409);
+        expect((await handleBrowserObserve(request(raw), privateDeps)).status).toBe(503);
+    });
+
+    it('accepts a rotated navigation handle, requires the exact handle on reads and bounds page output', async () => {
+        const d = { ...deps(), profileOpen: true };
+        d.verify.mockResolvedValue(builder);
+        d.observe.mockResolvedValue(page);
+        const retained = { ...publicOpen, browserSessionId: 'b'.repeat(43) };
+        expect(await (await handleBrowserObserve(request(JSON.stringify(retained)), d)).json()).toEqual(page);
+        expect(await (await handleBrowserObserve(request(JSON.stringify(publicRead)), d)).json()).toEqual(page);
+        for (const change of [{ browserSessionId: 'z'.repeat(43) }, { expiresAt: new Date(now).toISOString() },
+            { url: 'https://example.com/path?secret=x' }, { url: 'https://example.com/#private' }, { url: 'https://example.com/?' },
+            { url: 'https://sub.ezil.work/' }, { title: 'a'.repeat(121) }, { text: 'a'.repeat(601) }, { headers: {} }]) {
+            d.observe.mockResolvedValueOnce({ ...page, ...change });
+            expect(await (await handleBrowserObserve(request(JSON.stringify(publicRead)), d)).json())
+                .toEqual({ ok: false, error: 'browser_unavailable' });
+        }
+    });
+
+    it('refuses malformed private actions before verifying or dispatching', async () => {
+        const d = { ...deps(), profileOpen: true };
+        for (const value of [{ action: publicRead.action }, { ...publicRead, requestId },
+            { ...publicOpen, action: { kind: 'open_public_url', url: 'https://user@example.com' } },
+            { ...publicOpen, action: { kind: 'open_public_url', url: 'https://localhost/' } }, { ...publicOpen, headers: {} }]) {
+            expect((await handleBrowserObserve(request(JSON.stringify(value)), d)).status).toBe(400);
+        }
+        expect(d.verify).not.toHaveBeenCalled();
+        expect(d.observe).not.toHaveBeenCalled();
+    });
+
 });

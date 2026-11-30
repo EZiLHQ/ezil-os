@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { z } from 'zod';
 
 export const BROWSER_OBSERVE_SCOPE = 'ezil:browser:read';
@@ -9,13 +10,45 @@ export const BROWSER_STAGING_WORKER = 'https://api-desktop-staging.ezil.work';
 export const PROFILE_BROWSER_ORIGIN = 'https://universe-staging.ezil.work';
 export const PROFILE_BROWSER_URL = PROFILE_BROWSER_ORIGIN + '/builder/profile-builder';
 export const PROFILE_BROWSER_PROCEDURE = 'universeProfile.openBrowser';
-/** Accepted only from the already verified Profile Builder presenter, outside the external MCP schema. */
-export const profileBrowserRequest = z.object({
-    action: z.object({ kind: z.literal('open_profile_builder') }).strict(),
-    requestId: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/),
-}).strict();
+export const BROWSER_PUBLIC_RESULT_MAX_BYTES = 8192;
+const requestId = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+export const sessionId = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+
+/** Public DNS names only. The browser egress proxy independently checks DNS answers and pins each connection. */
+export function profilePublicUrl(value: string): URL | undefined {
+    const authority = /^https?:\/\/([^/?#]+)/i.exec(value)?.[1];
+    if (!authority || authority.includes('@') || value.length > 2048 || /[\s\\\x00-\x1f\x7f]/u.test(value)) return;
+    try {
+        const url = new URL(value);
+        const host = url.hostname;
+        if (url.href.length > 2048 || url.username || url.password || url.port || isIP(host) || host.length > 253
+            || !/\.(?:[a-z]{2,63}|xn--[a-z0-9-]+)$/.test(host)
+            || !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+            || /(?:^|\.)(?:ezil\.work|localhost|localdomain|local|lan|internal|intranet|home|corp|test|example|invalid|onion|arpa)$/.test(host)) return;
+        return url;
+    } catch { /* Invalid destination. */ }
+}
+
+/** These requests are admitted exclusively by the verified first-party presenter. */
+export const profileBrowserRequest = z.union([
+    z.object({ action: z.object({ kind: z.literal('open_profile_builder') }).strict(), requestId }).strict(),
+    z.object({
+        action: z.object({ kind: z.literal('open_public_url'), url: z.string().refine(value => !!profilePublicUrl(value)) }).strict(),
+        requestId, browserSessionId: sessionId.optional(),
+    }).strict(),
+    z.object({ action: z.object({ kind: z.literal('read_public_page') }).strict(), browserSessionId: sessionId }).strict(),
+    z.object({ browserSessionId: sessionId }).strict(),
+]);
 export type ProfileBrowserRequest = z.infer<typeof profileBrowserRequest>;
-const sessionId = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+export const profilePublicPageSuccess = z.object({
+    ok: z.literal(true), observed: z.literal('public_page'), browserSessionId: sessionId,
+    expiresAt: z.string().datetime({ precision: 3 }),
+    url: z.string().refine(value => {
+        const url = profilePublicUrl(value);
+        return !!url && url.origin + url.pathname === value;
+    }),
+    title: z.string().max(120), text: z.string().max(600),
+}).strict();
 
 export const browserObserveRequest = z.object({ browserSessionId: sessionId.optional() }).strict();
 export type BrowserObserveRequest = z.infer<typeof browserObserveRequest>;

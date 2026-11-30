@@ -1,13 +1,15 @@
 /**
  * The fixed Profile Builder tool list (receipts contract-final.md + the OS amendment) and how each one maps onto an
- * EXISTING owner-scoped OS procedure. Nothing here takes a path, procedure name or URL from the caller: an op picks one
- * row, its input is a closed schema, and the row calls exactly one procedure through the same tRPC router, delegation
- * gate and ownership checks the EZiL MCP uses. Ids that are not the builder's own read as not_found.
+ * owner-scoped OS procedure or browser receiver. Each operation validates a closed input schema and chooses its own
+ * receiver or tRPC procedure. The signed browser receiver enforces ownership and placement for navigation.
+ * Ids that are not the builder's own read as not_found.
  *
  * Free of `@/server/db` and `@/env`: the procedure caller and the browser receivers are injected (./dispatch.ts).
  */
 import { z } from 'zod';
-import { PROFILE_BROWSER_URL, type ProfileBrowserRequest } from '../browser-observe/contract';
+import { BROWSER_STAGING_OS, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_URL, profilePublicUrl, sessionId,
+    type ProfileBrowserRequest } from '../browser-observe/contract';
+import { parseBrowserTestUrl } from '../browser-open/contract';
 
 const uuid = z.string().uuid();
 
@@ -20,8 +22,13 @@ export const OPERATIONS = {
     'editor.chat.send': { mutating: true, input: z.object({ sessionId: uuid, text: z.string().min(1).max(16_384) }).strict() },
     'editor.chat.result': { mutating: false, input: z.object({ sessionId: uuid, operationId: uuid }).strict() },
     'editor.chat.close': { mutating: true, input: z.object({ sessionId: uuid }).strict() },
-    'browser.navigate': { mutating: true, input: z.object({ computerId: uuid, url: z.string().min(1).max(2048) }).strict() },
-    'browser.observe': { mutating: false, input: z.object({ computerId: uuid, browserSessionId: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional() }).strict() },
+    'browser.navigate': { mutating: true, input: z.object({
+        computerId: uuid, url: z.string().min(1).max(2048), browserSessionId: sessionId.optional(),
+    }).strict().refine(input => !input.browserSessionId || !!profilePublicUrl(input.url)) },
+    'browser.observe': { mutating: false, input: z.union([
+        z.object({ computerId: uuid, browserSessionId: sessionId.optional() }).strict(),
+        z.object({ computerId: uuid, browserSessionId: sessionId, publicPage: z.literal(true) }).strict(),
+    ]) },
 } as const;
 export type OperationName = keyof typeof OPERATIONS;
 export const isOperation = (op: unknown): op is OperationName => typeof op === 'string' && Object.hasOwn(OPERATIONS, op);
@@ -95,6 +102,12 @@ function receiverReply(reply: ReceiverReply, success: (body: Record<string, unkn
         body: { error: { code, retryable: body.retryable === true } } };
 }
 
+// The private receiver has already checked the strict page projection, handle, expiry and owner placement.
+function publicPage(body: Record<string, unknown>) {
+    return { observed: body.observed, url: body.url, title: body.title, text: body.text,
+        browserSessionId: body.browserSessionId, expiresAt: body.expiresAt };
+}
+
 /**
  * Run one op for the builder. `input` has already passed OPERATIONS[op].input; `idempotencyKey` is present exactly for a
  * mutating op. Replays are the underlying record's own: the same key and input return that record as it stands now, and
@@ -166,7 +179,7 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             const row = await call(deps, 'agentSession.close', 'mutation', { sessionId: input.sessionId, idempotencyKey: key });
             return ok({ sessionId: String(input.sessionId), status: text(row.status), closed: row.status === 'closed', reason: text(row.reason) });
         }
-        case 'browser.navigate':
+        case 'browser.navigate': {
             if (input.url === PROFILE_BROWSER_URL || input.url === PROFILE_BROWSER_URL + '/') {
                 return receiverReply(await deps.browserProfileOpen(String(input.computerId), {
                     action: { kind: 'open_profile_builder' }, requestId: key,
@@ -177,12 +190,30 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
                     universeIdentity: 'unverified',
                 }));
             }
-            return receiverReply(await deps.browserOpen(String(input.computerId), { requestId: key, url: String(input.url), timeoutMs: BROWSER_OPEN_TIMEOUT_MS }),
+            const url = String(input.url);
+            if (profilePublicUrl(url)) {
+                return receiverReply(await deps.browserProfileOpen(String(input.computerId), {
+                    action: { kind: 'open_public_url', url }, requestId: key,
+                    ...(input.browserSessionId ? { browserSessionId: String(input.browserSessionId) } : {}),
+                }), body => ({ status: 'opened', ...publicPage(body) }));
+            }
+            const stagingOrigin = parseBrowserTestUrl(url)?.origin;
+            if (stagingOrigin !== PROFILE_BROWSER_ORIGIN && stagingOrigin !== BROWSER_STAGING_OS) {
+                return { status: 403, body: { error: { code: 'destination_denied', retryable: false } } };
+            }
+            return receiverReply(await deps.browserOpen(String(input.computerId), { requestId: key, url, timeoutMs: BROWSER_OPEN_TIMEOUT_MS }),
                 body => ({ status: 'opened', mode: 'isolated', url: text(body.finalUrl), title: text(body.title), httpStatus: body.httpStatus ?? null }));
+        }
         case 'browser.observe':
-            return receiverReply(await deps.browserObserve(String(input.computerId),
-                input.browserSessionId === undefined ? {} : { browserSessionId: String(input.browserSessionId) }),
-            body => ({
+            if (input.publicPage === true) {
+                return receiverReply(await deps.browserProfileOpen(String(input.computerId), {
+                    action: { kind: 'read_public_page' }, browserSessionId: String(input.browserSessionId),
+                }), publicPage);
+            }
+            const fixed = input.browserSessionId === undefined
+                ? await deps.browserObserve(String(input.computerId), {})
+                : await deps.browserProfileOpen(String(input.computerId), { browserSessionId: String(input.browserSessionId) });
+            return receiverReply(fixed, body => ({
                 observed: text(body.observed), profileHeadingVisible: body.profileHeadingVisible === true,
                 browserSessionId: text(body.browserSessionId), expiresAt: text(body.expiresAt), universeIdentity: 'unverified',
             }));

@@ -3,8 +3,8 @@ import { verifyPreviewTokenV2 } from '../../../../worker/src/hmac';
 import { BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, PROFILE_BROWSER_ORIGIN } from './contract';
 import { stagingBrowserObserve, stagingProfileBrowserOpen } from './staging';
 
-const mocks = vi.hoisted(() => ({ target: vi.fn() }));
-vi.mock('./target', () => ({ resolveCloudflareBrowserTarget: mocks.target }));
+const mocks = vi.hoisted(() => ({ target: vi.fn(), profileTarget: vi.fn() }));
+vi.mock('./target', () => ({ resolveCloudflareBrowserTarget: mocks.target, resolveProfileBrowserTarget: mocks.profileTarget }));
 
 const computerId = '11111111-1111-4111-8111-111111111111';
 const principal = { userId: '22222222-2222-4222-8222-222222222222', clientId: PROFILE_BROWSER_ORIGIN };
@@ -12,8 +12,8 @@ const target = { sandboxId: 'guac-2222222222224222-1111111111114111', binding: '
 const input = { action: { kind: 'open_profile_builder' }, requestId: '33333333-3333-4333-8333-333333333333' };
 const fetcher = vi.fn<typeof fetch>();
 const verify = vi.fn(async () => principal);
-const request = () => new Request(BROWSER_STAGING_OS + '/api/mcp/browser-sessions/' + computerId + '/observe', {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(input),
+const request = (payload: unknown = input) => new Request(BROWSER_STAGING_OS + '/api/mcp/browser-sessions/' + computerId + '/observe', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
 });
 
 beforeEach(() => {
@@ -26,6 +26,7 @@ beforeEach(() => {
     vi.stubEnv('EZIL_DELEGATED_BROWSER_CONTROL', 'enabled');
     vi.stubEnv('EZIL_DELEGATED_BROWSER_OBSERVE', 'enabled');
     mocks.target.mockReset().mockResolvedValue(target);
+    mocks.profileTarget.mockReset().mockResolvedValue(target);
     verify.mockClear();
     vi.stubGlobal('fetch', fetcher.mockReset());
 });
@@ -44,12 +45,82 @@ describe('staging first-party desktop browser dispatch', () => {
         const [url, init] = fetcher.mock.calls[0]!;
         const path = '/sandbox/' + target.sandboxId + '/browser-observe';
         expect(String(url)).toBe(BROWSER_STAGING_WORKER + path);
-        expect(mocks.target.mock.calls).toEqual(Array(2).fill([principal, computerId, 'ezil-browser-observe-v1']));
+        expect(mocks.profileTarget.mock.calls).toEqual(Array(2).fill([principal, computerId]));
+        expect(mocks.target).not.toHaveBeenCalled();
         expect(JSON.parse(String(init!.body))).toEqual({ binding: target.binding, ...input });
         expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), 'test-secret', {
             method: 'POST', path, body: String(init!.body),
         })).toMatchObject({ ok: true, claims: { sandboxId: target.sandboxId, userId: principal.userId, computerId, provider: 'cloudflare' } });
     });
+    it('signs first-party public navigation and reads on the existing staging Worker path', async () => {
+        const browserSessionId = 'a'.repeat(43);
+        const page = { ok: true, observed: 'public_page', browserSessionId,
+            expiresAt: new Date(Date.now() + 120_000).toISOString(), url: 'https://example.com/' + 's'.repeat(350),
+            title: 'Example Domain', text: '頁'.repeat(600) };
+        expect(Buffer.byteLength(JSON.stringify(page))).toBeGreaterThan(2048);
+        const actions = [
+            { action: { kind: 'open_public_url', url: 'https://example.com/?view=all' }, requestId: input.requestId },
+            { action: { kind: 'read_public_page' }, browserSessionId },
+        ];
+        for (const action of actions) {
+            fetcher.mockResolvedValueOnce(Response.json(page));
+            expect((await stagingBrowserObserve(request(action), verify)).status).toBe(400);
+            const response = await stagingProfileBrowserOpen(request(action), verify);
+            expect(response.status).toBe(200);
+            expect(await response.json()).toEqual(page);
+            const [url, init] = fetcher.mock.lastCall!;
+            const path = '/sandbox/' + target.sandboxId + '/browser-observe';
+            expect(String(url)).toBe(BROWSER_STAGING_WORKER + path);
+            expect(JSON.parse(String(init!.body))).toEqual({ binding: target.binding, ...action });
+            expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), 'test-secret', {
+                method: 'POST', path, body: String(init!.body),
+            })).toMatchObject({ ok: true, claims: { sandboxId: target.sandboxId, userId: principal.userId, computerId } });
+        }
+        fetcher.mockResolvedValueOnce(new Response(' '.repeat(8193) + JSON.stringify(page)));
+        expect((await stagingProfileBrowserOpen(request(actions[1]), verify)).status).toBe(503);
+    });
+
+    it('signs the retained fixed-tab read as the first-party presenter on AWS, refusing detached or different handles', async () => {
+        const browserSessionId = 'f'.repeat(43);
+        const page = { ok: true, observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified',
+            browserSessionId, expiresAt: new Date(Date.now() + 120000).toISOString() };
+        vi.stubEnv('EZIL_DELEGATED_BROWSER_OBSERVE', 'disabled');
+        mocks.profileTarget.mockResolvedValue({ ...target, aws: { generation: 4, leaseEpoch: 9 } });
+        expect((await stagingProfileBrowserOpen(request({}), verify)).status).toBe(400);
+        fetcher.mockResolvedValueOnce(Response.json(page));
+        expect(await (await stagingProfileBrowserOpen(request({ browserSessionId }), verify)).json()).toEqual(page);
+        expect(JSON.parse(String(fetcher.mock.lastCall![1]!.body))).toEqual({ binding: target.binding, browserSessionId });
+        expect(mocks.target).not.toHaveBeenCalled();
+        fetcher.mockResolvedValueOnce(Response.json({ ...page, browserSessionId: 'x'.repeat(43) }));
+        expect((await stagingProfileBrowserOpen(request({ browserSessionId }), verify)).status).toBe(503);
+    });
+
+    it('binds the AWS profile browser to the exact owner, computer, payload and current AWS lease', async () => {
+        const browserSessionId = 'p'.repeat(43);
+        const action = { action: { kind: 'read_public_page' }, browserSessionId };
+        const page = { ok: true, observed: 'public_page', browserSessionId,
+            expiresAt: new Date(Date.now() + 120_000).toISOString(), url: 'https://example.com/', title: 'Example', text: '' };
+        mocks.profileTarget.mockResolvedValue({ ...target, aws: { generation: 4, leaseEpoch: 9 } });
+        fetcher.mockResolvedValueOnce(Response.json(page));
+        expect(await (await stagingProfileBrowserOpen(request(action), verify)).json()).toEqual(page);
+        const [url, init] = fetcher.mock.calls[0]!;
+        const path = '/sandbox/' + target.sandboxId + '/browser-observe';
+        expect(String(url)).toBe(BROWSER_STAGING_WORKER + path);
+        expect(JSON.parse(String(init!.body))).toEqual({ binding: target.binding, ...action });
+        expect(await verifyPreviewTokenV2(new Headers(init!.headers).get('x-ezil-auth'), 'test-secret', {
+            method: 'POST', path, body: String(init!.body),
+        })).toMatchObject({ ok: true, claims: { sandboxId: target.sandboxId, userId: principal.userId, computerId,
+            provider: 'aws-ec2', store: '', generation: 4, leaseEpoch: 9 } });
+        expect(mocks.profileTarget).toHaveBeenCalledTimes(2);
+        expect(mocks.target).not.toHaveBeenCalled();
+
+        // The external MCP receiver always takes its Cloudflare-only target resolver, even for a matching client ID.
+        mocks.target.mockResolvedValue(null);
+        expect((await stagingBrowserObserve(request({ browserSessionId }), verify)).status).toBe(404);
+        expect(mocks.profileTarget).toHaveBeenCalledTimes(2);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+    });
+
     it.each([
         ['EZIL_DELEGATED_BROWSER_OPEN_URL', 'disabled'], ['EZIL_DELEGATION_AUDIENCE', 'https://os.ezil.work'],
         ['EZIL_BROWSER_TEST_ALLOWED_ORIGINS', PROFILE_BROWSER_ORIGIN + '.example'],

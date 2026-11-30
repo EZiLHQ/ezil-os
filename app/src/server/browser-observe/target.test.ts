@@ -9,7 +9,8 @@ const dialect = new PgDialect();
 const holder = vi.hoisted(() => ({ db: null as unknown as { execute(q: SQL): Promise<unknown> } }));
 vi.mock('@/server/db', () => ({ db: { execute: (q: SQL) => holder.db.execute(q) } }));
 
-import { resolveCloudflareBrowserTarget } from './target';
+import { resolveCloudflareBrowserTarget, resolveProfileBrowserTarget } from './target';
+import { PROFILE_BROWSER_ORIGIN } from './contract';
 
 const computerId = '11111111-1111-4111-8111-111111111111';
 const owner = '22222222-2222-4222-8222-222222222222';
@@ -82,5 +83,50 @@ describe('Cloudflare browser target resolver', () => {
         expect(await resolveCloudflareBrowserTarget(principal, computerId, 'ezil-browser-observe-v1')).toBeNull();
         install({});
         expect(await resolveCloudflareBrowserTarget(principal, computerId, 'ezil-browser-observe-v1')).toBeNull();
+    });
+});
+
+
+describe('first-party AWS browser target resolver', () => {
+    const builder = { userId: owner, clientId: PROFILE_BROWSER_ORIGIN };
+    const expires = new Date(Date.now() + 3600_000);
+    const aws = (over: Record<string, unknown> = {}) => row({ provider: 'aws-ec2', workspace_store: 'ebs', state: 'RUNNING',
+        generation: 4, lease_epoch: 9, instance_id: 'i-11111111111111111', volume_id: 'vol-22222222222222222',
+        fence_token: '44444444-4444-4444-8444-444444444444', lease_until: expires, ...over });
+    const resolve = () => resolveProfileBrowserTarget(builder, computerId);
+
+    it('binds the verified first-party owner, computer and exact lease while keeping both delegated resolvers closed', async () => {
+        install({ placements: [aws()] });
+        expect(await resolve()).toEqual({ sandboxId: deriveGuacamoleSandboxId(owner, computerId),
+            binding: expect.stringMatching(/^[0-9a-f]{64}$/), aws: { generation: 4, leaseEpoch: 9 } });
+        expect(await resolveProfileBrowserTarget(principal, computerId)).toBeNull();
+        expect(await resolveCloudflareBrowserTarget(builder, computerId, 'ezil-browser-observe-v1')).toBeNull();
+        expect(await resolveCloudflareBrowserTarget(builder, computerId, 'ezil-browser-open-url-v1')).toBeNull();
+        install({ placements: [aws()] }, false);
+        expect(await resolve()).toBeNull();
+    });
+
+    it('keeps a retained tab across a normal lease renewal but invalidates it on a change of host, disk, epoch or fence', async () => {
+        install({ placements: [aws()] });
+        const previous = await resolve();
+        install({ placements: [aws({ lease_until: new Date(expires.getTime() + 3600_000), updated_at: expires, presence_at: expires })] });
+        expect(await resolve()).toEqual(previous);
+        for (const change of [{ generation: 5 }, { lease_epoch: 10 }, { instance_id: 'i-33333333333333333' },
+            { volume_id: 'vol-33333333333333333' }, { fence_token: '55555555-5555-4555-8555-555555555555' },
+            { tunnel_id: 'different-tunnel' }]) {
+            install({ placements: [aws(change)] });
+            expect((await resolve())!.binding).not.toBe(previous!.binding);
+        }
+    });
+
+    it.each([
+        ['missing volume', { volume_id: null }], ['invalid instance', { instance_id: 'other-host' }], ['missing fence', { fence_token: null }],
+        ['no live lease', { lease_until: null }], ['expired lease', { lease_until: new Date(0) }], ['missing lease epoch', { lease_epoch: 0 }],
+        ['invalid generation', { generation: 0 }], ['stopped', { state: 'STOPPED' }], ['foreign owner', { owner_user_id: stranger }],
+        ['unfinished lifecycle', { lifecycle_job_id: '55555555-5555-4555-8555-555555555555' }],
+        ['failed enrollment', { last_error: 'enroll_tunnel_failed' }], ['pending enrollment', { enroll_nonce_hash: 'pending' }],
+    ])('refuses %s', async (_label, change) => {
+        install({ placements: [aws(change)] });
+        expect(await resolve()).toBeNull();
     });
 });

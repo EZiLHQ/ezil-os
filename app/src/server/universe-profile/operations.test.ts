@@ -131,10 +131,10 @@ describe('Universe profile operations', () => {
         expect((await runOperation('browser.navigate', { computerId: COMPUTER, url }, KEY, signIn.value)).body)
             .toMatchObject({ status: 'opened', url: null, title: null, observed: 'interactive_sign_in_required', universeIdentity: 'unverified' });
     });
-    it('uses the existing isolated browser receiver for every other URL and preserves its refusals', async () => {
+    it('keeps other approved staging URLs isolated and refuses unapproved destinations', async () => {
         const { value } = deps({});
         for (const url of ['https://universe-staging.ezil.work/builder/profile-builder?q=x',
-            'https://universe-staging.ezil.work/other', 'https://example.com/']) {
+            'https://universe-staging.ezil.work/other', 'https://os-staging.ezil.work/']) {
             const out = await runOperation('browser.navigate', { computerId: COMPUTER, url }, KEY, value);
             expect(out.body).toMatchObject({ status: 'opened', mode: 'isolated', httpStatus: 200 });
             expect(out.body).not.toHaveProperty('browserSessionId');
@@ -147,4 +147,47 @@ describe('Universe profile operations', () => {
         expect((await runOperation('browser.observe', { computerId: COMPUTER }, null, value)).body)
             .toMatchObject({ observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' });
     });
+    it('reads a retained Profile Builder handle through the private presenter while preserving detached Cloudflare observe', async () => {
+        const { value } = deps({});
+        const browserSessionId = 'a'.repeat(43);
+        expect((await runOperation('browser.observe', { computerId: COMPUTER, browserSessionId }, null, value)).body)
+            .toMatchObject({ observed: 'profile_builder', browserSessionId });
+        expect(value.browserProfileOpen).toHaveBeenCalledWith(COMPUTER, { browserSessionId });
+        expect(value.browserObserve).not.toHaveBeenCalled();
+        await runOperation('browser.observe', { computerId: COMPUTER }, null, value);
+        expect(value.browserObserve).toHaveBeenCalledWith(COMPUTER, {});
+    });
+
+    it('opens an owner-supplied public URL and binds the next navigation and read to the private tab', async () => {
+        const browserSessionId = 'p'.repeat(43);
+        const page = { observed: 'public_page', url: 'https://example.com/', title: 'Example Domain',
+            text: 'Example text', browserSessionId, expiresAt: '2026-11-29T16:00:00.000Z' };
+        const browserProfileOpen = vi.fn(async () => ({ status: 200, body: { ok: true, ...page } }));
+        const { value } = deps({}, { browserProfileOpen });
+        const first = { computerId: COMPUTER, url: 'http://iana.org/domains/reserved?view=brief' };
+        expect(await runOperation('browser.navigate', first, KEY, value))
+            .toEqual({ status: 200, body: { status: 'opened', ...page } });
+        expect(browserProfileOpen).toHaveBeenLastCalledWith(COMPUTER, { action: { kind: 'open_public_url', url: first.url }, requestId: KEY });
+        const next = { computerId: COMPUTER, url: 'https://example.com/', browserSessionId };
+        await runOperation('browser.navigate', next, KEY, value);
+        expect(browserProfileOpen).toHaveBeenLastCalledWith(COMPUTER, { action: { kind: 'open_public_url', url: next.url }, requestId: KEY, browserSessionId });
+        expect(await runOperation('browser.observe', { computerId: COMPUTER, browserSessionId, publicPage: true }, null, value))
+            .toEqual({ status: 200, body: page });
+        expect(browserProfileOpen).toHaveBeenLastCalledWith(COMPUTER, { action: { kind: 'read_public_page' }, browserSessionId });
+        expect(value.browserOpen).not.toHaveBeenCalled();
+        expect(value.browserObserve).not.toHaveBeenCalled();
+        expect(OPERATIONS['browser.observe'].input.safeParse({ computerId: COMPUTER, publicPage: true }).success).toBe(false);
+        expect(OPERATIONS['browser.navigate'].input.safeParse({ ...next, url: 'https://os-staging.ezil.work/' }).success).toBe(false);
+    });
+
+    it.each(['http://localhost/', 'https://127.0.0.1/', 'http://169.254.169.254/', 'http://[::1]/',
+        'https://foo.internal/', 'https://api.ezil.work/', 'https://example.com:8443/', 'https://@example.com/',
+        'file:///etc/passwd', 'https://user:pass@example.com/'])('refuses %s before calling a receiver', async url => {
+        const { value } = deps({});
+        expect(await runOperation('browser.navigate', { computerId: COMPUTER, url }, KEY, value))
+            .toEqual({ status: 403, body: { error: { code: 'destination_denied', retryable: false } } });
+        expect(value.browserOpen).not.toHaveBeenCalled();
+        expect(value.browserProfileOpen).not.toHaveBeenCalled();
+    });
+
 });

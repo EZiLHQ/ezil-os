@@ -2,8 +2,8 @@ import {
     BROWSER_OBSERVE_PATH, BROWSER_OBSERVE_PROCEDURE, BROWSER_OBSERVE_SCOPE,
     BROWSER_CONTROL_PROCEDURE, BROWSER_CONTROL_SCOPE, BROWSER_PAGE_PROCEDURE, BROWSER_PAGE_SCOPE,
     BROWSER_UI_REQUEST_MAX_BYTES, browserSessionRequest, browserObserveSuccess, browserRuntimeFailure,
-    browserUiSuccess, browserUiFailure, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_PROCEDURE, profileBrowserRequest,
-    type BrowserSessionRequest, type BrowserUiRequest, type ProfileBrowserRequest,
+    browserUiSuccess, browserUiFailure, profilePublicPageSuccess, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_PROCEDURE, profileBrowserRequest,
+    type BrowserSessionRequest, type ProfileBrowserRequest,
 } from './contract';
 
 type Principal = { userId: string; clientId: string };
@@ -68,9 +68,11 @@ export async function handleBrowserObserve(request: Request, deps: Dependencies)
     } catch {
         return fail('browser_invalid_request', 400);
     }
-    const ui = 'action' in input ? input as BrowserUiRequest | ProfileBrowserRequest : null;
+    const ui = 'action' in input ? input as Extract<BrowserSessionRequest | ProfileBrowserRequest, { action: unknown }> : null;
     const modern = ui !== null;
-    const mutate = ui !== null && ui.action.kind !== 'read';
+    const publicOpen = deps.profileOpen && ui?.action.kind === 'open_public_url';
+    const publicRead = deps.profileOpen && ui?.action.kind === 'read_public_page';
+    const mutate = ui !== null && ui.action.kind !== 'read' && !publicRead;
     if (!deps.profileOpen && (modern ? !deps.controlEnabled : !deps.enabled)) return fail('browser_unavailable', 404);
     const [transcript, procedure, scope] = deps.profileOpen
         ? ['EZIL-UNIVERSE-PROFILE-BROWSER/1', PROFILE_BROWSER_PROCEDURE, '']
@@ -89,12 +91,14 @@ export async function handleBrowserObserve(request: Request, deps: Dependencies)
         dispatched = true;
         const output = await deps.observe(principal, computerId, target, input);
         // The frame exists only on a deliberate viewer read, never a mutation result.
-        const success = (modern && !deps.profileOpen ? browserUiSuccess : browserObserveSuccess).safeParse(output);
+        const schema = publicOpen || publicRead ? profilePublicPageSuccess
+            : modern && !deps.profileOpen ? browserUiSuccess : browserObserveSuccess;
+        const success = schema.safeParse(output);
         if (success.success) {
             const value = success.data;
             const expires = Date.parse(value.expiresAt);
             if (expires <= deps.now() || expires > deps.now() + 125_000
-                || ('browserSessionId' in input && input.browserSessionId !== undefined && value.browserSessionId !== input.browserSessionId)
+                || (!publicOpen && 'browserSessionId' in input && input.browserSessionId !== undefined && value.browserSessionId !== input.browserSessionId)
                 || (value.observed === 'interactive_sign_in_required' && value.profileHeadingVisible)
                 || ('viewerFrame' in value && value.viewerFrame !== null
                     && (ui?.action.kind !== 'read' || ui.action.includeFrame !== true))) {

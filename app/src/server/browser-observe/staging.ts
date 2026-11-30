@@ -1,9 +1,9 @@
 import { mintPreviewTokenV2, PREVIEW_TOKEN_V2_HEADER } from '@/server/lib/compute/preview-token-v2';
 
 import { browserTestOrigins } from '../browser-open/contract';
-import { PROFILE_BROWSER_ORIGIN, BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
+import { PROFILE_BROWSER_ORIGIN, BROWSER_STAGING_MCP, BROWSER_STAGING_OS, BROWSER_STAGING_WORKER, BROWSER_PUBLIC_RESULT_MAX_BYTES, BROWSER_UI_RESULT_MAX_BYTES } from './contract';
 import { handleBrowserObserve, readSmallBody } from './receiver';
-import { resolveCloudflareBrowserTarget } from './target';
+import { resolveCloudflareBrowserTarget, resolveProfileBrowserTarget, type BrowserTarget } from './target';
 
 type Verify = (headers: Headers, input: string, procedure: string, scope: string) => Promise<{ userId: string; clientId: string } | null>;
 
@@ -33,13 +33,15 @@ function stagingBrowserReceiver(request: Request, verify: Verify, profileOpen: b
         controlEnabled: !profileOpen && stagingConfigured && process.env.EZIL_DELEGATED_BROWSER_CONTROL === 'enabled',
         now: Date.now,
         verify,
-        target: (principal, computerId) => resolveCloudflareBrowserTarget(principal, computerId, 'ezil-browser-observe-v1'),
-        async observe({ userId }, computerId, target, input) {
+        target: (principal, computerId) => profileOpen ? resolveProfileBrowserTarget(principal, computerId)
+            : resolveCloudflareBrowserTarget(principal, computerId, 'ezil-browser-observe-v1'),
+        async observe({ userId }, computerId, target: BrowserTarget, input) {
             const endpoint = new URL('/sandbox/' + target.sandboxId + '/browser-observe', BROWSER_STAGING_WORKER);
             const body = JSON.stringify({ binding: target.binding, ...input });
             const signature = mintPreviewTokenV2(secret!, {
                 ts: Date.now(), sandboxId: target.sandboxId, computerId, userId,
-                provider: 'cloudflare', store: '', generation: 0, leaseEpoch: 0,
+                provider: target.aws ? 'aws-ec2' : 'cloudflare', store: '',
+                generation: target.aws?.generation ?? 0, leaseEpoch: target.aws?.leaseEpoch ?? 0,
             }, { method: 'POST', path: endpoint.pathname, body });
             const response = await fetch(endpoint, {
                 method: 'POST', body, signal: AbortSignal.timeout(10_000), redirect: 'error', cache: 'no-store',
@@ -49,7 +51,10 @@ function stagingBrowserReceiver(request: Request, verify: Verify, profileOpen: b
                 void response.body?.cancel().catch(() => {});
                 return { ok: false, error: "browser_unavailable" };
             }
-            return JSON.parse(await readSmallBody(response, !profileOpen && 'action' in input ? BROWSER_UI_RESULT_MAX_BYTES : 2048)) as unknown;
+            const kind = 'action' in input ? input.action.kind : undefined;
+            const limit = profileOpen && (kind === 'open_public_url' || kind === 'read_public_page')
+                ? BROWSER_PUBLIC_RESULT_MAX_BYTES : !profileOpen && kind ? BROWSER_UI_RESULT_MAX_BYTES : 2048;
+            return JSON.parse(await readSmallBody(response, limit)) as unknown;
         },
     });
 }
