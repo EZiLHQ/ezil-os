@@ -89,16 +89,25 @@ refresh token leaves the app.
 
 On os-staging the Universe Profile Builder route
 (`app/src/server/universe-profile/ai-credential.ts`) is a second push source,
-for the builder's own computer only, while the profile chat drives its editor:
-after an explicit editor start, after an editor status check of a connected
-editor (at most once a minute while it is not ready, every ten minutes once it
-is), and before each chat send (waiting at most three seconds). It treats the
-EZiL ID token the presenter already verified as the sign-in proof: it enrolls
-the account with the sign-in bridge's own `enrollAiMember`, mints a session
-through the bridge's magic-link checks on a cookie-less client
-(`app/src/server/auth/linked-session.ts`), revokes that session straight away
-(`signOut` with the `local` scope) and pushes only its access token, which it
-caches per process until 15 minutes before expiry. This relies on the gateway
+for the builder's own computer only, while the profile chat drives its editor
+and only while the delegated editor switch is on: after an explicit editor
+start, after an editor status check of a connected editor (at most once a
+minute while it is not ready, every ten minutes once it is), after a chat open
+the editor accepted, before each chat send (waiting at most three seconds), and
+after a non-final chat result poll (at most once a minute per session, pushing
+only a token that computer has not yet accepted). It treats the EZiL ID token
+the presenter already verified as the sign-in proof, and like the browser
+bridge it requires that token's email to be verified: it enrolls the account
+with the sign-in bridge's own `enrollAiMember` (before the mint when the account
+has no `ezil_role`, once per process in the background when it has one), mints
+a session through the bridge's magic-link checks on a cookie-less client
+(`app/src/server/auth/linked-session.ts`), revokes that session straight away,
+best effort (a logout with the `local` scope, tried twice; a failure is logged
+as `revoked: false`), and pushes only its access token. It caches the token per
+process and renews it at half its life (30 minutes before expiry), so a send
+always pushes a token with at least the editor queue's ten minutes plus a
+margin left, and a long turn's result polls renew it. Failed mints back off
+from 30 seconds, doubling up to ten minutes. This relies on the gateway
 verifying the JWT rather than the session's liveness (a source check; confirm
 on staging). A profile push signed after a browser logout makes the computer's
 credential usable again. This is intended: the verified ID token is the sign-in

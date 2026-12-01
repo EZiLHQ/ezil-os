@@ -33,6 +33,8 @@ const minted: string[] = [];
 function harness(overrides: Partial<ProfileAiCredentialDeps> = {}, life = 60 * MIN) {
     let clock = T0;
     const lines: string[] = [];
+    /** Background work handed to `defer` (the route's `after`). */
+    const deferred: Promise<void>[] = [];
     /** The default fakes, for assertions; `overrides` replace them in what the module is given. */
     const deps = {
         configured: vi.fn(() => true),
@@ -47,15 +49,18 @@ function harness(overrides: Partial<ProfileAiCredentialDeps> = {}, life = 60 * M
             return { accessToken: token, revoked: true };
         }),
         push: vi.fn(async (_userId: string, _sandbox: string, _token: string): Promise<AiCredentialPushResult> => ({ ok: true, stored: true })),
+        defer: vi.fn((work: Promise<void>) => { deferred.push(work); }),
         now: vi.fn(() => clock),
         log: vi.fn((line: string) => { lines.push(line); output.push(line); }),
     };
-    const { renew } = createProfileAiCredential({ ...deps, ...overrides });
+    const { renew, resultDue } = createProfileAiCredential({ ...deps, ...overrides });
     const io = () => deps.readAccount.mock.calls.length + deps.enroll.mock.calls.length + deps.enqueueFree.mock.calls.length
         + deps.mint.mock.calls.length + deps.push.mock.calls.length;
-    return { deps, renew, lines, io, advance: (ms: number) => { clock += ms; }, set: (at: number) => { clock = at; } };
+    return { deps, renew, resultDue, lines, io, deferred, settle: () => Promise.all(deferred),
+        advance: (ms: number) => { clock += ms; }, set: (at: number) => { clock = at; } };
 }
 const pushedToken = (deps: { push: { mock: { calls: unknown[][] } } }, i: number) => deps.push.mock.calls[i]![2] as string;
+const TRIGGERS: ProfileAiTrigger[] = ['editor_start', 'editor_status', 'chat_open', 'chat_send', 'chat_result'];
 
 beforeEach(() => {
     resetProfileAiCredentialForTests();
@@ -84,7 +89,9 @@ describe('profile AI credential renewal', () => {
         expect(deps.push).toHaveBeenCalledExactlyOnceWith(USER, SANDBOX, minted[0]);
         expect(deps.readAccount.mock.invocationCallOrder[0]).toBeLessThan(deps.mint.mock.invocationCallOrder[0]!);
         expect(deps.mint.mock.invocationCallOrder[0]).toBeLessThan(deps.push.mock.invocationCallOrder[0]!);
-        expect(deps.enroll).not.toHaveBeenCalled();
+        // The role is there: enrollment is only the once-per-process background one (C16), handed to defer.
+        expect(deps.enroll).toHaveBeenCalledExactlyOnceWith(USER, SUBJECT);
+        expect(deps.defer).toHaveBeenCalledOnce();
         expect(deps.enqueueFree).not.toHaveBeenCalled();
         expect(lines.map(l => JSON.parse(l))).toEqual([{ event: 'ezil_universe_profile_ai_credential', trigger: 'chat_send', outcome: 'pushed',
             minted: true, revoked: true, enroll: null }]);
@@ -144,10 +151,11 @@ describe('profile AI credential renewal', () => {
     ])('C4: %s is account_unbound: no enroll, mint or push, and a cached token is dropped', async (_name, account) => {
         const { deps, renew, advance } = harness();
         expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        const enrolls = deps.enroll.mock.calls.length;
         advance(50 * MIN);
         deps.readAccount.mockResolvedValueOnce(account as never);
         expect(await renew(ctx, 'chat_send')).toBe('account_unbound');
-        expect(deps.enroll).not.toHaveBeenCalled();
+        expect(deps.enroll).toHaveBeenCalledTimes(enrolls);
         expect(deps.mint).toHaveBeenCalledOnce();
         expect(deps.push).toHaveBeenCalledOnce();
         // The next good call mints again (the cached token, though still valid, is gone).
@@ -184,14 +192,14 @@ describe('profile AI credential renewal', () => {
         expect(deps.mint).toHaveBeenCalledTimes(2);
     });
 
-    it('C6: the cached token is pushed again until renewAt (exp - 15 min, or half the life of a short token)', async () => {
+    it('C6: the cached token is pushed again until renewAt (half its life: exp - 30 min for a 1 h token)', async () => {
         const { deps, renew, advance } = harness();
         await renew(ctx, 'chat_send');
         advance(5 * MIN);
         expect(await renew(ctx, 'chat_send')).toBe('pushed');
         expect(deps.mint).toHaveBeenCalledOnce();
         expect(pushedToken(deps, 1)).toBe(pushedToken(deps, 0));
-        advance(40 * MIN - 1);
+        advance(25 * MIN - 1);
         await renew(ctx, 'chat_send');
         expect(deps.mint).toHaveBeenCalledOnce();
         advance(1);
@@ -199,32 +207,39 @@ describe('profile AI credential renewal', () => {
         expect(deps.mint).toHaveBeenCalledTimes(2);
         expect(pushedToken(deps, 3)).toBe(minted[1]);
 
+        // A short token (4 min) renews at half its life, for a trigger without the send floor.
         resetProfileAiCredentialForTests();
         const short = harness({}, 4 * MIN);
-        await short.renew(ctx, 'chat_send');
+        await short.renew(ctx, 'chat_open');
         short.advance(2 * MIN - 1);
-        await short.renew(ctx, 'chat_send');
+        await short.renew(ctx, 'chat_open');
         expect(short.deps.mint).toHaveBeenCalledOnce();
         short.advance(1);
-        await short.renew(ctx, 'chat_send');
+        await short.renew(ctx, 'chat_open');
         expect(short.deps.mint).toHaveBeenCalledTimes(2);
     });
 
-    it('C7: after a mint failure a cached token with 2+ minutes left is still pushed, in the failing call and in its backoff', async () => {
+    it('C7: after a mint failure the cached token is still pushed, in the failing call and in its backoff, while it has enough life', async () => {
         const { deps, renew, advance } = harness();
         await renew(ctx, 'chat_send');
         const first = minted[0];
-        advance(46 * MIN);
+        advance(31 * MIN);
         deps.mint.mockRejectedValue(new Error('down'));
         expect(await renew(ctx, 'chat_send')).toBe('pushed');
         advance(10_000);
         expect(await renew(ctx, 'chat_send')).toBe('pushed');
         expect(deps.mint).toHaveBeenCalledTimes(2);
         expect(deps.push.mock.calls.map(([, , token]) => token)).toEqual([first, first, first]);
-        // Under 2 minutes left: nothing to push.
-        advance(12 * MIN);
+        // A send needs 15 minutes (the editor queue's 10 plus a margin): at 14 left it pushes nothing ...
+        advance(15 * MIN);
         expect(await renew(ctx, 'chat_send')).toBe('mint_failed');
         expect(deps.push).toHaveBeenCalledTimes(3);
+        // ... while any other trigger still pushes it until 2 minutes are left.
+        expect(await renew(ctx, 'chat_open')).toBe('pushed');
+        expect(pushedToken(deps, 3)).toBe(first);
+        advance(12 * MIN + 1);
+        expect(await renew(ctx, 'chat_open')).toBe('mint_failed');
+        expect(deps.push).toHaveBeenCalledTimes(4);
     });
 
     it('C7: after account_unbound the cached token is never pushed, even in a later mint failure', async () => {
@@ -303,6 +318,8 @@ describe('profile AI credential renewal', () => {
         expect(deps.enqueueFree.mock.invocationCallOrder[0]).toBeLessThan(deps.push.mock.invocationCallOrder[0]!);
         await renew(ctx, 'chat_send');
         await renew({ ...ctx, computerId: randomUUID() }, 'editor_status');
+        await renew(ctx, 'chat_open');
+        await renew({ ...ctx, computerId: randomUUID() }, 'chat_result');
         expect(deps.enqueueFree).toHaveBeenCalledOnce();
         await renew(ctx, 'editor_start');
         expect(deps.enqueueFree).toHaveBeenCalledTimes(2);
@@ -327,10 +344,12 @@ describe('profile AI credential renewal', () => {
     });
 
     it('C12: unconfigured: no dependency is called and nothing is logged', async () => {
-        const { deps, renew, lines, io } = harness({ configured: vi.fn(() => false) });
-        for (const trigger of ['editor_start', 'editor_status', 'chat_send'] as ProfileAiTrigger[]) {
+        const { deps, renew, resultDue, lines, io } = harness({ configured: vi.fn(() => false) });
+        for (const trigger of TRIGGERS) {
             expect(await renew(ctx, trigger)).toBe('not_configured');
         }
+        expect(resultDue(SESSION)).toBe(false);
+        expect(deps.defer).not.toHaveBeenCalled();
         expect(io()).toBe(0);
         expect(deps.now).not.toHaveBeenCalled();
         expect(deps.enrollmentConfigured).not.toHaveBeenCalled();
@@ -343,10 +362,11 @@ describe('profile AI credential renewal', () => {
         const reject = async () => { throw new Error(`async ${SUBJECT}`); };
         const allSync = harness({ configured: boom, enrollmentConfigured: boom, readAccount: boom, enroll: boom, enqueueFree: boom,
             mint: boom, push: boom, now: boom, log: boom } as unknown as Partial<ProfileAiCredentialDeps>);
-        for (const trigger of ['editor_start', 'editor_status', 'chat_send'] as ProfileAiTrigger[]) expect(await allSync.renew(ctx, trigger)).toBe('failed');
+        for (const trigger of TRIGGERS) expect(await allSync.renew(ctx, trigger)).toBe('failed');
+        expect(allSync.resultDue(SESSION)).toBe(false);
 
         const allAsync = harness({ readAccount: reject, enroll: reject, enqueueFree: reject, mint: reject, push: reject, log: boom } as unknown as Partial<ProfileAiCredentialDeps>);
-        for (const trigger of ['editor_start', 'editor_status', 'chat_send'] as ProfileAiTrigger[]) {
+        for (const trigger of TRIGGERS) {
             resetProfileAiCredentialForTests();
             expect(await allAsync.renew(ctx, trigger)).toBe('failed');
         }
@@ -361,6 +381,13 @@ describe('profile AI credential renewal', () => {
         resetProfileAiCredentialForTests();
         const logBoom = harness({ log: boom });
         await expect(logBoom.renew(ctx, 'chat_send')).resolves.toBe('pushed');
+        // The role-present background enrollment never fails the renewal, however it fails.
+        for (const background of [{ defer: boom }, { enroll: boom }, { enroll: reject }, { enrollmentConfigured: boom }] as Partial<ProfileAiCredentialDeps>[]) {
+            resetProfileAiCredentialForTests();
+            const one = harness(background);
+            await expect(one.renew(ctx, 'chat_send')).resolves.toBe('pushed');
+            await one.settle();
+        }
     });
 
     it('C14: one line per run that did I/O, with exactly the fixed keys and no identifiers', async () => {
@@ -390,5 +417,165 @@ describe('profile AI credential renewal', () => {
         expect(await renew(ctx, 'chat_send')).toBe('pushed');
         expect(await renew({ ...ctx, userId: users[0]! }, 'chat_send')).toBe('pushed');
         expect(deps.mint).toHaveBeenCalledTimes(1_002);
+    });
+
+    it('C16: an account that already has its role is enrolled once per process in the background; the push never waits for it', async () => {
+        const { deps, renew, advance, deferred, settle, lines } = harness();
+        let release!: (result: AiEnrollResult) => void;
+        deps.enroll.mockImplementation(() => new Promise(resolve => { release = resolve; }));
+        // A hung enrollment: the token is minted and pushed anyway, and the work is handed to defer (the route's after).
+        expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        expect(deps.enroll).toHaveBeenCalledExactlyOnceWith(USER, SUBJECT);
+        expect(deferred).toHaveLength(1);
+        expect(JSON.parse(lines[0]!)).toMatchObject({ outcome: 'pushed', enroll: null });
+        release({ ok: false, code: 'timeout' });
+        await settle();
+        // Unavailable: tried again at the next mint, not at a cache hit ...
+        expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        expect(deps.enroll).toHaveBeenCalledOnce();
+        advance(30 * MIN);
+        deps.enroll.mockResolvedValue({ ok: true });
+        expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        expect(deps.mint).toHaveBeenCalledTimes(2);
+        expect(deps.enroll).toHaveBeenCalledTimes(2);
+        await settle();
+        // ... and once it succeeded, never again in this process.
+        advance(30 * MIN);
+        expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        expect(deps.mint).toHaveBeenCalledTimes(3);
+        expect(deps.enroll).toHaveBeenCalledTimes(2);
+
+        // A definite refusal settles it too, and never backs off or withholds the token (stop() is only for a missing role).
+        resetProfileAiCredentialForTests();
+        const refused = harness();
+        refused.deps.enroll.mockResolvedValue({ ok: false, code: 'user_banned' });
+        expect(await refused.renew(ctx, 'chat_send')).toBe('pushed');
+        await refused.settle();
+        refused.advance(30 * MIN);
+        expect(await refused.renew(ctx, 'chat_send')).toBe('pushed');
+        expect(refused.deps.mint).toHaveBeenCalledTimes(2);
+        expect(refused.deps.enroll).toHaveBeenCalledOnce();
+
+        // Enrollment unconfigured: no background call at all.
+        resetProfileAiCredentialForTests();
+        const off = harness({ enrollmentConfigured: vi.fn(() => false) });
+        expect(await off.renew(ctx, 'chat_send')).toBe('pushed');
+        expect(off.deps.enroll).not.toHaveBeenCalled();
+        expect(off.deps.defer).not.toHaveBeenCalled();
+    });
+
+    it('C17: a mint or enrollment that keeps failing backs off 30 s, 60 s, 2, 4, 8 minutes, then every 10; a success resets it', async () => {
+        const { deps, renew, advance } = harness();
+        const real = deps.mint.getMockImplementation()!;
+        deps.mint.mockRejectedValue(new Error('rate limited'));
+        for (const [i, wait] of [30_000, 60_000, 2 * MIN, 4 * MIN, 8 * MIN, 10 * MIN, 10 * MIN].entries()) {
+            expect(await renew(ctx, 'chat_send')).toBe('mint_failed');
+            expect(deps.mint).toHaveBeenCalledTimes(i + 1);
+            advance(wait - 1);
+            expect(await renew(ctx, 'chat_send')).toBe('backoff');
+            advance(1);
+        }
+        deps.mint.mockImplementation(real);
+        expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        // The next failure waits 30 s again.
+        advance(30 * MIN);
+        deps.mint.mockRejectedValue(new Error('down again'));
+        const calls = deps.mint.mock.calls.length;
+        await renew(ctx, 'chat_send');
+        advance(30_000 - 1);
+        await renew(ctx, 'chat_send');
+        expect(deps.mint).toHaveBeenCalledTimes(calls + 1);
+        advance(1);
+        await renew(ctx, 'chat_send');
+        expect(deps.mint).toHaveBeenCalledTimes(calls + 2);
+
+        // An unusable mint and an unavailable enrollment double the same way.
+        for (const fail of [
+            (h: ReturnType<typeof harness>) => h.deps.mint.mockResolvedValue({ accessToken: 'not-a-jwt', revoked: true }),
+            (h: ReturnType<typeof harness>) => {
+                h.deps.readAccount.mockResolvedValue({ email: EMAIL, auth0Sub: SUBJECT, ezilRole: null });
+                h.deps.enroll.mockResolvedValue({ ok: false, code: 'connect_failed' });
+            },
+        ]) {
+            resetProfileAiCredentialForTests();
+            const t = harness();
+            fail(t);
+            const first = await t.renew(ctx, 'chat_send');
+            t.advance(30_000);
+            expect(await t.renew(ctx, 'chat_send')).toBe(first);
+            t.advance(60_000 - 1);
+            expect(await t.renew(ctx, 'chat_send')).toBe('backoff');
+            t.advance(1);
+            expect(await t.renew(ctx, 'chat_send')).toBe(first);
+        }
+    });
+
+    it('C18: non-final result polls renew mid-turn: once a minute per session, pushing only a token the Worker has not accepted yet', async () => {
+        const { deps, renew, resultDue, advance, lines } = harness();
+        expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        // resultDue: once a minute per session, no I/O.
+        const io = deps.readAccount.mock.calls.length;
+        expect(resultDue(SESSION)).toBe(true);
+        expect(resultDue(SESSION)).toBe(false);
+        expect(resultDue(randomUUID())).toBe(true);
+        advance(60_000 - 1);
+        expect(resultDue(SESSION)).toBe(false);
+        advance(1);
+        expect(resultDue(SESSION)).toBe(true);
+        expect(deps.readAccount).toHaveBeenCalledTimes(io);
+        // The token this computer already accepted is not pushed again, and nothing is logged.
+        const before = { push: deps.push.mock.calls.length, lines: lines.length };
+        expect(await renew(ctx, 'chat_result')).toBe('not_due');
+        expect({ push: deps.push.mock.calls.length, lines: lines.length }).toEqual(before);
+        // At renewAt (half its life) a poll mints and pushes the next one, so the turn's model calls keep working.
+        advance(30 * MIN);
+        expect(await renew(ctx, 'chat_result')).toBe('pushed');
+        expect(deps.mint).toHaveBeenCalledTimes(2);
+        expect(pushedToken(deps, 1)).toBe(minted[1]);
+        expect(JSON.parse(lines.at(-1)!)).toMatchObject({ trigger: 'chat_result', outcome: 'pushed', minted: true });
+        expect(await renew(ctx, 'chat_result')).toBe('not_due');
+        // Another computer of the same user has not accepted it: pushed there.
+        expect(await renew({ ...ctx, computerId: randomUUID() }, 'chat_result')).toBe('pushed');
+        // A push the Worker did not accept is pushed again by the next poll.
+        deps.push.mockResolvedValueOnce({ ok: false, error: 'worker_http_503' });
+        expect(await renew(ctx, 'chat_send')).toBe('worker_http_503');
+        expect(await renew(ctx, 'chat_result')).toBe('pushed');
+        expect(await renew(ctx, 'chat_result')).toBe('not_due');
+        expect(deps.mint).toHaveBeenCalledTimes(2);
+    });
+
+    it('C19: a token cached or in flight for another EZiL ID subject is never used for this one', async () => {
+        const other = 'auth0|relinked-sentinel-7f3a';
+        const { deps, renew } = harness();
+        expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        // The account still names the old subject: the new subject's request re-reads it and is refused, not served the cache.
+        expect(await renew({ ...ctx, subject: other }, 'chat_send')).toBe('account_unbound');
+        expect(deps.readAccount).toHaveBeenCalledTimes(2);
+        expect(deps.push).toHaveBeenCalledOnce();
+
+        resetProfileAiCredentialForTests();
+        const flight = harness();
+        let release!: () => void;
+        const gate = new Promise<void>(resolve => { release = resolve; });
+        const real = flight.deps.mint.getMockImplementation()!;
+        flight.deps.mint.mockImplementation(async (account) => { await gate; return real(account); });
+        const first = flight.renew(ctx, 'chat_send');
+        await vi.waitFor(() => expect(flight.deps.mint).toHaveBeenCalledOnce());
+        // Never joins the other subject's mint (asked while it is in flight, answered after it lands).
+        const second = flight.renew({ ...ctx, subject: other }, 'chat_send');
+        release();
+        expect(await Promise.all([first, second])).toEqual(['pushed', 'backoff']);
+        expect(flight.deps.mint).toHaveBeenCalledOnce();
+        expect(flight.deps.push).toHaveBeenCalledOnce();
+    });
+
+    it('C20: a chat open always renews (never throttled), so the first send finds a cached token', async () => {
+        const { deps, renew } = harness();
+        expect(await renew(ctx, 'editor_status', { ready: true })).toBe('pushed');
+        expect(await renew(ctx, 'chat_open')).toBe('pushed');
+        expect(await renew(ctx, 'chat_open')).toBe('pushed');
+        expect(await renew(ctx, 'chat_send')).toBe('pushed');
+        expect(deps.mint).toHaveBeenCalledOnce();
+        expect(deps.push).toHaveBeenCalledTimes(4);
     });
 });

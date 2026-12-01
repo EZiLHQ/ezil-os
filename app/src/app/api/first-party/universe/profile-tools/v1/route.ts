@@ -6,6 +6,7 @@ import { getSession } from '@/server/agent-session/store';
 import { createCaller } from '@/server/api/root';
 import type { TRPCContext } from '@/server/api/trpc';
 import { consumeDelegationJti, findDelegatedAccount, readLinkedAiAccount } from '@/server/api/delegation-store';
+import { editorDelegationEnabled } from '@/server/api/editor-delegation';
 import { aiEnrollmentConfigured, enrollAiMember } from '@/server/auth/ai-enrollment';
 import { verifyRetainedIdTokenForAudience } from '@/server/auth/auth0';
 import { ensureMcpAuth0Account } from '@/server/auth/auth0-account';
@@ -25,7 +26,7 @@ import { resolveCloudflareGuacamoleConfig } from '@/server/lib/cloudflare-guacam
 import { createProfileAiCredential, PROFILE_AI_CREDENTIAL_SEND_BUDGET_MS, type ProfileAiTrigger } from '@/server/universe-profile/ai-credential';
 import { handleProfileTools, MAX_BODY_BYTES } from '@/server/universe-profile/endpoint';
 import { admitProfileEditor } from '@/server/universe-profile/editor-admission';
-import type { ReceiverReply } from '@/server/universe-profile/operations';
+import type { ProfileAiCredentialHooks, ReceiverReply } from '@/server/universe-profile/operations';
 import { PRESENTER_ISSUER, presenterConfig, presenterEnabled, verifyPresenter } from '@/server/universe-profile/presenter';
 
 export const runtime = 'nodejs';
@@ -36,12 +37,14 @@ export const maxDuration = 45;
 const CLIENT_ID = PRESENTER_ISSUER;
 
 /**
- * The profile AI credential path is wired end to end, with no env of its own: the staging presenter, the staging Worker
- * (as `admitProfileEditor` pins it) and its secret, and the Supabase keys the sign-in bridge already uses. Plain reads.
+ * The profile AI credential path is wired end to end, with no env of its own: the staging presenter, the delegated editor
+ * switch (off, every hook is a no-op, so nothing runs ahead of a send it refuses), the staging Worker (as
+ * `admitProfileEditor` pins it) and its secret, and the Supabase keys the sign-in bridge already uses. Plain reads.
  */
 function aiCredentialConfigured(): boolean {
     const { EZIL_UNIVERSE_PROFILE_TOOLS, EZIL_DELEGATION_AUDIENCE } = process.env;
     return presenterEnabled({ EZIL_UNIVERSE_PROFILE_TOOLS, EZIL_DELEGATION_AUDIENCE })
+        && editorDelegationEnabled(process.env)
         && process.env.CLOUDFLARE_GUACAMOLE_WORKER_URL?.replace(/\/$/, '') === BROWSER_STAGING_WORKER
         && !!process.env.CLOUDFLARE_GUACAMOLE_HMAC_SECRET?.trim()
         && !!process.env.NEXT_PUBLIC_SUPABASE_URL && !!process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY && !!process.env.SUPABASE_SERVICE_ROLE_KEY
@@ -60,6 +63,9 @@ const credentials = createProfileAiCredential({
         config: resolveCloudflareGuacamoleConfig(), hmacSecret: process.env.CLOUDFLARE_GUACAMOLE_HMAC_SECRET?.trim() ?? '', sandboxName, token,
         includedModels: () => aiIncludedModelsFor(userId), creditsPending: () => aiCreditsPendingFor(userId),
     }),
+    defer: (work) => {
+        try { after(work); } catch { /* no request context: the work runs on its own */ }
+    },
     now: () => Date.now(),
     log: (line) => console.info(line),
 });
@@ -101,36 +107,50 @@ export async function POST(request: Request): Promise<Response> {
                 .catch(() => undefined);
             return (await findDelegatedAccount(db, { issuer: 'auth0', subject }))?.id ?? null;
         },
-        operations(userId, jti, subject) {
+        operations(userId, jti, subject, emailVerified) {
             const principal = { userId, clientId: CLIENT_ID };
             // Only what the account row proves, as the delegation context builds it: no email, no role.
             const user: User = { id: userId, aud: 'authenticated', app_metadata: {}, user_metadata: {}, created_at: '' };
             // After the response where Next can hold the request open; otherwise (no request context) right away.
+            const later = (run: () => Promise<unknown>) => {
+                try { after(run); } catch { void run(); }
+            };
             const renewLater = (trigger: ProfileAiTrigger, computerId: string, opts?: { ready?: boolean }) => {
                 if (!aiCredentialConfigured()) return;
-                const run = () => credentials.renew({ userId, subject, computerId }, trigger, opts);
-                try { after(run); } catch { void run(); }
+                later(() => credentials.renew({ userId, subject, computerId }, trigger, opts));
+            };
+            /** The owner-scoped session row names the computer; another person's session is null (the op's own not_found). */
+            const sessionComputer = async (sessionId: string) => (await getSession(db, userId, sessionId).catch(() => null))?.computerId ?? null;
+            // The browser bridge signs in only an EZiL ID whose email is verified; without that, no hook exists.
+            const aiCredential: ProfileAiCredentialHooks | undefined = !emailVerified ? undefined : {
+                afterEditorStart: (computerId) => renewLater('editor_start', computerId),
+                afterEditorStatus: (computerId, ready) => renewLater('editor_status', computerId, { ready }),
+                afterChatOpen: (computerId) => renewLater('chat_open', computerId),
+                async beforeSend(sessionId) {
+                    if (!aiCredentialConfigured()) return;
+                    const computerId = await sessionComputer(sessionId);
+                    if (!computerId) return;
+                    const renewal = credentials.renew({ userId, subject, computerId }, 'chat_send');
+                    try { after(renewal); } catch { /* no request context: the race below still bounds the wait */ }
+                    let timer: ReturnType<typeof setTimeout> | undefined;
+                    await Promise.race([renewal, new Promise<void>((resolve) => {
+                        timer = setTimeout(resolve, PROFILE_AI_CREDENTIAL_SEND_BUDGET_MS);
+                        timer.unref?.();
+                    })]);
+                    clearTimeout(timer);
+                },
+                afterChatResult(sessionId) {
+                    // Throttled per session before the session read; a token already accepted for that computer is not pushed again.
+                    if (!aiCredentialConfigured() || !credentials.resultDue(sessionId)) return;
+                    later(async () => {
+                        const computerId = await sessionComputer(sessionId);
+                        if (computerId) await credentials.renew({ userId, subject, computerId }, 'chat_result');
+                    });
+                },
             };
             return {
                 osOrigin: BROWSER_STAGING_OS,
-                aiCredential: {
-                    afterEditorStart: (computerId) => renewLater('editor_start', computerId),
-                    afterEditorStatus: (computerId, ready) => renewLater('editor_status', computerId, { ready }),
-                    async beforeSend(sessionId) {
-                        if (!aiCredentialConfigured()) return;
-                        // The owner-scoped session row names the computer; another person's session is the send's own not_found.
-                        const session = await getSession(db, userId, sessionId).catch(() => null);
-                        if (!session) return;
-                        const renewal = credentials.renew({ userId, subject, computerId: session.computerId }, 'chat_send');
-                        try { after(renewal); } catch { /* no request context: the race below still bounds the wait */ }
-                        let timer: ReturnType<typeof setTimeout> | undefined;
-                        await Promise.race([renewal, new Promise<void>((resolve) => {
-                            timer = setTimeout(resolve, PROFILE_AI_CREDENTIAL_SEND_BUDGET_MS);
-                            timer.unref?.();
-                        })]);
-                        clearTimeout(timer);
-                    },
-                },
+                ...(aiCredential ? { aiCredential } : {}),
                 async call(procedure, type, input, options) {
                     const ctx: TRPCContext = {
                         db, user, headers: new Headers(),

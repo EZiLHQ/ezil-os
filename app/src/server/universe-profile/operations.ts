@@ -57,8 +57,12 @@ export interface ProfileAiCredentialHooks {
     afterEditorStart(computerId: string): void;
     /** After `agentSession.models` (which checks ownership) answered for a connected editor. Not awaited. */
     afterEditorStatus(computerId: string, ready: boolean): void;
+    /** After `agentSession.create` (which checks ownership) accepted or applied a chat, so a first send finds a token. Not awaited. */
+    afterChatOpen(computerId: string): void;
     /** Before a send is dispatched: awaited, its failures ignored; the route bounds how long it takes. */
     beforeSend(sessionId: string): Promise<void>;
+    /** After `agentSession.operation` (owner-scoped) answered a non-final send of exactly this session, so a long turn keeps its token. Not awaited. */
+    afterChatResult(sessionId: string): void;
 }
 
 export interface OperationDeps {
@@ -223,7 +227,12 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
         }
         case 'editor.chat.open': {
             const row = await call(deps, 'agentSession.create', 'mutation', { computerId: input.computerId, idempotencyKey: key });
-            return ok({ sessionId: text(row.sessionId), status: text(row.status), reason: text(row.reason), expiresAt: text(row.expiresAt) });
+            const status = text(row.status);
+            // A chat the editor took (or is taking): its first send should not wait for a cold mint (./ai-credential.ts).
+            if (status === 'accepted' || status === 'applied') {
+                try { deps.aiCredential?.afterChatOpen(String(input.computerId)); } catch { /* never in the op's way */ }
+            }
+            return ok({ sessionId: text(row.sessionId), status, reason: text(row.reason), expiresAt: text(row.expiresAt) });
         }
         case 'editor.chat.send': {
             // The turn's model calls need the computer's AI credential: renewed first (bounded by the route), never in the way.
@@ -235,6 +244,10 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             const operation = await call(deps, 'agentSession.operation', 'query', { operationId: input.operationId, replyForSession: input.sessionId });
             if (operation.sessionId !== input.sessionId || operation.kind !== 'send') throw new OperationError(404, 'not_found');
             const final = FINAL_OPERATION.has(String(operation.status));
+            // A turn still queued or running keeps making model calls: its credential is renewed while Universe polls it.
+            if (!final) {
+                try { deps.aiCredential?.afterChatResult(String(input.sessionId)); } catch { /* never in the op's way */ }
+            }
             return ok({
                 status: text(operation.status), final, reason: text(operation.reason),
                 text: final && typeof operation.replyText === 'string' ? operation.replyText.slice(-MAX_RESULT_TEXT) : null,

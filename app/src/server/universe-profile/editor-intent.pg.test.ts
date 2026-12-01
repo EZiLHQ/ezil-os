@@ -51,6 +51,8 @@ const h = vi.hoisted(() => ({
     enqueueFree: undefined as Fn<typeof import('@/server/billing/ai-balance').enqueueFreeAiCreditsFor>,
     includedModels: undefined as Fn<typeof import('@/server/billing/v3/ai-models').aiIncludedModelsFor>,
     creditsPending: undefined as Fn<typeof import('@/server/billing/ai-credits-pending').aiCreditsPendingFor>,
+    /** The email EZiL ID verified for a subject's ID token (none unless a case says so). */
+    emailFor: undefined as undefined | ((subject: string) => string | null),
 }));
 
 vi.mock('server-only', () => ({}));
@@ -94,7 +96,8 @@ vi.mock('@/server/auth/auth0', async (original) => ({
     // Stands in for EZiL ID's RS256 check: a token names its subject, for Universe's client only.
     verifyRetainedIdTokenForAudience: async (token: string, audience: string) => {
         if (audience !== AUDIENCE || !token.startsWith('id-token:')) throw new Error('invalid');
-        return { subject: token.slice('id-token:'.length), expiresAt: Date.now() + 600_000, verifiedEmail: null };
+        const subject = token.slice('id-token:'.length);
+        return { subject, expiresAt: Date.now() + 600_000, verifiedEmail: h.emailFor?.(subject) ?? null };
     },
 }));
 vi.mock('@/server/lib/compute/placement', async (original) => ({
@@ -577,6 +580,8 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             h.enqueueFree = vi.fn(async () => undefined);
             h.includedModels = vi.fn(async () => ['gemini-3.8-flash']);
             h.creditsPending = vi.fn(async () => false);
+            // Both builders' EZiL ID tokens carry their verified email, as Universe's openid email sign-in does.
+            h.emailFor = (subject) => (subject === aliceSub ? 'a@example.com' : subject === bobSub ? 'b@example.com' : null);
             vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
                 // Credential pushes never touch the start trace, the admissions or the queued admission replies.
                 if (String(url).endsWith('/ai-credential')) {
@@ -588,7 +593,7 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
                 }
                 return worker(url, init);
             }));
-            for (const method of ['info', 'warn', 'error', 'log'] as const) {
+            for (const method of ['info', 'warn', 'error', 'log', 'debug'] as const) {
                 vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
                     lines.push(args.map(arg => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' '));
                 });
@@ -609,7 +614,8 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             for (const secret of [...minted, 'a@example.com', 'b@example.com', aliceSub, bobSub]) expect(seen).not.toContain(secret);
             expect(responses.every(r => r.setCookie === null)).toBe(true);
             expect(h.ssrClients).toBe(0);
-            Object.assign(h, { mint: undefined, enroll: undefined, enrollConfigured: undefined, enqueueFree: undefined, includedModels: undefined, creditsPending: undefined });
+            Object.assign(h, { mint: undefined, enroll: undefined, enrollConfigured: undefined, enqueueFree: undefined, includedModels: undefined,
+                creditsPending: undefined, emailFor: undefined });
             await quiet();
         });
 
@@ -663,7 +669,7 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             expect(pushes).toHaveLength(2);
         });
 
-        it('G2: a send renews the credential of the session\'s computer before it is queued; result polls renew nothing', async () => {
+        it('G2: a send renews the credential of the session\'s computer before it is queued; a non-final result poll renews it only when due', async () => {
             const sessionId = await openSession();
             const key = randomUUID();
             const queuedAtPush: number[] = [];
@@ -676,11 +682,29 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             expect(queuedAtPush).toEqual([0]);
             expect(pushes[0]!.body.accessToken).toBe(minted[0]);
             expect(h.enqueueFree).not.toHaveBeenCalled();
-            for (let i = 0; i < 3; i++) {
-                expect((await tool('editor.chat.result', { sessionId, operationId: sent.body.operationId }, null)).status).toBe(200);
-            }
+            onPush = undefined;
+            const operationId = sent.body.operationId;
+            const poll = (sub = aliceSub) => tool('editor.chat.result', { sessionId, operationId }, null, sub);
+            // The token alice's computer already accepted is not pushed again.
+            expect((await poll()).body).toMatchObject({ final: false });
             await quiet();
             expect(pushes).toHaveLength(1);
+            // Once a renewal is due (here: a fresh process), a non-final poll renews her own computer, after the response.
+            ai.resetProfileAiCredentialForTests();
+            expect((await poll()).body).toMatchObject({ final: false });
+            await vi.waitFor(() => expect(pushes).toHaveLength(2));
+            expect(pushes[1]!.url).toBe(`${WORKER}/sandbox/${sandboxOf(alice, ids.a1)}/ai-credential`);
+            expect(pushes[1]!.body.accessToken).toBe(minted[1]);
+            // At most once a minute per session; bob's poll of her session is his not_found and renews nothing.
+            expect((await poll()).status).toBe(200);
+            expect(await poll(bobSub)).toEqual({ status: 404, body: { error: { code: 'not_found', retryable: false } } });
+            // A final answer renews nothing.
+            ai.resetProfileAiCredentialForTests();
+            await client`UPDATE public.ezil_agent_operations SET status = 'completed' WHERE id = ${String(operationId)}::uuid`;
+            expect((await poll()).body).toMatchObject({ final: true });
+            await quiet();
+            expect(pushes).toHaveLength(2);
+            expect(lines.filter(l => l.includes('ezil_universe_profile_ai_credential')).map(l => JSON.parse(l).trigger)).toEqual(['chat_send', 'chat_result']);
         });
 
         it('G3: another builder never reaches alice\'s session or computer, and never gets her sandbox', async () => {
@@ -748,6 +772,124 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             release(new Error('released'));
             await quiet();
             expect(pushes).toEqual([]);
+        }, 20_000);
+
+        const aiLines = () => lines.filter(l => l.includes('ezil_universe_profile_ai_credential')).map(l => JSON.parse(l) as Record<string, unknown>);
+        const noAiIo = () => {
+            for (const spy of [h.mint, h.enroll, h.enqueueFree, h.includedModels, h.creditsPending]) expect(spy).not.toHaveBeenCalled();
+            expect(pushes).toEqual([]);
+            expect(aiLines()).toEqual([]);
+        };
+
+        it('G7: with the delegated editor switch off no hook runs, so nothing is enrolled, minted or pushed ahead of the refused send', async () => {
+            const sessionId = await openSession();
+            for (const name of ['EZIL_DELEGATED_EDITOR_SESSIONS', 'EZIL_EDITOR_BRIDGE']) {
+                vi.stubEnv(name, '');
+                expect(await tool('editor.chat.send', { sessionId, text: 'hi' }, randomUUID()))
+                    .toEqual({ status: 501, body: { error: { code: 'op_unavailable', retryable: false } } });
+                vi.stubEnv(name, 'enabled');
+            }
+            await quiet();
+            noAiIo();
+            // Switched back on, the same send renews first: the hooks are wired, only the switch held them.
+            expect((await tool('editor.chat.send', { sessionId, text: 'hi' }, randomUUID())).status).toBe(200);
+            expect(pushes).toHaveLength(1);
+        });
+
+        it('G8: with any Worker but the staging one configured no hook does any I/O (the second staging-only guard)', async () => {
+            const sessionId = await openSession();
+            vi.stubEnv('CLOUDFLARE_GUACAMOLE_WORKER_URL', 'https://api-desktop.ezil.work');
+            expect((await tool('editor.status', { computerId: ids.a1 }, null)).body).toMatchObject({ editor: 'connected' });
+            const sent = await tool('editor.chat.send', { sessionId, text: 'hi' }, randomUUID());
+            expect(sent.status).toBe(200);
+            expect((await tool('editor.chat.result', { sessionId, operationId: sent.body.operationId }, null)).body).toMatchObject({ final: false });
+            await quiet();
+            noAiIo();
+        });
+
+        it('G9: an account whose email is unconfirmed (phone-confirmed, role present) is never minted for', async () => {
+            const sessionId = await openSession();
+            await client`UPDATE auth.users SET email_confirmed_at = NULL, phone_confirmed_at = now(),
+                raw_app_meta_data = raw_app_meta_data || '{"ezil_role":"creator"}'::jsonb WHERE id = ${alice}::uuid`;
+            try {
+                // The delegation lookup takes a phone confirmation, so the op itself runs.
+                expect((await tool('editor.chat.send', { sessionId, text: 'hi' }, randomUUID())).status).toBe(200);
+                await quiet();
+                expect(h.mint).not.toHaveBeenCalled();
+                expect(h.enroll).not.toHaveBeenCalled();
+                expect(pushes).toEqual([]);
+                expect(aiLines()).toEqual([{ event: 'ezil_universe_profile_ai_credential', trigger: 'chat_send', outcome: 'account_unbound',
+                    minted: false, revoked: null, enroll: null }]);
+            } finally {
+                await client`UPDATE auth.users SET email_confirmed_at = now(), phone_confirmed_at = NULL WHERE id = ${alice}::uuid`;
+            }
+        });
+
+        it('G9: readLinkedAiAccount answers only an active account with a confirmed email', async () => {
+            const { readLinkedAiAccount } = await import('@/server/api/delegation-store');
+            const created: string[] = [];
+            const account = async (fields: { email_confirmed_at?: string | null; phone_confirmed_at?: string | null; banned_until?: string | null;
+                deleted_at?: string | null; is_anonymous?: boolean }) => {
+                const id = randomUUID();
+                created.push(id);
+                const f = { email_confirmed_at: 'now', phone_confirmed_at: null, banned_until: null, deleted_at: null, is_anonymous: false, ...fields };
+                const at = (value: string | null) => (value === null ? null : new Date(Date.now() + (value === 'now' ? 0 : Number(value))).toISOString());
+                await client`INSERT INTO auth.users (id, email, email_confirmed_at, phone_confirmed_at, banned_until, deleted_at, is_anonymous, raw_app_meta_data)
+                    VALUES (${id}::uuid, ${`Mixed.${id.slice(0, 8)}@Example.com`}, ${at(f.email_confirmed_at)}::timestamptz, ${at(f.phone_confirmed_at)}::timestamptz,
+                        ${at(f.banned_until)}::timestamptz, ${at(f.deleted_at)}::timestamptz, ${f.is_anonymous},
+                        jsonb_build_object('auth0_sub', ${`auth0|${id}`}::text, 'ezil_role', 'creator'))`;
+                return id;
+            };
+            try {
+                const active = await account({});
+                expect(await readLinkedAiAccount(h.db as never, active))
+                    .toEqual({ email: `mixed.${active.slice(0, 8)}@example.com`, auth0Sub: `auth0|${active}`, ezilRole: 'creator' });
+                // A ban that ended no longer counts.
+                expect(await readLinkedAiAccount(h.db as never, await account({ banned_until: '-60000' }))).not.toBeNull();
+                for (const fields of [{ email_confirmed_at: null, phone_confirmed_at: 'now' }, { banned_until: '3600000' }, { is_anonymous: true },
+                    { deleted_at: 'now' }]) {
+                    expect(await readLinkedAiAccount(h.db as never, await account(fields)), JSON.stringify(fields)).toBeNull();
+                }
+                expect(await readLinkedAiAccount(h.db as never, randomUUID())).toBeNull();
+            } finally {
+                await client`DELETE FROM auth.users WHERE id = ANY(${created}::uuid[])`;
+            }
+        });
+
+        it('G10: an EZiL ID token without a verified email gets no renewal (the browser bridge refuses such a sign-in)', async () => {
+            h.emailFor = () => null;
+            port.generation = 1;
+            expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body).toMatchObject({ editorAdmission: 'admitted' });
+            const sessionId = await openSession();
+            expect((await tool('editor.status', { computerId: ids.a1 }, null)).body).toMatchObject({ editor: 'connected' });
+            const sent = await tool('editor.chat.send', { sessionId, text: 'hi' }, randomUUID());
+            expect(sent.status).toBe(200);
+            expect((await tool('editor.chat.result', { sessionId, operationId: sent.body.operationId }, null)).body).toMatchObject({ final: false });
+            await quiet();
+            noAiIo();
+        });
+
+        it('G11: a chat the editor accepted warms the credential of that computer, so the first send needs no cold mint', async () => {
+            const raw = JSON.stringify({ protocol: 2, seq: 1, ownerId: `w-${randomUUID()}`, epoch: 0 });
+            const ts = String(Math.floor(Date.now() / 1000));
+            const sandbox = sandboxOf(alice, ids.a1);
+            expect((await syncRoute(new Request(new URL('/api/editor-bridge/v1/sync', OS), {
+                method: 'POST', body: raw,
+                headers: { 'content-type': 'application/json', 'x-ezil-sandbox': sandbox, 'x-ezil-timestamp': ts,
+                    'x-ezil-signature': signEditorSync(SECRET, ts, sandbox, new TextEncoder().encode(raw)) },
+            }))).status).toBe(200);
+            // No editor reply within the create wait: the chat is accepted (pending), which is enough to warm.
+            expect((await tool('editor.chat.open', { computerId: ids.a1 }, randomUUID())).body).toMatchObject({ status: 'accepted' });
+            await vi.waitFor(() => expect(pushes).toHaveLength(1));
+            expect(pushes[0]!.url).toBe(`${WORKER}/sandbox/${sandbox}/ai-credential`);
+            expect(h.mint).toHaveBeenCalledExactlyOnceWith({ userId: alice, email: 'a@example.com', sub: aliceSub });
+            expect(h.enqueueFree).not.toHaveBeenCalled();
+            expect(aiLines().map(l => l.trigger)).toEqual(['chat_open']);
+            // Bob opening a chat on alice's computer is his not_found and warms nothing.
+            expect(await tool('editor.chat.open', { computerId: ids.a1 }, randomUUID(), bobSub))
+                .toEqual({ status: 404, body: { error: { code: 'not_found', retryable: false } } });
+            await quiet();
+            expect(pushes).toHaveLength(1);
         }, 20_000);
 
         it('G6: no profile answer sets a cookie or carries the token, and no op touches the SSR cookie client', async () => {

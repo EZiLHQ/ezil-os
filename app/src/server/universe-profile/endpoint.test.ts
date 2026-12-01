@@ -42,9 +42,18 @@ describe('Universe profile tools endpoint', () => {
         expect(response.headers.get('x-request-id')).toMatch(/^[0-9a-f-]{36}$/);
         expect(await response.json()).toEqual({ sessionId: SESSION, status: 'closed', closed: true, reason: null });
         expect(value.resolveAccount).toHaveBeenCalledWith('auth0|builder', null);
-        // The presenter's verified subject, for the AI credential renewal; never anything from the body.
-        expect(value.operations).toHaveBeenCalledWith('user-1', 'j', 'auth0|builder');
+        // The presenter's verified subject, for the AI credential renewal; never anything from the body. No verified
+        // email in this token, so no renewal either (the browser bridge requires one).
+        expect(value.operations).toHaveBeenCalledExactlyOnceWith('user-1', 'j', 'auth0|builder', false);
         expect(call).toHaveBeenCalledWith('agentSession.close', 'mutation', { sessionId: SESSION, idempotencyKey: KEY });
+    });
+
+    it('tells operations whether EZiL ID verified the token\'s email, never the email itself', async () => {
+        const { value } = deps({
+            verify: vi.fn(async (_h, _r, op) => ({ kind: 'accepted' as const, op, jti: 'j', subject: 'auth0|builder', verifiedEmail: 'builder@example.test' })),
+        });
+        expect((await handleProfileTools(request(close, { 'idempotency-key': KEY }), value)).status).toBe(200);
+        expect(value.operations).toHaveBeenCalledExactlyOnceWith('user-1', 'j', 'auth0|builder', true);
     });
 
     it('refuses unknown ops, extra envelope members, a missing or stray key and bad input before or without side effects', async () => {

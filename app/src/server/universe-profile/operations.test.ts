@@ -298,8 +298,11 @@ describe('AI credential hooks (the route renews the builder\'s own computer\'s c
     const hooks = () => ({
         afterEditorStart: vi.fn((_computerId: string) => undefined),
         afterEditorStatus: vi.fn((_computerId: string, _ready: boolean) => undefined),
+        afterChatOpen: vi.fn((_computerId: string) => undefined),
         beforeSend: vi.fn(async (_sessionId: string): Promise<void> => undefined),
+        afterChatResult: vi.fn((_sessionId: string) => undefined),
     });
+    const HOOKS = ['afterEditorStart', 'afterEditorStatus', 'afterChatOpen', 'beforeSend', 'afterChatResult'] as const;
     const sendAnswer = { 'agentSession.send': { id: OPERATION, status: 'queued', reason: null } };
     const sendInput = { sessionId: SESSION, text: 'hi' };
 
@@ -400,9 +403,59 @@ describe('AI credential hooks (the route renews the builder\'s own computer\'s c
             const aiCredential = hooks();
             const hooked = await runOperation(op, input, key, deps(answers, { aiCredential }).value);
             expect(JSON.stringify(hooked), op).toBe(JSON.stringify(await runOperation(op, input, key, deps(answers).value)));
-            expect(aiCredential.afterEditorStart, op).not.toHaveBeenCalled();
-            expect(aiCredential.afterEditorStatus, op).not.toHaveBeenCalled();
-            expect(aiCredential.beforeSend, op).not.toHaveBeenCalled();
+            for (const hook of HOOKS) expect(aiCredential[hook], `${op} ${hook}`).not.toHaveBeenCalled();
         }
+    });
+
+    it('editor.chat.open tells afterChatOpen(computerId) for a chat the editor accepted or applied, after agentSession.create', async () => {
+        for (const status of ['accepted', 'applied']) {
+            const aiCredential = hooks();
+            const answers = { 'agentSession.create': { sessionId: SESSION, status, reason: null, expiresAt: null } };
+            const { value, call } = deps(answers, { aiCredential });
+            const reply = await runOperation('editor.chat.open', { computerId: COMPUTER }, KEY, value);
+            expect(aiCredential.afterChatOpen).toHaveBeenCalledExactlyOnceWith(COMPUTER);
+            expect(call.mock.invocationCallOrder[0]).toBeLessThan(aiCredential.afterChatOpen.mock.invocationCallOrder[0]!);
+            expect(reply).toEqual(await runOperation('editor.chat.open', { computerId: COMPUTER }, KEY, deps(answers).value));
+            for (const hook of HOOKS.filter(h => h !== 'afterChatOpen')) expect(aiCredential[hook]).not.toHaveBeenCalled();
+        }
+        // No editor took it, or the computer is not the builder's own: nothing to renew.
+        for (const answer of [...['disconnected', 'rejected', 'failed', 'expired', 'uncertain'].map(status => ({ sessionId: null, status, reason: 'x', expiresAt: null })),
+            trpcError('NOT_FOUND')]) {
+            const aiCredential = hooks();
+            await runOperation('editor.chat.open', { computerId: COMPUTER }, KEY, deps({ 'agentSession.create': answer }, { aiCredential }).value).catch(() => undefined);
+            expect(aiCredential.afterChatOpen).not.toHaveBeenCalled();
+        }
+        const answers = { 'agentSession.create': { sessionId: SESSION, status: 'accepted', reason: null, expiresAt: null } };
+        const throwing = { ...hooks(), afterChatOpen: vi.fn(() => { throw new Error('hook'); }) };
+        expect(await runOperation('editor.chat.open', { computerId: COMPUTER }, KEY, deps(answers, { aiCredential: throwing }).value))
+            .toEqual(await runOperation('editor.chat.open', { computerId: COMPUTER }, KEY, deps(answers).value));
+    });
+
+    it('editor.chat.result tells afterChatResult(sessionId) only for a non-final send of that session, after agentSession.operation', async () => {
+        const input = { sessionId: SESSION, operationId: OPERATION };
+        const answer = (status: string, extra: Record<string, unknown> = {}) =>
+            ({ 'agentSession.operation': { id: OPERATION, sessionId: SESSION, kind: 'send', status, replyText: null, ...extra } });
+        for (const status of ['queued', 'queued_disconnected', 'accepted', 'running', 'cancel_requested']) {
+            const aiCredential = hooks();
+            const { value, call } = deps(answer(status), { aiCredential });
+            const reply = await runOperation('editor.chat.result', input, null, value);
+            expect(aiCredential.afterChatResult).toHaveBeenCalledExactlyOnceWith(SESSION);
+            expect(call.mock.invocationCallOrder[0]).toBeLessThan(aiCredential.afterChatResult.mock.invocationCallOrder[0]!);
+            expect(reply).toEqual(await runOperation('editor.chat.result', input, null, deps(answer(status)).value));
+        }
+        const answers: Record<string, unknown>[] = [
+            ...['completed', 'finished_unverified', 'failed', 'rejected', 'refused_allowance', 'expired', 'cancelled', 'uncertain'].map(status => answer(status)),
+            // Another session's operation, or a cancel: the op's own not_found.
+            answer('running', { sessionId: '00000000-0000-4000-8000-0000000000e1' }), answer('running', { kind: 'cancel' }),
+            { 'agentSession.operation': trpcError('NOT_FOUND') },
+        ];
+        for (const answered of answers) {
+            const aiCredential = hooks();
+            await runOperation('editor.chat.result', input, null, deps(answered, { aiCredential }).value).catch(() => undefined);
+            expect(aiCredential.afterChatResult, JSON.stringify(answered)).not.toHaveBeenCalled();
+        }
+        const throwing = { ...hooks(), afterChatResult: vi.fn(() => { throw new Error('hook'); }) };
+        expect(await runOperation('editor.chat.result', input, null, deps(answer('running'), { aiCredential: throwing }).value))
+            .toEqual(await runOperation('editor.chat.result', input, null, deps(answer('running')).value));
     });
 });
