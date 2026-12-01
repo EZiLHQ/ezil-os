@@ -1,5 +1,5 @@
 /**
- * Postgres side of `delegation-auth.ts`: the one-time `jti` ledger and the read-only account lookup.
+ * Postgres side of `delegation-auth.ts`: the one-time `jti` ledger and the read-only account lookups.
  *
  * The ledger is in Postgres, not process memory, because many app instances serve requests and a replay must
  * be caught wherever it lands; the unique index makes "first use" atomic across concurrent requests. Its one
@@ -51,4 +51,35 @@ export async function findDelegatedAccount(db: SqlExecutor, identity: DelegatedI
     const created = row.created_at;
     const createdAt = created instanceof Date ? created.toISOString() : typeof created === 'string' ? created : null;
     return createdAt ? { id: row.id, createdAt } : null;
+}
+
+/** What the Universe profile route needs to mint an AI credential for an account (`universe-profile/ai-credential.ts`). */
+export interface LinkedAiAccount {
+    /** Lower case; null when the row has none. */
+    email: string | null;
+    /** `raw_app_meta_data.auth0_sub`: the caller compares it with the presenter's verified subject. */
+    auth0Sub: string | null;
+    /** `raw_app_meta_data.ezil_role`: absent until the account is enrolled as an AI member. */
+    ezilRole: string | null;
+}
+
+/**
+ * Read-only: the account `userId` with the same active filter as `findDelegatedAccount` (not deleted, banned or
+ * anonymous), narrowed to a confirmed email, since a magic link is minted for that email. Null otherwise.
+ */
+export async function readLinkedAiAccount(db: SqlExecutor, userId: string): Promise<LinkedAiAccount | null> {
+    const rows = await db.execute(sql`/* universe-profile:ai-account */
+        SELECT lower(email) AS email,
+               raw_app_meta_data->>'auth0_sub' AS auth0_sub,
+               raw_app_meta_data->>'ezil_role' AS ezil_role
+        FROM auth.users
+        WHERE id = ${userId}::uuid
+          AND deleted_at IS NULL
+          AND (banned_until IS NULL OR banned_until <= now())
+          AND is_anonymous IS NOT TRUE
+          AND email_confirmed_at IS NOT NULL`);
+    if (rows.length !== 1) return null;
+    const row = rows[0]!;
+    const text = (value: unknown) => (typeof value === 'string' && value !== '' ? value : null);
+    return { email: text(row.email), auth0Sub: text(row.auth0_sub), ezilRole: text(row.ezil_role) };
 }
