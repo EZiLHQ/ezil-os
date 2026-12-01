@@ -49,6 +49,7 @@ import { redactDeep } from './redact.mjs';
 import { createMcpObservation, observationPayload, OBSERVE_PATH, UNIVERSE_STAGING_ORIGIN } from './mcp-observation.mjs';
 import { PUBLIC_WEB_ACTIONS, publicWebPayload } from './public-web-tab.mjs';
 import { browserUiPayload } from './mcp-observation-payload.mjs';
+import { isReadinessProbe, probeBrowserReadiness, READINESS_KIND, readinessPayload } from './browser-readiness.mjs';
 import { BROWSER_OPEN_PATH, CODE_BROWSER_OPEN_PATH, browserOpenFailure, createMcpBrowserOpen } from './mcp-browser-open.mjs';
 
 const PORT = Number.parseInt(process.env.EZIL_SIDECAR_PORT ?? '9223', 10) || 9223;
@@ -98,6 +99,7 @@ export function createSidecarServer (surface, {
         let safe;
         if (kind === 'public-web' || kind === 'public-capture') safe = publicWebPayload(payload, { capture: kind === 'public-capture' });
         else if (kind === 'observation') safe = observationPayload(payload);
+        else if (kind === 'readiness') safe = readinessPayload(payload);
         else if (kind === 'browser-ui') safe = browserUiPayload(payload);
         // The open receipt is constructed from closed fields in the private
         // handler and must not inspect the desktop user's existing pages.
@@ -175,6 +177,14 @@ export function createSidecarServer (surface, {
                 profile = modern && input.action?.kind === 'open_profile_builder';
                 publicWeb = modern && PUBLIC_WEB_ACTIONS.includes(input.action?.kind);
                 capture = publicWeb && input.action.kind === 'capture_public_page';
+                if (modern && input.action?.kind === READINESS_KIND) {
+                    // Profile Builder only, the same boot capability and the fixed body. The reply is closed metadata.
+                    if (!profileBuilderOpen || !validBrowserOpenAuthorization(req.headers.authorization, workerBrowserOpenToken)) {
+                        return respond(res, 401, { ok: false, error: 'browser_unavailable' }, 'browser-ui');
+                    }
+                    if (!isReadinessProbe(input)) return respond(res, 200, outcome, 'browser-ui');
+                    return respond(res, 200, await probeBrowserReadiness(surface), 'readiness');
+                }
                 if (modern && (!((profile || publicWeb) ? profileBuilderOpen : workerBrowserControl) || !validBrowserOpenAuthorization(req.headers.authorization, workerBrowserOpenToken))) {
                     return respond(res, 401, { ok: false, error: 'browser_unavailable' }, 'browser-ui');
                 }

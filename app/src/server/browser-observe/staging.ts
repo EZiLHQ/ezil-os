@@ -49,15 +49,25 @@ function stagingBrowserReceiver(request: Request, verify: Verify, profileOpen: b
                 method: 'POST', body, signal: AbortSignal.timeout(10_000), redirect: 'error', cache: 'no-store',
                 headers: { 'content-type': 'application/json', [PREVIEW_TOKEN_V2_HEADER]: signature },
             });
+            const kind = 'action' in input ? input.action.kind : undefined;
+            const readiness = profileOpen && kind === 'check_browser_readiness';
             if (!response.ok) {
                 void response.body?.cancel().catch(() => {});
+                // For the readiness probe the hop's status is the observation: 409 is the Worker finding no running
+                // desktop for this placement; 400, 401 and 404 are a host or configuration that cannot answer it.
+                if (readiness && response.status === 409) return { ok: false, error: 'browser_desktop_not_running' };
+                if (readiness && [400, 401, 404].includes(response.status)) return { ok: false, error: 'browser_readiness_unsupported' };
                 return { ok: false, error: "browser_unavailable" };
             }
-            const kind = 'action' in input ? input.action.kind : undefined;
             const limit = profileOpen && kind === 'capture_public_page' ? BROWSER_PUBLIC_CAPTURE_MAX_BYTES
                 : profileOpen && kind && PUBLIC_PAGE_ACTIONS.has(kind) ? BROWSER_PUBLIC_RESULT_MAX_BYTES
                     : !profileOpen && kind ? BROWSER_UI_RESULT_MAX_BYTES : 2048;
-            return JSON.parse(await readSmallBody(response, limit)) as unknown;
+            const output = JSON.parse(await readSmallBody(response, limit)) as unknown;
+            // A desktop image from before the probe answers it as an unknown action.
+            if (readiness && JSON.stringify(output) === '{"ok":false,"error":"browser_invalid_request"}') {
+                return { ok: false, error: 'browser_readiness_unsupported' };
+            }
+            return output;
         },
     });
 }

@@ -3,7 +3,7 @@ import {
     BROWSER_CONTROL_PROCEDURE, BROWSER_CONTROL_SCOPE, BROWSER_PAGE_PROCEDURE, BROWSER_PAGE_SCOPE,
     BROWSER_UI_REQUEST_MAX_BYTES, browserSessionRequest, browserObserveSuccess, browserRuntimeFailure,
     browserUiSuccess, browserUiFailure, profilePublicCaptureSuccess, profilePublicPageSuccess, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_PROCEDURE,
-    profileBrowserRequest,
+    profileBrowserNotReady, profileBrowserReady, profileBrowserRequest,
     type BrowserSessionRequest, type ProfileBrowserRequest,
 } from './contract';
 
@@ -76,7 +76,8 @@ export async function handleBrowserObserve(request: Request, deps: Dependencies)
     // Click and type are mutations that rotate the handle; a capture is a read on the same handle.
     const publicElement = deps.profileOpen && (ui?.action.kind === 'click_public_element' || ui?.action.kind === 'type_public_element');
     const publicCapture = deps.profileOpen && ui?.action.kind === 'capture_public_page';
-    const mutate = ui !== null && ui.action.kind !== 'read' && !publicRead && !publicCapture;
+    const readiness = deps.profileOpen && ui?.action.kind === 'check_browser_readiness';
+    const mutate = ui !== null && ui.action.kind !== 'read' && !publicRead && !publicCapture && !readiness;
     if (!deps.profileOpen && (modern ? !deps.controlEnabled : !deps.enabled)) return fail('browser_unavailable', 404);
     const [transcript, procedure, scope] = deps.profileOpen
         ? ['EZIL-UNIVERSE-PROFILE-BROWSER/1', PROFILE_BROWSER_PROCEDURE, '']
@@ -94,6 +95,15 @@ export async function handleBrowserObserve(request: Request, deps: Dependencies)
         if (!target) return fail('browser_not_found', 404);
         dispatched = true;
         const output = await deps.observe(principal, computerId, target, input);
+        if (readiness) {
+            // Either closed answer counts only while the computer's placement is still the one that was probed.
+            const ready = profileBrowserReady.safeParse(output);
+            const notReady = profileBrowserNotReady.safeParse(output);
+            if (!ready.success && !notReady.success) return fail('browser_unavailable', 503);
+            const fresh = await deps.target(principal, computerId);
+            if (fresh?.binding !== target.binding || fresh.sandboxId !== target.sandboxId) return fail('browser_session_stale', 409);
+            return ready.success ? reply(ready.data, 200) : reply(notReady.data!, 409);
+        }
         // The frame exists only on a deliberate viewer read, never a mutation result.
         const schema = publicCapture ? profilePublicCaptureSuccess : publicOpen || publicRead || publicElement ? profilePublicPageSuccess
             : modern && !deps.profileOpen ? browserUiSuccess : browserObserveSuccess;

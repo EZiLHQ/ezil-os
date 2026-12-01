@@ -11,6 +11,7 @@ import { CLOUDFLARE_WAKE_DISPATCHED } from '../agent-session/control-store';
 import { BROWSER_STAGING_OS, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_URL, profilePublicUrl, publicControlText, publicElementRef, sessionId,
     type ProfileBrowserRequest } from '../browser-observe/contract';
 import { parseBrowserTestUrl } from '../browser-open/contract';
+import { browserStatus } from './browser-status';
 
 const uuid = z.string().uuid();
 
@@ -37,6 +38,8 @@ export const OPERATIONS = {
         computerId: uuid, browserSessionId: sessionId, ref: publicElementRef, text: publicControlText,
     }).strict() },
     'browser.screenshot': { mutating: false, input: z.object({ computerId: uuid, browserSessionId: sessionId }).strict() },
+    // Observed startup milestones and browser readiness; never starts or wakes anything (./browser-status.ts).
+    'browser.status': { mutating: false, input: z.object({ computerId: uuid }).strict() },
 } as const;
 export type OperationName = keyof typeof OPERATIONS;
 export const isOperation = (op: unknown): op is OperationName => typeof op === 'string' && Object.hasOwn(OPERATIONS, op);
@@ -315,5 +318,7 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
                 return { observed: body.observed, url: body.url, title: body.title, browserSessionId: body.browserSessionId,
                     expiresAt: body.expiresAt, image: { mime: image.mime, data: image.data } };
             });
+        case 'browser.status':
+            return browserStatus(String(input.computerId), deps);
     }
 }
