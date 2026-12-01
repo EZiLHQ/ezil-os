@@ -1682,3 +1682,48 @@ it('qualified >160 KiB multi-turn request crosses extension and OS proxy exactly
   expect(compacted).toBe(false);
   expect(JSON.stringify(d.logs)).not.toContain('SYSTEM-SENTINEL');
 });
+
+// The Gateway raised its /v1/responses hard cap to 4 MiB and will advertise it, plus two optional per-model
+// catalog fields. The proxy only clamps `transport` and forwards `data[]` rows verbatim.
+describe('raised /v1/responses cap and new per-model catalog fields reach the client', () => {
+  const transport = { contract: 'ezil.gateway.transport.v1',
+    max_request_bytes: { '/v1/messages': 4_194_304, '/v1/responses': 4_194_304 },
+    input_bound_method: 'utf8_json_plus_framing', token_limits_unit: 'tokens' };
+
+  it('passes the advertised 4 MiB /v1/responses transport and context_window_tokens/max_input_bytes through unchanged', async () => {
+    const catalog = { object: 'list', transport, data: [
+      { id: 'gpt-x', enabled: true, max_input_tokens: 272000, max_output_tokens: 16384,
+        protocols: ['anthropic-messages'], context_window_tokens: 272000, max_input_bytes: 1_000_000 },
+    ] };
+    const gw = mockGateway(() => Response.json(catalog));
+    const response = await handleAiProxyRequest(
+      new Request(`${HOST}/ai/v1/models`, { headers: { authorization: await proxyAuth() } }),
+      await deps({ fetch: gw.fetch }),
+    );
+    expect(response.status).toBe(200);
+    const body = await response.json() as { transport: { max_request_bytes: Record<string, number> }; data: Array<Record<string, unknown>> };
+    // effectiveTransport keeps the raised cap because advertised == our hard cap (min(4 MiB, 4 MiB)).
+    expect(body.transport.max_request_bytes['/v1/responses']).toBe(4_194_304);
+    expect(body.transport.max_request_bytes['/v1/messages']).toBe(4_194_304);
+    // The proxy never reshapes data[]: both new optional fields survive byte-for-byte.
+    expect(body.data[0].context_window_tokens).toBe(272000);
+    expect(body.data[0].max_input_bytes).toBe(1_000_000);
+    expect(body.data[0].max_input_tokens).toBe(272000);
+  });
+
+  it('forwards a >256 KiB /v1/responses body (above the old 256 KiB cap) to upstream unchanged', async () => {
+    const raw = JSON.stringify({ model: 'gpt-x', stream: false, input: 'y'.repeat(300 * 1024) });
+    expect(raw.length).toBeGreaterThan(262_144); // old cap was 256 KiB, so this proves the raised cap is in effect
+    expect(raw.length).toBeLessThan(4_194_304);
+    const gw = mockGateway(() => Response.json({ id: 'resp-big', status: 'completed', output: [], usage: { input_tokens: 9, output_tokens: 1 } }));
+    const d = await deps({ fetch: gw.fetch });
+    const response = await handleAiProxyRequest(new Request(`${HOST}/ai/v1/responses`, {
+      method: 'POST', body: raw, headers: { authorization: await proxyAuth(), 'content-type': 'application/json', 'idempotency-key': 'turn-bigbody' },
+    }), d);
+    await response.text();
+    expect(response.status).toBe(200);
+    expect(gw.calls).toHaveLength(1);
+    expect(gw.calls[0].url).toBe('https://ai.ezil.work/v1/responses');
+    expect(gw.calls[0].body).toEqual(new TextEncoder().encode(raw));
+  });
+});

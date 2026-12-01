@@ -106,6 +106,9 @@ export type ResolvedModel = {
     maxInputTokens: number;
     /** Optional local combined-capacity cap in tokens, including output; not verified widget capacity. */
     contextWindowTokens?: number;
+    /** The Gateway's advertised real input admission bound in UTF-8 JSON bytes + framing (catalog `max_input_bytes`);
+     *  when present it replaces maxInputTokens as the LOCAL byte pre-check, never the token display. */
+    maxInputBytes?: number;
     maxOutputTokens: number;
     capabilities: { toolCalling: boolean | number; imageInput: boolean };
     thinking?: ThinkingConfig;

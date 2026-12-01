@@ -41,7 +41,7 @@ export function samplingRefused(alias: string): boolean { return SAMPLING_REFUSE
 export const GATEWAY_INPUT_BYTES = 131_072;
 export const INPUT_FRAMING = 1056;
 export const TRANSPORT_CONTRACT = 'ezil.gateway.transport.v1';
-export const ENDPOINT_MAX_BYTES = { '/v1/messages': 4_194_304, '/v1/responses': 262_144 } as const;
+export const ENDPOINT_MAX_BYTES = { '/v1/messages': 4_194_304, '/v1/responses': 4_194_304 } as const;
 export type GatewayTransport = { contract: typeof TRANSPORT_CONTRACT; max_request_bytes: Record<keyof typeof ENDPOINT_MAX_BYTES, number>;
     input_bound_method: 'utf8_json_plus_framing'; token_limits_unit: 'tokens' };
 /** Unknown/malformed contracts never relax the fallback; advertised limits can only lower verified hard caps. */
@@ -60,6 +60,12 @@ export function gatewayRequestBytes(model: Pick<ResolvedModel, 'gatewayProtocol'
     const hard = ENDPOINT_MAX_BYTES[model.gatewayProtocol === 'openai-responses' ? '/v1/responses' : '/v1/messages'];
     const cap = model.gatewayMaxRequestBytes;
     return Number.isSafeInteger(cap) && cap! > 0 ? Math.min(hard, cap!) : GATEWAY_INPUT_BYTES;
+}
+
+/** The LOCAL input byte bound: the Gateway's advertised `max_input_bytes` when present (its real admission bound in
+ *  UTF-8 JSON bytes + framing), else the token limit used as a byte proxy, exactly as before. */
+export function modelInputByteBound(model: Pick<ResolvedModel, 'maxInputTokens' | 'maxInputBytes'>): number {
+    return model.maxInputBytes ?? model.maxInputTokens;
 }
 // Margin in model tokens for uncounted tool framing/schema, after counting the actual definitions.
 export const DEFAULT_TOOL_RESERVE = 8_000;
@@ -629,7 +635,8 @@ export function buildGatewayBody(model: ResolvedModel, request: ChatRequest, log
     }
     const imageInput = !imagesAsNotes && model.capabilities.imageInput && (model.gatewayProtocol ?? 'anthropic-messages') === 'anthropic-messages';
     const rawLimit = gatewayRequestBytes(model);
-    const boundLimit = model.gatewayMaxRequestBytes === undefined ? Math.min(GATEWAY_INPUT_BYTES, model.maxInputTokens) : model.maxInputTokens;
+    const byteBound = modelInputByteBound(model);
+    const boundLimit = model.gatewayMaxRequestBytes === undefined ? Math.min(GATEWAY_INPUT_BYTES, byteBound) : byteBound;
     const serialize = (currentOnly: boolean) => {
         const sent = new Set<Part>();
         const images = sendableImages(request.messages, imageInput, currentOnly ? Math.max(0, currentUserIndex(request.messages)) : 0, required);
