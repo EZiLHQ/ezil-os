@@ -1,6 +1,6 @@
 // Gateway's stateless, text/function-only Responses subset. No direct provider URLs or state IDs.
 import type { ResolvedModel } from './config';
-import { currentUserIndex, escapeNonAscii, isImagePart, GATEWAY_INPUT_BYTES, gatewayRequestBytes, gatewayRequestOutputTokens, isObject, LocalRequestError, readTextAttachment, samplingRefused } from './gateway-messages';
+import { currentUserIndex, escapeNonAscii, isImagePart, GATEWAY_INPUT_BYTES, gatewayRequestBytes, gatewayRequestOutputTokens, isObject, LocalRequestError, modelInputByteBound, readTextAttachment, samplingRefused } from './gateway-messages';
 import { gatewayBodyEvents, GatewayResponseError, responseFailure, streamErrorEvent } from './gateway-response';
 import type { SseEvent } from './sse';
 import { isCacheMarker, isStatefulMarker, type ChatRequest, type Part, type StreamEvent, type Usage } from './types';
@@ -110,7 +110,8 @@ export function buildGatewayResponsesBody(model: ResolvedModel, request: ChatReq
     const definitions = JSON.stringify(tools);
     const escaped = escapeNonAscii(definitions);
     const bound = bytes.byteLength + Buffer.byteLength(escaped) - Buffer.byteLength(definitions) + 1024 + 32 * input.length + 128 * tools.length;
-    const limit = model.gatewayMaxRequestBytes === undefined ? Math.min(GATEWAY_INPUT_BYTES, model.maxInputTokens) : model.maxInputTokens;
+    const byteBound = modelInputByteBound(model);
+    const limit = model.gatewayMaxRequestBytes === undefined ? Math.min(GATEWAY_INPUT_BYTES, byteBound) : byteBound;
     // Sizes only. The counted size is the raw body for the 256 KiB cap, otherwise the bound above.
     const endpointCap = gatewayRequestBytes(model);
     const raw = bytes.byteLength > endpointCap;
