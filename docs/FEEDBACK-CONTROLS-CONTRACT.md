@@ -256,8 +256,9 @@ Two `localStorage` keys per account, keyed by the opaque account id from
 
 ## 5. Never collected
 `document.cookie`, any URL / iframe `src`, `__EZIL_BOOT__.user`, `log.js` ring, headers,
-clipboard (never read programmatically; pasting does not attach images, and text pastes are untouched),
-keystrokes; no continuous recording. Diagnostics is the only attachment checkbox (default ON since 2026-11-10, can be switched off). Images have no checkbox and none are selected by default (2026-12-01): the files the person picks with Attach images or drops are the only selection (pasting does not attach) and are listed by name and size with Remove, and the preview and Send carry exactly that list (none before a pick, none after removing every file). Nothing uploads before Send; preview shows the
+clipboard (except image files in a paste the person makes into the open form, each of which opens in the
+redaction editor first; the clipboard is never read programmatically and text pastes are untouched),
+keystrokes; no continuous recording. Diagnostics is the only attachment checkbox (default ON since 2026-11-10, can be switched off). Images have no checkbox and none are selected by default (2026-12-01): the files the person picks with Attach images, drops or pastes are listed by name and size with Remove, and the preview and Send carry exactly that list (none before a pick, none after removing every file). Nothing uploads before Send; preview shows the
 exact JSON that is sent; nothing hits the network before Submit.
 
 

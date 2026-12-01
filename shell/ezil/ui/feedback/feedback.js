@@ -581,7 +581,7 @@ export function open_feedback_dialog (_opts) {
             <fieldset class="ezil-feedback-fields">
                 <label for="ezil-feedback-description">Description (optional)</label>
                 <textarea id="ezil-feedback-description" name="description" maxlength="4000" rows="3"
-                    placeholder="What happened?" aria-describedby="ezil-feedback-counter ezil-feedback-warning"${touchPrimary ? '' : ' autofocus'}></textarea>
+                    placeholder="You can paste screenshots here too." aria-describedby="ezil-feedback-counter ezil-feedback-warning"${touchPrimary ? '' : ' autofocus'}></textarea>
                 <p id="ezil-feedback-counter" class="ezil-feedback-muted" aria-live="polite"></p>
                 <p id="ezil-feedback-warning" class="ezil-feedback-warning" role="status" hidden></p>
                 <div class="ezil-feedback-consents">
@@ -615,7 +615,7 @@ export function open_feedback_dialog (_opts) {
     const cancel = dialog.querySelector('[data-action="cancel"]');
     /**
      * Local images in preview order: `{ key, contentType, dataBase64, sha256, bytes, source, name }`.
-     * Only files chosen with Attach images, dropped files and queued images are attached (pasting never attaches); this list is exactly what
+     * Only explicit file, paste or drop imports and queued images are attached; this list is exactly what
      * the preview shows and Send transmits (empty by default and after removing every image).
      * They live only in this form (never in the draft) until Send freezes them into the request body.
      */
@@ -936,7 +936,7 @@ export function open_feedback_dialog (_opts) {
             if (!IMAGE_TYPES.includes(file.type)) { unsupported = true; continue; }
             if (!can_add()) { capture_note.textContent = FULL_NOTE(); refresh(); return; }
             const { generation, signal } = begin_capture(true);
-            const name = String(file.name ?? '').trim().slice(0, 80);
+            const name = String(file.name ?? '').trim().slice(0, 80) || (source === 'paste' ? 'Pasted image' : '');
             await finish_capture(uploaded_image_canvas(file, { signal }), generation, signal, source, null, false, name);
         }
         if (unsupported && !closed && run === importRun) {
@@ -970,6 +970,11 @@ export function open_feedback_dialog (_opts) {
     form.elements.screenshotFile?.addEventListener('change', () => {
         const input = form.elements.screenshotFile;
         const files = [...(input.files ?? [])]; input.value = ''; add_files(files, 'file');
+    });
+    dialog.addEventListener('paste', event => {
+        const items = [...(event.clipboardData?.items ?? [])].filter(item => item.kind === 'file' && /^image\//.test(item.type));
+        if (!screenshots || !items.length) return;
+        event.preventDefault(); add_files(items.map(item => item.getAsFile()).filter(Boolean), 'paste');
     });
     // Intercept only file drags. Text drag/drop keeps its native textarea behavior.
     const file_drag = event => [...(event.dataTransfer?.types ?? [])].includes('Files')

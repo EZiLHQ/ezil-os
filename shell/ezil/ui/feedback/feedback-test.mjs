@@ -1430,12 +1430,7 @@ try {
 
 
     const ready = () => !current().querySelector('[type="submit"]').disabled;
-    // The explicit picker: what Attach images does when the person chooses files.
-    const pick = files => {
-        const input = form().elements.screenshotFile;
-        Object.defineProperty(input, 'files', { configurable: true, value: files }); input.dispatchEvent(new window.Event('change'));
-    };
-    const attach = async files => { pick(files); await until(ready); };
+    const attach = async files => { paste(current(), files); await until(ready); };
     const drop = (target, files, types = ['Files']) => {
         const event = new window.Event('drop', { bubbles: true, cancelable: true });
         Object.defineProperty(event, 'dataTransfer', { value: { files, types } }); target.dispatchEvent(event); return event;
@@ -1443,17 +1438,14 @@ try {
     const stagedReply = async (url, options) => options.method === 'PUT'
         ? { status: 201, json: async () => ({ sha256: createHash('sha256').update(options.body).digest('hex'), finalized: false }) }
         : { status: 201, json: async () => ({ id: reportId, screenshotAccepted: true }) };
-    await check('compact form: drop/attach preserve order locally and paste is ignored, no capture controls or compulsory editor', async () => {
+    await check('compact form: paste/drop/attach preserve order locally, no capture controls or compulsory editor', async () => {
         await multi(async () => {
             open(); const before = calls.length, editors = editorOptions.length;
             assert.equal(current().querySelector('.ezil-feedback-preview').open, false);
             assert.equal(current().querySelector('[data-capture], .ezil-feedback-capture-options, .ezil-feedback-details'), null);
             assert.equal(current().querySelector('[data-role="context-line"]').closest('details').open, false);
-            assert.equal(form().elements.description.placeholder, 'What happened?', 'the form no longer advertises pasting images');
+            assert.equal(form().elements.description.placeholder, 'You can paste screenshots here too.');
             assert.equal(paste(form().elements.description, [], 'plain text').defaultPrevented, false);
-            assert.equal(paste(form().elements.description, [png('pasted.png')]).defaultPrevented, false, 'an image paste is not intercepted');
-            assert.equal(paste(current(), [png('pasted.png')]).defaultPrevented, false); await tick();
-            assert.equal(rows().length, 0, 'pasting never attaches an image'); assert.equal(payload().screenshot, null);
             assert.equal(drop(form().elements.description, [], ['text/plain']).defaultPrevented, false);
             await attach([png('a.png'), png('b.png')]);
             assert.equal(rows().length, 2); const first = payload().screenshots.map(image => image.dataBase64);
@@ -1628,7 +1620,7 @@ try {
     await check('modal close aborts a pending image import and discards the late result', async () => {
         await multi(async () => {
             let finish; nextCanvas = () => new Promise(resolve => { finish = resolve; });
-            open(); pick([png('pending.png')]); assert.equal(ready(), false);
+            open(); paste(current(), [png('pending.png')]); assert.equal(ready(), false);
             const signal = captureOptions.at(-1).signal; close(); assert.equal(signal.aborted, true);
             finish(Object.assign(document.createElement('canvas'), { width: 1, height: 1 })); await tick(); assert.equal(current(), null);
         });
@@ -1695,7 +1687,7 @@ try {
                 assert.equal(current().querySelector('input[type=file]'), null);
                 assert.equal(ready(), false); assert.equal(payload().clientRequestId, id);
                 assert.equal(stored(outboxKey)[0].body, original.body);
-                drop(current(), [png('blocked.png')]); await tick(); send(); await tick();
+                paste(current(), [png('blocked.png')]); await tick(); send(); await tick();
                 assert.equal(calls.length, before); assert.equal(rows().length, 2); assert.equal(stored(outboxKey)[0].body, original.body);
                 rows()[0].querySelector('[data-action="remove-screenshot"]').click();
                 rows()[0].querySelector('[data-action="remove-screenshot"]').click();
