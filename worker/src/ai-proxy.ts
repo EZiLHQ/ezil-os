@@ -28,7 +28,7 @@ export const AI_PROXY_IDLE_TIMEOUT_MS = 30_000;
  */
 export const AI_PROXY_COMPLETION_TIMEOUT_MS = 200_000;
 /** Verified Gateway endpoint hard caps; model admission is still enforced upstream. */
-export const AI_PROXY_BODY_LIMITS = { '/v1/messages': 4_194_304, '/v1/responses': 262_144 } as const;
+export const AI_PROXY_BODY_LIMITS = { '/v1/messages': 4_194_304, '/v1/responses': 4_194_304 } as const;
 export const AI_PROXY_MAX_BODY_BYTES = AI_PROXY_BODY_LIMITS['/v1/messages'];
 /** Only a verified upstream contract may advertise larger bodies to the editor. */
 export function effectiveTransport(value: unknown): unknown {
