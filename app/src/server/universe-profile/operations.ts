@@ -195,8 +195,11 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             if (forEditor && (status === 'running' || status === 'starting') && typeof row.computerId === 'string') {
                 try { deps.aiCredential?.afterEditorStart(row.computerId); } catch { /* never in the op's way */ }
             }
+            // An admitted Cloudflare wake still in flight answers `starting` with its internal reason masked; the row's flag
+            // restores it here, or every slow wake would read as pending and a new key would dispatch another one.
+            const admissionReason = row.wakeDispatched === true ? CLOUDFLARE_WAKE_DISPATCHED : reason;
             return ok({ computerId: String(row.computerId), status, reason,
-                ...(forEditor ? { editorAdmission: editorAdmissionOf(status, reason) } : {}),
+                ...(forEditor ? { editorAdmission: editorAdmissionOf(status, admissionReason) } : {}),
                 ...(next ? { nextAction: next } : {}),
             });
         }

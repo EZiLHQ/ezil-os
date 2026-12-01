@@ -71,6 +71,13 @@ describe('Universe profile operations', () => {
             ['refused_allowance', 'billing_no_plan', 'none'],
         ];
         for (const [status, reason, expected] of table) expect([status, reason, editorAdmissionOf(status, reason)]).toEqual([status, reason, expected]);
+        // The answer path masks the Cloudflare wake reason; its flag, not the reply's reason, decides the admission.
+        for (const [row, expected] of [[{ status: 'starting', reason: null, wakeDispatched: true }, 'admitted'],
+            [{ status: 'starting', reason: null }, 'pending']] as const) {
+            const { value } = deps({ 'computer.start': { computerId: COMPUTER, ...row } });
+            expect((await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value)).body)
+                .toEqual({ computerId: COMPUTER, status: 'starting', reason: null, editorAdmission: expected });
+        }
         for (const [reason, kind] of [['editor_host_unsupported', 'await_computer_update'], ['editor_runtime_upgrade_pending', 'await_fresh_start'],
             ['editor_owner_restart_required', 'owner_stop_then_start']]) {
             const { value } = deps({ 'computer.start': { computerId: COMPUTER, status: 'running', reason } });

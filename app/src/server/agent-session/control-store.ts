@@ -48,6 +48,8 @@ export interface StartRow {
     status: StartStatus;
     updatedAt: string;
     reason: string | null;
+    /** Only while an admitted Cloudflare wake is in flight: its internal reason stays masked, this carries the fact. */
+    wakeDispatched?: true;
 }
 
 export const PROCEDURE_OF = { create: 'agentSession.create', configure: 'agentSession.configure', close: 'agentSession.close', start: 'computer.start' } as const;
@@ -100,9 +102,10 @@ export function computerStartDigest(id: string, forEditor = false): string {
 export function startControlView(row: Record<string, unknown>): StartRow {
     const status = START_STATUSES.find(candidate => candidate === row.status);
     if (!status) throw new Error('Invalid stored computer start status');
+    const dispatched = status === 'starting' && row.reason === CLOUDFLARE_WAKE_DISPATCHED;
     const reason = typeof row.reason === 'string' && row.reason !== CLOUDFLARE_WAKE_DISPATCHED ? row.reason : null;
     return { id: String(row.id), computerId: String(row.computer_id), status, updatedAt: iso(row.updated_at),
-        reason: reason?.startsWith(PROFILE_IMAGE_JOB_PREFIX) ? 'computer_updating' : reason };
+        reason: reason?.startsWith(PROFILE_IMAGE_JOB_PREFIX) ? 'computer_updating' : reason, ...(dispatched ? { wakeDispatched: true as const } : {}) };
 }
 
 // ── Shared rows (also used by computer.start) ────────────────────────────────

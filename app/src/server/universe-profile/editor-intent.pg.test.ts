@@ -504,6 +504,35 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker', 'boot']);
     });
 
+    it('Cloudflare: an admitted wake still in flight answers starting AND admitted, with its internal reason masked, so no new key re-dispatches it', async () => {
+        // The wake reports starting: the settled observation keeps the dispatched row.
+        port.boot = 'starting';
+        const key = randomUUID();
+        const first = await tool('computer.start', { computerId: ids.a1, forEditor: true }, key);
+        expect(first).toEqual({ status: 200, body: { computerId: ids.a1, status: 'starting', reason: null, editorAdmission: 'admitted' } });
+        expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker', 'boot']);
+        expect(await rowsFor(key)).toEqual([{ client_id: PRESENTER_ISSUER, input_digest: digest({ computerId: ids.a1, forEditor: true }),
+            status: 'starting', reason: CLOUDFLARE_WAKE_DISPATCHED }]);
+        calls.length = 0;
+        expect(await tool('computer.start', { computerId: ids.a1, forEditor: true }, key)).toEqual(first);
+        expect(calls).toEqual([]);
+
+        // A wake slower than the 2 s early window: the accepted row answers, admitted; the same key later replays it settled.
+        calls.length = 0;
+        port.boot = 'running';
+        let release!: () => void;
+        port.onBoot = () => new Promise<void>(resolve => { release = resolve; });
+        const slowKey = randomUUID();
+        expect(await tool('computer.start', { computerId: ids.a1, forEditor: true }, slowKey)).toEqual({ status: 200,
+            body: { computerId: ids.a1, status: 'starting', reason: null, editorAdmission: 'admitted' } });
+        expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker', 'boot']);
+        release();
+        await vi.waitFor(async () => expect(await rowsFor(slowKey)).toMatchObject([{ status: 'running', reason: null }]));
+        expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, slowKey)).body)
+            .toEqual({ computerId: ids.a1, status: 'running', reason: null, editorAdmission: 'admitted' });
+        expect(admissions).toHaveLength(2);
+    }, 15_000);
+
     it('MCP and SDK callers cannot carry the flag, and their default start never asks for an editor', async () => {
         for (const as of ['mcp', 'cookie'] as const) {
             const key = randomUUID();
