@@ -31,7 +31,7 @@ const trpcError = (code: string) => Object.assign(new Error(code), { code });
 describe('Universe profile operations', () => {
     it('lists exactly the agreed ops, and only those that change something require a key', () => {
         expect(Object.keys(OPERATIONS).sort()).toEqual(['browser.click', 'browser.navigate', 'browser.observe', 'browser.screenshot',
-            'browser.type', 'computer.ensure', 'computer.start', 'computer.status', 'editor.chat.close', 'editor.chat.open',
+            'browser.status', 'browser.type', 'computer.ensure', 'computer.start', 'computer.status', 'editor.chat.close', 'editor.chat.open',
             'editor.chat.result', 'editor.chat.send', 'editor.status']);
         expect(Object.entries(OPERATIONS).filter(([, spec]) => spec.mutating).map(([name]) => name).sort())
             .toEqual(['browser.click', 'browser.navigate', 'browser.type', 'computer.ensure', 'computer.start', 'editor.chat.close',

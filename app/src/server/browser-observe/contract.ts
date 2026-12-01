@@ -57,8 +57,13 @@ export const profileBrowserRequest = z.union([
     }).strict(),
     z.object({ action: z.object({ kind: z.literal('capture_public_page') }).strict(), browserSessionId: sessionId }).strict(),
     z.object({ browserSessionId: sessionId }).strict(),
+    // A read of the desktop Chrome's CDP link only: no URL, session, request id or selector.
+    z.object({ action: z.object({ kind: z.literal('check_browser_readiness') }).strict() }).strict(),
 ]);
 export type ProfileBrowserRequest = z.infer<typeof profileBrowserRequest>;
+/** The sidecar's closed readiness answers (worker/sidecar/browser-readiness.mjs); anything else is not an observation. */
+export const profileBrowserReady = z.object({ ok: z.literal(true), observed: z.literal('browser_ready') }).strict();
+export const profileBrowserNotReady = z.object({ ok: z.literal(false), error: z.literal('browser_not_ready') }).strict();
 const publicPageUrl = z.string().refine(value => {
     const url = profilePublicUrl(value);
     return !!url && url.origin + url.pathname === value;
