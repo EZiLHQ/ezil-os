@@ -58,22 +58,34 @@ export function createEphemeralAuthClient({ timeoutMs }: { timeoutMs: number }) 
 }
 
 /**
+ * End exactly the session `accessToken` belongs to: the logout `signOut` itself sends, with the literal `'local'` scope
+ * (auth-js defaults to `'global'`, which would end every OS browser session of this person). Called by token rather than
+ * through `auth.signOut`, which drops its own copy of the session on a failed logout, so a second attempt could only
+ * report a revocation it never made. As auth-js reads a logout, a session or user already gone (401, 403, 404) is
+ * revoked.
+ */
+async function revokeLocal(client: { auth: { admin: Pick<SupabaseClient['auth']['admin'], 'signOut'> } }, accessToken: string): Promise<boolean> {
+    try {
+        const { error } = await client.auth.admin.signOut(accessToken, 'local');
+        if (!error) return true;
+        const status = (error as { status?: unknown }).status;
+        return status === 401 || status === 403 || status === 404;
+    } catch {
+        return false;
+    }
+}
+
+/**
  * One short-lived access token for `account`, for its own computers' AI credential. The session behind it is revoked
- * (`signOut` with the literal `'local'` scope: auth-js defaults to `'global'`, which would end every OS browser session
- * of this person) before the token leaves this function; `revoked` says whether that worked. The refresh token is
- * never returned, stored or logged.
+ * before the token leaves this function, best effort: one more attempt if the first fails. `revoked` says whether it
+ * worked, and the caller logs it. A session left unrevoked stays an `auth.sessions` row until Supabase's own limits end
+ * it, and nobody can refresh it: its refresh token stays inside this discarded client, never returned, stored or logged.
  */
 export async function mintLinkedAccessToken(account: LinkedAccount, { timeoutMs = 2_500 }: { timeoutMs?: number } = {}):
     Promise<{ accessToken: string; revoked: boolean }> {
     const admin = createAdminClient({ timeoutMs }).auth.admin;
     const client = createEphemeralAuthClient({ timeoutMs });
     const session = await redeemLinkedSession(admin, async () => client, account);
-    let revoked: boolean;
-    try {
-        const { error } = await client.auth.signOut({ scope: 'local' });
-        revoked = !error;
-    } catch {
-        revoked = false;
-    }
+    const revoked = await revokeLocal(client, session.access_token) || await revokeLocal(client, session.access_token);
     return { accessToken: session.access_token, revoked };
 }
