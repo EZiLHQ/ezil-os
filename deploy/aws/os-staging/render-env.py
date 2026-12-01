@@ -73,6 +73,9 @@ LIFECYCLE_DEPLOYMENTS_KEY = "EZIL_AWS_LIFECYCLE_DEPLOYMENTS"
 ASSIGNMENT_RECEIPT_KEY = "UNIVERSE_ASSIGNMENT_REPO_OPEN_SECRET"
 ASSIGNMENT_PILOT_JOBS = "EZIL_ASSIGNMENT_ENROLLMENT_PILOT_JOB_IDS"
 STAGING_BROWSER_ORIGINS = "EZIL_BROWSER_TEST_ALLOWED_ORIGINS"
+# Premium benefits on Standard billing (app/src/server/billing/v3/premium-benefits.ts): staging only, "1" or "0" (absent = off),
+# and only beside a test-mode Stripe key (the app also refuses it with a live key).
+STAGING_PREMIUM_BENEFITS = "BILLING_PREMIUM_BENEFITS"
 # Universe Profile Builder first-party tools (app/src/server/universe-profile/presenter.ts): staging only, off by default.
 STAGING_UNIVERSE_PROFILE = "EZIL_UNIVERSE_PROFILE_TOOLS"
 STAGING_UNIVERSE_PRESENTER_JWKS = "EZIL_UNIVERSE_PRESENTER_JWKS"
@@ -107,7 +110,7 @@ def validate(values, environment="staging"):
         STAGING_BROWSER_OBSERVE, STAGING_BROWSER_OPEN, STAGING_BROWSER_CONTROL, STAGING_BROWSER_ORIGINS,
         STAGING_PREVIEW_TOKEN_V2, STAGING_ONBOARDING, STAGING_MCP_AUTH0_CLIENT,
         STAGING_UNIVERSE_PROFILE, STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE,
-        ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS,
+        ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS, STAGING_PREMIUM_BENEFITS,
     ))
     allowed = REQUIRED | OPTIONAL | (staging_keys if environment == "staging" else frozenset())
     if any(key not in allowed and not REGIONAL.fullmatch(key) for key in values):
@@ -152,6 +155,11 @@ def validate(values, environment="staging"):
         or values.get("CLOUDFLARE_GUACAMOLE_WORKER_URL") != "https://api-desktop-staging.ezil.work"
     ):
         raise RenderError("Preview token v2 requires 1 and the canonical staging Worker URL")
+    premium_benefits = values.get(STAGING_PREMIUM_BENEFITS)
+    if premium_benefits not in (None, "1", "0"):
+        raise RenderError("Premium benefits must be exactly 1 or 0")
+    if premium_benefits == "1" and any(str(values.get(key, "")).startswith(LIVE_STRIPE) for key in ("STRIPE_SECRET", "STRIPE_PUBLISHABLE_KEY")):
+        raise RenderError("Premium benefits require test-mode Stripe keys")
     onboarding = values.get(STAGING_ONBOARDING)
     if onboarding not in (None, "enabled", "disabled"):
         raise RenderError("Onboarding must be exactly enabled or disabled")

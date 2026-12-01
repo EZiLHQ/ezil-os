@@ -22,6 +22,11 @@ export interface BillingConfig {
     adaptivePricingEnabled: boolean;
     /** Stripe is merchant of record; enable only after accepting its Managed Payments terms. */
     managedPaymentsEnabled: boolean;
+    /**
+     * Staging-only Premium benefits on Standard billing (`BILLING_PREMIUM_BENEFITS`). Effective only with a test-mode
+     * Stripe key (`premiumBenefitsActive`), so a live deployment never applies it even if the variable leaks there.
+     */
+    premiumBenefitsEnabled?: boolean;
     stripeSecret: string | undefined;
     stripeWebhookSecret: string | undefined;
     /** Publishable key (`pk_…`) for Stripe.js Embedded Checkout. Public by design. */
@@ -56,6 +61,7 @@ export function readBillingConfig(env: Env = process.env): BillingConfig {
         automaticTaxEnabled: on(env.BILLING_AUTOMATIC_TAX),
         adaptivePricingEnabled: on(env.BILLING_ADAPTIVE_PRICING),
         managedPaymentsEnabled: on(env.BILLING_MANAGED_PAYMENTS),
+        premiumBenefitsEnabled: on(env.BILLING_PREMIUM_BENEFITS),
         stripeSecret: nonEmpty(env.STRIPE_SECRET),
         stripeWebhookSecret: nonEmpty(env.STRIPE_WEBHOOK_SECRET),
         stripePublishableKey,
@@ -81,6 +87,11 @@ export function stripeMode(config: BillingConfig): { mode: StripeMode } | { mode
         return { mode: null, reason: 'mixed' };
     }
     return { mode };
+}
+
+/** Premium benefits apply only with the flag AND a consistent test-mode Stripe key: staging, never live. */
+export function premiumBenefitsActive(config: BillingConfig): boolean {
+    return config.premiumBenefitsEnabled === true && stripeMode(config).mode === 'test';
 }
 
 /** Checkout and the portal need the flag and a consistent, recognized key mode. */

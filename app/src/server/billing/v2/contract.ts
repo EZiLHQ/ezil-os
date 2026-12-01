@@ -515,4 +515,8 @@ export type BillingErrorCode =
     | 'terms_version_mismatch'
     | 'size_not_allowed'
     | 'customer_conflict'
-    | 'stripe_unavailable';
+    | 'stripe_unavailable'
+    /** Premium benefits (staging): the switch is off or the activation store is missing. */
+    | 'premium_benefits_unavailable'
+    /** Premium benefits: not a paying Standard subscriber in good standing right now. */
+    | 'premium_benefits_not_eligible';

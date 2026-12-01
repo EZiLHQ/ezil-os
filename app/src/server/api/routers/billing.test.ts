@@ -2650,3 +2650,125 @@ describe('Standard trial router', () => {
         expect((summary as { trialOffer?: unknown }).trialOffer).toBeNull();
     });
 });
+
+describe('premium benefits on Standard billing (staging switch)', () => {
+    const benefitKey = `ezil-os:v1:premium_monthly_v3:sub_fixture:${subscription().currentPeriodStart!.toISOString()}:benefit:grant`;
+    type Activation = { id: string; userId: string; stripeSubscriptionId: string; activatedAt: Date; endedAt: Date | null };
+
+    /** A paying Standard subscriber (first paid, this period's paid receipt) with the benefit store; switch on unless said. */
+    async function benefitFixture(options: { switchOn?: boolean; active?: boolean; subscription?: Partial<SubscriptionRow> } = {}) {
+        const f = await paidFixture();
+        f.store.subscriptionsFor.mockResolvedValue([subscription({ firstPaidAt: subscription().currentPeriodStart, ...options.subscription })]);
+        f.store.grantsForPeriod.mockResolvedValue([grant(CATALOG_V2.standard_monthly_v2.allowanceStdSeconds)]);
+        const activations: Activation[] = options.active ? [{ id: '22222222-2222-4222-8222-222222222222', userId,
+            stripeSubscriptionId: 'sub_fixture', activatedAt: new Date(now.getTime() - 3_600_000), endedAt: null }] : [];
+        const outbox = new Map<string, unknown>();
+        vi.mocked(f.store.enqueueOutbox as BillingStore['enqueueOutbox']).mockImplementation(async item => {
+            if (outbox.has(item.eventKey)) return 'duplicate';
+            outbox.set(item.eventKey, item);
+            return 'queued';
+        });
+        const switchOn = options.switchOn !== false;
+        const { benefitAccessRow } = await import('@/server/billing/v3/premium-benefits');
+        const extra = {
+            premiumBenefitsActive: switchOn,
+            operatorEntitlementsFor: vi.fn(async () => switchOn ? activations.map(benefitAccessRow) : []),
+            premiumBenefitActivationsFor: vi.fn(async () => switchOn ? [...activations] : []),
+            activatePremiumBenefits: vi.fn(async (input: Omit<Activation, 'endedAt'>): Promise<'inserted' | 'exists' | 'unavailable'> => {
+                if (!switchOn) return 'unavailable';
+                if (activations.some(row => row.stripeSubscriptionId === input.stripeSubscriptionId)) return 'exists';
+                activations.push({ ...input, endedAt: null });
+                return 'inserted';
+            }),
+            outboxGrantByKey: vi.fn(async (key: string) => (outbox.get(key) ?? null) as never),
+        };
+        Object.assign(f.store, extra);
+        const stripeCalls = () => Object.values(f.stripe).reduce((total, fn) => total + vi.mocked(fn as never as () => unknown).mock.calls.length, 0);
+        return { ...f, extra, outbox, activations, stripeCalls };
+    }
+
+    it('switch off: activation is unavailable and nothing is written', async () => {
+        const f = await benefitFixture({ switchOn: false });
+        await expect(f.caller.activatePremiumBenefits()).rejects.toMatchObject({ message: 'premium_benefits_unavailable' });
+        expect(f.extra.activatePremiumBenefits).not.toHaveBeenCalled();
+        expect(f.outbox.size).toBe(0);
+        expect(f.stripeCalls()).toBe(0);
+    });
+
+    it('activates with zero Stripe requests and one benefit credit row; a repeat changes nothing', async () => {
+        const f = await benefitFixture();
+        const first = await f.caller.activatePremiumBenefits();
+        expect(first).toMatchObject({ state: 'active', credits: 'queued' });
+        const second = await f.caller.activatePremiumBenefits();
+        expect(second).toMatchObject({ state: 'active', credits: 'duplicate', activatedAt: first.activatedAt });
+        expect(f.activations).toHaveLength(1);
+        expect([...f.outbox.keys()]).toEqual([benefitKey]);
+        expect((f.outbox.get(benefitKey) as { payload: { credits: number } }).payload.credits).toBe(800);
+        expect(f.stripeCalls()).toBe(0);
+    });
+
+    it('the summary read enqueues the same row (idempotent per period) and reports the benefit', async () => {
+        const f = await benefitFixture({ active: true });
+        const summary = await f.caller.summary() as Extract<Awaited<ReturnType<typeof f.caller.summary>>, { version: 3 }>;
+        await f.caller.summary();
+        expect([...f.outbox.keys()].filter(key => key.endsWith(':benefit:grant'))).toEqual([benefitKey]);
+        expect(summary.premiumBenefits).toMatchObject({ state: 'active' });
+        expect(summary.actions).toMatchObject({ upgrade: false, downgrade: false, activatePremiumBenefits: false });
+        expect(summary.plan.sku).toBe('premium_monthly_v3');
+    });
+
+    it('no benefit credits for a period without its paid Standard receipt (grace or not processed yet)', async () => {
+        const f = await benefitFixture();
+        f.store.grantsForPeriod.mockResolvedValue([]);
+        await expect(f.caller.activatePremiumBenefits()).resolves.toMatchObject({ credits: 'period_unpaid' });
+        expect(f.outbox.size).toBe(0);
+    });
+
+    it.each([
+        ['a never-paid trial', { firstPaidAt: null, trialEnd: subscription().currentPeriodEnd }],
+        ['a Premium payer', { sku: 'premium_monthly_v3' as const }],
+        ['a past_due subscription', { status: 'past_due' }],
+    ])('refuses %s without a write or a Stripe request', async (_name, over) => {
+        const f = await benefitFixture({ subscription: over });
+        await expect(f.caller.activatePremiumBenefits()).rejects.toMatchObject({ message: 'premium_benefits_not_eligible' });
+        expect(f.activations).toHaveLength(0);
+        expect(f.outbox.size).toBe(0);
+        expect(f.stripeCalls()).toBe(0);
+    });
+
+    it('the Upgrade chip state: eligible, active, or null with the switch off; database reads only', async () => {
+        const eligible = await benefitFixture();
+        await expect(eligible.caller.premiumBenefitsState()).resolves.toEqual({ state: 'eligible' });
+        const active = await benefitFixture({ active: true });
+        await expect(active.caller.premiumBenefitsState()).resolves.toEqual({ state: 'active' });
+        const off = await benefitFixture({ switchOn: false, active: true });
+        await expect(off.caller.premiumBenefitsState()).resolves.toEqual({ state: null });
+        const premium = await benefitFixture({ subscription: { sku: 'premium_monthly_v3' } });
+        await expect(premium.caller.premiumBenefitsState()).resolves.toEqual({ state: null });
+        for (const f of [eligible, active, off, premium]) expect(f.stripeCalls()).toBe(0);
+        await expect(eligible.router.createCaller({ ...eligible.ctx, user: null }).premiumBenefitsState()).rejects.toMatchObject({ code: 'UNAUTHORIZED' });
+    });
+
+    it('refuses an account with an open plan change', async () => {
+        const f = await benefitFixture();
+        f.changes.push(change());
+        await expect(f.caller.activatePremiumBenefits()).rejects.toMatchObject({ message: 'premium_benefits_not_eligible' });
+    });
+
+    it('paid upgrade is refused before any Stripe request while the benefit applies, and in a period holding its credits', async () => {
+        const live = await benefitFixture({ active: true });
+        await expect(live.caller.previewUpgrade(toCompute)).rejects.toMatchObject({ message: 'upgrade_not_allowed' });
+        await expect(live.caller.confirmUpgrade(confirmInput)).rejects.toMatchObject({ message: 'upgrade_not_allowed' });
+        expect(live.stripe.previewUpgrade).not.toHaveBeenCalled();
+        expect(live.stripe.confirmUpgrade).not.toHaveBeenCalled();
+        // Switched off after this period's credits were granted: still refused until the next period.
+        const off = await benefitFixture({ switchOn: false });
+        off.outbox.set(benefitKey, { eventKey: benefitKey, userId, kind: 'ai_grant', payload: {} });
+        await expect(off.caller.previewUpgrade(toCompute)).rejects.toMatchObject({ message: 'upgrade_not_allowed' });
+        expect(off.stripe.previewUpgrade).not.toHaveBeenCalled();
+        // Positive control: no benefit and no benefit credits, the paid upgrade preview proceeds as before.
+        const plain = await benefitFixture({ switchOn: false });
+        await expect(plain.caller.previewUpgrade(toCompute)).resolves.toMatchObject({ toSku: 'premium_monthly_v3' });
+        expect(plain.stripe.previewUpgrade).toHaveBeenCalledOnce();
+    });
+});

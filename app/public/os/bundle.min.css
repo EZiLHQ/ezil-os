@@ -1758,3 +1758,14 @@ body.device-desktop,body.device-phone,body.device-tablet{overflow:hidden;backgro
 @media (forced-colors:active){
 .ezil-redact-editor .ezil-redact-box{forced-color-adjust:none;background:#000}
 }
+.ezil-premium-chip{flex:0 0 auto;box-sizing:border-box;height:20px;padding:0 9px;border:1px solid rgba(255,255,255,.28);border-radius:999px;background:rgba(255,255,255,.1);color:#f5f5f4;font:600 11px/18px ui-sans-serif,system-ui,-apple-system,sans-serif;letter-spacing:.01em;white-space:nowrap;cursor:pointer}
+.ezil-premium-chip:hover{background:rgba(255,255,255,.18)}
+.ezil-premium-chip:focus-visible{outline:#8ab4f8 solid 2px;outline-offset:2px}
+.ezil-premium-chip[hidden]{display:none!important}
+.window-head>.ezil-premium-chip-head{margin:0 8px 0 2px}
+.ezil-fullbleed>.window-head>.ezil-premium-chip-head,.ezil-premium-chip-strip{display:none}
+.ezil-full-view-host.ezil-fullbleed>.ezil-premium-chip-strip{display:block;position:absolute;z-index:590;top:calc((var(--ezil-control-strip-height) - 20px)/ 2);left:calc(50% + 40px)}
+@media (pointer:coarse){
+.ezil-premium-chip{height:28px;padding:0 12px;line-height:26px}
+.ezil-full-view-host.ezil-fullbleed>.ezil-premium-chip-strip{top:calc((var(--ezil-control-strip-height) - 28px)/ 2)}
+}

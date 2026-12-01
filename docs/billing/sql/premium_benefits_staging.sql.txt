@@ -1,0 +1,16 @@
+-- Premium benefits on Standard billing: STAGING ONLY (aws-preview), applied by app/scripts/billing-staging-schema.mjs
+-- `apply --only docs/billing/sql/premium_benefits_staging.sql.txt --target aws-preview`. Never registered for production.
+-- One row per (account, Stripe subscription) activation; the app reads none until this exists (premium-benefits-store.ts).
+-- Additive automatic-grammar SQL only (docs/production-migrations.md): typed columns, a unique index, no grants.
+CREATE TABLE public.ezil_premium_benefit_activations (
+    id uuid NOT NULL,
+    user_id uuid NOT NULL,
+    stripe_subscription_id text NOT NULL,
+    activated_at timestamptz NOT NULL,
+    ended_at timestamptz NULL,
+    end_reason text NULL
+);
+CREATE UNIQUE INDEX ezil_premium_benefit_activations_id ON public.ezil_premium_benefit_activations (id);
+CREATE UNIQUE INDEX ezil_premium_benefit_activations_one ON public.ezil_premium_benefit_activations (user_id, stripe_subscription_id);
+REVOKE ALL ON TABLE public.ezil_premium_benefit_activations FROM public, anon, authenticated;
+ALTER TABLE public.ezil_premium_benefit_activations ENABLE ROW LEVEL SECURITY;

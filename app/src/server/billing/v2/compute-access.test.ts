@@ -923,3 +923,53 @@ describe('explicit access override: effective tier through the compute readers',
         expect(state.summary.version === 3 && state.summary.plan).not.toHaveProperty('access');
     });
 });
+
+// Premium benefits on Standard billing (staging switch): an activation lifts a paying Standard subscriber's access to
+// Premium through the same readers; the Stripe subscription, receipts and the standing are only read, never changed.
+describe('premium benefits: Premium access through the compute readers', () => {
+    const activation = { id: '11111111-1111-4111-8111-111111111111', userId: USER, stripeSubscriptionId: 'sub_a',
+        activatedAt: new Date('2026-10-17T00:00:00Z'), endedAt: null };
+    const enforced = () => readBillingConfig({ BILLING_ENFORCEMENT: '1' });
+    const standardPayer = () => fixture({ config: enforced(), subs: [subscription({ sku: 'standard_monthly_v3', firstPaidAt: new Date(START) })],
+        grants: [grant({ amount: BigInt(CATALOG_V3.standard_monthly_v3.fairUseSeconds) })], sizePreference: 'cmp-8' });
+
+    it('an activation: Premium machine choice and planId on the Standard subscription, its window and paid standing', async () => {
+        const { deps, operator, calls } = standardPayer();
+        const { benefitAccessRow } = await import('../v3/premium-benefits');
+        operator.push(benefitAccessRow(activation));
+        const state = await loadComputeBillingState(deps, USER, NOW);
+        expect(state).toMatchObject({ planSku: 'premium_monthly_v3', provider: 'aws', entitledSize: 'cmp-8', subscriptionId: 'sub_a',
+            window: { start: START, end: END }, freeSince: null, paymentIssue: false,
+            allowanceStdSeconds: CATALOG_V3.premium_monthly_v3.fairUseSeconds });
+        expect(paidComputeUnmeteredState(state)).toBe(true);
+        expect(await gateComputerStart({ deps, userId: USER, computerId: 'new', kind: 'aws-ec2', instanceType: 'm6i.2xlarge', now: NOW })).toEqual({ allowed: true });
+        expect(await billingV2EntitlementReader(() => deps).read(USER)).toMatchObject({ planId: 'premium_monthly_v3', status: 'active', size: 'cmp-8' });
+        expect(state.summary.version === 3 && state.summary.plan).not.toHaveProperty('access');
+        expect(calls.every(c => /^(epochsFor|grantsForPeriod|openEpochFor|openPaymentIssues|openPlanChanges|operatorEntitlementsFor|sizePreference|subscriptionsFor|userCreatedAt)$/.test(c.name))).toBe(true);
+    });
+
+    it('positive control: the same subscriber without an activation (switch off) is Standard: std-2 only, Standard planId', async () => {
+        const { deps } = standardPayer();
+        const state = await loadComputeBillingState(deps, USER, NOW);
+        expect(state).toMatchObject({ planSku: 'standard_monthly_v3', entitledSize: 'std-2', subscriptionId: 'sub_a',
+            allowanceStdSeconds: CATALOG_V3.standard_monthly_v3.fairUseSeconds });
+        expect(await billingV2EntitlementReader(() => deps).read(USER)).toMatchObject({ planId: 'standard_monthly_v3', size: 'std-2' });
+    });
+
+    it('the AI model list follows the Stripe plan (overrides and benefits decide compute only)', async () => {
+        const { deps, operator } = standardPayer();
+        const { benefitAccessRow } = await import('../v3/premium-benefits');
+        operator.push(benefitAccessRow(activation));
+        expect((await loadComputeBillingState(deps, USER, NOW, { accessOverrides: false })).planSku).toBe('standard_monthly_v3');
+    });
+
+    it('an activation for another subscription, or after the Standard plan dropped, lifts nothing', async () => {
+        const { deps, operator } = standardPayer();
+        const { benefitAccessRow } = await import('../v3/premium-benefits');
+        operator.push(benefitAccessRow({ ...activation, stripeSubscriptionId: 'sub_other' }));
+        expect((await loadComputeBillingState(deps, USER, NOW)).planSku).toBe('standard_monthly_v3');
+        const dropped = fixture({ config: enforced(), subs: [subscription({ sku: 'standard_monthly_v3', status: 'unpaid', firstPaidAt: new Date(START) })] });
+        dropped.operator.push(benefitAccessRow(activation));
+        expect((await loadComputeBillingState(dropped.deps, USER, NOW)).planSku).toBe('free_v3');
+    });
+});

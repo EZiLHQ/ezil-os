@@ -85,6 +85,8 @@ export function deriveStanding(input: {
      */
     operator?: AccessRow | null;
 }): StandingV3 {
+    // Premium benefits lift access only: the standing (grace, plan ending, drops) stays the Stripe subscription's own.
+    if (input.operator?.benefit) return deriveStanding({ ...input, operator: null });
     const filesOn = input.placementProvider === 'aws-ec2' ? 'aws' : 'cloudflare';
     if (input.operator && !paidAccessRow(input.operator)) return { standing: filesOn === 'aws' ? 'files_on_aws' : 'free',
         graceEndsAt: null, planEndsAt: null, filesOn, heldSince: filesOn === 'aws' ? at(input.operator.startsAt) : null };
@@ -142,7 +144,11 @@ type AccessInput = { subscriptions: readonly SubscriptionRow[]; paymentIssues: r
  */
 export function effectiveAccessFor(input: AccessInput): EffectiveAccess {
     const stripe = deriveStanding({ subscriptions: input.subscriptions, paymentIssues: input.paymentIssues, placementProvider: null, now: input.now });
-    return effectiveAccess({ grants: input.grants, now: input.now, stripePaidAccess: paidAccess(stripe.standing) });
+    // The Stripe-only plan is read only when a benefit row could decide (premium-benefits.ts); otherwise unchanged.
+    const stripePlan = input.grants?.some(row => row.benefit)
+        ? planFromSubscriptions({ subs: [...input.subscriptions], now: input.now, userCreatedAt: null }) : undefined;
+    return effectiveAccess({ grants: input.grants, now: input.now, stripePaidAccess: paidAccess(stripe.standing),
+        ...(stripePlan ? { stripePlan: { sku: stripePlan.sku, subscriptionId: stripePlan.subscriptionId } } : {}) });
 }
 
 /**

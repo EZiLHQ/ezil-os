@@ -44,6 +44,8 @@ export const EXPLICIT_FILES = Object.freeze([
 ]);
 export const TARGETED_APPLY_FILE = 'app/drizzle/0030_delegation_replay.sql';
 const ACCESS_OVERRIDE_STAGING_FILE = 'app/drizzle/0038_operator_access_overrides.sql';
+// Premium benefits on Standard billing (staging only): never production, never baselined, only by explicit apply.
+export const PREMIUM_BENEFITS_STAGING_FILE = 'docs/billing/sql/premium_benefits_staging.sql.txt';
 const TABLE = 'public.ezil_staging_schema_log';
 const HASH = /^[a-f0-9]{64}$/;
 class Refusal extends Error {}
@@ -189,8 +191,12 @@ export function parseArgs(args) {
     if (only === ACCESS_OVERRIDE_STAGING_FILE && target !== 'aws-preview') {
         refuse('Operator access override activation is currently available only on aws-preview.');
     }
-    if (only !== undefined && only !== TARGETED_APPLY_FILE && !retirementTarget && only !== ACCESS_OVERRIDE_STAGING_FILE) {
-        refuse(`--only accepts only ${TARGETED_APPLY_FILE} or ${RETIRED_HOST_RELEASE_FILE} on aws-preview, or ${ACCESS_OVERRIDE_STAGING_FILE} on aws-preview.`);
+    if (only === PREMIUM_BENEFITS_STAGING_FILE && target !== 'aws-preview') {
+        refuse('Premium benefits activations are staging-only: aws-preview.');
+    }
+    if (only !== undefined && only !== TARGETED_APPLY_FILE && !retirementTarget && only !== ACCESS_OVERRIDE_STAGING_FILE
+        && only !== PREMIUM_BENEFITS_STAGING_FILE) {
+        refuse(`--only accepts only ${TARGETED_APPLY_FILE} or ${RETIRED_HOST_RELEASE_FILE} on aws-preview, or ${ACCESS_OVERRIDE_STAGING_FILE} or ${PREMIUM_BENEFITS_STAGING_FILE} on aws-preview.`);
     }
     if (editorStaging) {
         if (target !== 'aws-preview' || expectSystemId !== EDITOR_STAGING_SYSTEM_ID || only !== undefined || mode === 'baseline') {
@@ -222,9 +228,12 @@ export function run(args = process.argv.slice(2), {
         const connection = databaseUrl ? validateDatabaseUrl(databaseUrl, target) : null;
         if (!connection && (mode !== 'plan' || target.startsWith('aws-'))) refuse('BILLING_STAGING_DATABASE_URL is required.');
         const ordered = orderFiles(readdirSync(resolve(ROOT, 'app/drizzle')), readdirSync(resolve(ROOT, 'docs/aws-computers/sql')));
-        if (target === 'aws-preview') ordered.push(ACCESS_OVERRIDE_STAGING_FILE);
+        if (target === 'aws-preview') ordered.push(ACCESS_OVERRIDE_STAGING_FILE, PREMIUM_BENEFITS_STAGING_FILE);
         if (mode === 'baseline' && requested.some((name) => basename(name) === basename(ACCESS_OVERRIDE_STAGING_FILE))) {
             refuse('Operator access override schema must be applied; it cannot be baselined.');
+        }
+        if (mode === 'baseline' && requested.some((name) => basename(name) === basename(PREMIUM_BENEFITS_STAGING_FILE))) {
+            refuse('Premium benefits schema must be applied; it cannot be baselined.');
         }
         // Production applies the reviewed list that belongs there (release plan §4.1-4.2) under the same guards as
         // preview: localhost:5432 host pin, pg_control system-id pin, SHA-256 re-check, one logged transaction per
@@ -310,6 +319,7 @@ export function run(args = process.argv.slice(2), {
         for (const entry of plan) {
             if ((mode === 'baseline' || only !== undefined) && !selected.has(entry.file)) continue;
             if (entry.file === ACCESS_OVERRIDE_STAGING_FILE && only !== ACCESS_OVERRIDE_STAGING_FILE) continue;
+            if (entry.file === PREMIUM_BENEFITS_STAGING_FILE && only !== PREMIUM_BENEFITS_STAGING_FILE) continue;
             // 0012 (reverse moves) is staging-only on production: never applied or logged there (the app probes for it).
             if (target === 'aws-production' && basename(entry.file) === '0012_compute_reverse_moves.sql') {
                 emit(`${entry.file}: staging-only on production; skipped`);

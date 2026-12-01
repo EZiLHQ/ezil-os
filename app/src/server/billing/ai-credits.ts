@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { BillingStore, GrantInsert, GrantRow, OutboxInsert } from './ports';
 import type { CatalogPack } from './types';
 import { aiPackCheckoutEligible, CUSTOM_TOPUP_SKU } from './catalog';
-import { AI_CREDIT_POLICY_VERSION, CATALOG_V3, UPGRADE_AI_ENTITLEMENT_SUFFIX, upgradeAiCredits, type PlanSkuV3 } from './v3/contract';
+import { AI_CREDIT_POLICY_VERSION, BENEFIT_AI_ENTITLEMENT_SUFFIX, CATALOG_V3, UPGRADE_AI_ENTITLEMENT_SUFFIX, upgradeAiCredits, type PlanSkuV3 } from './v3/contract';
 
 const DAY = 86_400_000;
 export const AI_CREDIT_PROTOCOL = 'ezil-ai-credits-v1';
@@ -60,6 +60,29 @@ export function parseAiUpgradeEntitlement(entitlementId: string): { subscription
     const match = entitlementId.length <= 193 ? UPGRADE_ENTITLEMENT.exec(entitlementId) : null;
     const effectiveAt = match ? new Date(match[2]!) : null;
     return match && effectiveAt && effectiveAt.toISOString() === match[2] ? { subscriptionId: match[1]!, effectiveAt } : null;
+}
+
+const BENEFIT_ENTITLEMENT = /^ezil-os:v1:premium_monthly_v3:([A-Za-z0-9_]+):(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z):benefit$/;
+
+/**
+ * Premium benefits (v3/premium-benefits.ts): Premium's period credits less Standard's for one paid Standard period. The id
+ * names the subscription and that period's start, so a retry, a repeated activation or a toggle in the same period
+ * yields the same id (the outbox event key and the Gateway's idempotency key); a renewal is a new period, a new id.
+ */
+export function aiBenefitEntitlement(input: { userId: string; subscriptionId: string; periodStart: Date; periodEnd: Date; credits: number }): AiCreditEntitlement {
+    const [start, end] = [input.periodStart.getTime(), input.periodEnd.getTime()];
+    if (!input.userId || !Number.isFinite(start) || !Number.isFinite(end) || end <= start
+        || !Number.isSafeInteger(input.credits) || input.credits <= 0) throw new TypeError('Invalid AI benefit period');
+    const entitlementId = `ezil-os:v${AI_CREDIT_POLICY_VERSION}:premium_monthly_v3:${input.subscriptionId}:`
+        + `${input.periodStart.toISOString()}:${BENEFIT_AI_ENTITLEMENT_SUFFIX}`;
+    if (entitlementId.length > 193 || !BENEFIT_ENTITLEMENT.test(entitlementId)) throw new TypeError('Invalid AI benefit entitlement');
+    return { entitlementId, credits: input.credits, expiresAt: new Date(end + 3 * DAY).toISOString() };
+}
+
+export function parseAiBenefitEntitlement(entitlementId: string): { subscriptionId: string; periodStart: Date } | null {
+    const match = entitlementId.length <= 193 ? BENEFIT_ENTITLEMENT.exec(entitlementId) : null;
+    const periodStart = match ? new Date(match[2]!) : null;
+    return match && periodStart && periodStart.toISOString() === match[2] ? { subscriptionId: match[1]!, periodStart } : null;
 }
 
 export function aiCreditOutboxItem(userId: string, entitlement: AiCreditEntitlement, action: 'grant' | 'revoke', invoiceId: string | null): OutboxInsert {

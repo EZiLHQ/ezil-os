@@ -328,7 +328,9 @@ export const APPS = [
         // inside the `void start_boot()` this file's own comment on that line
         // calls out as fire-and-forget. See `owns_boot_trace`'s own doc.
         owns_boot_trace: true,
-        open: openDesktopWindow,
+        // Premium benefits: the window's Upgrade chip opens Settings → Billing in this desktop, focused on the
+        // activation; Billing's own button activates (`../ui/premium-benefits-chip.js`).
+        open: ctx => openDesktopWindow({ ...ctx, openPremiumBenefits: () => openPremiumBenefits(ctx) }),
     },
     {
         id: 'code',
@@ -365,6 +367,7 @@ export const APPS = [
             reopenCode: () => { void launch('code', gestureContext(launchContext(ctx))); },
             openBilling: request => launch('settings', { ...gestureContext(launchContext(ctx)), initialTab: 'billing',
                 billingRecovery: billing_recovery_context(request) }),
+            openPremiumBenefits: () => openPremiumBenefits(ctx),
         }),
     },
     {
@@ -478,6 +481,14 @@ export function settingsDrawerAction (ctx = {}) {
 function gestureContext (ctx = {}) {
     const { historyMode: _mode, view: _view, project: _project, initialTab: _tab, folder: _folder, folderRejected: _rejected, ...rest } = ctx;
     return rest;
+}
+
+/**
+ * Premium benefits: Code's or the Browser's Upgrade chip opens Settings → Billing in this desktop, focused on the
+ * no-charge activation. The person's own click there activates; this launch never does, and arms no purchase.
+ */
+function openPremiumBenefits (ctx = {}) {
+    return launch('settings', { ...gestureContext(launchContext(ctx)), initialTab: 'billing', focusBenefit: true });
 }
 
 /** @param {string} id @returns {AppDescriptor|undefined} */

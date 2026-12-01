@@ -2074,6 +2074,59 @@ try {
         assert.equal(sheets.at(-1)?.kind, 'topup', 'the in-window Add credits link opens with a link retained'); await closeSheet();
         reset();
     }
+    // Premium benefits on Standard billing (server staging switch): a no-charge activation in place of the paid upgrade,
+    // the Standard price kept on the plan card once active, every Upgrade chip told the server's answer, focus only.
+    {
+        const benefits = state => {
+            const s = summaryV3('standard');
+            s.premiumBenefits = { state, activatedAt: state === 'active' ? '2026-10-20T00:00:00Z' : null, billingSku: 'standard_monthly_v3',
+                priceCents: 2000, currency: 'usd', aiCredits: 1000 };
+            s.actions.upgrade = false;
+            s.actions.activatePremiumBenefits = state === 'eligible';
+            if ( state === 'active' ) {
+                const premium = summaryV3('premium');
+                Object.assign(s.plan, { sku: 'premium_monthly_v3', name: 'Premium' });
+                s.computer.machineChoice = premium.computer.machineChoice;
+                s.ai.grant = premium.ai.grant;
+            }
+            return s;
+        };
+        const announced = [];
+        window.addEventListener('ezil:premium-benefits-changed', event => announced.push(event.detail.state));
+        summary = benefits('eligible'); await refresh();
+        has('[data-role="premium-benefits"][data-state="eligible"]');
+        has('[data-role="plan-card"] [data-action="activatePremiumBenefits"].ezil-settings-btn-primary');
+        has('[data-action="upgrade"]', false);
+        contains('[data-role="premium-benefits"]', 'No charge today: you keep paying $20 / month.');
+        assert.equal(announced.at(-1), 'eligible');
+        calls.length = 0;
+        const previous = mutation;
+        mutation = call => {
+            if ( call.url.includes('billing.activatePremiumBenefits') ) summary = benefits('active');
+            return reply({ state: 'active', activatedAt: '2026-10-20T00:00:00Z', credits: 'queued' });
+        };
+        click(q('[data-action="activatePremiumBenefits"]')); await settle(); audit();
+        mutation = previous;
+        assert.deepEqual(calls.filter(call => call.method === 'POST').map(call => new URL(call.url, 'https://x.test').pathname),
+            ['/api/trpc/billing.activatePremiumBenefits'], 'one activation request and no purchase, quote or portal');
+        has('[data-role="premium-benefits"][data-state="active"]');
+        contains('[data-role="plan-card"] h4', 'Standard with Premium benefits');
+        contains('[data-role="plan-card"]', '$20 / month · your Standard price');
+        assert.doesNotMatch(q('[data-role="plan-card"]').textContent, /\$100/, 'never the Premium list price');
+        has('[data-action="activatePremiumBenefits"]', false);
+        assert.equal(announced.at(-1), 'active', 'the chips hide');
+        // Switch off on the server: no block, the paid Standard → Premium upgrade is back, the chips hide.
+        summary = summaryV3('standard'); await refresh();
+        has('[data-role="premium-benefits"]', false);
+        has('[data-action="upgrade"]');
+        assert.equal(announced.at(-1), null);
+        // The chip's launch (focusBenefit): Billing focuses the activation and presses nothing.
+        summary = benefits('eligible'); calls.length = 0;
+        await open({ ...context, initialTab: 'billing', focusBenefit: true });
+        assert.equal(window.document.activeElement?.dataset.action, 'activatePremiumBenefits');
+        assert.equal(calls.filter(call => call.method === 'POST').length, 0, 'focus only');
+        pass('premium benefits: no-charge activation, Standard price kept, chips told, focus only');
+    }
     console.log(`PASS Billing v2: ${groups} groups; ${audited} whole-pane copy/accessibility audits; 0 window errors`);
 } finally {
     dom.window.close();

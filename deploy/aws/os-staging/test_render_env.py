@@ -626,6 +626,18 @@ class DelegationEnvironmentTests(unittest.TestCase):
         self.refused(flag, "production")
         self.refused({worker_key: worker_url, **flag}, "production")
 
+    def test_premium_benefits_switch_is_staging_only_exact_and_test_mode(self):
+        key = renderer.STAGING_PREMIUM_BENEFITS
+        test_keys = {"STRIPE_SECRET": "sk_test_synthetic", "STRIPE_PUBLISHABLE_KEY": "pk_test_synthetic"}
+        for value in ("1", "0"):
+            renderer.validate({**self.staging, **test_keys, key: value}, "staging")
+        renderer.validate({**self.staging, **test_keys}, "staging")
+        self.refused({**self.staging, **test_keys, key: "1"}, "production")
+        for bad in ("on", "true", "", "enabled"):
+            self.refused({**self.staging, **test_keys, key: bad}, "staging")
+        self.refused({**self.staging, "STRIPE_SECRET": "sk_live_synthetic", "STRIPE_PUBLISHABLE_KEY": "pk_test_synthetic", key: "1"}, "staging")
+        self.refused({**self.staging, "STRIPE_SECRET": "sk_test_synthetic", "STRIPE_PUBLISHABLE_KEY": "pk_live_synthetic", key: "1"}, "staging")
+
     def test_browser_observe_gate_is_staging_only(self):
         gate = {renderer.STAGING_BROWSER_OBSERVE: "enabled"}
         pins = delegation(EZIL_DELEGATION_ISSUER="https://connect-staging.ezil.work",

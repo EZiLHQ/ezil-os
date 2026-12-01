@@ -793,6 +793,20 @@ test('deep-link parsing consumes only billing intent and preserves other paramet
     assert.equal(parse('?settings=%62illing&upgrade=%70ro').openUpgrade, true);
 });
 
+test('Premium benefits link (benefit=premium) only asks Billing to focus the activation: it never arms a purchase', async h => {
+    const parse = search => JSON.parse(JSON.stringify(h.window.sheetApi.parseBillingDeepLink(search)));
+    assert.deepEqual(parse('?settings=billing&benefit=premium&view=files'), {
+        initialTab: 'billing', openUpgrade: false, search: '?view=files', focusBenefit: true,
+    });
+    assert.equal(parse('?settings=billing&benefit=premium').openUpgrade, false, 'never the paid Standard → Premium sheet');
+    assert.equal(parse('?settings=billing&benefit=other').focusBenefit, undefined);
+    assert.equal(parse('?settings=billing&benefit=other').search, '', 'the key is consumed, whatever its value');
+    assert.equal(parse('?settings=account&benefit=premium'), null, 'billing intent required');
+    // The paid upgrade link is unchanged.
+    assert.equal(parse('?settings=billing&upgrade=premium').openUpgrade, 'premium_monthly_v3');
+    assert.equal(parse('?settings=billing&upgrade=premium').focusBenefit, undefined);
+});
+
 test('promoter-link parsing carries one canonical alias, keeps it in the address bar, and marks a repeated or malformed one invalid', async h => {
     const parse = search => JSON.parse(JSON.stringify(h.window.sheetApi.parseBillingDeepLink(search)));
     assert.deepEqual(parse('?settings=billing&coupon=MidHun&view=files'), { initialTab: 'billing', openUpgrade: false, search: '?coupon=MidHun&view=files', couponAlias: 'midhun' });

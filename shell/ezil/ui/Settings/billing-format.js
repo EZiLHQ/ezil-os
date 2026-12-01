@@ -56,6 +56,9 @@ const ERRORS = {
     trial_checkout_complete: 'Your free month is already starting. Wait a moment, then refresh Billing.',
     trial_offer_invalid: "This free-month link isn't valid. Open the link again, or choose a plan in Billing.",
     trial_offer_unavailable: "This free-month link isn't available right now. Nothing was charged.",
+    // Premium benefits on Standard billing (billing.activatePremiumBenefits): nothing is ever charged.
+    premium_benefits_unavailable: "Premium benefits aren't available right now. Nothing was charged.",
+    premium_benefits_not_eligible: 'Premium benefits are for Standard plans in good standing. Nothing was charged.',
 };
 
 // Optional DTO ceiling lets the consent sheet keep cap errors catalog-driven.

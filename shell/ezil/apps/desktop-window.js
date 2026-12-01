@@ -102,6 +102,7 @@ import AppSpinner from '../ui/app-spinner.js';
 import { TRANSITION_EVENT, watchComputerTransition } from '../ui/computer-progress.js';
 import attach_app_drawer from '../ui/app-drawer.js';
 import { createFullView, is_minimized } from '../ui/full-view.js';
+import { attach_premium_benefits_chip } from '../ui/premium-benefits-chip.js';
 import {
     computeFitBox,
     createScreenController,
@@ -2395,6 +2396,9 @@ export async function openDesktopWindow (ctx = {}) {
         flash_on_attach: false,
         actions: drawer_actions,
     });
+    // Premium benefits (server staging switch): the "Upgrade" chip beside the window controls, as on Code. It only
+    // opens Settings → Billing; it is hidden unless the server offers the benefit.
+    attach_premium_benefits_chip(el_window, { open: ctx.openPremiumBenefits });
     if ( ! drawer ) {
         // The drawer failing to attach means a full-bleed window with no exit.
         // Staying windowed is worse-looking and strictly better than trapping

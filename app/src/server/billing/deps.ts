@@ -2,7 +2,7 @@ import 'server-only';
 
 import { db } from '@/server/db';
 
-import { readBillingConfig, stripeMode } from './config';
+import { premiumBenefitsActive, readBillingConfig, stripeMode } from './config';
 import type { BillingDeps } from './ports';
 import { createBillingStore } from './store';
 import { createAiCreditOutboxStore } from './ai-credit-outbox-store';
@@ -32,7 +32,7 @@ export function getBillingDeps(): BillingDeps {
     const secretKey = mode.mode === null ? undefined : config.stripeSecret;
     return {
         config,
-        store: createBillingStore(db),
+        store: createBillingStore(db, { premiumBenefits: premiumBenefitsActive(config) }),
         aiCredits: createAiCreditOutboxStore(db, config.fundingUrl),
         stripe: secretKey
             ? createStripeClient({ secretKey, priceProMonthly: config.stripePriceProMonthly })

@@ -5,6 +5,7 @@ import { epochSeconds } from '../v2/time';
 import { CATALOG_V3, type PlanOfferV3, type PlanSkuV3, type PublicOfferV3 } from './contract';
 import type { AccessRow } from './effective-access';
 import { operatorPlan } from './operator-access';
+import { liftBenefitPlan } from './premium-benefits';
 
 export function offerBySku(sku: string): PlanOfferV3 | undefined {
     return Object.prototype.hasOwnProperty.call(CATALOG_V3, sku) ? CATALOG_V3[sku as PlanSkuV3] : undefined;
@@ -47,7 +48,12 @@ type CommonPlan = Omit<LegacyPlan, 'sku' | 'offer'> & { legacyFree: boolean; ses
      * Product entitlements v1: set only when an operator row decides the plan (operator-access.ts, effective-access.ts);
      * never a Stripe row. An explicit Free override sets it on the Free plan.
      */
-    operator?: AccessRow };
+    operator?: AccessRow;
+    /**
+     * Premium benefits (premium-benefits.ts): set only on a Standard subscriber's Stripe plan lifted to Premium access.
+     * `sku`/`offer` then name the access tier; billing (price, renewal, Stripe actions) stays `billingSku`'s.
+     */
+    benefit?: { activationId: string; activatedAt: Date; billingSku: 'standard_monthly_v3' } };
 export type ResolvedPlanV3 = CommonPlan & (
     | { sku: PlanSkuV3; offer: PlanOfferV3; legacy: null }
     | { sku: 'legacy'; offer: PlanOffer; legacy: LegacyPlan }
@@ -62,6 +68,8 @@ export function planFromSubscriptions(input: {
     subs: SubscriptionRow[]; now: Date; userCreatedAt: Date | string | null; freeEffectiveAt?: string | null;
     operator?: AccessRow | null;
 }): ResolvedPlanV3 {
+    // Premium benefits lift the Stripe plan itself (its window, subscription and renewal), never operatorPlan's.
+    if (input.operator?.benefit) return liftBenefitPlan(planFromSubscriptions({ ...input, operator: null }), input.operator);
     if (input.operator) {
         const free = planFromSubscriptions({ ...input, subs: [], operator: null });
         return operatorPlan(input.operator, free);

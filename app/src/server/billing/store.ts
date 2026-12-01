@@ -31,6 +31,8 @@ import { SESSION_MAX_SECONDS, SIZES } from './v2/contract';
 import { epochSeconds, isoSeconds } from './v2/time';
 import { AI_CREDIT_PROTOCOL, planAiReversal, type AiReversalStore, type AiTopupReceiptStore } from './ai-credits';
 import { readOperatorEntitlements } from '@/server/entitlements/operator/store';
+import { insertPremiumBenefitActivation, outboxGrantByKey, readPremiumBenefitActivations } from './premium-benefits-store';
+import { benefitAccessRow } from './v3/premium-benefits';
 import {
     authSubjectFor, mailboxDomains, normalizeEmail, UNBOUND_TRIAL_STATUSES, TRIAL_POLICY_VERSION, TRIAL_SKU, type TrialRow, type TrialStore,
 } from './v3/trial';
@@ -104,7 +106,8 @@ async function otherTrialClaims(db: Database, userId: string, authSubject: strin
     return { claimed, people };
 }
 
-export function createBillingStore(db: Database): BillingStore {
+/** `premiumBenefits`: the staging switch (`premiumBenefitsActive(config)`); off/omitted = no benefit rows, as before. */
+export function createBillingStore(db: Database, options: { premiumBenefits?: boolean } = {}): BillingStore {
     /**
      * Review R4: append the CURRENT verified email and sign-in subject of started trials' live accounts (one trial, or
      * all of them). Unverified emails are not identities. Append-only (the key ignores a repeat), so a later deletion
@@ -571,7 +574,16 @@ export function createBillingStore(db: Database): BillingStore {
             return row?.userId ?? null;
         },
 
-        operatorEntitlementsFor: userId => readOperatorEntitlements(db, userId),
+        // Premium benefits ride in the same list only while the staging switch is on (v3/premium-benefits.ts).
+        operatorEntitlementsFor: async userId => {
+            if (!options.premiumBenefits) return readOperatorEntitlements(db, userId);
+            const [rows, activations] = await Promise.all([readOperatorEntitlements(db, userId), readPremiumBenefitActivations(db, userId)]);
+            return [...rows, ...activations.map(benefitAccessRow)];
+        },
+        premiumBenefitsActive: options.premiumBenefits === true,
+        premiumBenefitActivationsFor: async userId => options.premiumBenefits ? readPremiumBenefitActivations(db, userId) : [],
+        activatePremiumBenefits: async input => options.premiumBenefits ? insertPremiumBenefitActivation(db, input) : 'unavailable',
+        outboxGrantByKey: eventKey => outboxGrantByKey(db, eventKey),
 
         async subscriptionsFor(userId) {
             return db.select({

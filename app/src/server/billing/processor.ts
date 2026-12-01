@@ -14,6 +14,7 @@ import { aiCreditEntitlement, aiCreditOutboxItem, aiCreditRevokeItem, aiTopupOut
 import { CATALOG_V2, GRANT_METER_COMPUTE, PERIOD_GRANT_BILLING_REASONS, UPGRADE_GRANT_BILLING_REASON } from './v2/contract';
 import { upgradeGrantStdSeconds } from './v2/rating';
 import { hasTrials, TRIAL_SKU, trialEntitlement } from './v3/trial';
+import { enqueuePremiumBenefitCredits, revokeBenefitCreditsForRefund } from './premium-benefit-credits';
 
 function subscriptionRow(subscription: StripeSubscription, userId: string, created: number) {
     return {
@@ -246,6 +247,11 @@ async function applyAction(action: BillingAction, event: StripeEventLike, deps: 
                             periodStart: base.periodStart!, periodEnd: base.periodEnd, invoiceId: invoice.id,
                         }), 'grant', invoice.id));
                     }
+                    // Premium benefits (staging switch): the paid Standard period's benefit credits, keyed by its period, so the
+                    // summary read or a redelivery enqueues the same row. A failure here never fails the paid receipt.
+                    if (invoicedOffer.sku === 'standard_monthly_v3' && store.premiumBenefitsActive) {
+                        try { await enqueuePremiumBenefitCredits(store, userId, deps.now()); } catch { logLine({ event: 'premium-benefit-credits', outcome: 'enqueue_failed', invoiceId: invoice.id }); }
+                    }
                 }
                 return 'applied';
             }
@@ -466,9 +472,14 @@ async function applyAction(action: BillingAction, event: StripeEventLike, deps: 
             if (action.type === 'restore' && charge.refunded) return 'review:restore_refused_terminal';
             if (receipts.length > 0) {
                 if (!hasAiReversals(store)) return 'failed:ai_reversal_receipts_unavailable';
-                return store.recordAiReversal({ action: action.type,
+                const outcome = await store.recordAiReversal({ action: action.type,
                     causeId: action.type === 'revoke' ? action.refundId : action.disputeId,
                     chargeId: charge.id, customerId: charge.customer, userId, originals, receipts });
+                // Premium benefits: a refunded Standard period takes its benefit credits with it (none granted = nothing).
+                if (action.type === 'revoke' && outcome === 'applied') {
+                    await revokeBenefitCreditsForRefund(store, { userId, refundId: action.refundId, originals });
+                }
+                return outcome;
             }
             // Legacy monetary rows have no canonical dispute/payer receipt. They cannot
             // justify a positive correction or a replay of a v1 grant as a restore.

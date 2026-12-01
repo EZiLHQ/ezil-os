@@ -155,6 +155,7 @@ import { legacyWorkLink } from './legacy-work-link.js';
 import { TRANSITION_EVENT, watchComputerTransition } from '../ui/computer-progress.js';
 import attach_app_drawer from '../ui/app-drawer.js';
 import { createFullView, is_minimized } from '../ui/full-view.js';
+import { attach_premium_benefits_chip } from '../ui/premium-benefits-chip.js';
 import { appUrl } from '../app-history.js';
 import UIWindow from '../../src/UI/UIWindow.js';
 
@@ -1641,6 +1642,9 @@ export async function openCodeWindow (ctx = {}) {
     // buttons), then the editor. The strip has nothing to focus.
     el_window.insertBefore(el_bar, el_body);
     if ( drawer ) el_window.insertBefore(drawer, el_bar);
+    // Premium benefits (server staging switch): an "Upgrade" chip beside the window controls, in the head and the
+    // strip. It only opens Settings → Billing; it is hidden unless the server offers the benefit.
+    attach_premium_benefits_chip(el_window, { open: ctx.openPremiumBenefits });
     if ( ! drawer ) {
         // 🔴 Full view hides the taskbar and the head: no drawer, no entry.
         // The window keeps upstream's maximise (no hook is installed below).

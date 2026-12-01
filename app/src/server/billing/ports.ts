@@ -11,6 +11,7 @@
 import type { IntervalRow, SubscriptionRow } from './meters';
 import type { ComputeEpoch, EpochEndReason, GrantKindV2, GRANT_METER_COMPUTE, SizeCode } from './v2/contract';
 import type { AccessRow } from './v3/effective-access';
+import type { PremiumBenefitActivation } from './v3/premium-benefits';
 import type { TrialPriceRead } from './v3/trial-campaigns';
 
 // ── Store (implemented by `store.ts` over drizzle) ───────────────────────────
@@ -232,6 +233,17 @@ export interface BillingStore {
      * Explicit access overrides ride in the same list (`accessOverride: true`, effective-access.ts).
      */
     operatorEntitlementsFor?(userId: string): Promise<AccessRow[]>;
+    /**
+     * Premium benefits (v3/premium-benefits.ts): whether the staging switch is on for this store (`premiumBenefitsActive`).
+     * Only then does `operatorEntitlementsFor` add the account's benefit rows (`benefit` set) and do the methods below act.
+     */
+    premiumBenefitsActive?: boolean;
+    /** This account's benefit activations; [] while the switch is off or before the staging table exists. */
+    premiumBenefitActivationsFor?(userId: string): Promise<PremiumBenefitActivation[]>;
+    /** One activation per (account, subscription), idempotent; `unavailable` while the switch is off or without the table. */
+    activatePremiumBenefits?(input: { id: string; userId: string; stripeSubscriptionId: string; activatedAt: Date }): Promise<'inserted' | 'exists' | 'unavailable'>;
+    /** The AI grant outbox row with this event key (any delivery state), or null. */
+    outboxGrantByKey?(eventKey: string): Promise<OutboxInsert | null>;
     /** Intervals that overlap `[since, ∞)`, open ones included. */
     intervalsFor(userId: string, since: Date): Promise<IntervalRow[]>;
     /** Newest sample per computer. */

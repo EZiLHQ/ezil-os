@@ -16,9 +16,13 @@ export function parseBillingDeepLink (search) {
     // A promoter link (`coupon=<alias>`, or `coupon_entry=invalid` from the root entry): `coupon` stays in the address
     // bar so a reload keeps it; `coupon_entry` is a one-shot flag.
     const link = couponFromSearch(search);
+    // Premium benefits (`benefit=premium`): land on Billing and focus the no-charge activation. Focus only: it never
+    // activates and never arms `upgrade` (the paid Standard → Premium sheet).
+    const focusBenefit = params.get('benefit') === 'premium';
     params.delete('settings');
     params.delete('upgrade');
     params.delete('coupon_entry');
+    params.delete('benefit');
     if ( params.get('section') === 'ai-credits' ) {
         params.delete('section');
         // The recovery hint travels with the section (Billing reads both before the address bar is cleaned).
@@ -26,7 +30,8 @@ export function parseBillingDeepLink (search) {
     }
     const remaining = params.toString();
     return { initialTab: 'billing', openUpgrade, search: remaining ? `?${remaining}` : '',
-        ...(link.alias ? { couponAlias: link.alias } : link.invalid ? { couponInvalid: true } : {}) };
+        ...(link.alias ? { couponAlias: link.alias } : link.invalid ? { couponInvalid: true } : {}),
+        ...(focusBenefit ? { focusBenefit: true } : {}) };
 }
 
 /** A failed download is evicted so Retry can reuse the existing payment session. */

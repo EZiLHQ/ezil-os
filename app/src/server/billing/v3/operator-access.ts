@@ -41,6 +41,12 @@ export interface OperatorEntitlementRow {
     issuedBy?: string | null;
     /** An explicit access override (0038): its own live slot, first while unexpired. Absent/false = an ordinary grant. */
     accessOverride?: boolean;
+    /**
+     * Premium benefits on Standard billing (v3/premium-benefits.ts): an activation the billing store adds while the staging
+     * switch is on. Never an operator assignment: it decides only through `effectiveAccess`'s benefit rule, bound to this
+     * Stripe subscription's paid access. It carries `accessOverride` so Stripe-only reads (`withoutAccessOverrides`) drop it.
+     */
+    benefit?: { stripeSubscriptionId: string; activationId: string };
 }
 /** An ordinary grant as `operatorGrantInEffect` returns it: never Free. */
 export type PaidOperatorEntitlementRow = OperatorEntitlementRow & { sku: PaidOperatorSku };
@@ -92,7 +98,7 @@ export function operatorGrantInEffect(rows: readonly OperatorEntitlementRow[] | 
  */
 export function operatorOverrideInEffect(rows: readonly OperatorEntitlementRow[] | null | undefined, now: Date): OperatorEntitlementRow | null {
     const at = now.getTime();
-    return (rows ?? []).filter(row => row.accessOverride === true && isOperatorOverrideSku(row.sku) && inEffectAt(row, at))
+    return (rows ?? []).filter(row => row.accessOverride === true && !row.benefit && isOperatorOverrideSku(row.sku) && inEffectAt(row, at))
         .sort(newestFirst)[0] ?? null;
 }
 

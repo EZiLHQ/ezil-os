@@ -20,7 +20,9 @@ import { BillingProviderError, StripeRequestError } from '@/server/billing/strip
 import { planFromSubscriptions as legacyPlanFromSubscriptions } from '@/server/billing/v2/catalog';
 import { operatorGrantedSubscription, planFromSubscriptions, upgradeGrantSeconds } from '@/server/billing/v3/catalog';
 import { aiAccountSummaryV3, buildSummaryV3, computePlanV3, DISK_FALLBACK_GIB, type ReverseMoveSummaryInput } from '@/server/billing/v3/summary';
-import { deriveStanding, neverPaidTrial, operatorAccessFor } from '@/server/billing/v3/standing';
+import { deriveStanding, effectiveAccessFor, neverPaidTrial, operatorAccessFor, paidAccess } from '@/server/billing/v3/standing';
+import { benefitGrantInCurrentPeriod, enqueuePremiumBenefitCredits } from '@/server/billing/premium-benefit-credits';
+import { benefitEligibility, type PremiumBenefitActivation } from '@/server/billing/v3/premium-benefits';
 import {
     hasTrials, quoteFresh, TRIAL_CHECKOUT_TTL_SECONDS, TRIAL_SKU, trialEligibility, trialTerms, type TrialFacts, type TrialStore,
 } from '@/server/billing/v3/trial';
@@ -151,6 +153,39 @@ async function refusePlanChangeDuringOverride(
     if (accessOverrideInEffect(rows, deps.now())) throw billingError(code, 'PRECONDITION_FAILED');
 }
 
+/**
+ * Premium benefits: no paid Standard → Premium upgrade while the benefit lifts this subscription, nor in a period that
+ * already holds the benefit's credits (switched off since): a prorated upgrade would add its credits on top of them.
+ * Checked before any Stripe request.
+ */
+async function refuseUpgradeDuringBenefit(deps: BillingDeps, userId: string, subscriptionId: string, subs: SubscriptionRow[]) {
+    const now = deps.now();
+    if (deps.store.premiumBenefitsActive) {
+        const [rows, paymentIssues] = await Promise.all([deps.store.operatorEntitlementsFor?.(userId) ?? [], deps.store.openPaymentIssues(userId)]);
+        if (effectiveAccessFor({ subscriptions: subs, paymentIssues, grants: rows, now }).source === 'benefit') {
+            throw billingError('upgrade_not_allowed', 'PRECONDITION_FAILED');
+        }
+    }
+    if (await benefitGrantInCurrentPeriod(deps.store, userId, subscriptionId, now)) throw billingError('upgrade_not_allowed', 'PRECONDITION_FAILED');
+}
+
+/** Premium benefits: the Stripe-only facts activation and the chip decide on (stored rows only, no Stripe request). */
+async function premiumBenefitFacts(deps: BillingDeps, userId: string, now: Date) {
+    const [{ plan, changes, subs }, rows, paymentIssues, activations] = await Promise.all([
+        currentPlan(deps, userId), deps.store.operatorEntitlementsFor?.(userId) ?? [], deps.store.openPaymentIssues(userId),
+        deps.store.premiumBenefitActivationsFor?.(userId) ?? Promise.resolve([] as PremiumBenefitActivation[]),
+    ]);
+    const stripe = deriveStanding({ subscriptions: subs, paymentIssues, placementProvider: null, now });
+    const issue = paymentIssues.some(row => row.subscriptionId === plan.subscriptionId && row.resolvedAt === null
+        && row.issue !== 'voided' && row.invoiceKind === 'subscription') || plan.status === 'past_due';
+    const eligibility = benefitEligibility({ enabled: deps.store.premiumBenefitsActive === true, stripePlan: plan,
+        subscription: subs.find(sub => sub.stripeSubscriptionId === plan.subscriptionId), paymentIssue: issue,
+        openPlanChange: changes.length > 0, overrideLive: accessOverrideInEffect(rows, now) !== null,
+        stripePaidAccess: paidAccess(stripe.standing), activations });
+    const access = effectiveAccessFor({ subscriptions: subs, paymentIssues, grants: rows, now });
+    return { plan, activations, eligibility, access };
+}
+
 async function upgradeContext(deps: BillingDeps, stripe: StripeApi, userId: string, toSku: string) {
     if (toSku !== 'premium_monthly_v3') throw billingError('unknown_sku', 'BAD_REQUEST');
     const { plan, changes, subs } = await currentPlan(deps, userId);
@@ -164,6 +199,7 @@ async function upgradeContext(deps: BillingDeps, stripe: StripeApi, userId: stri
     if (changes.some(change => change.kind === 'upgrade')) throw billingError('upgrade_pending', 'CONFLICT');
     if (changes.some(change => change.kind === 'downgrade')) throw billingError('upgrade_not_allowed', 'PRECONDITION_FAILED');
     await refusePlanChangeDuringOverride(deps, userId, 'upgrade_not_allowed');
+    await refuseUpgradeDuringBenefit(deps, userId, subscriptionId, subs);
     const subscription = await ownedSubscription(deps, stripe, userId, subscriptionId, 'upgrade_not_allowed');
     if (subscription.scheduleId !== null || subscription.status === 'trialing') throw billingError('upgrade_not_allowed', 'PRECONDITION_FAILED');
     return { plan, subscriptionId };
@@ -683,6 +719,10 @@ export function createBillingRouter(getDeps: () => BillingDeps,
                 }
             }
             await enqueueFreeAiCredits(deps.store, ctx.user.id, plan.sku, now);
+            // Premium benefits: this paid period's benefit credits (idempotent per period); Billing stays readable on failure.
+            if (deps.store.premiumBenefitsActive) {
+                await enqueuePremiumBenefitCredits(deps.store, ctx.user.id, now).catch(() => console.warn('[billing.benefits] credit enqueue unavailable'));
+            }
             const [{ gatewayGrants, openHolds, gatewayState, ...ai }, receipts] = await Promise.all([aiRead, aiReceipts(deps, ctx.user.id)]);
             const summary = buildSummaryV3({
                 config: deps.config, now, userCreatedAt, subs, epochs, grants, consent, planChanges, paymentIssues,
@@ -695,6 +735,7 @@ export function createBillingRouter(getDeps: () => BillingDeps,
                 ...(reverseMove ? { reverseMove } : {}),
                 operatorGrants,
                 trialOffer: await trialOfferFor(deps, ctx.user.id, plan.family),
+                premiumBenefits: deps.store.premiumBenefitsActive === true,
             });
             // Round 3: low/exhausted against this period's plan credits (summary.ts aiCreditBuckets), not the catalog total.
             ai.balanceState = summary.ai.state;
@@ -989,6 +1030,48 @@ export function createBillingRouter(getDeps: () => BillingDeps,
                 });
                 return { effectiveAt: isoSeconds(epochSeconds(result.effectiveAt)) };
             }),
+
+        /**
+         * Premium benefits (staging switch): the signed-in Standard subscriber turns on Premium access and credits at the
+         * Standard price. Stored facts only: no Stripe request of any kind (no price swap, proration or invoice). Idempotent:
+         * a repeat for the same subscription changes nothing; this period's credits are one outbox row whatever the repeats.
+         */
+        activatePremiumBenefits: protectedProcedure.input(z.object({}).strict().optional())
+            .mutation(async ({ ctx }): Promise<{ state: 'active'; activatedAt: string; credits: 'queued' | 'duplicate' | 'not_in_effect' | 'period_unpaid' }> => {
+                const deps = getDeps();
+                if (!deps.config.tabEnabled || !deps.store.premiumBenefitsActive || !deps.store.activatePremiumBenefits) {
+                    throw billingError('premium_benefits_unavailable', 'PRECONDITION_FAILED');
+                }
+                const userId = ctx.user.id;
+                const now = deps.now();
+                const { plan, activations, eligibility } = await premiumBenefitFacts(deps, userId, now);
+                if (!eligibility.ok) {
+                    console.warn('[billing.benefits] activation refused', { reason: eligibility.reason });
+                    throw billingError('premium_benefits_not_eligible', 'PRECONDITION_FAILED');
+                }
+                const subscriptionId = plan.subscriptionId!;
+                const existing = activations.find(row => row.stripeSubscriptionId === subscriptionId && row.endedAt === null);
+                const stored = existing ? 'exists' : await deps.store.activatePremiumBenefits({ id: crypto.randomUUID(), userId,
+                    stripeSubscriptionId: subscriptionId, activatedAt: now });
+                if (stored === 'unavailable') throw billingError('premium_benefits_unavailable', 'PRECONDITION_FAILED');
+                const activatedAt = existing?.activatedAt
+                    ?? (await deps.store.premiumBenefitActivationsFor?.(userId))?.find(row => row.stripeSubscriptionId === subscriptionId)?.activatedAt
+                    ?? now;
+                const credits = await enqueuePremiumBenefitCredits(deps.store, userId, now);
+                console.info('[billing.benefits] activated', { outcome: stored, credits });
+                return { state: 'active', activatedAt: isoSeconds(epochSeconds(activatedAt)), credits };
+            }),
+
+        /**
+         * Premium benefits for the Code/Browser Upgrade chip: 'eligible', 'active' or null (switch off, tab off, not a
+         * paying Standard subscriber). Database reads only: no Stripe or Gateway request, so the chip can ask on open.
+         */
+        premiumBenefitsState: protectedProcedure.query(async ({ ctx }): Promise<{ state: 'eligible' | 'active' | null }> => {
+            const deps = getDeps();
+            if (!deps.config.tabEnabled || !deps.store.premiumBenefitsActive) return { state: null };
+            const { access, eligibility } = await premiumBenefitFacts(deps, ctx.user.id, deps.now());
+            return { state: access.source === 'benefit' ? 'active' : eligibility.ok && !eligibility.active ? 'eligible' : null };
+        }),
 
         cancelAtPeriodEnd: protectedProcedure.input(z.object({ cancel: z.boolean() }))
             .mutation(async ({ ctx, input }): Promise<CancelAtPeriodEndOutput> => {

@@ -11,6 +11,7 @@ import { dollars, dateLabel, durationLabel, stdHoursLabel, sizeLabel, planName, 
     accountCredits, accountDetailsHtml, staleCreditsCopy, paidComputeUnmetered, TRIAL_SKU, trialOfferOf, trialIneligibleCopy, planTrialOf, trialAmount,
     trialDayLabel, trialMomentLabel, withCouponView, couponFromSearch, isOfferFingerprint } from '../billing-format.js';
 import { settingsAliasSearch } from '../../../app-link.js';
+import { PREMIUM_BENEFITS_EVENT } from '../../premium-benefits-chip.js';
 
 const BILLING_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"'
     + ' stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
@@ -508,8 +509,56 @@ function upgradeCta (summary, primary) {
     if ( (plan.sku === 'free_v3' || standingOf(summary) === 'files_on_aws') && actions.checkout && offerFor(summary, 'standard_monthly_v3') ) {
         return trialOfferOf(summary) ? actionHtml('trial', 'Start your free month', primary, TRIAL_SKU) : actionHtml('checkout', 'Upgrade to Standard', primary, 'standard_monthly_v3');
     }
+    // Premium benefits: an eligible Standard subscriber gets the no-charge activation where the paid upgrade was.
+    if ( plan.sku === 'standard_monthly_v3' && actions.activatePremiumBenefits === true && premiumBenefitsOf(summary)?.state === 'eligible' ) {
+        return actionHtml('activatePremiumBenefits', 'Activate Premium benefits', primary);
+    }
     if ( plan.sku === 'standard_monthly_v3' && actions.upgrade ) return actionHtml('upgrade', 'Upgrade to Premium', primary);
     return '';
+}
+
+/** Tell the Upgrade chips (`../../premium-benefits-chip.js`) what the server said: 'eligible', 'active' or null (none). */
+function announcePremiumBenefits (state) {
+    try {
+        window.dispatchEvent(new CustomEvent(PREMIUM_BENEFITS_EVENT, { detail: { state } }));
+    } catch { /* No window events (jsdom without CustomEvent): the chip keeps its boot answer. */ }
+}
+
+/** Bring the Premium benefits card into view and focus its activation button (or its heading/line when none). */
+function focusPremiumBenefits ($win) {
+    const $pane = $win.find('[data-pane="billing"]');
+    const card = $pane.find('[data-role="premium-benefits"]').get(0);
+    if ( ! card ) return false;
+    const button = $pane.find('[data-action="activatePremiumBenefits"]').get(0);
+    (button ?? card).scrollIntoView?.({ block: 'nearest' });
+    (button ?? card.querySelector('h4'))?.focus?.({ preventScroll: true });
+    return true;
+}
+
+/** The server's Premium benefits block (staging switch), or null: older servers and a switched-off server send none. */
+function premiumBenefitsOf (summary) {
+    const block = summary?.premiumBenefits;
+    return block && (block.state === 'eligible' || block.state === 'active') && Number.isFinite(block.priceCents) ? block : null;
+}
+
+/**
+ * Premium benefits: the no-charge activation for an eligible Standard subscriber (it stands in for the paid upgrade the
+ * server stops offering then), or the plain "on" line once active. The button only asks the server; nothing is charged.
+ */
+function premiumBenefitsCardV3 (summary) {
+    const block = premiumBenefitsOf(summary);
+    if ( ! block ) return '';
+    const price = `${dollars(block.priceCents, { compact: true })} / month`;
+    if ( block.state === 'active' ) {
+        return `<section class="ezil-billing-card ezil-billing-benefits" data-role="premium-benefits" data-state="active" aria-label="Premium benefits">
+            ${paragraph(`Premium benefits are on. You keep paying ${price} for your Standard plan.`, 'ezil-billing-status')}</section>`;
+    }
+    const offer = offerFor(summary, 'premium_monthly_v3');
+    const sizes = offer?.machineChoice?.length ? `${offer.machineChoice.length} machine sizes, ` : '';
+    // The activation button itself is the plan card's primary (`upgradeCta`): one primary per pane.
+    return `<section class="ezil-billing-card ezil-billing-benefits" data-role="premium-benefits" data-state="eligible" aria-labelledby="premium-benefits-heading">
+        <h4 id="premium-benefits-heading" tabindex="-1">Premium benefits at your Standard price</h4>
+        ${paragraph(`Get Premium's ${sizes}more computer time and ${block.aiCredits.toLocaleString('en-US')} AI credits each period. No charge today: you keep paying ${price}.`)}</section>`;
 }
 
 /** The current-plan card's primary when there is no banner. Premium: Add AI credits only when low or used up. */
@@ -560,7 +609,10 @@ function currentPlanV3 (summary, banner) {
     // It names the issuing organization the server reports (EZiL when none was given, or from an older server).
     const assigned = plan.access?.source === 'operator' ? plan.access : null;
     const issuedBy = typeof assigned?.issuedBy === 'string' && assigned.issuedBy.trim() ? assigned.issuedBy.trim() : 'EZiL';
-    const price = assigned ? `Assigned by ${issuedBy}` : plan.sku === 'free_v3' ? '$0' : offer ? `${dollars(offer.priceCents, { compact: true })} / month`
+    // Premium benefits on Standard billing: the plan reads Premium for access, but the price is the Standard one it bills.
+    const benefits = premiumBenefitsOf(summary)?.state === 'active' ? premiumBenefitsOf(summary) : null;
+    const price = assigned ? `Assigned by ${issuedBy}` : benefits ? `${dollars(benefits.priceCents, { compact: true })} / month · your Standard price`
+        : plan.sku === 'free_v3' ? '$0' : offer ? `${dollars(offer.priceCents, { compact: true })} / month`
         : plan.renewal ? `${dollars(plan.renewal.amountCents, { compact: true })} / month` : '';
     const renewal = assigned ? assigned.untilRevoked || !assigned.endsAt ? 'Your access continues until EZiL ends it.' : `Your access ends on ${dateLabel(assigned.endsAt, true)}.`
         : plan.sku === 'free_v3' ? 'Free · no card on file'
@@ -582,7 +634,7 @@ function currentPlanV3 (summary, banner) {
     const chip = trial?.state === 'payment_pending' ? 'payment_pending' : plan.status;
     return `<section class="ezil-billing-card ezil-billing-plan" data-role="plan-card" data-version="3"${trial ? ` data-trial="${encode(trial.state)}"` : ''} aria-label="Current plan">
         <div class="ezil-billing-plan-grid"><div>
-            <div class="ezil-billing-plan-heading"><h4>${encode(live ? `Free trial · ${plan.name}` : plan.name)}</h4><span class="ezil-settings-pill" data-role="plan-status" data-status="${encode(chip)}">${encode(pill)}</span></div>
+            <div class="ezil-billing-plan-heading"><h4>${encode(live ? `Free trial · ${plan.name}` : benefits ? 'Standard with Premium benefits' : plan.name)}</h4><span class="ezil-settings-pill" data-role="plan-status" data-status="${encode(chip)}">${encode(pill)}</span></div>
             ${trial ? trialLines : `${price ? paragraph(price, 'ezil-billing-plan-price') : ''}${renewal ? paragraph(renewal, 'ezil-billing-status') : ''}`}
             ${plan.scheduledChange ? paragraph(`Changes to ${offerFor(summary, plan.scheduledChange.toSku)?.name ?? 'Standard'} on ${dateLabel(plan.scheduledChange.effectiveAt)}.`, 'ezil-billing-status') : ''}
             ${standing === 'files_on_aws' && ! after ? `<p role="status" data-role="files-held">${encode(standingCopy('files_on_aws', summary))}</p>` : ''}
@@ -688,6 +740,7 @@ export function summaryV3Html (summary, usage = null, options = {}) {
         ${banner?.html ?? ''}
         ${couponNoticeHtml(summary)}
         ${currentPlanV3(summary, banner)}
+        ${premiumBenefitsCardV3(summary)}
         ${usageCardV3(summary, usage, options)}
         ${plansV3(summary)}
         ${topupV3(summary)}
@@ -828,6 +881,8 @@ async function loadBilling ($win, state) {
             else state.actionStatus = '';
             state.summary = view;
             state.loadedAt = Date.now();
+            // Premium benefits: the server's answer drives every Upgrade chip in this document (hidden once active or off).
+            announcePremiumBenefits(premiumBenefitsOf(view)?.state ?? null);
             startCountdown($win, state);
             if ( result.data.version === 3 ) void loadUsage($win, state, request);
         }
@@ -854,6 +909,11 @@ async function loadBilling ($win, state) {
         const card = $body.find('#ai-credits').get(0);
         card?.scrollIntoView?.({ block: 'nearest' });
         card?.querySelector('h4')?.focus({ preventScroll: true });
+    }
+    // Premium benefits: the chip's or the link's focus request, after the summary drew the card. Focus only.
+    if ( state.summary && state.focusBenefit ) {
+        state.focusBenefit = false;
+        focusPremiumBenefits($win);
     }
     if ( state.summary && ! state.autoOpened ) {
         state.autoOpened = true;
@@ -1167,6 +1227,8 @@ async function act ($win, state, action, value) {
             else if ( action === 'overage-off' ) result = await trpc.mutate('billing.setOverage', { enabled: false, capCents: summary.overage.capCents, termsVersion: summary.overage.termsVersion });
             else if ( action === 'size' ) result = await trpc.mutate('billing.selectSize', { size: value });
             else if ( machineAction ) result = await trpc.mutate('billing.selectMachine', { size: value });
+            // Premium benefits: the person's own click, never the address or a load; the server charges nothing.
+            else if ( action === 'activatePremiumBenefits' ) result = await trpc.mutate('billing.activatePremiumBenefits');
             if ( ! result?.ok ) throw new Error(result?.message);
             if ( state.closed || ! $win.get(0).isConnected ) return;
             if ( machineAction ) {
@@ -1310,6 +1372,8 @@ export default {
                     state.topupFromUrl = true;
                 }
             }
+            // Premium benefits (the Upgrade chip, or `benefit=premium`): focus the activation once loaded; never press it.
+            if ( ctx.focusBenefit === true ) state.focusBenefit = true;
             void load($win, state);
         }
     },
@@ -1319,6 +1383,15 @@ export default {
      */
     onRelaunch ($win, ctx = {}) {
         const state = windows.get($win.get(0));
+        // Premium benefits: the Upgrade chip pressed while Settings is open. Focus the activation (now, or after the
+        // load the tab switch starts); never press it.
+        if ( state && ! state.closed && ctx.focusBenefit === true ) {
+            if ( state.active && state.summary && ! state.loading ) focusPremiumBenefits($win);
+            else {
+                state.focusBenefit = true;
+                if ( ! state.active ) $win.find('.ezil-settings-tab[data-tab="billing"]').trigger('click');
+            }
+        }
         const request = recoveryRequest(ctx.billingRecovery);
         if ( ! state || state.closed || ! request ) return;
         if ( state.active && state.summary && ! state.loading ) {

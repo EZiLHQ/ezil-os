@@ -160,6 +160,13 @@ const epochSeconds = (iso: string) => Math.floor(new Date(iso).getTime() / 1000)
 export const UPGRADE_AI_ENTITLEMENT_SUFFIX = 'upgrade' as const;
 
 /**
+ * Suffix of the Premium benefits grant's entitlement id: `ezil-os:v1:premium_monthly_v3:<subscriptionId>:<periodStart ISO>:benefit`.
+ * One per paid Standard period (v3/premium-benefits.ts); distinct from `upgrade`, which refund reconstruction rebuilds from
+ * an upgrade invoice this grant never has.
+ */
+export const BENEFIT_AI_ENTITLEMENT_SUFFIX = 'benefit' as const;
+
+/**
  * Round 3 D1 (founder 2026-10-28). Whole credits added by a paid upgrade:
  * floor((to.period − from.period) × remaining / period), the same integer
  * proration `upgradeGrantSeconds` applies to compute. Renewal grants the full
@@ -331,6 +338,13 @@ export interface BillingSummaryV3 {
     trialOffer?: { eligible: true; sku: 'standard_monthly_v3'; endsAt: string; amountCents: number; currency: 'usd' }
         | { eligible: false; reason: 'not_free' | 'operator_plan' | 'no_email' | 'email_unverified' | 'trial_used' | 'paid_before' }
         | null;
+    /**
+     * Premium benefits on Standard billing (additive; present only while the staging switch is on and the account is a
+     * paying Standard subscriber). `eligible`: activation is offered; `active`: Premium access and credits apply while the
+     * Standard subscription keeps paid access. The price is the Standard subscription's own; nothing is charged to activate.
+     */
+    premiumBenefits?: { state: 'eligible' | 'active'; activatedAt: string | null; billingSku: 'standard_monthly_v3';
+        priceCents: number; currency: 'usd'; aiCredits: number };
     computer: {
         /** The size the next session opens with (the chosen size on Premium). */
         size: SizeCode;
@@ -439,6 +453,8 @@ export interface BillingSummaryV3 {
         checkout: boolean; topup: boolean; upgrade: boolean; downgrade: boolean; cancel: boolean; portal: boolean;
         /** Round 5 D1 (additive): the EZiL ID sign-in link for the `needs_ezil_id` CTA; null otherwise. */
         ezilId: string | null;
+        /** Premium benefits (additive): `billing.activatePremiumBenefits` would succeed now. Absent while the switch is off. */
+        activatePremiumBenefits?: boolean;
     };
     catalog: {
         version: typeof CATALOG_V3_VERSION;

@@ -8,12 +8,13 @@
  * at period end) > an ordinary operator grant in effect > Free. When the override ends, the next source applies again.
  */
 import { operatorGrantInEffect, operatorOverrideInEffect, type OperatorEntitlementRow, type OperatorSku } from './operator-access';
+import { benefitInEffect } from './premium-benefits';
 
 export type AccessRow = OperatorEntitlementRow;
 export const accessOverrideInEffect = operatorOverrideInEffect;
 
 /** Which source decides the account's effective tier. */
-export type AccessSource = 'override' | 'stripe' | 'grant' | 'free';
+export type AccessSource = 'override' | 'benefit' | 'stripe' | 'grant' | 'free';
 export interface EffectiveAccess {
     source: AccessSource;
     /** The operator row that decides the plan (`override` or `grant`); null for Stripe or Free. */
@@ -36,10 +37,17 @@ export const withoutAccessOverrides = <R extends Pick<AccessRow, 'accessOverride
 export const ordinaryGrants = (rows: readonly AccessRow[] | null | undefined) =>
     (rows ?? []).filter((row): row is AccessRow & { sku: OperatorSku } => !isAccessOverride(row) && paidAccessRow(row));
 
-/** The precedence itself; `stripePaidAccess` is the Stripe-only standing (`deriveStanding` without an operator row). */
-export function effectiveAccess(input: { grants: readonly AccessRow[] | null | undefined; now: Date; stripePaidAccess: boolean }): EffectiveAccess {
+/**
+ * The precedence itself; `stripePaidAccess` is the Stripe-only standing (`deriveStanding` without an operator row) and
+ * `stripePlan` the Stripe-only plan it was derived from. Premium benefits (v3/premium-benefits.ts) sit between an explicit
+ * override and Stripe: they only lift a paying Standard subscription, so they never decide without Stripe paid access.
+ */
+export function effectiveAccess(input: { grants: readonly AccessRow[] | null | undefined; now: Date; stripePaidAccess: boolean;
+    stripePlan?: { sku: string; subscriptionId: string | null } }): EffectiveAccess {
     const override = accessOverrideInEffect(input.grants, input.now);
     if (override) return { source: 'override', row: override };
+    const benefit = benefitInEffect({ rows: input.grants, stripePaidAccess: input.stripePaidAccess, stripePlan: input.stripePlan ?? null });
+    if (benefit) return { source: 'benefit', row: benefit };
     if (input.stripePaidAccess) return { source: 'stripe', row: null };
     const grant = operatorGrantInEffect(input.grants, input.now);
     return grant ? { source: 'grant', row: grant } : { source: 'free', row: null };

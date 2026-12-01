@@ -1070,6 +1070,28 @@ test('retirement hint can only target the exact AWS staging ledger path and neve
     assert.ok(args.at(-1).includes(files.find(({ file }) => file === RETIRED_HOST_RELEASE_FILE).sha256));
 });
 
+test('premium benefits schema is staging-only: explicit AWS preview apply, never production, never baselined, never by default', () => {
+    const file = 'docs/billing/sql/premium_benefits_staging.sql.txt';
+    const explicit = previewHarness();
+    assert.equal(run(['apply', '--only', file, '--yes', ...previewArgs], explicit.options), 0);
+    assert.equal(schemaRuns(explicit).length, 1);
+    const { args } = schemaRuns(explicit)[0];
+    assert.ok(args[args.indexOf('-f') + 1].endsWith(file));
+    assert.ok(args.includes('--single-transaction'));
+
+    const production = productionHarness();
+    assert.equal(run(['apply', '--only', file, '--yes', ...productionArgs], production.options), 1);
+    assert.equal(production.calls.length, 0);
+
+    const baseline = previewHarness();
+    assert.equal(run(['baseline', file, '--yes', ...previewArgs], baseline.options), 1);
+    assert.match(baseline.output.join('\n'), /Premium benefits schema must be applied/);
+
+    const defaultApply = previewHarness();
+    assert.equal(run(['apply', '--yes', ...previewArgs], defaultApply.options), 0);
+    assert.equal(schemaRuns(defaultApply).some(({ args: a }) => a[a.indexOf('-f') + 1].endsWith(file)), false);
+});
+
 test('operator access overrides activate only by explicit AWS preview apply', () => {
     const overrideFile = 'app/drizzle/0038_operator_access_overrides.sql';
     const explicit = previewHarness();

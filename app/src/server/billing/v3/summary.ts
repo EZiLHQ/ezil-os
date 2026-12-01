@@ -21,7 +21,8 @@ import {
     reverseHoldOpenable, reverseMoveView, reverseMoveVisible, reverseTryAgainForbidden, type ReverseMovePlacementView,
 } from '../../lib/compute/provider-reverse';
 import { REVERSE_MOVE_HOLDING, type ComputeReverseMove } from '../../lib/compute/provider-reverse-store';
-import { parseAiUpgradeEntitlement } from '../ai-credits';
+import { parseAiBenefitEntitlement, parseAiUpgradeEntitlement } from '../ai-credits';
+import { benefitEligibility, BENEFIT_ACCESS_SKU, BENEFIT_BILLING_SKU } from './premium-benefits';
 import { parseTrialEntitlement, TRIAL_SKU } from './trial';
 import { neverPaidTrial } from './standing';
 import { aiMicroBalanceState, type AiGatewayGrant, type AiOpenHold } from '../ai-balance';
@@ -75,6 +76,10 @@ function receiptBucket(entitlementId: string, plan: ResolvedPlanV3): { bucket: A
     const inWindow = (at: number) => plan.subscriptionId !== null && at >= start && at < end;
     const upgrade = parseAiUpgradeEntitlement(entitlementId);
     if (upgrade) return { bucket: upgrade.subscriptionId === plan.subscriptionId && inWindow(upgrade.effectiveAt.getTime()) ? 'included' : 'previous' };
+    // Premium benefits: this period's plan credits only while the benefit lifts the plan; otherwise kept credits, never
+    // counted as a 200-credit plan's allowance.
+    const benefit = parseAiBenefitEntitlement(entitlementId);
+    if (benefit) return { bucket: plan.benefit && benefit.subscriptionId === plan.subscriptionId && inWindow(benefit.periodStart.getTime()) ? 'included' : 'previous' };
     // The trial's own root funds the trial window as that period's plan credits (it is the period during the trial).
     const trial = parseTrialEntitlement(entitlementId);
     if (trial) return trial.subscriptionId === plan.subscriptionId && inWindow(trial.trialStart.getTime())
@@ -148,8 +153,9 @@ export function aiCreditBuckets(input: { plan: ResolvedPlanV3; receipts: readonl
     // so "763 left" on Free can say where 663 of them came from and when they go. Earliest expiry, like purchased.
     const earlier = live('previous').sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
     const previous = known && earlier.length ? { remaining: credits(sum(earlier, 'remainingMicro')) ?? 0, expiresAt: earlier[0]!.expiresAt } : null;
+    // Premium benefits: the period's renewal receipt is the billed Standard one (the benefit's own grant follows it).
     const pendingFromRenewal = paid && input.receipts !== null && plan.renewsAt !== null
-        && !current.some(r => r.planPeriodSku === plan.sku) ? { credits: plan.offer.aiCredits.amount, at: plan.renewsAt } : null;
+        && !current.some(r => r.planPeriodSku === (plan.benefit?.billingSku ?? plan.sku)) ? { credits: plan.offer.aiCredits.amount, at: plan.renewsAt } : null;
     // Paid plans judge THIS period's credits; Free judges its starter grant. Unknown → v1 total-vs-catalog rule.
     const basis = paid ? matched.get('included') : plan.sku === 'free_v3' ? matched.get('starter') : undefined;
     const basisGranted = sum(basis, 'creditsMicro');
@@ -367,8 +373,10 @@ now: Date): BillingSummaryV3['plan']['trial'] | undefined {
 export function aiAccountSummaryV3(input: { subs: Input['subs']; userCreatedAt: Input['userCreatedAt']; paymentIssues: Input['paymentIssues'];
     operatorGrants?: readonly AccessRow[]; enrollment: BillingSummaryV3['ai']['enrollment']; now: Date;
     ai: NonNullable<Parameters<typeof buildSummaryV3>[0]['ai']> }): Pick<BillingSummaryV3['ai'], 'enrollment' | 'waiting' | 'delivering'> & { account: AiAccountV3 } {
-    // The summary's AI plan (`buildSummaryV3` basePlan): explicit overrides decide compute only, never AI credits.
-    const base = effectiveAccessFor({ subscriptions: input.subs, paymentIssues: input.paymentIssues,
+    // The summary's AI plan (`buildSummaryV3` aiPlan): explicit overrides decide compute only, never AI credits; Premium
+    // benefits lift the plan's credits too, so they read the lifted plan.
+    const access = effectiveAccessFor({ subscriptions: input.subs, paymentIssues: input.paymentIssues, grants: input.operatorGrants, now: input.now });
+    const base = access.source === 'benefit' ? access : effectiveAccessFor({ subscriptions: input.subs, paymentIssues: input.paymentIssues,
         grants: withoutAccessOverrides(input.operatorGrants), now: input.now });
     const plan = planFromSubscriptions({ subs: input.subs, now: input.now, userCreatedAt: input.userCreatedAt, operator: base.row });
     const enrolled = input.enrollment === 'enrolled';
@@ -377,6 +385,25 @@ export function aiAccountSummaryV3(input: { subs: Input['subs']; userCreatedAt: 
         account: aiAccountV3({ plan, ...input.ai, now: input.now }), ...(delivering ? { delivering } : {}) };
 }
 type Input = Parameters<typeof buildSummaryV2>[0];
+
+/**
+ * The `premiumBenefits` block (premium-benefits.ts): `active` while the benefit decides access (in grace too, where a new
+ * activation is refused), `eligible` when activation would succeed now, else null (no key). Stripe-only facts throughout.
+ */
+function premiumBenefitsBlock(args: { input: Input & { operatorGrants?: readonly AccessRow[] }; benefit: boolean;
+    operator: AccessRow | null; override: boolean; paymentIssue: boolean; planChange: boolean }): NonNullable<BillingSummaryV3['premiumBenefits']> | null {
+    const { input } = args;
+    const stripePlan = planFromSubscriptions({ subs: input.subs, now: input.now, userCreatedAt: input.userCreatedAt, operator: null });
+    const stripe = deriveStanding({ subscriptions: input.subs, paymentIssues: input.paymentIssues, placementProvider: null, now: input.now });
+    const priced = { billingSku: BENEFIT_BILLING_SKU, priceCents: CATALOG_V3[BENEFIT_BILLING_SKU].priceCents, currency: 'usd' as const,
+        aiCredits: CATALOG_V3[BENEFIT_ACCESS_SKU].aiCredits.amount };
+    if (args.benefit && args.operator) return { state: 'active', activatedAt: iso(args.operator.startsAt), ...priced };
+    const eligibility = benefitEligibility({ enabled: true, stripePlan,
+        subscription: input.subs.find(sub => sub.stripeSubscriptionId === stripePlan.subscriptionId),
+        paymentIssue: args.paymentIssue, openPlanChange: args.planChange, overrideLive: args.override,
+        stripePaidAccess: paidAccess(stripe.standing), activations: [] });
+    return eligibility.ok ? { state: 'eligible', activatedAt: null, ...priced } : null;
+}
 
 export function buildSummaryV3(input: Parameters<typeof buildSummaryV2>[0] & {
     /** Next invoice preview for this subscription, including discounts/tax/credits. Null when unavailable. */
@@ -409,17 +436,22 @@ export function buildSummaryV3(input: Parameters<typeof buildSummaryV2>[0] & {
     operatorGrants?: readonly AccessRow[];
     /** Standard trial: the router's eligibility for this viewer (server facts); omitted = no offer key. */
     trialOffer?: BillingSummaryV3['trialOffer'];
+    /** Premium benefits: the staging switch (`store.premiumBenefitsActive`); omitted/false = no `premiumBenefits` key. */
+    premiumBenefits?: boolean;
 }): BillingSummaryV3 {
     const access = effectiveAccessFor({ subscriptions: input.subs, paymentIssues: input.paymentIssues, grants: input.operatorGrants, now: input.now });
     const operator = access.row;
     const override = access.source === 'override';
+    const benefit = access.source === 'benefit';
     const plan = planFromSubscriptions({ ...input, operator });
     // An explicit override decides compute only. AI credits, the Stripe cancel and the portal keep reading the plan as it
     // was before overrides (Stripe paid access, else an ordinary grant, else Free), so a payer under an override still
     // manages its subscription and a grant-only account stays without the portal; the same plan when no override is live.
-    const baseOperator = override ? effectiveAccessFor({ subscriptions: input.subs, paymentIssues: input.paymentIssues,
+    // Premium benefits likewise leave every Stripe action on the Stripe plan, but lift the AI credits with the access.
+    const baseOperator = override || benefit ? effectiveAccessFor({ subscriptions: input.subs, paymentIssues: input.paymentIssues,
         grants: withoutAccessOverrides(input.operatorGrants), now: input.now }).row : operator;
-    const basePlan = override ? planFromSubscriptions({ ...input, operator: baseOperator }) : plan;
+    const basePlan = override || benefit ? planFromSubscriptions({ ...input, operator: baseOperator }) : plan;
+    const aiPlan = benefit ? plan : basePlan;
     const standing = deriveStanding({ subscriptions: input.subs, paymentIssues: input.paymentIssues,
         placementProvider: input.placementProvider ?? null, now: input.now, operator });
     const legacy = plan.sku === 'legacy' ? buildSummaryV2(input) : null;
@@ -478,6 +510,9 @@ export function buildSummaryV3(input: Parameters<typeof buildSummaryV2>[0] & {
     const enrollment = input.enrollment?.state ?? 'enrolled';
     // Undelivered receipts of an enrolled account are on their way (the outbox drain), not parked.
     const delivering = enrollment === 'enrolled' ? waitingCredits(input.ai?.receipts ?? null, input.now) : null;
+    // Premium benefits (staging switch): offered to a paying Standard subscriber, `active` while the benefit decides access.
+    const benefitBlock = input.premiumBenefits === true ? premiumBenefitsBlock({ input, benefit, operator, override,
+        paymentIssue: paymentIssue !== null, planChange: pendingUpgrade !== null || scheduledChange !== null }) : null;
     return {
         enabled: true, version: 3,
         plan: { sku: plan.sku, name: plan.sku === 'legacy' ? plan.offer.family === 'pro_legacy' ? 'Pro (legacy)'
@@ -486,7 +521,8 @@ export function buildSummaryV3(input: Parameters<typeof buildSummaryV2>[0] & {
         renewal: plan.renewsAt !== null ? input.renewal ?? null : null, cancelsAt: plan.cancelsAt,
         scheduledChange, pendingUpgrade, paymentIssue, graceEndsAt: standing.graceEndsAt, planEndsAt: standing.planEndsAt,
         // Product entitlements v1: assigned by an EZiL operator, not paid (no renewal, no Stripe actions); key absent otherwise.
-        ...(operator ? { access: { source: 'operator' as const, ref: operator.ref, endsAt: operator.endsAt === null ? null : iso(operator.endsAt),
+        // Premium benefits are not an assignment: their own `premiumBenefits` key says so.
+        ...(operator && !benefit ? { access: { source: 'operator' as const, ref: operator.ref, endsAt: operator.endsAt === null ? null : iso(operator.endsAt),
             untilRevoked: operator.endsAt === null, issuedBy: issuedByOf(operator), ...(override ? { override: true as const } : {}) } } : {}),
         ...(trial ? { trial } : {}) },
         computer: { size: size.code, vcpu: size.vcpu, memoryGiB: size.memoryGiB, sessionMaxSeconds: rated.sessionMaxSeconds,
@@ -506,12 +542,12 @@ export function buildSummaryV3(input: Parameters<typeof buildSummaryV2>[0] & {
         // Balance is filled from the AI Gateway by the caller; legacy plans grant nothing new.
         // An operator grant includes no AI credits (product entitlements v1: credits are never granted with access); an
         // explicit override changes no credits, so they are the base plan's.
-        ai: { grant: basePlan.sku === 'legacy' || baseOperator ? { amount: 0, per: 'period' } : { ...basePlan.offer.aiCredits },
+        ai: { grant: aiPlan.sku === 'legacy' || baseOperator ? { amount: 0, per: 'period' } : { ...aiPlan.offer.aiCredits },
             balance: null, state: 'unavailable',
             enrollment, waiting: enrollment === 'enrolled' ? null : waitingCredits(input.ai?.receipts ?? null, input.now),
             ...(delivering ? { delivering } : {}),
-            ...(input.ai ? { ...aiCreditBuckets({ plan: basePlan, ...input.ai }), balance: creditNumber(input.ai.balanceMicro),
-                account: aiAccountV3({ plan: basePlan, ...input.ai, now: input.now }) } : {}) },
+            ...(input.ai ? { ...aiCreditBuckets({ plan: aiPlan, ...input.ai }), balance: creditNumber(input.ai.balanceMicro),
+                account: aiAccountV3({ plan: aiPlan, ...input.ai, now: input.now }) } : {}) },
         fairUse: { status: unmetered ? 'ok' : fairUseStatusOf({ usedSeconds, fairUseSeconds: allowance }), resetsAt: rated.window.end,
             ...(unmetered ? { policy: 'unmetered' as const } : {}) },
         // Free has no provisioned disk: capBytes '0' with 'unavailable' (the pinned wire type is a string).
@@ -522,13 +558,17 @@ export function buildSummaryV3(input: Parameters<typeof buildSummaryV2>[0] & {
         // refuses); the account's own subscription keeps its cancel and portal.
         actions: { checkout: enabled && plan.family === 'free' && !override, topup: enabled && enrollment === 'enrolled',
             // A trial is not upgraded: its $0 proration would turn a free Standard month into a free Premium one.
-            upgrade: stripeActions && !operator && !trial && plan.sku === 'standard_monthly_v3' && plan.status === 'active' && !pendingUpgrade && !scheduledChange && !paymentIssue,
+            // Premium benefits: an eligible or active subscriber is offered the no-charge activation instead (the router still
+            // serves the paid upgrade to an eligible caller; it refuses it once the benefit applies).
+            upgrade: stripeActions && !operator && !trial && !benefitBlock && plan.sku === 'standard_monthly_v3' && plan.status === 'active' && !pendingUpgrade && !scheduledChange && !paymentIssue,
             downgrade: stripeActions && !operator && plan.sku === 'premium_monthly_v3' && plan.status === 'active' && !pendingUpgrade && !scheduledChange && !paymentIssue,
             // payment_pending keeps the supported cancel (cancelAtPeriodEnd): it stops renewals; the first charge already
             // being collected is not voided, and clients say so (paused access, no "stays active").
             cancel: stripeActions && basePlan.subscriptionId !== null && basePlan.planActive && !pendingUpgrade,
             portal: stripeActions && !baseOperator && input.hasCustomer,
-            ezilId: enrollment === 'needs_ezil_id' ? input.enrollment?.ezilIdUrl ?? null : null },
+            ezilId: enrollment === 'needs_ezil_id' ? input.enrollment?.ezilIdUrl ?? null : null,
+            ...(benefitBlock ? { activatePremiumBenefits: benefitBlock.state === 'eligible' } : {}) },
+        ...(benefitBlock ? { premiumBenefits: benefitBlock } : {}),
         // Round 6 (R1-06): the Free offer says the hours this account gets on Free (legacy 8 h today).
         ...(input.trialOffer !== undefined && enabled && plan.family === 'free' && !override ? { trialOffer: input.trialOffer } : {}),
         catalog: { version: CATALOG_V3_VERSION, offers: publicOffers({ legacyFree: plan.legacyFree }),

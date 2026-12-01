@@ -1,0 +1,63 @@
+/* premium-benefits-chip.css — EZiL-authored. The Code/Browser "Upgrade" chip (premium-benefits-chip.js).
+ *
+ * One chip per placement; CSS shows the one that matches the window's view:
+ *   - `.ezil-premium-chip-head`: inside the window head, after the traffic lights, while windowed;
+ *   - `.ezil-premium-chip-strip`: in the full-view control strip, just right of the drawer's centred notch.
+ * `[hidden]` (the server did not say 'eligible') always wins. Concatenated after ezil-shell.css (build-shell.sh sorts
+ * shell/ezil/**), so equal specificity wins on source order. */
+
+.ezil-premium-chip {
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    height: 20px;
+    padding: 0 9px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    color: #f5f5f4;
+    font: 600 11px/18px ui-sans-serif, system-ui, -apple-system, sans-serif;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.ezil-premium-chip:hover {
+    background: rgba(255, 255, 255, 0.18);
+}
+.ezil-premium-chip:focus-visible {
+    outline: 2px solid #8ab4f8;
+    outline-offset: 2px;
+}
+.ezil-premium-chip[hidden] {
+    display: none !important;
+}
+
+/* Windowed: right after the close / minimise / expand discs in the head's flex row. */
+.window-head > .ezil-premium-chip-head {
+    margin: 0 8px 0 2px;
+}
+.ezil-fullbleed > .window-head > .ezil-premium-chip-head {
+    display: none;
+}
+
+/* Full view: in the strip, beside the notch (dashboard.css centres the shut notch at `left: 50%`, 56px wide). */
+.ezil-premium-chip-strip {
+    display: none;
+}
+.ezil-full-view-host.ezil-fullbleed > .ezil-premium-chip-strip {
+    display: block;
+    position: absolute;
+    /* Above the strip (550), below the drawer (600), so an open tray covers it rather than the reverse. */
+    z-index: 590;
+    top: calc((var(--ezil-control-strip-height) - 20px) / 2);
+    left: calc(50% + 40px);
+}
+@media (pointer: coarse) {
+    .ezil-premium-chip {
+        height: 28px;
+        padding: 0 12px;
+        line-height: 26px;
+    }
+    .ezil-full-view-host.ezil-fullbleed > .ezil-premium-chip-strip {
+        top: calc((var(--ezil-control-strip-height) - 28px) / 2);
+    }
+}

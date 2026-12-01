@@ -2,6 +2,7 @@
 import type { GrantRow } from '../ports';
 import type { ResolvedPlanV3 } from './catalog';
 import type { ComputeStandingV3 } from './contract';
+import { benefitFairUseLift } from './premium-benefits';
 import { neverPaidTrial, paidAccess } from './standing';
 
 /** Paid receipts and reversals keep the same subscription/period isolation as v2. */
@@ -17,7 +18,9 @@ export function fairUseAllowance(plan: ResolvedPlanV3, grants: readonly GrantRow
     // Round 4 D17: an unpaid renewal has no receipt yet. In grace the paid computer stays usable on the plan's
     // fair use; any receipt or reversal (a refund, D19) for the period still wins.
     if (options.grace && rows.length === 0) return plan.offer.fairUseSeconds;
-    const amount = rows.reduce((sum, grant) => sum + grant.amount, BigInt(0));
+    const funded = rows.reduce((sum, grant) => sum + grant.amount, BigInt(0));
+    // Premium benefits: a funded Standard period counts Premium's fair use; nothing is stored, a refunded period stays 0.
+    const amount = plan.benefit && funded > BigInt(0) ? funded + BigInt(benefitFairUseLift()) : funded;
     return Number(amount < BigInt(0) ? BigInt(0) : amount > BigInt(plan.offer.fairUseSeconds) ? BigInt(plan.offer.fairUseSeconds) : amount);
 }
 
