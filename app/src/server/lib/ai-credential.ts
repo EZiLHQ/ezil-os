@@ -13,6 +13,11 @@ import { deriveGuacamoleSandboxId, type CloudflareGuacamoleConfig } from './clou
  * `codePreviewUrl`) and every activity beat (`reportActivity`). Failed pushes
  * leave the previous credential usable only until its own expiry.
  *
+ * On os-staging the Universe profile route is a second source
+ * (`universe-profile/ai-credential.ts`): while Profile Builder drives the
+ * builder's own editor, it pushes an access token minted from the verified
+ * EZiL ID sign-in (`auth/linked-session.ts`) through `pushOwnedAiCredential`.
+ *
  * 🔴 Only the access token leaves this server. The refresh token never does:
  * Supabase rotates refresh tokens, and a second refresher (the Worker) would
  * trip reuse detection and sign the user out of the OS.
@@ -159,12 +164,50 @@ export async function pushAiCredential(
     }
 }
 
+/** The plan and pending-credit reads signed into a push (`aiIncludedModelsFor`, `aiCreditsPendingFor`). */
+export interface AiCredentialPlanReads {
+    includedModels?: () => Promise<readonly string[] | null | undefined>;
+    /** Trusted owner-scoped receipt read; an unreadable result signs null. No callback keeps legacy omission. */
+    creditsPending?: () => Promise<boolean | undefined>;
+}
+
+function syncFailed(sandboxName: string): AiCredentialPushResult {
+    console.warn('[ai-credential] sync failed (non-fatal)', { sandboxName, error: 'sync_failed' });
+    return { ok: false, error: 'sync_failed' };
+}
+
 /**
- * `currentAccessToken` + `pushAiCredential`, for the router. Never throws.
+ * Push a token that is already this sandbox owner's (`syncAiCredential`'s cookie session, or the Universe profile
+ * route's linked-session mint), with the plan list and pending-credit answer in the same signed body. Both are read
+ * only for a push that will be sent (configured, and the token has `ezil_role`): a plan read that fails is unknown
+ * (left out, so the Worker keeps its list), a pending read that fails signs null. Never throws.
+ */
+export async function pushOwnedAiCredential(params: AiCredentialPlanReads & {
+    config: CloudflareGuacamoleConfig;
+    hmacSecret: string;
+    sandboxName: string;
+    token: string | null;
+    fetchImpl?: typeof fetch;
+}): Promise<AiCredentialPushResult> {
+    try {
+        if (!params.config.isConfigured || !params.hmacSecret) return { ok: false, skipped: 'not_configured' };
+        const canPush = params.token !== null && readAccessTokenClaims(params.token)?.ezilRole != null;
+        const [models, pending] = await Promise.all([
+            canPush && params.includedModels ? Promise.resolve().then(() => params.includedModels!()).catch(() => undefined) : undefined,
+            canPush && params.creditsPending ? Promise.resolve().then(() => params.creditsPending!()).then(value => value ?? null).catch(() => null) : undefined,
+        ]);
+        return await pushAiCredential(params.config, params.hmacSecret, params.sandboxName, params.token, params.fetchImpl, models, pending);
+    } catch {
+        return syncFailed(params.sandboxName);
+    }
+}
+
+/**
+ * `currentAccessToken` + `pushOwnedAiCredential`, for the router. Never throws.
  * `includedModels` (`aiIncludedModelsFor`) is read only for a push that will be
  * sent; a read that rejects counts as unknown and leaves the Worker's list.
  */
-export async function syncAiCredential(params: {
+export async function syncAiCredential(params: AiCredentialPlanReads & {
     config: CloudflareGuacamoleConfig;
     hmacSecret: string;
     sandboxName: string;
@@ -172,25 +215,16 @@ export async function syncAiCredential(params: {
     headers: Headers;
     supabase: () => Promise<SessionSource>;
     fetchImpl?: typeof fetch;
-    includedModels?: () => Promise<readonly string[] | null | undefined>;
-    /** Trusted owner-scoped receipt read; an unreadable result signs null. No callback keeps legacy omission. */
-    creditsPending?: () => Promise<boolean | undefined>;
 }): Promise<AiCredentialPushResult> {
     try {
         if (!params.config.isConfigured || !params.hmacSecret) return { ok: false, skipped: 'not_configured' };
         const token = await currentAccessToken(params.userId, params.headers, await params.supabase());
-        const canPush = token !== null && readAccessTokenClaims(token)?.ezilRole != null;
-        const [models, pending] = await Promise.all([
-            canPush && params.includedModels ? params.includedModels().catch(() => undefined) : undefined,
-            canPush && params.creditsPending ? Promise.resolve().then(() => params.creditsPending!()).then(value => value ?? null).catch(() => null) : undefined,
-        ]);
-        return await pushAiCredential(params.config, params.hmacSecret, params.sandboxName, token, params.fetchImpl, models, pending);
-    } catch {
-        console.warn('[ai-credential] sync failed (non-fatal)', {
-            sandboxName: params.sandboxName,
-            error: 'sync_failed',
+        return await pushOwnedAiCredential({
+            config: params.config, hmacSecret: params.hmacSecret, sandboxName: params.sandboxName, token, fetchImpl: params.fetchImpl,
+            includedModels: params.includedModels, creditsPending: params.creditsPending,
         });
-        return { ok: false, error: 'sync_failed' };
+    } catch {
+        return syncFailed(params.sandboxName);
     }
 }
 

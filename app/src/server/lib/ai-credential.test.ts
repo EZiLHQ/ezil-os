@@ -14,6 +14,7 @@ import {
     currentAccessToken,
     mintAiCredentialSignature,
     pushAiCredential,
+    pushOwnedAiCredential,
     readAccessTokenClaims,
     refreshAiPlans,
     syncAiCredential,
@@ -185,6 +186,65 @@ describe('syncAiCredential', () => {
             headers: new Headers(), supabase: async () => session(builderToken()), fetchImpl, includedModels })).toMatchObject({ skipped: 'not_configured' });
         expect(includedModels).not.toHaveBeenCalled();
         expect(fetchImpl).not.toHaveBeenCalled();
+    });
+});
+
+describe('pushOwnedAiCredential (a token already the owner\'s, e.g. the Universe profile route\'s mint)', () => {
+    const signedBodies = () => {
+        const bodies: Record<string, unknown>[] = [];
+        const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+            const headers = init.headers as Record<string, string>;
+            const ts = Number(/^t=(\d+),/.exec(headers['x-ezil-signature']!)![1]);
+            expect(headers['x-ezil-signature']).toBe(mintAiCredentialSignature(SECRET, SANDBOX, init.body as string, ts));
+            bodies.push(JSON.parse(init.body as string));
+            return new Response(JSON.stringify({ ok: true, stored: true }), { status: 200 });
+        });
+        return { bodies, fetchImpl: fetchImpl as unknown as typeof fetch, calls: fetchImpl };
+    };
+
+    it('P1: a token without ezil_role is skipped as no_ezil_role and reads neither the plan nor pending credits', async () => {
+        const includedModels = vi.fn(async () => ['gemini-3.8-flash']);
+        const creditsPending = vi.fn(async () => true);
+        const { fetchImpl, calls } = signedBodies();
+        expect(await pushOwnedAiCredential({ config: CONFIG, hmacSecret: SECRET, sandboxName: SANDBOX, token: jwt({ sub: USER, exp: inAnHour() }),
+            fetchImpl, includedModels, creditsPending })).toEqual({ ok: false, skipped: 'no_ezil_role' });
+        expect(await pushOwnedAiCredential({ config: { ...CONFIG, isConfigured: false }, hmacSecret: SECRET, sandboxName: SANDBOX, token: builderToken(),
+            fetchImpl, includedModels, creditsPending })).toEqual({ ok: false, skipped: 'not_configured' });
+        expect(includedModels).not.toHaveBeenCalled();
+        expect(creditsPending).not.toHaveBeenCalled();
+        expect(calls).not.toHaveBeenCalled();
+    });
+
+    it('P2: an unknown plan (undefined) is left out of the signed body; a known one is signed in', async () => {
+        const token = builderToken();
+        const { bodies, fetchImpl } = signedBodies();
+        expect(await pushOwnedAiCredential({ config: CONFIG, hmacSecret: SECRET, sandboxName: SANDBOX, token, fetchImpl,
+            includedModels: async () => undefined })).toEqual({ ok: true, stored: true });
+        await pushOwnedAiCredential({ config: CONFIG, hmacSecret: SECRET, sandboxName: SANDBOX, token, fetchImpl, includedModels: async () => ['gemini-3.8-flash'] });
+        expect(bodies).toEqual([{ accessToken: token }, { accessToken: token, includedModels: ['gemini-3.8-flash'] }]);
+    });
+
+    it('P3: a pending-credit read that rejects signs explicit null', async () => {
+        const token = builderToken();
+        const { bodies, fetchImpl } = signedBodies();
+        await pushOwnedAiCredential({ config: CONFIG, hmacSecret: SECRET, sandboxName: SANDBOX, token, fetchImpl,
+            creditsPending: async () => { throw new Error('receipts down'); } });
+        expect(bodies).toEqual([{ accessToken: token, creditsPending: null }]);
+    });
+
+    it('P4: readers that throw synchronously never throw out: unknown plan, null pending, and the push still goes', async () => {
+        const token = builderToken();
+        const { bodies, fetchImpl } = signedBodies();
+        const result = await pushOwnedAiCredential({ config: CONFIG, hmacSecret: SECRET, sandboxName: SANDBOX, token, fetchImpl,
+            includedModels: () => { throw new Error('sync plan'); }, creditsPending: () => { throw new Error('sync pending'); } });
+        expect(result).toEqual({ ok: true, stored: true });
+        expect(bodies).toEqual([{ accessToken: token, creditsPending: null }]);
+        // A transport that throws is a value, never an exception.
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        expect(await pushOwnedAiCredential({ config: CONFIG, hmacSecret: SECRET, sandboxName: SANDBOX, token,
+            fetchImpl: (() => { throw new Error('boom'); }) as unknown as typeof fetch })).toEqual({ ok: false, error: 'push_failed' });
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(token);
+        warn.mockRestore();
     });
 });
 
