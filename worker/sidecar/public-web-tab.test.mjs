@@ -220,7 +220,7 @@ function fakeSurface (site) {
                         ? { ...item, fields: item.fields.map(([name, value]) => [name, value === SLOT ? arg.sentinel : value]) } : item)) }) };
                 },
                 async bringToFront () {},
-                async screenshot (options) { shots.push(options); return typeof screenshot === 'function' ? screenshot() : screenshot; },
+                async screenshot (options) { shots.push(options); return typeof screenshot === 'function' ? screenshot(options) : screenshot; },
                 locator: selector => ({ selector }),
                 once () {},
             };
@@ -337,9 +337,20 @@ test('refs belong to one handle; a click or GET submit navigates through the sam
     assert.equal(shots[0].type, 'jpeg'); assert.equal(shots[0].quality, 36); assert.equal(shots[0].fullPage, undefined);
     assert.match(shots[0].mask[0].selector, /input.*textarea.*iframe/);
     assert.deepEqual(await read(results.browserSessionId), results);
+    // A dense page steps the quality down until it fits: 36, then 24, then 14, same handle, no navigation.
+    shots.length = 0;
+    setShot(options => options.quality === 14 ? Buffer.from([0xff, 0xd8, 0x00, 0xff, 0xd9]) : Buffer.alloc(60_001));
+    const dense = await send({ binding, browserSessionId: results.browserSessionId, action: { kind: 'capture_public_page' } });
+    assert.deepEqual(shots.map(shot => shot.quality), [36, 24, 14]);
+    assert.deepEqual(dense.image, { mime: 'image/jpeg', data: '/9gA/9k=' });
+    assert.equal(dense.browserSessionId, results.browserSessionId);
+    assert.equal(visits.length, count);
+    // Still too large at the lowest step: refused, never sent oversized.
+    shots.length = 0;
     setShot(Buffer.alloc(60_001));
     assert.deepEqual(await send({ binding, browserSessionId: results.browserSessionId, action: { kind: 'capture_public_page' } }),
         { ok: false, error: 'browser_unavailable' });
+    assert.deepEqual(shots.map(shot => shot.quality), [36, 24, 14]);
     assert.deepEqual(await read(results.browserSessionId), results);
     // A navigation that starts while a capture waits on its screenshot revokes that capture's handle.
     let release;
@@ -572,8 +583,11 @@ test('real Chromium lists only same-origin links and GET fields, then clicks, su
 
         const noise = await send(act(docs.browserSessionId, { kind: 'open_public_url', url: 'http://first.example.org/noise' }));
         assert.equal(noise.ok, true);
-        assert.deepEqual(await send({ binding, browserSessionId: noise.browserSessionId, action: { kind: 'capture_public_page' } }),
-            { ok: false, error: 'browser_unavailable' });
+        // A dense page is too large at the first quality; the capture steps down and still fits the frame limit.
+        const dense = await send({ binding, browserSessionId: noise.browserSessionId, action: { kind: 'capture_public_page' } });
+        assert.equal(dense.ok, true);
+        assert.equal(dense.browserSessionId, noise.browserSessionId);
+        assert.ok(Buffer.from(dense.image.data, 'base64').length <= 60_000);
         assert.equal((await send({ binding, browserSessionId: noise.browserSessionId, action: { kind: 'read_public_page' } })).ok, true);
         // Named controls cannot shadow the form's action, method or elements: the real GET action is used.
         const again = await send(act(noise.browserSessionId, { kind: 'open_public_url', url: 'http://first.example.org/home' }));
