@@ -48,7 +48,10 @@ export interface StartRow {
     status: StartStatus;
     updatedAt: string;
     reason: string | null;
-    /** Only while an admitted Cloudflare wake is in flight: its internal reason stays masked, this carries the fact. */
+    /**
+     * Any Cloudflare wake still in flight (starting + the masked internal reason). Only an explicit editor start reads it as
+     * admitted: such a row exists only after its editor grant, and the start digest binds `forEditor` to the key.
+     */
     wakeDispatched?: true;
 }
 
