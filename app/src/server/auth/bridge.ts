@@ -6,6 +6,7 @@ import { createClient } from '@/utils/supabase/server';
 import { Auth0Error, type Auth0Identity } from './auth0';
 import { enrollAiMember } from './ai-enrollment';
 import { createVerifiedAuth0Account, withBrowserAuth0AccountLock } from './auth0-account';
+import { redeemLinkedSession } from './linked-session';
 import { createAdminClient } from './supabase-admin';
 
 /**
@@ -85,15 +86,7 @@ export async function bridgeAuth0Identity(identity: Auth0Identity): Promise<void
     // Enrollment is best effort (coded `ai-enroll` log); it never replaces the link or OTP
     // checks below. On success it also wakes this user's outbox rows waiting on the account.
     await enrollAiMember(user.id, identity.sub);
-    const { data, error } = await admin.generateLink({ type: 'magiclink', email });
-    if (error || !data?.properties?.hashed_token || data.user?.id !== user.id
-        || data.user.app_metadata.auth0_sub !== identity.sub) throw new Auth0Error('session_failed');
     // generateLink does not send mail. Redeem only on the normal SSR client so
     // its setAll writes the existing Supabase cookies consumed by ctx.user.
-    const supabase = await createClient();
-    const result = await supabase.auth.verifyOtp({ type: 'magiclink', token_hash: data.properties.hashed_token });
-    if (result.error || !result.data.session || result.data.user?.id !== user.id) {
-        await supabase.auth.signOut({ scope: 'local' });
-        throw new Auth0Error('session_failed');
-    }
+    await redeemLinkedSession(admin, createClient, { userId: user.id, email, sub: identity.sub });
 }

@@ -2,7 +2,7 @@ import 'server-only';
 
 import { createClient } from '@supabase/supabase-js';
 
-import { Auth0Error } from './auth0';
+import { Auth0Error } from './auth0-error';
 
 /** Never persisted or exposed to a browser; only used after OIDC verification. */
 export function createAdminClient({ timeoutMs }: { timeoutMs?: number } = {}) {

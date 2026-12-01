@@ -7,6 +7,7 @@ import { gitAuthorFromVerifiedClaims, type GitAuthor } from '../git/author';
 
 import { safeReturnUrl } from '@/utils/constants';
 
+import { Auth0Error } from './auth0-error';
 import { AUTH0_ISSUER } from './issuer';
 
 export { AUTH0_ISSUER };
@@ -14,14 +15,7 @@ export const AUTH0_COOKIE = '__Host-ezil-auth0';
 export const AUTH0_COOKIE_OPTIONS = { httpOnly: true, secure: true, sameSite: 'lax', path: '/' } as const;
 const TEN_MINUTES = 600_000;
 
-type ErrorCode = 'auth0_disabled' | 'invalid_transaction' | 'state_mismatch' | 'token_exchange_failed'
-    | 'invalid_id_token' | 'email_unverified' | 'account_conflict' | 'session_failed' | 'auth0_failed'
-    /** A silent refresh for an embedded assignment answered for another account (`assignment/work-return`). */
-    | 'assignment_account';
-
-export class Auth0Error extends Error {
-    constructor(readonly code: ErrorCode) { super(code); }
-}
+export { Auth0Error };
 
 export function auth0Enabled(): boolean {
     return Boolean(process.env.AUTH0_CLIENT_ID?.trim() && process.env.AUTH0_SECRET_ID?.trim());
