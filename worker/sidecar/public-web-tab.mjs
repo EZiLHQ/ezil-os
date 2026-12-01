@@ -11,6 +11,7 @@ const UNSAFE_TEXT = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u;
 const LIFE = 120_000;
 const ELEMENT_LIMIT = 16;
 const IMAGE_CHARS = Math.ceil(FRAME_LIMIT / 3) * 4;
+const CAPTURE_QUALITIES = [36, 24, 14];
 const fail = error => ({ ok: false, error });
 const failureCodes = new Set(['browser_action_unavailable', 'browser_action_uncertain', 'browser_action_pending',
     'browser_action_conflict', 'browser_element_unavailable', 'browser_page_unavailable', 'browser_session_stale',
@@ -293,8 +294,13 @@ export function createPublicWebTabs (surface, { now = Date.now, makeProxy = crea
         const id = tab.id;
         const fields = await tab.page.evaluate(describeDocument, { expected: tab.href, collect: false });
         if (!fields || tab.id !== id) return fail('browser_session_stale');
-        const image = await maskedViewportJpeg(tab.page);
-        if (tab.id !== id || tab.page.url() !== tab.href || tab.expires <= now() || Date.now() >= deadline) return fail('browser_session_stale');
+        // A dense page (a 1280x720 encyclopedia article is ~77 KB at 36) steps the quality down until it fits.
+        let image = null;
+        for (const quality of CAPTURE_QUALITIES) {
+            image = await maskedViewportJpeg(tab.page, quality);
+            if (tab.id !== id || tab.page.url() !== tab.href || tab.expires <= now() || Date.now() >= deadline) return fail('browser_session_stale');
+            if (!image || image.length === 0 || image.length <= FRAME_LIMIT) break;
+        }
         if (!image || image.length === 0 || image.length > FRAME_LIMIT) return fail('browser_unavailable');
         return publicWebPayload({ ok: true, observed: 'public_page', browserSessionId: tab.id,
             expiresAt: new Date(tab.expires).toISOString(), url: url.origin + url.pathname, title: fields.title,

@@ -121,9 +121,9 @@ export async function discardRefs (refs) {
 }
 
 /** The visible viewport only, or null. The caller enforces FRAME_LIMIT on the decoded bytes. */
-export function maskedViewportJpeg (page) {
+export function maskedViewportJpeg (page, quality = 36) {
     return page.screenshot({
-        type: 'jpeg', quality: 36, scale: 'css', caret: 'hide', timeout: 1800,
+        type: 'jpeg', quality, scale: 'css', caret: 'hide', timeout: 1800,
         // Suppress editable values and every embedded application's pixels, regardless of origin.
         mask: [page.locator('input, textarea, [contenteditable], select, iframe, object, embed')],
         maskColor: '#64748b',
