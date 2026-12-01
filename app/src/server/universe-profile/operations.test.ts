@@ -9,6 +9,9 @@ const COMPUTER = '00000000-0000-4000-8000-0000000000c1';
 const SESSION = '00000000-0000-4000-8000-0000000000s1'.replace('s', 'a');
 const OPERATION = '00000000-0000-4000-8000-0000000000o1'.replace('o', 'b');
 const KEY = '00000000-0000-4000-8000-0000000000k1'.replace('k', 'd');
+const NOW = '2026-12-01T22:00:00.000Z';
+/** The model object of a chat answer that neither asked for nor learned a model. */
+const NO_MODEL = { requested: null, actual: null, requestedLabel: null, actualLabel: null, engine: null };
 
 function deps(answers: Record<string, unknown>, overrides: Partial<OperationDeps> = {}) {
     const call = vi.fn(async (procedure: string) => {
@@ -18,7 +21,7 @@ function deps(answers: Record<string, unknown>, overrides: Partial<OperationDeps
         return typeof answer === 'function' ? (answer as () => unknown)() : answer;
     });
     const value: OperationDeps = {
-        call, osOrigin: 'https://os-staging.ezil.work',
+        call, osOrigin: 'https://os-staging.ezil.work', now: () => new Date(NOW),
         browserOpen: vi.fn(async () => ({ status: 200, body: { ok: true, runId: KEY, finalUrl: 'https://universe-staging.ezil.work/builder/profile-builder', title: 'Profile', httpStatus: 200, elapsedMs: 10 } })),
         browserProfileOpen: vi.fn(async () => ({ status: 200, body: { ok: true, browserSessionId: 'a'.repeat(43), expiresAt: '2026-11-29T16:00:00.000Z', observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' } })),
         browserObserve: vi.fn(async () => ({ status: 200, body: { ok: true, browserSessionId: 'a'.repeat(43), expiresAt: '2026-11-29T16:00:00.000Z', observed: 'profile_builder', profileHeadingVisible: true, universeIdentity: 'unverified' } })),
@@ -42,10 +45,10 @@ describe('Universe profile operations', () => {
     it('forwards only an explicit editor request to computer.start, beside (never inside) the procedure input', async () => {
         const { value, call } = deps({ 'computer.start': { computerId: COMPUTER, status: 'running', reason: null } });
         expect(await runOperation('computer.start', { computerId: COMPUTER }, KEY, value))
-            .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null } });
+            .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null, statusAt: NOW } });
         expect(call).toHaveBeenLastCalledWith('computer.start', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY });
         expect(await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value))
-            .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null, editorAdmission: 'admitted' } });
+            .toEqual({ status: 200, body: { computerId: COMPUTER, status: 'running', reason: null, editorAdmission: 'admitted', statusAt: NOW } });
         expect(call).toHaveBeenLastCalledWith('computer.start', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY }, { forEditor: true });
         const input = OPERATIONS['computer.start'].input;
         expect(input.safeParse({ computerId: COMPUTER, forEditor: true }).success).toBe(true);
@@ -76,7 +79,7 @@ describe('Universe profile operations', () => {
             [{ status: 'starting', reason: null }, 'pending']] as const) {
             const { value } = deps({ 'computer.start': { computerId: COMPUTER, ...row } });
             expect((await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value)).body)
-                .toEqual({ computerId: COMPUTER, status: 'starting', reason: null, editorAdmission: expected });
+                .toEqual({ computerId: COMPUTER, status: 'starting', reason: null, editorAdmission: expected, statusAt: NOW });
         }
         for (const [reason, kind] of [['editor_host_unsupported', 'await_computer_update'], ['editor_runtime_upgrade_pending', 'await_fresh_start'],
             ['editor_owner_restart_required', 'owner_stop_then_start']]) {
@@ -324,7 +327,7 @@ describe('AI credential hooks (the route renews the builder\'s own computer\'s c
         await new Promise(resolve => setTimeout(resolve, 5));
         expect(call).not.toHaveBeenCalled();
         release();
-        expect(await sending).toEqual({ status: 200, body: { operationId: OPERATION, status: 'queued', reason: null } });
+        expect(await sending).toEqual({ status: 200, body: { operationId: OPERATION, status: 'queued', reason: null, model: NO_MODEL, statusAt: NOW } });
         expect(aiCredential.beforeSend.mock.invocationCallOrder[0]).toBeLessThan(call.mock.invocationCallOrder[0]!);
         expect(call).toHaveBeenCalledExactlyOnceWith('agentSession.send', 'mutation', { sessionId: SESSION, text: 'hi', idempotencyKey: KEY });
     });
@@ -464,5 +467,137 @@ describe('AI credential hooks (the route renews the builder\'s own computer\'s c
         const throwing = { ...hooks(), afterChatResult: vi.fn(() => { throw new Error('hook'); }) };
         expect(await runOperation('editor.chat.result', input, null, deps(answer('running'), { aiCredential: throwing }).value))
             .toEqual(await runOperation('editor.chat.result', input, null, deps(answer('running')).value));
+    });
+});
+
+describe('The requested Code model (Profile Assistant to Code: accepted only if offered, reported, never a silent fallback)', () => {
+    const QWEN = 'ezil/qwen.qwen3-coder-next';
+    const KIMI = 'ezil/us.moonshotai.kimi-k3';
+    const CATALOG = { catalog: 'available', observedAt: NOW, models: [
+        { id: QWEN, label: 'Qwen3 Coder Next', engine: 'ezil-chat', efforts: [], defaultEffort: null, configuredEffort: null },
+        { id: KIMI, label: 'Kimi K3 (no streaming)', engine: 'ezil-chat', efforts: [], defaultEffort: null, configuredEffort: null },
+    ] };
+    const OFFERED = [{ id: QWEN, label: 'Qwen3 Coder Next', engine: 'ezil-chat' }, { id: KIMI, label: 'Kimi K3 (no streaming)', engine: 'ezil-chat' }];
+    const UNAVAILABLE = { catalog: 'unavailable', observedAt: NOW, models: [], reason: 'The editor on this computer has not reported its models yet, so EZiL OS cannot list them.' };
+    const qwen = { requested: QWEN, actual: QWEN, requestedLabel: 'Qwen3 Coder Next', actualLabel: 'Qwen3 Coder Next', engine: 'ezil-chat' };
+    const created = (status: string, reason: string | null, effective: string | null) => ({ id: KEY, kind: 'create', status, reason,
+        sessionId: status === 'applied' ? SESSION : null, computerId: COMPUTER, expiresAt: null,
+        requested: { model: null, effort: null }, effective: status === 'applied' ? { model: effective, effort: null, observedAt: NOW, source: 'runtime' } : null });
+    const settings = (model: string | null) => ({ sessionId: SESSION, computerId: COMPUTER, status: 'idle', bridge: 'connected',
+        settings: model === null ? null : { model, effort: null, effortSupported: false, observedAt: NOW, source: 'runtime' } });
+    const send = (selectedModelId?: string) => ({ id: OPERATION, sessionId: SESSION, kind: 'send', status: 'queued', ...(selectedModelId ? { selectedModelId } : {}) });
+    const operation = (status: string, selectedModelId?: string) => ({ id: OPERATION, sessionId: SESSION, kind: 'send', status, replyText: 'hello',
+        ...(selectedModelId ? { selectedModelId } : {}) });
+    const session = { id: SESSION, computerId: COMPUTER };
+
+    it('takes an optional catalog id on open, send and result, never free text', () => {
+        for (const [op, base] of [['editor.chat.open', { computerId: COMPUTER }], ['editor.chat.send', { sessionId: SESSION, text: 'hi' }],
+            ['editor.chat.result', { sessionId: SESSION, operationId: OPERATION }]] as const) {
+            const input = OPERATIONS[op].input;
+            expect(input.safeParse(base).success).toBe(true);
+            expect(input.safeParse({ ...base, model: QWEN }).success).toBe(true);
+            for (const model of ['', 'x'.repeat(257), 'a\nb', 'a‮b', 7, null]) expect(input.safeParse({ ...base, model }).success).toBe(false);
+        }
+    });
+
+    it('opens with the requested model only through agentSession.create, which refuses one the editor does not offer', async () => {
+        const { value, call } = deps({ 'agentSession.create': created('applied', 'ephemeral_until_first_send', QWEN), 'agentSession.models': CATALOG });
+        expect(await runOperation('editor.chat.open', { computerId: COMPUTER, model: QWEN }, KEY, value)).toEqual({ status: 200, body: {
+            sessionId: SESSION, status: 'applied', reason: 'ephemeral_until_first_send', expiresAt: null, model: qwen } });
+        expect(call).toHaveBeenCalledWith('agentSession.create', 'mutation', { computerId: COMPUTER, model: QWEN, idempotencyKey: KEY });
+        // Accepted, not yet applied: nothing is known about the editor's model yet.
+        const accepted = deps({ 'agentSession.create': created('accepted', null, null), 'agentSession.models': CATALOG });
+        expect((await runOperation('editor.chat.open', { computerId: COMPUTER, model: QWEN }, KEY, accepted.value)).body)
+            .toMatchObject({ status: 'accepted', model: { ...qwen, actual: null, actualLabel: null, engine: null } });
+        // No model asked: the editor's default, and the reply still says which model that is.
+        const plain = deps({ 'agentSession.create': created('applied', null, KIMI), 'agentSession.models': CATALOG });
+        expect((await runOperation('editor.chat.open', { computerId: COMPUTER }, KEY, plain.value)).body).toMatchObject({
+            model: { requested: null, actual: KIMI, requestedLabel: null, actualLabel: 'Kimi K3 (no streaming)', engine: 'ezil-chat' } });
+        expect(plain.call).toHaveBeenCalledWith('agentSession.create', 'mutation', { computerId: COMPUTER, idempotencyKey: KEY });
+    });
+
+    it('answers a model the editor does not offer with model_unavailable and the offered list, never a fallback chat', async () => {
+        const aiCredential = { afterEditorStart: vi.fn(), afterEditorStatus: vi.fn(), afterChatOpen: vi.fn(), beforeSend: vi.fn(async () => undefined), afterChatResult: vi.fn() };
+        const { value } = deps({ 'agentSession.create': created('rejected', 'model_not_offered', null), 'agentSession.models': CATALOG }, { aiCredential });
+        expect(await runOperation('editor.chat.open', { computerId: COMPUTER, model: 'ezil/claude-code' }, KEY, value)).toEqual({ status: 409, body: {
+            error: { code: 'model_unavailable', retryable: false, reason: 'model_not_offered', requested: 'ezil/claude-code', available: OFFERED } } });
+        // The catalog is not in yet (or stale): a new key may succeed shortly; the list says nothing it cannot prove.
+        const pending = deps({ 'agentSession.create': created('rejected', 'catalog_unavailable', null), 'agentSession.models': UNAVAILABLE }, { aiCredential });
+        expect(await runOperation('editor.chat.open', { computerId: COMPUTER, model: QWEN }, KEY, pending.value)).toEqual({ status: 409, body: {
+            error: { code: 'model_unavailable', retryable: true, reason: 'catalog_unavailable', requested: QWEN, available: [] } } });
+        // A failed catalog read never hides the refusal.
+        const broken = deps({ 'agentSession.create': created('rejected', 'model_not_offered', null) }, { aiCredential });
+        expect((await runOperation('editor.chat.open', { computerId: COMPUTER, model: QWEN }, KEY, broken.value)).body)
+            .toMatchObject({ error: { code: 'model_unavailable', available: [] } });
+        expect(aiCredential.afterChatOpen).not.toHaveBeenCalled();
+        // Any other answer is the create's own, as before.
+        const other = deps({ 'agentSession.create': created('rejected', 'editor_controls_unsupported', null) });
+        expect(await runOperation('editor.chat.open', { computerId: COMPUTER, model: QWEN }, KEY, other.value)).toMatchObject({
+            status: 200, body: { status: 'rejected', reason: 'editor_controls_unsupported', model: { requested: QWEN, actual: null } } });
+    });
+
+    it('never answers an applied chat on another (or an unreported) model as opened', async () => {
+        for (const effective of [KIMI, null]) {
+            const aiCredential = { afterEditorStart: vi.fn(), afterEditorStatus: vi.fn(), afterChatOpen: vi.fn(), beforeSend: vi.fn(async () => undefined), afterChatResult: vi.fn() };
+            const { value } = deps({ 'agentSession.create': created('applied', null, effective), 'agentSession.models': CATALOG }, { aiCredential });
+            expect(await runOperation('editor.chat.open', { computerId: COMPUTER, model: QWEN }, KEY, value)).toEqual({ status: 409, body: {
+                error: { code: 'model_mismatch', retryable: false, requested: QWEN, actual: effective, sessionId: SESSION } } });
+            expect(aiCredential.afterChatOpen).not.toHaveBeenCalled();
+        }
+    });
+
+    it('sends only while the editor reports the requested model on that pane, and sends nothing otherwise', async () => {
+        const { value, call } = deps({ 'agentSession.settings': settings(QWEN), 'agentSession.send': send(QWEN), 'agentSession.models': CATALOG });
+        expect(await runOperation('editor.chat.send', { sessionId: SESSION, text: 'hi', model: QWEN }, KEY, value)).toEqual({ status: 200, body: {
+            operationId: OPERATION, status: 'queued', reason: null, model: qwen, statusAt: NOW } });
+        expect(call.mock.calls.map(([procedure]) => procedure)).toEqual(['agentSession.settings', 'agentSession.send', 'agentSession.models']);
+        expect(call).toHaveBeenCalledWith('agentSession.send', 'mutation', { sessionId: SESSION, text: 'hi', idempotencyKey: KEY });
+        for (const [current, code, retryable] of [[KIMI, 'model_mismatch', false], [null, 'model_unverified', true]] as const) {
+            const beforeSend = vi.fn(async () => undefined);
+            const refused = deps({ 'agentSession.settings': settings(current), 'agentSession.send': send(QWEN) },
+                { aiCredential: { afterEditorStart: vi.fn(), afterEditorStatus: vi.fn(), afterChatOpen: vi.fn(), beforeSend, afterChatResult: vi.fn() } });
+            expect(await runOperation('editor.chat.send', { sessionId: SESSION, text: 'hi', model: QWEN }, KEY, refused.value)).toEqual({ status: 409, body: {
+                error: { code, retryable, requested: QWEN, actual: current } } });
+            expect(refused.call.mock.calls.map(([procedure]) => procedure)).toEqual(['agentSession.settings']);
+            expect(beforeSend).not.toHaveBeenCalled();
+        }
+        // Without a requested model nothing extra is read before the send; the editor's report is still returned.
+        const plain = deps({ 'agentSession.send': send(KIMI), 'agentSession.get': session, 'agentSession.models': CATALOG });
+        expect((await runOperation('editor.chat.send', { sessionId: SESSION, text: 'hi' }, KEY, plain.value)).body).toMatchObject({
+            model: { requested: null, actual: KIMI, actualLabel: 'Kimi K3 (no streaming)', engine: 'ezil-chat' } });
+        expect(plain.call.mock.calls[0]![0]).toBe('agentSession.send');
+    });
+
+    it('never shows a reply as the requested model\'s unless the editor reported that model for the send', async () => {
+        const input = { sessionId: SESSION, operationId: OPERATION, model: QWEN };
+        const matched = deps({ 'agentSession.operation': operation('completed', QWEN), 'agentSession.get': session, 'agentSession.models': CATALOG });
+        expect(await runOperation('editor.chat.result', input, null, matched.value)).toEqual({ status: 200, body: {
+            status: 'completed', final: true, reason: null, text: 'hello', model: qwen, statusAt: NOW } });
+        for (const [status, selected, final] of [['completed', KIMI, true], ['running', KIMI, false], ['completed', undefined, true],
+            ['finished_unverified', undefined, true], ['failed', undefined, true], ['cancelled', undefined, true]] as const) {
+            const afterChatResult = vi.fn();
+            const { value } = deps({ 'agentSession.operation': operation(status, selected), 'agentSession.get': session, 'agentSession.models': CATALOG },
+                { aiCredential: { afterEditorStart: vi.fn(), afterEditorStatus: vi.fn(), afterChatOpen: vi.fn(), beforeSend: vi.fn(async () => undefined), afterChatResult } });
+            expect(await runOperation('editor.chat.result', input, null, value)).toEqual({ status: 409, body: {
+                error: { code: 'model_mismatch', retryable: false, requested: QWEN, actual: selected ?? null, status, final } } });
+            expect(afterChatResult).not.toHaveBeenCalled();
+        }
+        // Not taken by the editor yet, or ended before it ran: no model to report, and the send's own status stands.
+        for (const status of ['queued', 'accepted', 'expired', 'rejected']) {
+            const { value } = deps({ 'agentSession.operation': operation(status), 'agentSession.get': session, 'agentSession.models': CATALOG });
+            expect(await runOperation('editor.chat.result', input, null, value)).toMatchObject({ status: 200,
+                body: { status, model: { requested: QWEN, actual: null, requestedLabel: 'Qwen3 Coder Next', actualLabel: null, engine: null } } });
+        }
+        // No model asked: the editor's report is returned as is, labelled from the catalog it attests now (null once it is not).
+        const plain = deps({ 'agentSession.operation': operation('completed', KIMI), 'agentSession.get': session, 'agentSession.models': UNAVAILABLE });
+        expect((await runOperation('editor.chat.result', { sessionId: SESSION, operationId: OPERATION }, null, plain.value)).body).toMatchObject({
+            text: 'hello', model: { requested: null, actual: KIMI, requestedLabel: null, actualLabel: null, engine: null } });
+    });
+
+    it('lists what the builder may ask for on editor.status: the attested catalog, or nothing', async () => {
+        expect((await runOperation('editor.status', { computerId: COMPUTER }, null, deps({ 'agentSession.models': CATALOG }).value)).body)
+            .toMatchObject({ ready: true, models: OFFERED });
+        expect((await runOperation('editor.status', { computerId: COMPUTER }, null, deps({ 'agentSession.models': UNAVAILABLE }).value)).body)
+            .toMatchObject({ ready: false, reason: UNAVAILABLE.reason, models: [] });
     });
 });

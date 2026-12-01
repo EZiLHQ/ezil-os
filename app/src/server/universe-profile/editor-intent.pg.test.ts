@@ -182,7 +182,13 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             method: 'POST', body,
             headers: { 'content-type': 'application/json', authorization: `EZiL-Universe-Presenter ${jws}`, ...(key ? { 'idempotency-key': key } : {}) },
         }));
-        return { status: response.status, body: await response.json() as Record<string, unknown> };
+        const json = await response.json() as Record<string, unknown>;
+        // OS's answer time differs per call (a replay too): checked here, then left out of each exact comparison.
+        if (Object.hasOwn(json, 'statusAt')) {
+            expect(new Date(String(json.statusAt)).toISOString()).toBe(json.statusAt);
+            delete json.statusAt;
+        }
+        return { status: response.status, body: json };
     };
     /** `computer.start` as the EZiL MCP calls it (delegated), or as the person's own session (cookie, as the SDK does). */
     const trpcStart = async (input: unknown, as: 'mcp' | 'cookie') => {

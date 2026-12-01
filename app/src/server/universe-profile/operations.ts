@@ -13,6 +13,8 @@ import { BROWSER_STAGING_OS, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_URL, profil
 import { parseBrowserTestUrl } from '../browser-open/contract';
 
 const uuid = z.string().uuid();
+/** A catalog model id the builder asks for, bounded as agentSession.create takes it (routers/agent-session.ts): never free text. */
+const modelId = z.string().min(1).max(256).regex(/^[^\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]+$/);
 
 export const OPERATIONS = {
     'computer.ensure': { mutating: true, input: z.object({}).strict() },
@@ -20,9 +22,10 @@ export const OPERATIONS = {
     // `forEditor`: the builder's explicit, signed request for the private workbench (universe-profile-agent-v1).
     'computer.start': { mutating: true, input: z.object({ computerId: uuid, forEditor: z.literal(true).optional() }).strict() },
     'editor.status': { mutating: false, input: z.object({ computerId: uuid }).strict() },
-    'editor.chat.open': { mutating: true, input: z.object({ computerId: uuid }).strict() },
-    'editor.chat.send': { mutating: true, input: z.object({ sessionId: uuid, text: z.string().min(1).max(16_384) }).strict() },
-    'editor.chat.result': { mutating: false, input: z.object({ sessionId: uuid, operationId: uuid }).strict() },
+    // `model`: the builder's requested catalog model, checked on every open, send and result (never a silent fallback).
+    'editor.chat.open': { mutating: true, input: z.object({ computerId: uuid, model: modelId.optional() }).strict() },
+    'editor.chat.send': { mutating: true, input: z.object({ sessionId: uuid, text: z.string().min(1).max(16_384), model: modelId.optional() }).strict() },
+    'editor.chat.result': { mutating: false, input: z.object({ sessionId: uuid, operationId: uuid, model: modelId.optional() }).strict() },
     'editor.chat.close': { mutating: true, input: z.object({ sessionId: uuid }).strict() },
     'browser.navigate': { mutating: true, input: z.object({
         computerId: uuid, url: z.string().min(1).max(2048), browserSessionId: sessionId.optional(),
@@ -73,11 +76,17 @@ export interface OperationDeps {
     /** This OS's own origin, for the readiness hand-off link. */
     osOrigin: string;
     aiCredential?: ProfileAiCredentialHooks;
+    /** OS's own clock for `statusAt` (tests fix it). */
+    now?: () => Date;
 }
 
 export interface OperationReply { status: number; body: unknown }
 
 const FINAL_OPERATION = new Set(['completed', 'finished_unverified', 'failed', 'rejected', 'refused_allowance', 'expired', 'cancelled', 'uncertain']);
+/** A send the editor ran: its model must have been reported, or the reply cannot be shown as the requested model's. */
+const RAN_OPERATION = new Set(['completed', 'finished_unverified', 'failed', 'cancelled']);
+/** agentSession.create's own refusals of a requested model (control-store.ts modelVerdict): nothing was created. */
+const MODEL_REFUSALS = new Set(['model_not_offered', 'catalog_unavailable']);
 export const MAX_RESULT_TEXT = 8_000;
 /** Navigation budget, so open + Worker hop stay inside Universe's 10 s client timeout. */
 export const BROWSER_OPEN_TIMEOUT_MS = 7_000;
@@ -123,6 +132,43 @@ const record = (value: unknown): Record<string, unknown> =>
     value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const text = (value: unknown) => (typeof value === 'string' ? value : null);
 const ok = (body: unknown): OperationReply => ({ status: 200, body });
+const statusAt = (deps: OperationDeps) => (deps.now ?? (() => new Date()))().toISOString();
+
+/** A model the editor offers this account, as `agentSession.models` attests it now. */
+export interface OfferedModel { id: string; label: string; engine: string }
+
+/** The editor's attested catalog for this computer, or none (unavailable, or the read failed): never a guess. */
+function offeredOf(catalog: Record<string, unknown>): OfferedModel[] {
+    if (catalog.catalog !== 'available' || !Array.isArray(catalog.models)) return [];
+    return catalog.models.map(record).filter(m => typeof m.id === 'string' && typeof m.label === 'string')
+        .map(m => ({ id: String(m.id), label: String(m.label), engine: typeof m.engine === 'string' ? m.engine : '' }));
+}
+
+async function offered(deps: OperationDeps, computerId: string): Promise<OfferedModel[]> {
+    try {
+        return offeredOf(record(await deps.call('agentSession.models', 'query', { computerId })));
+    } catch {
+        return [];
+    }
+}
+
+/**
+ * The requested and the editor-reported model of a chat answer. `actual` is the editor's own report of the pane's model
+ * (never proof from the model provider); labels and engine come from the catalog the editor attests now, null when unlisted.
+ */
+async function modelOf(deps: OperationDeps, computerId: () => Promise<string | null>, requested: string | null, actual: string | null) {
+    const catalog = requested === null && actual === null ? [] : await computerId().then(id => (id ? offered(deps, id) : []), () => []);
+    const listed = (id: string | null) => (id === null ? undefined : catalog.find(m => m.id === id));
+    return { requested, actual, requestedLabel: listed(requested)?.label ?? null, actualLabel: listed(actual)?.label ?? null,
+        engine: listed(actual)?.engine ?? null };
+}
+
+const modelRefusal = (code: 'model_unavailable' | 'model_mismatch' | 'model_unverified', retryable: boolean,
+    fields: Record<string, unknown>): OperationReply => ({ status: 409, body: { error: { code, retryable, ...fields } } });
+
+/** The session's computer, owner-scoped (`agentSession.get`), for the catalog labels only. */
+const sessionComputer = (deps: OperationDeps, sessionId: string) => async () =>
+    text(record(await deps.call('agentSession.get', 'query', { sessionId })).computerId);
 
 /** The tRPC error codes the procedures throw, onto the contract's error codes. */
 export function procedureFailure(error: unknown): OperationError {
@@ -201,6 +247,7 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({ computerId: String(row.computerId), status, reason,
                 ...(forEditor ? { editorAdmission: editorAdmissionOf(status, admissionReason) } : {}),
                 ...(next ? { nextAction: next } : {}),
+                statusAt: statusAt(deps),
             });
         }
         case 'editor.status': {
@@ -219,6 +266,8 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             }
             return ok({
                 computerId: input.computerId, editor: connected ? 'connected' : 'not_connected', ready, reason, observedAt: text(catalog.observedAt),
+                // What the builder may ask for by exact id: the attested catalog only, [] whenever it is not available.
+                models: offeredOf(catalog),
                 // The bridge is a one-time, owner-only Code setting (default off; docs/UNATTENDED-CODE.md): OS cannot and
                 // does not set it. Opening Code alone connects nothing while it is off.
                 nextAction: connected ? null : {
@@ -229,31 +278,72 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             });
         }
         case 'editor.chat.open': {
-            const row = await call(deps, 'agentSession.create', 'mutation', { computerId: input.computerId, idempotencyKey: key });
+            const computerId = String(input.computerId);
+            const requested = text(input.model);
+            // agentSession.create itself refuses a model the editor does not attest for this account, before anything is queued.
+            const row = await call(deps, 'agentSession.create', 'mutation',
+                { computerId, ...(requested === null ? {} : { model: requested }), idempotencyKey: key });
             const status = text(row.status);
+            const reason = text(row.reason);
+            if (requested !== null && status === 'rejected' && reason !== null && MODEL_REFUSALS.has(reason)) {
+                // A new key may succeed once the editor reports its catalog; this key replays the refusal.
+                return modelRefusal('model_unavailable', reason === 'catalog_unavailable', { reason, requested, available: await offered(deps, computerId) });
+            }
+            // What the editor reported it opened (control-sync.ts `effective_model`), only once it applied the create.
+            const actual = status === 'applied' ? text(record(row.effective).model) : null;
+            if (requested !== null && status === 'applied' && actual !== requested) {
+                // The chat exists on another (or an unreported) model: the caller closes it and never sends to it.
+                return modelRefusal('model_mismatch', false, { requested, actual, sessionId: text(row.sessionId) });
+            }
             // A chat the editor took (or is taking): its first send should not wait for a cold mint (./ai-credential.ts).
             if (status === 'accepted' || status === 'applied') {
-                try { deps.aiCredential?.afterChatOpen(String(input.computerId)); } catch { /* never in the op's way */ }
+                try { deps.aiCredential?.afterChatOpen(computerId); } catch { /* never in the op's way */ }
             }
-            return ok({ sessionId: text(row.sessionId), status, reason: text(row.reason), expiresAt: text(row.expiresAt) });
+            return ok({ sessionId: text(row.sessionId), status, reason, expiresAt: text(row.expiresAt),
+                model: await modelOf(deps, async () => computerId, requested, actual) });
         }
         case 'editor.chat.send': {
+            const sessionId = String(input.sessionId);
+            const requested = text(input.model);
+            let computerId: string | null = null;
+            if (requested !== null) {
+                // The pane's model as the connected editor last reported it (fresh, or null): a send never runs on another one.
+                const settings = await call(deps, 'agentSession.settings', 'query', { sessionId });
+                computerId = text(settings.computerId);
+                const current = text(record(settings.settings).model);
+                if (current === null) return modelRefusal('model_unverified', true, { requested, actual: null });
+                if (current !== requested) return modelRefusal('model_mismatch', false, { requested, actual: current });
+            }
             // The turn's model calls need the computer's AI credential: renewed first (bounded by the route), never in the way.
-            await Promise.resolve().then(() => deps.aiCredential?.beforeSend(String(input.sessionId))).catch(() => undefined);
-            const sent = await call(deps, 'agentSession.send', 'mutation', { sessionId: input.sessionId, text: input.text, idempotencyKey: key });
-            return ok({ operationId: String(sent.id), status: text(sent.status), reason: text(sent.reason) });
+            await Promise.resolve().then(() => deps.aiCredential?.beforeSend(sessionId)).catch(() => undefined);
+            const sent = await call(deps, 'agentSession.send', 'mutation', { sessionId, text: input.text, idempotencyKey: key });
+            const actual = text(sent.selectedModelId);
+            return ok({ operationId: String(sent.id), status: text(sent.status), reason: text(sent.reason),
+                model: await modelOf(deps, computerId ? async () => computerId : sessionComputer(deps, sessionId), requested, actual),
+                statusAt: statusAt(deps) });
         }
         case 'editor.chat.result': {
-            const operation = await call(deps, 'agentSession.operation', 'query', { operationId: input.operationId, replyForSession: input.sessionId });
-            if (operation.sessionId !== input.sessionId || operation.kind !== 'send') throw new OperationError(404, 'not_found');
-            const final = FINAL_OPERATION.has(String(operation.status));
+            const sessionId = String(input.sessionId);
+            const requested = text(input.model);
+            const operation = await call(deps, 'agentSession.operation', 'query', { operationId: input.operationId, replyForSession: sessionId });
+            if (operation.sessionId !== sessionId || operation.kind !== 'send') throw new OperationError(404, 'not_found');
+            const status = text(operation.status);
+            const final = FINAL_OPERATION.has(String(status));
+            // The pane's model the editor reported when it took the send (store.ts `selected_model_id`).
+            const actual = text(operation.selectedModelId);
+            if (requested !== null && (actual === null ? RAN_OPERATION.has(String(status)) : actual !== requested)) {
+                // Never shown as the requested model's reply: no text.
+                return modelRefusal('model_mismatch', false, { requested, actual, status, final });
+            }
             // A turn still queued or running keeps making model calls: its credential is renewed while Universe polls it.
             if (!final) {
-                try { deps.aiCredential?.afterChatResult(String(input.sessionId)); } catch { /* never in the op's way */ }
+                try { deps.aiCredential?.afterChatResult(sessionId); } catch { /* never in the op's way */ }
             }
             return ok({
-                status: text(operation.status), final, reason: text(operation.reason),
+                status, final, reason: text(operation.reason),
                 text: final && typeof operation.replyText === 'string' ? operation.replyText.slice(-MAX_RESULT_TEXT) : null,
+                model: await modelOf(deps, sessionComputer(deps, sessionId), requested, actual),
+                statusAt: statusAt(deps),
             });
         }
         case 'editor.chat.close': {
