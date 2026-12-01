@@ -48,6 +48,19 @@ export type ProcedureCall = (procedure: string, type: 'query' | 'mutation', inpu
 /** The existing browser receivers' JSON answer and HTTP status. */
 export interface ReceiverReply { status: number; body: unknown }
 
+/**
+ * The route's AI credential renewal for the builder's own computer (./ai-credential.ts). Each hook is told only an id the
+ * op's procedure has already proved is the builder's own, and none can change the op's reply, status or records.
+ */
+export interface ProfileAiCredentialHooks {
+    /** After an explicit editor start whose row is running or starting (the row proves the computer). Not awaited. */
+    afterEditorStart(computerId: string): void;
+    /** After `agentSession.models` (which checks ownership) answered for a connected editor. Not awaited. */
+    afterEditorStatus(computerId: string, ready: boolean): void;
+    /** Before a send is dispatched: awaited, its failures ignored; the route bounds how long it takes. */
+    beforeSend(sessionId: string): Promise<void>;
+}
+
 export interface OperationDeps {
     call: ProcedureCall;
     browserOpen: (computerId: string, input: { requestId: string; url: string; timeoutMs: number }) => Promise<ReceiverReply>;
@@ -55,6 +68,7 @@ export interface OperationDeps {
     browserObserve: (computerId: string, input: { browserSessionId?: string }) => Promise<ReceiverReply>;
     /** This OS's own origin, for the readiness hand-off link. */
     osOrigin: string;
+    aiCredential?: ProfileAiCredentialHooks;
 }
 
 export interface OperationReply { status: number; body: unknown }
@@ -174,6 +188,9 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             const status = text(row.status);
             const reason = text(row.reason);
             const next = reason === null ? undefined : EDITOR_NEXT_ACTION[reason];
+            if (forEditor && (status === 'running' || status === 'starting') && typeof row.computerId === 'string') {
+                try { deps.aiCredential?.afterEditorStart(row.computerId); } catch { /* never in the op's way */ }
+            }
             return ok({ computerId: String(row.computerId), status, reason,
                 ...(forEditor ? { editorAdmission: editorAdmissionOf(status, reason) } : {}),
                 ...(next ? { nextAction: next } : {}),
@@ -188,6 +205,11 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             const ready = catalog.catalog === 'available';
             const reason = ready ? null : text(catalog.reason);
             const connected = ready || !(reason ?? NO_EDITOR_ANSWER).startsWith(NO_EDITOR_ANSWER);
+            // A connected editor reads its catalog with the computer's own AI credential, so one that expired (or was
+            // never pushed) keeps it not ready until something renews it: this check does, throttled (./ai-credential.ts).
+            if (connected) {
+                try { deps.aiCredential?.afterEditorStatus(String(input.computerId), ready); } catch { /* never in the op's way */ }
+            }
             return ok({
                 computerId: input.computerId, editor: connected ? 'connected' : 'not_connected', ready, reason, observedAt: text(catalog.observedAt),
                 // The bridge is a one-time, owner-only Code setting (default off; docs/UNATTENDED-CODE.md): OS cannot and
@@ -204,6 +226,8 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             return ok({ sessionId: text(row.sessionId), status: text(row.status), reason: text(row.reason), expiresAt: text(row.expiresAt) });
         }
         case 'editor.chat.send': {
+            // The turn's model calls need the computer's AI credential: renewed first (bounded by the route), never in the way.
+            await Promise.resolve().then(() => deps.aiCredential?.beforeSend(String(input.sessionId))).catch(() => undefined);
             const sent = await call(deps, 'agentSession.send', 'mutation', { sessionId: input.sessionId, text: input.text, idempotencyKey: key });
             return ok({ operationId: String(sent.id), status: text(sent.status), reason: text(sent.reason) });
         }

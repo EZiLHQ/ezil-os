@@ -24,7 +24,8 @@ export interface EndpointDeps {
     verify: (header: string | null, raw: Uint8Array, op: string, idempotencyKey: string | null) => Promise<PresenterOutcome>;
     /** The OS account id for this verified subject, or null: never a guess. */
     resolveAccount: (subject: string, verifiedEmail: string | null) => Promise<string | null>;
-    operations: (userId: string, jti: string) => OperationDeps;
+    /** `subject`: this request's verified presenter subject (the builder's EZiL ID), for the AI credential renewal only. */
+    operations: (userId: string, jti: string, subject: string) => OperationDeps;
     audit?: (line: Record<string, unknown>) => void;
 }
 
@@ -79,7 +80,7 @@ export async function handleProfileTools(request: Request, deps: EndpointDeps): 
     if (!userId) return fail(403, 'not_allowed');
 
     try {
-        const result = await runOperation(name, input.data as Record<string, unknown>, key, deps.operations(userId, presented.jti));
+        const result = await runOperation(name, input.data as Record<string, unknown>, key, deps.operations(userId, presented.jti, presented.subject));
         return reply(result, result.status === 200 ? 'ok' : 'refused');
     } catch (error) {
         if (error instanceof OperationError) return fail(error.status, error.code, error.retryable, error.reason);

@@ -42,7 +42,8 @@ describe('Universe profile tools endpoint', () => {
         expect(response.headers.get('x-request-id')).toMatch(/^[0-9a-f-]{36}$/);
         expect(await response.json()).toEqual({ sessionId: SESSION, status: 'closed', closed: true, reason: null });
         expect(value.resolveAccount).toHaveBeenCalledWith('auth0|builder', null);
-        expect(value.operations).toHaveBeenCalledWith('user-1', 'j');
+        // The presenter's verified subject, for the AI credential renewal; never anything from the body.
+        expect(value.operations).toHaveBeenCalledWith('user-1', 'j', 'auth0|builder');
         expect(call).toHaveBeenCalledWith('agentSession.close', 'mutation', { sessionId: SESSION, idempotencyKey: KEY });
     });
 
@@ -113,5 +114,21 @@ describe('Universe profile tools endpoint', () => {
         const { value, call } = deps({ resolveAccount: async () => null });
         expect((await handleProfileTools(request(close, { 'idempotency-key': KEY }), value)).status).toBe(403);
         expect(call).not.toHaveBeenCalled();
+    });
+
+    it('builds no operations (so no AI credential hook) for any refusal before the op', async () => {
+        const cases: [Partial<EndpointDeps>, unknown, Record<string, string>, number][] = [
+            [{ enabled: false }, close, { 'idempotency-key': KEY }, 404],
+            [{}, { op: 'computer.delete', input: {} }, { 'idempotency-key': KEY }, 400],
+            [{ verify: async () => ({ kind: 'rejected', code: 'subject_mismatch', detail: 'x' }) }, close, { 'idempotency-key': KEY }, 403],
+            [{}, { op: 'editor.chat.close', input: { sessionId: 'not-a-uuid' } }, { 'idempotency-key': KEY }, 400],
+            [{ resolveAccount: async () => null }, close, { 'idempotency-key': KEY }, 403],
+            [{ resolveAccount: async () => { throw new Error('db down'); } }, close, { 'idempotency-key': KEY }, 503],
+        ];
+        for (const [overrides, body, headers, status] of cases) {
+            const { value } = deps(overrides);
+            expect((await handleProfileTools(request(body, headers), value)).status, JSON.stringify(body)).toBe(status);
+            expect(value.operations).not.toHaveBeenCalled();
+        }
     });
 });

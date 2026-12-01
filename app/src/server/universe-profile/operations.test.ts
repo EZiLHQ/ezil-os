@@ -293,3 +293,116 @@ describe('Universe profile operations', () => {
     });
 
 });
+
+describe('AI credential hooks (the route renews the builder\'s own computer\'s credential)', () => {
+    const hooks = () => ({
+        afterEditorStart: vi.fn((_computerId: string) => undefined),
+        afterEditorStatus: vi.fn((_computerId: string, _ready: boolean) => undefined),
+        beforeSend: vi.fn(async (_sessionId: string): Promise<void> => undefined),
+    });
+    const sendAnswer = { 'agentSession.send': { id: OPERATION, status: 'queued', reason: null } };
+    const sendInput = { sessionId: SESSION, text: 'hi' };
+
+    it('editor.chat.send awaits beforeSend(sessionId) before dispatching the send', async () => {
+        const aiCredential = hooks();
+        let release!: () => void;
+        aiCredential.beforeSend.mockImplementation(() => new Promise<void>(resolve => { release = resolve; }));
+        const { value, call } = deps(sendAnswer, { aiCredential });
+        const sending = runOperation('editor.chat.send', sendInput, KEY, value);
+        await vi.waitFor(() => expect(aiCredential.beforeSend).toHaveBeenCalledExactlyOnceWith(SESSION));
+        // Still renewing: nothing is dispatched yet (the route, not this op, bounds the wait).
+        await new Promise(resolve => setTimeout(resolve, 5));
+        expect(call).not.toHaveBeenCalled();
+        release();
+        expect(await sending).toEqual({ status: 200, body: { operationId: OPERATION, status: 'queued', reason: null } });
+        expect(aiCredential.beforeSend.mock.invocationCallOrder[0]).toBeLessThan(call.mock.invocationCallOrder[0]!);
+        expect(call).toHaveBeenCalledExactlyOnceWith('agentSession.send', 'mutation', { sessionId: SESSION, text: 'hi', idempotencyKey: KEY });
+    });
+
+    it('a beforeSend that rejects or throws synchronously changes neither the reply nor the error mapping', async () => {
+        const plain = await runOperation('editor.chat.send', sendInput, KEY, deps(sendAnswer).value);
+        for (const failing of [async () => { throw new Error('renewal failed'); }, () => { throw new Error('sync'); }]) {
+            const aiCredential = { ...hooks(), beforeSend: vi.fn(failing as (sessionId: string) => Promise<void>) };
+            expect(await runOperation('editor.chat.send', sendInput, KEY, deps(sendAnswer, { aiCredential }).value)).toEqual(plain);
+            for (const [code, status] of [['NOT_FOUND', 404], ['CONFLICT', 409], ['INTERNAL_SERVER_ERROR', 503]] as const) {
+                const refused = deps({ 'agentSession.send': trpcError(code) }, { aiCredential });
+                await expect(runOperation('editor.chat.send', sendInput, KEY, refused.value)).rejects.toMatchObject({ status });
+            }
+        }
+    });
+
+    it('an explicit editor start that is running or starting tells afterEditorStart its row\'s computer, once, after the call', async () => {
+        for (const status of ['running', 'starting']) {
+            const aiCredential = hooks();
+            const { value, call } = deps({ 'computer.start': { computerId: COMPUTER, status, reason: null } }, { aiCredential });
+            await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value);
+            expect(aiCredential.afterEditorStart).toHaveBeenCalledExactlyOnceWith(COMPUTER);
+            expect(call.mock.invocationCallOrder[0]).toBeLessThan(aiCredential.afterEditorStart.mock.invocationCallOrder[0]!);
+        }
+        const cases: [Record<string, unknown>, Record<string, unknown>][] = [
+            [{ 'computer.start': { computerId: COMPUTER, status: 'failed', reason: 'editor_default_computer_required' } }, { computerId: COMPUTER, forEditor: true }],
+            [{ 'computer.start': { computerId: COMPUTER, status: 'stopped', reason: null } }, { computerId: COMPUTER, forEditor: true }],
+            [{ 'computer.start': trpcError('NOT_FOUND') }, { computerId: COMPUTER, forEditor: true }],
+            [{ 'computer.start': { computerId: COMPUTER, status: 'running', reason: null } }, { computerId: COMPUTER }],
+        ];
+        for (const [answers, input] of cases) {
+            const aiCredential = hooks();
+            await runOperation('computer.start', input, KEY, deps(answers, { aiCredential }).value).catch(() => undefined);
+            expect(aiCredential.afterEditorStart).not.toHaveBeenCalled();
+        }
+        const answers = { 'computer.start': { computerId: COMPUTER, status: 'running', reason: null } };
+        const throwing = { ...hooks(), afterEditorStart: vi.fn(() => { throw new Error('hook'); }) };
+        expect(await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, deps(answers, { aiCredential: throwing }).value))
+            .toEqual(await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, deps(answers).value));
+    });
+
+    it('editor.status tells afterEditorStatus(computerId, ready) only for a connected editor, after agentSession.models', async () => {
+        const stale = 'The editor on this computer has not reported its models recently, so EZiL OS cannot list them.';
+        for (const [catalog, ready] of [[{ catalog: 'available', observedAt: 'x', models: [] }, true],
+            [{ catalog: 'unavailable', reason: stale, observedAt: 'x', models: [] }, false]] as const) {
+            const aiCredential = hooks();
+            const { value, call } = deps({ 'agentSession.models': catalog }, { aiCredential });
+            const reply = await runOperation('editor.status', { computerId: COMPUTER }, null, value);
+            expect(aiCredential.afterEditorStatus).toHaveBeenCalledExactlyOnceWith(COMPUTER, ready);
+            expect(call.mock.invocationCallOrder[0]).toBeLessThan(aiCredential.afterEditorStatus.mock.invocationCallOrder[0]!);
+            expect(reply).toEqual(await runOperation('editor.status', { computerId: COMPUTER }, null, deps({ 'agentSession.models': catalog }).value));
+        }
+        const none = hooks();
+        await runOperation('editor.status', { computerId: COMPUTER }, null, deps({ 'agentSession.models': { catalog: 'unavailable', observedAt: 'x', models: [],
+            reason: `${NO_EDITOR_ANSWER}, so EZiL OS cannot list the models this account may use.` } }, { aiCredential: none }).value);
+        await expect(runOperation('editor.status', { computerId: COMPUTER }, null,
+            deps({ 'agentSession.models': trpcError('NOT_FOUND') }, { aiCredential: none }).value)).rejects.toMatchObject({ status: 404 });
+        expect(none.afterEditorStatus).not.toHaveBeenCalled();
+        const throwing = { ...hooks(), afterEditorStatus: vi.fn(() => { throw new Error('hook'); }) };
+        const catalog = { 'agentSession.models': { catalog: 'available', observedAt: 'x', models: [] } };
+        expect(await runOperation('editor.status', { computerId: COMPUTER }, null, deps(catalog, { aiCredential: throwing }).value))
+            .toEqual(await runOperation('editor.status', { computerId: COMPUTER }, null, deps(catalog).value));
+    });
+
+    it('no other op calls a hook, and each reply is the same with or without them', async () => {
+        const answers = {
+            'computer.getOrCreateDefault': { computer: { id: COMPUTER, name: 'Computer' }, created: false },
+            'computer.get': { id: COMPUTER, name: 'Computer' }, 'computer.progress': { stage: 'unavailable' },
+            'agentSession.create': { sessionId: SESSION, status: 'open', reason: null, expiresAt: null },
+            'agentSession.operation': { id: OPERATION, sessionId: SESSION, kind: 'send', status: 'completed', replyText: 'done' },
+            'agentSession.close': { status: 'closed', reason: null },
+        };
+        const browserSessionId = 'p'.repeat(43);
+        const ops: [Parameters<typeof runOperation>[0], Record<string, unknown>, string | null][] = [
+            ['computer.ensure', {}, KEY], ['computer.status', { computerId: COMPUTER }, null], ['editor.chat.open', { computerId: COMPUTER }, KEY],
+            ['editor.chat.result', { sessionId: SESSION, operationId: OPERATION }, null], ['editor.chat.close', { sessionId: SESSION }, KEY],
+            ['browser.navigate', { computerId: COMPUTER, url: 'https://universe-staging.ezil.work/builder/profile-builder' }, KEY],
+            ['browser.observe', { computerId: COMPUTER }, null], ['browser.click', { computerId: COMPUTER, browserSessionId, ref: 'e1' }, KEY],
+            ['browser.type', { computerId: COMPUTER, browserSessionId, ref: 'e1', text: 'x' }, KEY],
+            ['browser.screenshot', { computerId: COMPUTER, browserSessionId }, null],
+        ];
+        for (const [op, input, key] of ops) {
+            const aiCredential = hooks();
+            const hooked = await runOperation(op, input, key, deps(answers, { aiCredential }).value);
+            expect(JSON.stringify(hooked), op).toBe(JSON.stringify(await runOperation(op, input, key, deps(answers).value)));
+            expect(aiCredential.afterEditorStart, op).not.toHaveBeenCalled();
+            expect(aiCredential.afterEditorStatus, op).not.toHaveBeenCalled();
+            expect(aiCredential.beforeSend, op).not.toHaveBeenCalled();
+        }
+    });
+});

@@ -87,6 +87,23 @@ skips tokens without `app_metadata.ezil_role`. Bearer-only SDK requests do not
 push a cookie session. Push failures never fail the desktop operation; no
 refresh token leaves the app.
 
+On os-staging the Universe Profile Builder route
+(`app/src/server/universe-profile/ai-credential.ts`) is a second push source,
+for the builder's own computer only, while the profile chat drives its editor:
+after an explicit editor start, after an editor status check of a connected
+editor (at most once a minute while it is not ready, every ten minutes once it
+is), and before each chat send (waiting at most three seconds). It treats the
+EZiL ID token the presenter already verified as the sign-in proof: it enrolls
+the account with the sign-in bridge's own `enrollAiMember`, mints a session
+through the bridge's magic-link checks on a cookie-less client
+(`app/src/server/auth/linked-session.ts`), revokes that session straight away
+(`signOut` with the `local` scope) and pushes only its access token, which it
+caches per process until 15 minutes before expiry. This relies on the gateway
+verifying the JWT rather than the session's liveness (a source check; confirm
+on staging). A profile push signed after a browser logout makes the computer's
+credential usable again. This is intended: the verified ID token is the sign-in
+proof.
+
 `POST /sandbox/:id/ai-credential` carries JSON `{ "accessToken": "..." }`.
 `DELETE /sandbox/:id/ai-credential` carries an empty body and removes the JWT.
 Both use `x-ezil-signature: t=<milliseconds>,v1=<hex HMAC-SHA256>` over:

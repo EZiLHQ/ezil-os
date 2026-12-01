@@ -5,6 +5,8 @@
  *
  * `running` means the provider answered ready (and the meter was told), not that a browser frame was confirmed.
  * A delegated start carries no browser cookie. The owner's configured editor bridge handles its own authorization.
+ * The port still pushes no AI credential: after an explicit Universe Profile Builder editor start, the profile route
+ * renews it itself (`universe-profile/ai-credential.ts`).
  */
 import { ownsComputer } from '@/server/agent-session/control-store';
 import type { SqlExecutor } from '@/server/agent-session/store';

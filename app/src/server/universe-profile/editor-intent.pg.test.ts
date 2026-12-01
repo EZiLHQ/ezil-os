@@ -36,19 +36,54 @@ const AGENT = '{"purpose":"universe-profile-agent-v1"}';
 const ATTENDED = '{"purpose":"universe-profile-editor-v1"}';
 
 type Placement = { provider: string; store: string; record: Record<string, unknown> };
+type Fn<T extends (...args: never[]) => unknown> = T | undefined;
 const h = vi.hoisted(() => ({
     db: undefined as unknown, cookieUser: null as { id: string } | null, port: undefined as unknown,
     placement: undefined as unknown as (db: unknown, computerId: string, owner?: string) => Promise<Placement>,
     provider: undefined as unknown as () => Promise<string | null>,
     advanceImage: vi.fn<typeof import('@/server/lib/compute/aws-auto-update').advanceStagingImageJob>(),
+    /** Calls of the SSR cookie client: a profile op must never make one. */
+    ssrClients: 0,
+    // The AI credential's I/O, replaced only by the AI credential cases below (undefined: the real function).
+    mint: undefined as Fn<typeof import('@/server/auth/linked-session').mintLinkedAccessToken>,
+    enroll: undefined as Fn<typeof import('@/server/auth/ai-enrollment').enrollAiMember>,
+    enrollConfigured: undefined as Fn<typeof import('@/server/auth/ai-enrollment').aiEnrollmentConfigured>,
+    enqueueFree: undefined as Fn<typeof import('@/server/billing/ai-balance').enqueueFreeAiCreditsFor>,
+    includedModels: undefined as Fn<typeof import('@/server/billing/v3/ai-models').aiIncludedModelsFor>,
+    creditsPending: undefined as Fn<typeof import('@/server/billing/ai-credits-pending').aiCreditsPendingFor>,
 }));
 
 vi.mock('server-only', () => ({}));
 vi.mock('@/env', () => ({ env: {} }));
 vi.mock('@/server/db', () => ({ get db() { return h.db; } }));
 vi.mock('@/utils/supabase/server', () => ({
-    createClient: async () => ({ auth: { getUser: async () => ({ data: { user: h.cookieUser }, error: null }) } }),
+    createClient: async () => {
+        h.ssrClients += 1;
+        return { auth: { getUser: async () => ({ data: { user: h.cookieUser }, error: null }) } };
+    },
 }));
+vi.mock('@/server/auth/linked-session', async (original) => {
+    const actual = await original<typeof import('@/server/auth/linked-session')>();
+    return { ...actual, mintLinkedAccessToken: ((...args) => (h.mint ?? actual.mintLinkedAccessToken)(...args)) as typeof actual.mintLinkedAccessToken };
+});
+vi.mock('@/server/auth/ai-enrollment', async (original) => {
+    const actual = await original<typeof import('@/server/auth/ai-enrollment')>();
+    return { ...actual,
+        enrollAiMember: ((...args) => (h.enroll ?? actual.enrollAiMember)(...args)) as typeof actual.enrollAiMember,
+        aiEnrollmentConfigured: () => (h.enrollConfigured ?? actual.aiEnrollmentConfigured)() };
+});
+vi.mock('@/server/billing/ai-balance', async (original) => {
+    const actual = await original<typeof import('@/server/billing/ai-balance')>();
+    return { ...actual, enqueueFreeAiCreditsFor: ((...args) => (h.enqueueFree ?? actual.enqueueFreeAiCreditsFor)(...args)) as typeof actual.enqueueFreeAiCreditsFor };
+});
+vi.mock('@/server/billing/v3/ai-models', async (original) => {
+    const actual = await original<typeof import('@/server/billing/v3/ai-models')>();
+    return { ...actual, aiIncludedModelsFor: ((...args) => (h.includedModels ?? actual.aiIncludedModelsFor)(...args)) as typeof actual.aiIncludedModelsFor };
+});
+vi.mock('@/server/billing/ai-credits-pending', async (original) => {
+    const actual = await original<typeof import('@/server/billing/ai-credits-pending')>();
+    return { ...actual, aiCreditsPendingFor: ((...args) => (h.creditsPending ?? actual.aiCreditsPendingFor)(...args)) as typeof actual.aiCreditsPendingFor };
+});
 vi.mock('@/server/computer-start/port', () => ({ startPort: () => h.port }));
 vi.mock('@/server/lib/compute/aws-auto-update', async (original) => ({
     ...await original<typeof import('@/server/lib/compute/aws-auto-update')>(),
@@ -164,8 +199,8 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         return json.result ? { data: superjson.deserialize(json.result.data) as Record<string, unknown> } : { code: json.error?.json?.data?.code as string };
     };
     /** A live ordinary editor on the computer, through the real sync route (protocol 1: connected, no attested catalog). */
-    const connectEditor = async (computerId: string) => {
-        const raw = JSON.stringify({ protocol: 1, seq: 1, ownerId: `w-${randomUUID()}`, epoch: 0, sessions: [] });
+    const connectEditor = async (computerId: string, sessions: Record<string, unknown>[] = []) => {
+        const raw = JSON.stringify({ protocol: 1, seq: 1, ownerId: `w-${randomUUID()}`, epoch: 0, sessions });
         const ts = String(Math.floor(Date.now() / 1000));
         const sandbox = sandboxOf(alice, computerId);
         const response = await syncRoute(new Request(new URL('/api/editor-bridge/v1/sync', OS), {
@@ -206,6 +241,8 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
             EZIL_EDITOR_BRIDGE: 'enabled', EZIL_DELEGATED_EDITOR_SESSIONS: 'enabled', EZIL_EDITOR_BRIDGE_CONTROLS: 'enabled',
             EZIL_UNIVERSE_PROFILE_TOOLS: 'enabled', EZIL_UNIVERSE_PRESENTER_JWKS: JSON.stringify({ keys: [universe.jwk] }),
             EZIL_UNIVERSE_ID_TOKEN_AUDIENCE: AUDIENCE, CLOUDFLARE_GUACAMOLE_WORKER_URL: WORKER, CLOUDFLARE_GUACAMOLE_HMAC_SECRET: SECRET,
+            // No Supabase keys: the profile AI credential is unconfigured, so every case above it does no extra I/O.
+            NEXT_PUBLIC_SUPABASE_ANON_KEY: '', SUPABASE_SERVICE_ROLE_KEY: '',
         };
         profileTools = (await import('@/app/api/first-party/universe/profile-tools/v1/route')).POST;
         trpcPost = (await import('@/app/api/trpc/[trpc]/route')).POST as (req: Request) => Promise<Response>;
@@ -488,5 +525,244 @@ describe.skipIf(!URL_)('signed Profile Builder editor request on Postgres', () =
         }
         expect(calls).toEqual(['route:false', 'gate', 'route:true', 'boot']);
         expect(worker).not.toHaveBeenCalled();
+    });
+
+    describe('the builder\'s own AI credential while Profile Builder drives the editor', () => {
+        type Push = { url: string; raw: string; body: Record<string, unknown>; signature: string | null };
+        const pushes: Push[] = [];
+        const minted: string[] = [];
+        const responses: { op: string; setCookie: string | null; text: string }[] = [];
+        const lines: string[] = [];
+        let onPush: undefined | (() => Promise<void>);
+        let unhookedTools: typeof profileTools;
+        let ai: typeof import('./ai-credential');
+        let mintAiCredentialSignature: typeof import('@/server/lib/ai-credential').mintAiCredentialSignature;
+        const quiet = () => new Promise(resolve => setTimeout(resolve, 150));
+        const unsigned = (claims: Record<string, unknown>) => `${b64({ alg: 'HS256', typ: 'JWT' })}.${b64(claims)}.unsigned-${randomUUID()}`;
+        /** One open chat on a1 from a connected ordinary editor; its OS session id. */
+        const openSession = async () => {
+            const resource = `vscode-chat-session://local/${randomUUID()}`;
+            await connectEditor(ids.a1, [{ resource, title: 'Chat 1', open: true, status: 'idle' }]);
+            const [row] = await client`SELECT id::text AS id FROM public.ezil_agent_sessions WHERE computer_id = ${ids.a1}::uuid AND resource = ${resource} AND present`;
+            return String(row!.id);
+        };
+
+        beforeAll(async () => {
+            ai = await import('./ai-credential');
+            ({ mintAiCredentialSignature } = await import('@/server/lib/ai-credential'));
+        });
+        beforeEach(async () => {
+            vi.stubEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY', 'anon-key-for-tests');
+            vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service-key-for-tests');
+            ai.resetProfileAiCredentialForTests();
+            await client`UPDATE auth.users SET raw_app_meta_data = raw_app_meta_data - 'ezil_role' WHERE id IN (${alice}::uuid, ${bob}::uuid)`;
+            pushes.length = 0;
+            minted.length = 0;
+            responses.length = 0;
+            lines.length = 0;
+            onPush = undefined;
+            h.ssrClients = 0;
+            h.mint = vi.fn(async (account) => {
+                const token = unsigned({ sub: account.userId, role: 'authenticated', exp: Math.floor(Date.now() / 1000) + 3600,
+                    app_metadata: { ezil_role: 'creator', auth0_sub: account.sub } });
+                minted.push(token);
+                return { accessToken: token, revoked: true };
+            });
+            // What the guarded SQL does on success: the member's role in its app metadata.
+            h.enroll = vi.fn(async (userId: string) => {
+                await client`UPDATE auth.users SET raw_app_meta_data = raw_app_meta_data || '{"ezil_role":"creator"}'::jsonb WHERE id = ${userId}::uuid`;
+                return { ok: true as const };
+            });
+            h.enrollConfigured = vi.fn(() => true);
+            h.enqueueFree = vi.fn(async () => undefined);
+            h.includedModels = vi.fn(async () => ['gemini-3.8-flash']);
+            h.creditsPending = vi.fn(async () => false);
+            vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+                // Credential pushes never touch the start trace, the admissions or the queued admission replies.
+                if (String(url).endsWith('/ai-credential')) {
+                    await onPush?.();
+                    const raw = String(init?.body);
+                    pushes.push({ url: String(url), raw, body: JSON.parse(raw) as Record<string, unknown>,
+                        signature: new Headers(init?.headers).get('x-ezil-signature') });
+                    return Response.json({ ok: true, stored: true });
+                }
+                return worker(url, init);
+            }));
+            for (const method of ['info', 'warn', 'error', 'log'] as const) {
+                vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+                    lines.push(args.map(arg => (typeof arg === 'string' ? arg : JSON.stringify(arg))).join(' '));
+                });
+            }
+            unhookedTools = profileTools;
+            const real = profileTools;
+            profileTools = async (req) => {
+                const op = String((JSON.parse(await req.clone().text()) as { op?: unknown }).op);
+                const response = await real(req);
+                responses.push({ op, setCookie: response.headers.get('set-cookie'), text: await response.clone().text() });
+                return response;
+            };
+        });
+        afterEach(async () => {
+            profileTools = unhookedTools;
+            // G6, for every case: no cookie and no token, email or subject in any answer or log line.
+            const seen = [...responses.map(r => r.text), ...lines].join('\n');
+            for (const secret of [...minted, 'a@example.com', 'b@example.com', aliceSub, bobSub]) expect(seen).not.toContain(secret);
+            expect(responses.every(r => r.setCookie === null)).toBe(true);
+            expect(h.ssrClients).toBe(0);
+            Object.assign(h, { mint: undefined, enroll: undefined, enrollConfigured: undefined, enqueueFree: undefined, includedModels: undefined, creditsPending: undefined });
+            await quiet();
+        });
+
+        it('G0: without the Supabase keys (the cases above) no hook does any I/O: no read, enrollment, mint, push or log line', async () => {
+            vi.stubEnv('NEXT_PUBLIC_SUPABASE_ANON_KEY', '');
+            vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', '');
+            port.generation = 1;
+            expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body).toMatchObject({ editorAdmission: 'admitted' });
+            const sessionId = await openSession();
+            expect((await tool('editor.status', { computerId: ids.a1 }, null)).body).toMatchObject({ editor: 'connected' });
+            expect((await tool('editor.chat.send', { sessionId, text: 'hi' }, randomUUID())).status).toBe(200);
+            await quiet();
+            expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker', 'boot']);
+            for (const spy of [h.mint, h.enroll, h.enrollConfigured, h.enqueueFree, h.includedModels, h.creditsPending]) expect(spy).not.toHaveBeenCalled();
+            expect(pushes).toEqual([]);
+            // Any run that reached an account read logs one line; none did.
+            expect(lines.filter(l => l.includes('ezil_universe_profile_ai_credential'))).toEqual([]);
+        });
+
+        it('G1: an admitted editor start enrolls the builder once and pushes one signed credential to that computer; a plain start pushes none', async () => {
+            port.generation = 1;
+            expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body)
+                .toEqual({ computerId: ids.a1, status: 'running', reason: null, editorAdmission: 'admitted' });
+            await vi.waitFor(() => expect(pushes).toHaveLength(1));
+            expect(calls).toEqual(['route:false', 'gate', 'route:true', 'worker', 'boot']);
+            expect(workerBodies()).toEqual([AGENT]);
+            expect(h.enroll).toHaveBeenCalledExactlyOnceWith(alice, aliceSub);
+            expect(h.mint).toHaveBeenCalledExactlyOnceWith({ userId: alice, email: 'a@example.com', sub: aliceSub });
+            expect(h.enqueueFree).toHaveBeenCalledOnce();
+            expect(vi.mocked(h.enqueueFree!).mock.calls[0]![1]).toBe(alice);
+            const sandbox = sandboxOf(alice, ids.a1);
+            const [push] = pushes;
+            expect(push!.url).toBe(`${WORKER}/sandbox/${sandbox}/ai-credential`);
+            expect(push!.body).toEqual({ accessToken: minted[0], includedModels: ['gemini-3.8-flash'], creditsPending: false });
+            const t = Number(/^t=(\d+),/.exec(push!.signature ?? '')?.[1]);
+            expect(push!.signature).toBe(mintAiCredentialSignature(SECRET, sandbox, push!.raw, t));
+            expect((await client`SELECT raw_app_meta_data->>'ezil_role' AS role FROM auth.users WHERE id = ${alice}::uuid`)[0]).toEqual({ role: 'creator' });
+            expect(lines.filter(l => l.includes('ezil_universe_profile_ai_credential')).map(l => JSON.parse(l))).toEqual([
+                { event: 'ezil_universe_profile_ai_credential', trigger: 'editor_start', outcome: 'pushed', minted: true, revoked: true, enroll: 'ok' }]);
+
+            // A second explicit start: no enrollment or mint (the role is there, the token cached), pushed again.
+            expect((await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID())).body).toMatchObject({ editorAdmission: 'admitted' });
+            await vi.waitFor(() => expect(pushes).toHaveLength(2));
+            expect(h.enroll).toHaveBeenCalledOnce();
+            expect(h.mint).toHaveBeenCalledOnce();
+            expect(pushes[1]!.body.accessToken).toBe(minted[0]);
+
+            // A plain start renews nothing.
+            expect((await tool('computer.start', { computerId: ids.a1 }, randomUUID())).body).toMatchObject({ status: 'running' });
+            await quiet();
+            expect(pushes).toHaveLength(2);
+        });
+
+        it('G2: a send renews the credential of the session\'s computer before it is queued; result polls renew nothing', async () => {
+            const sessionId = await openSession();
+            const key = randomUUID();
+            const queuedAtPush: number[] = [];
+            onPush = async () => {
+                queuedAtPush.push((await client`SELECT 1 FROM public.ezil_agent_operations WHERE user_id = ${alice}::uuid AND idempotency_key = ${key}::uuid`).length);
+            };
+            const sent = await tool('editor.chat.send', { sessionId, text: 'Summarize this profile' }, key);
+            expect(sent).toMatchObject({ status: 200, body: { status: 'queued' } });
+            expect(pushes.map(p => p.url)).toEqual([`${WORKER}/sandbox/${sandboxOf(alice, ids.a1)}/ai-credential`]);
+            expect(queuedAtPush).toEqual([0]);
+            expect(pushes[0]!.body.accessToken).toBe(minted[0]);
+            expect(h.enqueueFree).not.toHaveBeenCalled();
+            for (let i = 0; i < 3; i++) {
+                expect((await tool('editor.chat.result', { sessionId, operationId: sent.body.operationId }, null)).status).toBe(200);
+            }
+            await quiet();
+            expect(pushes).toHaveLength(1);
+        });
+
+        it('G3: another builder never reaches alice\'s session or computer, and never gets her sandbox', async () => {
+            const sessionId = await openSession();
+            expect(await tool('editor.chat.send', { sessionId, text: 'hi' }, randomUUID(), bobSub))
+                .toEqual({ status: 404, body: { error: { code: 'not_found', retryable: false } } });
+            expect(await tool('editor.status', { computerId: ids.a1 }, null, bobSub))
+                .toEqual({ status: 404, body: { error: { code: 'not_found', retryable: false } } });
+            expect(await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID(), bobSub))
+                .toEqual({ status: 404, body: { error: { code: 'not_found', retryable: false } } });
+            await quiet();
+            expect(h.mint).not.toHaveBeenCalled();
+            expect(h.enroll).not.toHaveBeenCalled();
+            expect(pushes).toEqual([]);
+
+            // Bob's own explicit start pushes only to his own sandbox, with a token for him.
+            expect((await tool('computer.start', { computerId: ids.b1, forEditor: true }, randomUUID(), bobSub)).body).toMatchObject({ status: 'running' });
+            await vi.waitFor(() => expect(pushes).toHaveLength(1));
+            expect(pushes[0]!.url).toBe(`${WORKER}/sandbox/${sandboxOf(bob, ids.b1)}/ai-credential`);
+            expect(h.mint).toHaveBeenCalledExactlyOnceWith({ userId: bob, email: 'b@example.com', sub: bobSub });
+            expect(pushes.some(p => p.url.includes(sandboxOf(alice, ids.a1)))).toBe(false);
+        });
+
+        it('G4: editor.status renews a connected, not-ready editor once a minute at most; never another builder\'s or an absent editor', async () => {
+            await connectEditor(ids.a1);
+            expect((await tool('editor.status', { computerId: ids.a1 }, null)).body).toMatchObject({ editor: 'connected', ready: false });
+            await vi.waitFor(() => expect(pushes).toHaveLength(1));
+            expect(pushes[0]!.url).toBe(`${WORKER}/sandbox/${sandboxOf(alice, ids.a1)}/ai-credential`);
+            expect((await tool('editor.status', { computerId: ids.a1 }, null)).body).toMatchObject({ editor: 'connected', ready: false });
+            expect(await tool('editor.status', { computerId: ids.b1 }, null))
+                .toEqual({ status: 404, body: { error: { code: 'not_found', retryable: false } } });
+            await quiet();
+            expect(pushes).toHaveLength(1);
+
+            ai.resetProfileAiCredentialForTests();
+            await disconnectEditor(ids.a1);
+            expect((await tool('editor.status', { computerId: ids.a1 }, null)).body).toMatchObject({ editor: 'not_connected' });
+            await quiet();
+            expect(pushes).toHaveLength(1);
+        });
+
+        it('G5: a mint that fails or hangs never changes the send\'s answer, and a hang costs at most the send budget', async () => {
+            const sessionId = await openSession();
+            const shape = (body: Record<string, unknown>) => ({ ...body, operationId: typeof body.operationId === 'string' && /^[0-9a-f-]{36}$/.test(body.operationId) });
+            vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', '');
+            const plain = await tool('editor.chat.send', { sessionId, text: 'one' }, randomUUID());
+            vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service-key-for-tests');
+            expect(plain.status).toBe(200);
+            expect(h.mint).not.toHaveBeenCalled();
+
+            h.mint = vi.fn(async () => { throw new Error('auth down'); });
+            const failed = await tool('editor.chat.send', { sessionId, text: 'two' }, randomUUID());
+            expect({ status: failed.status, body: shape(failed.body) }).toEqual({ status: plain.status, body: shape(plain.body) });
+            expect(h.mint).toHaveBeenCalledOnce();
+
+            ai.resetProfileAiCredentialForTests();
+            let release!: (error: Error) => void;
+            h.mint = vi.fn(() => new Promise<never>((_resolve, reject) => { release = reject; }));
+            const started = Date.now();
+            const hung = await tool('editor.chat.send', { sessionId, text: 'three' }, randomUUID());
+            const took = Date.now() - started;
+            expect({ status: hung.status, body: shape(hung.body) }).toEqual({ status: plain.status, body: shape(plain.body) });
+            expect(took).toBeGreaterThanOrEqual(2_900);
+            expect(took).toBeLessThan(3_000 + 2_000);
+            release(new Error('released'));
+            await quiet();
+            expect(pushes).toEqual([]);
+        }, 20_000);
+
+        it('G6: no profile answer sets a cookie or carries the token, and no op touches the SSR cookie client', async () => {
+            port.generation = 1;
+            await tool('computer.start', { computerId: ids.a1, forEditor: true }, randomUUID());
+            await vi.waitFor(() => expect(pushes).toHaveLength(1));
+            const sessionId = await openSession();
+            await tool('editor.status', { computerId: ids.a1 }, null);
+            const sent = await tool('editor.chat.send', { sessionId, text: 'hello' }, randomUUID());
+            await tool('editor.chat.result', { sessionId, operationId: sent.body.operationId }, null);
+            await tool('computer.ensure', {}, randomUUID());
+            expect(responses.map(r => r.op)).toEqual(['computer.start', 'editor.status', 'editor.chat.send', 'editor.chat.result', 'computer.ensure']);
+            expect(responses.map(r => r.setCookie)).toEqual([null, null, null, null, null]);
+            expect(minted.length).toBeGreaterThan(0);
+            // The checks over every answer and log line run after each case (afterEach above).
+        });
     });
 });
