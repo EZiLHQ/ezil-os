@@ -36,10 +36,12 @@ describe('Profile Builder browser readiness probe', () => {
         expect(d.observe).toHaveBeenCalledWith(builder, computer, target, probe);
     });
 
-    it('relays an observed not-ready browser as a typed 409', async () => {
-        const response = await handleBrowserObserve(request(), deps(notReady));
-        expect(response.status).toBe(409);
-        expect(await response.json()).toEqual(notReady);
+    it('relays each closed not-ready answer as a typed 409', async () => {
+        for (const error of ['browser_not_ready', 'browser_desktop_not_running', 'browser_readiness_unsupported']) {
+            const response = await handleBrowserObserve(request(), deps({ ok: false, error }));
+            expect(response.status).toBe(409);
+            expect(await response.json()).toEqual({ ok: false, error });
+        }
     });
 
     it('is unreachable from the generic MCP routes and refuses any extra field before signing', async () => {

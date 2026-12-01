@@ -7,7 +7,8 @@
  */
 
 export const READINESS_KIND = 'check_browser_readiness';
-export const READINESS_CONNECT_MS = 2_000;
+/** The Worker holds the desktop's lifecycle queue while this answers, so a probe stays short; a pending connect continues. */
+export const READINESS_CONNECT_MS = 750;
 const BINDING = /^[0-9a-f]{64}$/;
 
 const READY = Object.freeze({ ok: true, observed: 'browser_ready' });

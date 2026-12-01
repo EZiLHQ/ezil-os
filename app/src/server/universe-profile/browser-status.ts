@@ -5,18 +5,25 @@
  *
  * - `stage`: the recorded lifecycle stage (`computer.progress`, owner-scoped; a Cloudflare computer records none).
  * - `browser`: one signed readiness probe through the presenter's browser receiver, which keeps its signature, presenter
- *   origin, ownership and placement checks and rechecks placement after the answer. `ready` and `not_ready` are the
- *   sidecar's own closed answers; anything else (computer not running, a desktop image or host that cannot answer,
- *   placement changed, an outage) is `unavailable`.
+ *   origin, ownership and placement checks and rechecks placement after the answer:
+ *   `ready` / `not_ready` (the sidecar's own answers), `desktop_not_running` (the Worker found no running desktop),
+ *   `unsupported` (this host or desktop image cannot answer the probe), else `unavailable` (no usable placement, placement
+ *   changed, an outage).
  *
- * `tools`: `available` only on `ready`; `unavailable` while the browser is observed not ready; `unverified` when readiness
- * could not be observed, where the browser ops' own refusals remain the gate (so an older desktop keeps today's tools).
+ * `tools`: `available` only on `ready`. `unverified` only where readiness can never be observed (`unsupported`), so the
+ * browser ops' own refusals stay the gate there. Everything else, including a computer still booting, is `unavailable`.
  */
 import type { OperationDeps, OperationReply } from './operations';
 import { procedureFailure } from './operations';
 
-/** How long Universe waits before asking again while the browser is not ready or not observed. */
-export const BROWSER_STATUS_RETRY_MS = 2_000;
+/** Poll intervals. The probe briefly holds the desktop's lifecycle queue, so it is never tight. */
+export const BROWSER_STATUS_RETRY_MS = 3_000;
+export const DESKTOP_NOT_RUNNING_RETRY_MS = 5_000;
+
+const ANSWERS = {
+    browser_not_ready: 'not_ready', browser_desktop_not_running: 'desktop_not_running', browser_readiness_unsupported: 'unsupported',
+} as const;
+type Browser = 'ready' | 'unavailable' | (typeof ANSWERS)[keyof typeof ANSWERS];
 
 const record = (value: unknown): Record<string, unknown> =>
     value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -31,12 +38,14 @@ export async function browserStatus(computerId: string, deps: Pick<OperationDeps
     }
     const stage = typeof progress.stage === 'string' ? progress.stage : 'unavailable';
 
-    let browser: 'ready' | 'not_ready' | 'unavailable' = 'unavailable';
+    let browser: Browser = 'unavailable';
     try {
         const probe = await deps.browserProfileOpen(computerId, { action: { kind: 'check_browser_readiness' } });
         const body = record(probe.body);
         if (probe.status === 200 && body.ok === true && body.observed === 'browser_ready') browser = 'ready';
-        else if (probe.status === 409 && body.ok === false && body.error === 'browser_not_ready') browser = 'not_ready';
+        else if (probe.status === 409 && body.ok === false && typeof body.error === 'string' && Object.hasOwn(ANSWERS, body.error)) {
+            browser = ANSWERS[body.error as keyof typeof ANSWERS];
+        }
     } catch { /* Not observed. */ }
 
     const ready = browser === 'ready';
@@ -44,11 +53,11 @@ export async function browserStatus(computerId: string, deps: Pick<OperationDeps
         status: 200,
         body: {
             computerId, ready,
-            readiness: ready ? 'ready' : browser === 'not_ready' ? 'not_ready' : 'unobserved',
-            tools: ready ? 'available' : browser === 'not_ready' ? 'unavailable' : 'unverified',
+            tools: ready ? 'available' : browser === 'unsupported' ? 'unverified' : 'unavailable',
             milestones: { stage, browser },
             observedAt: new Date(now()).toISOString(),
-            retryAfterMs: ready ? null : BROWSER_STATUS_RETRY_MS,
+            retryAfterMs: ready || browser === 'unsupported' ? null
+                : browser === 'desktop_not_running' ? DESKTOP_NOT_RUNNING_RETRY_MS : BROWSER_STATUS_RETRY_MS,
         },
     };
 }
