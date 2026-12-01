@@ -150,7 +150,7 @@ let checks = 0;
 async function check (label, run) { await run(); checks++; console.log(`PASS ${label}`); }
 const current = () => document.querySelector('dialog.ezil-feedback-dialog');
 const form = () => current().querySelector('form');
-// The preview renders only while open (the default screenshot makes the body large): opening it is the reader's act.
+// The preview renders only while open (an attached image makes the body large): opening it is the reader's act.
 const showPreview = () => { const box = current().querySelector('.ezil-feedback-preview'); if ( ! box.open ) { box.open = true; box.dispatchEvent(new window.Event('toggle')); } };
 const payload = () => { showPreview(); return JSON.parse(current().querySelector('pre').textContent); };
 const status = () => current().querySelector('.ezil-feedback-result').textContent;
@@ -455,7 +455,13 @@ try {
         assert.equal(current().querySelector('.ezil-feedback-bug'), null, 'no bug questionnaire');
         assert.equal(current().querySelector('select'), null);
         assert.equal(form().elements.diagnostics.checked, true, 'diagnostics selected by default');
-        assert.equal(form().elements.screenshot.checked, true, 'screenshot selected by default');
+        assert.equal(form().elements.screenshot, undefined, 'no Screenshots checkbox: attached files are the only image selection');
+        assert.equal(current().querySelector('input[type="checkbox"][name="screenshot"]'), null);
+        assert.deepEqual([...current().querySelectorAll('input[type="checkbox"]')].map(box => box.name), ['diagnostics'], 'only Diagnostics remains a checkbox');
+        assert.equal(current().querySelectorAll('[data-role="images"] > li').length, 0, 'no image is selected by default');
+        assert.equal(current().querySelector('.ezil-feedback-image').hidden, true, 'no file list until a file is picked');
+        assert.equal(current().querySelector('.ezil-feedback-capture').hidden, false, 'Attach images and the drop zone are always available');
+        assert.ok(form().elements.screenshotFile, 'Attach images is the explicit picker');
         assert.equal(current().querySelector('[type="submit"]').disabled, false, 'a blank report can be sent');
         assert.equal(payload().category, 'bug');
         assert.equal(payload().description, '');
@@ -468,9 +474,8 @@ try {
         assert.equal(current().querySelector('[type="submit"]').disabled, false);
         change('diagnostics', false);
         assert.equal(payload().diagnostics, null, 'the attachment can still be switched off');
-        change('screenshot', false);
         change('diagnostics', true);
-        change('screenshot', true);
+        assert.equal(payload().screenshot, null, 'Diagnostics is independent of images');
         await tick();
         feedback.open_feedback_dialog({ source: 'chip' });
         assert.equal(modalCalls, 1);
@@ -1365,7 +1370,7 @@ try {
 
     await check('closing during submission is truthful and late success cannot change a new draft', async () => {
         open(); setDescription('Submitted report');
-        await tick(); // the default screenshot (unavailable here) has settled
+        await tick(); // the form has settled
         let finish;
         respond = () => new Promise(resolve => { finish = resolve; });
         const count = calls.length;
@@ -1400,6 +1405,7 @@ try {
         return event;
     };
     const rows = () => [...current().querySelectorAll('[data-role="images"] > li')];
+    const removeAll = () => { while (rows().length) rows()[0].querySelector('[data-action="remove-screenshot"]').click(); };
     const multi = async run => {
         const realEditor = editorResult, realEncode = encodeResult, realCanvas = nextCanvas, realRespond = respond;
         ui.feedbackScreenshotsMax = 5; editorResult = distinctResult; encodeResult = () => distinctResult().blob;
@@ -1458,7 +1464,7 @@ try {
             close(); assert.equal(drop(document.body, [png('after.png')]).defaultPrevented, false, 'drop listeners cleaned up');
         });
     });
-    await check('explicit Edit preserves order; duplicate/count/byte limits and screenshot opt-out hold', async () => {
+    await check('explicit Edit preserves order; duplicate/count/byte limits and removing every file hold', async () => {
         await multi(async () => {
             open(); await attach([png('a.png'), png('b.png')]);
             const before = payload().screenshots.map(image => image.dataBase64);
@@ -1472,13 +1478,67 @@ try {
             await attach([png('duplicate.png')]); assert.equal(rows().length, 2); assert.match(current().querySelector('[data-role="capture-note"]').textContent, /already attached/);
             encodeResult = () => distinctResult().blob; await attach([png('c.png'), png('d.png'), png('e.png'), png('f.png')]);
             assert.equal(rows().length, 5); assert.equal(form().elements.screenshotFile.disabled, true);
-            change('screenshot', false); assert.equal(rows().length, 0); assert.equal(payload().screenshot, null);
-            change('screenshot', true);
+            removeAll(); assert.equal(rows().length, 0); assert.equal(payload().screenshot, null); assert.equal(payload().screenshots, undefined);
             const big = Math.floor(1.2 * 1024 * 1024); encodeResult = () => new window.Blob([Buffer.alloc(big)], { type: 'image/png' });
             await attach([png('big.png')]); assert.equal(rows().length, 1);
             await attach([png('too-big.png')]); assert.equal(rows().length, 1); assert.match(status(), /too large/);
-            change('screenshot', false); respond = stagedReply; send(); await until(() => status().includes(reportId));
+            removeAll(); respond = stagedReply; send(); await until(() => status().includes(reportId));
+            assert.equal(JSON.parse(calls.at(-1).body).screenshot, null); assert.equal(JSON.parse(calls.at(-1).body).screenshots, undefined);
+        });
+    });
+
+    await check('selected files are the only images: none by default, names shown, remove one/all, preview and Send agree', async () => {
+        await multi(async () => {
+            open(); showPreview();
+            assert.equal(payload().screenshot, null); assert.equal(payload().screenshots, undefined, 'zero files: no image on the wire');
+            assert.equal(current().querySelector('.ezil-feedback-image').hidden, true);
+            await attach([png('first.png'), png('second.png')]);
+            assert.equal(current().querySelector('.ezil-feedback-image').hidden, false);
+            assert.equal(rows().length, 2);
+            assert.match(rows()[0].textContent, /first\.png · \d+ KB/); assert.match(rows()[1].textContent, /second\.png · \d+ KB/);
+            assert.equal(rows()[1].querySelector('[data-action="remove-screenshot"]').getAttribute('aria-label'), 'Remove second.png');
+            const both = payload().screenshots.map(image => image.dataBase64); assert.equal(both.length, 2);
+            rows()[0].querySelector('[data-action="remove-screenshot"]').click();
+            assert.equal(rows().length, 1); assert.match(rows()[0].textContent, /second\.png/);
+            assert.equal(payload().screenshots, undefined); assert.equal(payload().screenshot.dataBase64, both[1], 'preview carries exactly the remaining file');
+            rows()[0].querySelector('[data-action="remove-screenshot"]').click();
+            assert.equal(rows().length, 0); assert.equal(current().querySelector('.ezil-feedback-image').hidden, true);
+            assert.equal(payload().screenshot, null); assert.equal(payload().screenshots, undefined, 'after removing all: nothing is sent');
+            // Diagnostics stay independent of the images in both directions.
+            await attach([png('third.png')]);
+            change('diagnostics', false); assert.equal(payload().diagnostics, null); assert.equal(rows().length, 1);
+            change('diagnostics', true); assert.ok(payload().diagnostics?.recentEvents); assert.equal(rows().length, 1);
+            const kept = payload().screenshot.dataBase64;
+            respond = stagedReply; const start = calls.length; send(); await until(() => status().includes(reportId));
+            const posts = calls.slice(start).filter(call => call.method === 'POST'); assert.equal(posts.length, 1);
+            assert.equal(JSON.parse(posts[0].body).screenshot.dataBase64, kept, 'Send transmits exactly the selected file');
+            assert.equal(JSON.parse(posts[0].body).screenshots, undefined);
+        });
+        await multi(async () => {
+            open(); respond = stagedReply; const start = calls.length; send(); await until(() => status().includes(reportId));
+            const posts = calls.slice(start); assert.deepEqual(posts.map(call => call.method), ['POST'], 'no files, no upload');
+            assert.equal(JSON.parse(posts[0].body).screenshot, null); assert.equal(JSON.parse(posts[0].body).screenshots, undefined);
+        });
+        await multi(async () => {
+            open(); await attach([png('gone.png')]); removeAll();
+            respond = stagedReply; const start = calls.length; send(); await until(() => status().includes(reportId));
+            assert.deepEqual(calls.slice(start).map(call => call.method), ['POST'], 'a removed file is never uploaded');
             assert.equal(JSON.parse(calls.at(-1).body).screenshot, null);
+        });
+    });
+    await check('staged uploads send exactly the currently selected files', async () => {
+        await multi(async () => {
+            ui.feedbackStagedUploads = true; open(); await attach([png('a.png'), png('b.png'), png('c.png')]);
+            const kept = rows().map(row => row.querySelector('img').src.split(',')[1]);
+            rows()[1].querySelector('[data-action="remove-screenshot"]').click();
+            await until(ready); showPreview();
+            const refs = JSON.parse(current().querySelector('pre').textContent).screenshotRefs; assert.equal(refs.length, 2);
+            respond = stagedReply; const start = calls.length; send(); await until(() => status().includes(reportId));
+            const sent = calls.slice(start); assert.deepEqual(sent.map(call => call.method), ['PUT', 'PUT', 'POST'], 'one upload per remaining file');
+            assert.deepEqual(JSON.parse(sent.at(-1).body).screenshotRefs, refs);
+            assert.deepEqual(sent.filter(call => call.method === 'PUT').map(call => createHash('sha256').update(call.body).digest('hex')),
+                refs.map(ref => ref.sha256), 'the uploaded bytes are the selected files, in order');
+            assert.ok(kept.length === 3);
         });
     });
 
@@ -1557,13 +1617,10 @@ try {
         assert.equal(attempts, 2); assert.equal(JSON.parse(calls.at(-1).body).diagnostics.session, undefined);
         close(); delete ui.feedbackReportBundle;
     });
-    await check('screenshot opt-out and modal close abort pending image imports and discard late results', async () => {
+    await check('modal close aborts a pending image import and discards the late result', async () => {
         await multi(async () => {
             let finish; nextCanvas = () => new Promise(resolve => { finish = resolve; });
             open(); paste(current(), [png('pending.png')]); assert.equal(ready(), false);
-            change('screenshot', false); finish(Object.assign(document.createElement('canvas'), { width: 1, height: 1 }));
-            await tick(); assert.equal(rows().length, 0); assert.equal(ready(), true);
-            change('screenshot', true); paste(current(), [png('closing.png')]);
             const signal = captureOptions.at(-1).signal; close(); assert.equal(signal.aborted, true);
             finish(Object.assign(document.createElement('canvas'), { width: 1, height: 1 })); await tick(); assert.equal(current(), null);
         });
@@ -1584,7 +1641,7 @@ try {
             assert.equal(JSON.parse(calls.at(-1).body).clientRequestId, id); assert.equal(stored(outboxKey), null);
         });
     });
-    await check('paused staged refusal edits retain screenshots; opt-out removes raw local bytes and explicit Send forks the ticket', async () => {
+    await check('paused staged refusal edits retain screenshots; removing the file drops the raw local bytes and explicit Send forks the ticket', async () => {
         await multi(async () => {
             ui.feedbackStagedUploads = true; open(); await attach([png('a.png')]); change('diagnostics', false);
             const id = payload().clientRequestId;
@@ -1593,7 +1650,7 @@ try {
             setDescription('Updated report'); const editedId = payload().clientRequestId; assert.notEqual(editedId, id);
             assert.equal(stored(outboxKey).length, 1); assert.ok(JSON.parse(stored(outboxKey)[0].body).screenshot.dataBase64);
             close(); open(); await until(ready); assert.equal(rows().length, 1); assert.equal(form().elements.description.value, 'Updated report');
-            change('screenshot', false); const nextId = payload().clientRequestId; assert.notEqual(nextId, editedId);
+            rows()[0].querySelector('[data-action="remove-screenshot"]').click(); const nextId = payload().clientRequestId; assert.notEqual(nextId, editedId);
             assert.equal(rows().length, 0); assert.doesNotMatch(stored(outboxKey)[0].body, /dataBase64/); assert.equal(stored(outboxKey)[0].paused, true);
             const before = calls.length; await feedback.flush_feedback_outbox(); assert.equal(calls.length, before);
             respond = stagedReply; send(); await until(() => status().includes(reportId));

@@ -1,5 +1,6 @@
 // feedback.js — EZiL-authored. Optional description and explicit local image attachments.
-// Diagnostics and screenshots are selected by default; nothing uploads until Send.
+// Diagnostics are selected by default; images are only the files the person attaches or drops (none by
+// default), and nothing uploads until Send.
 // Wire/API signatures are pinned in docs/FEEDBACK-CONTROLS-CONTRACT.md.
 import { app_failure_diagnostics_accepted, build_diagnostics } from './diagnostics.js';
 import { scan } from './secret-scan.js';
@@ -585,9 +586,8 @@ export function open_feedback_dialog (_opts) {
                 <p id="ezil-feedback-warning" class="ezil-feedback-warning" role="status" hidden></p>
                 <div class="ezil-feedback-consents">
                     <label class="ezil-feedback-consent"><input type="checkbox" name="diagnostics" checked> Diagnostics</label>
-                    ${screenshots ? '<label class="ezil-feedback-consent"><input type="checkbox" name="screenshot" checked> Screenshots</label>' : ''}
                 </div>
-                ${screenshots ? `<section class="ezil-feedback-capture" aria-label="Screenshots">
+                ${screenshots ? `<section class="ezil-feedback-capture" aria-label="Images">
                     ${screenshotsAvailable ? `<div class="ezil-feedback-dropzone"><label class="ezil-feedback-upload">Attach images<input type="file" name="screenshotFile" accept="image/png,image/jpeg,image/webp"${imagesMax > 1 ? ' multiple' : ''}></label><span class="ezil-feedback-muted">or drop them here</span></div>` : ''}
                     <p class="ezil-feedback-muted" data-role="capture-note" role="status" aria-live="polite" hidden></p>
                     <div class="ezil-feedback-image" hidden><ol class="ezil-feedback-images" data-role="images"></ol></div>
@@ -608,15 +608,15 @@ export function open_feedback_dialog (_opts) {
     const fields = dialog.querySelector('.ezil-feedback-fields');
     const description = form.elements.description;
     const diagnostics = form.elements.diagnostics;
-    const screenshotConsent = form.elements.screenshot;
     const preview = dialog.querySelector('pre');
     const previewBox = dialog.querySelector('.ezil-feedback-preview');
     const result = dialog.querySelector('.ezil-feedback-result');
     const submit = dialog.querySelector('[type="submit"]');
     const cancel = dialog.querySelector('[data-action="cancel"]');
     /**
-     * Local images in preview order: `{ key, contentType, dataBase64, sha256, bytes, source }`.
-     * Only explicit file, paste or drop imports and queued images are attached.
+     * Local images in preview order: `{ key, contentType, dataBase64, sha256, bytes, source, name }`.
+     * Only explicit file, paste or drop imports and queued images are attached; this list is exactly what
+     * the preview shows and Send transmits (empty by default and after removing every image).
      * They live only in this form (never in the draft) until Send freezes them into the request body.
      */
     let images = [];
@@ -658,12 +658,11 @@ export function open_feedback_dialog (_opts) {
             computerId = typeof queuedBody.computerId === 'string' && UUID.test(queuedBody.computerId) ? queuedBody.computerId : null;
             diagnosticSnapshot = queuedBody.diagnostics ?? null;
             diagnostics.checked = diagnosticSnapshot !== null;
-            if ( screenshotConsent ) {
+            if ( screenshots ) {
                 const queuedImages = Array.isArray(queuedBody.screenshots) ? queuedBody.screenshots : queuedBody.screenshot ? [queuedBody.screenshot] : [];
-                screenshotConsent.checked = queuedImages.length > 0;
                 // The queued body is re-sent as it is, whatever this server now advertises.
-                images = queuedImages.map(image => ({ key: ++imageKeys, contentType: image.contentType, dataBase64: image.dataBase64,
-                    bytes: base64_bytes(String(image.dataBase64)), source: 'queued' }));
+                images = queuedImages.map((image, index) => ({ key: ++imageKeys, contentType: image.contentType, dataBase64: image.dataBase64,
+                    bytes: base64_bytes(String(image.dataBase64)), source: 'queued', name: `Queued image ${index + 1}` }));
             }
             restoredFromQueue = true;
         } catch { /* An unreadable queued body is treated as a new report. */ }
@@ -692,7 +691,7 @@ export function open_feedback_dialog (_opts) {
         dialog.querySelector('.ezil-feedback-preview').hidden = true;
         submit.hidden = true;
         cancel.textContent = 'Close';
-        const sentImages = screenshotConsent?.checked ? images.length : 0;
+        const sentImages = images.length;
         result.textContent = `Thanks — we got it. Report ID: ${data.id}.`
             + (sentImages && data.screenshotAccepted === false ? (sentImages > 1 ? " Your images weren't stored." : " Your image wasn't stored.") : '');
         cancel.focus();
@@ -715,7 +714,7 @@ export function open_feedback_dialog (_opts) {
     }
 
     function preview_body () {
-        if (!stagedUploads || !screenshotConsent?.checked || !images.length) return serialized;
+        if (!stagedUploads || !images.length) return serialized;
         const body = JSON.parse(serialized);
         body.screenshot = null; delete body.screenshots;
         body.screenshotRefs = images.map(image => ({ sha256: image.sha256, contentType: image.contentType }));
@@ -734,10 +733,9 @@ export function open_feedback_dialog (_opts) {
         // The character count only appears when it matters (near or over the limit), keeping the form short.
         dialog.querySelector('#ezil-feedback-counter').textContent = text.length > DESCRIPTION_MAX - 1000
             ? `${text.length} / ${DESCRIPTION_MAX} characters${text.length > DESCRIPTION_MAX ? ' — shorten the description' : ''}` : '';
-        const imageSection = dialog.querySelector('.ezil-feedback-capture');
-        if ( imageSection ) imageSection.hidden = ! screenshotConsent.checked;
         // One image keeps the original `screenshot` key (older servers and queued bodies); two or more use `screenshots`.
-        const chosen = screenshotConsent?.checked ? images.map(({ contentType, dataBase64 }) => ({ contentType, dataBase64 })) : [];
+        // `chosen` is the currently selected files and nothing else: no files, no image on the wire.
+        const chosen = images.map(({ contentType, dataBase64 }) => ({ contentType, dataBase64 }));
         const body_of = () => ({ v: 1, clientRequestId, category: reportCategory,
             description: text, computerId,
             diagnostics: diagnostics.checked ? diagnosticSnapshot : null,
@@ -790,8 +788,8 @@ export function open_feedback_dialog (_opts) {
         render_context();
         // Blank reports are valid; local image preparation and invalid text hold Send.
         submit.disabled = capturing || settling || text.length > DESCRIPTION_MAX || account_id() !== ownerAccount
-            || (stagedUploads && screenshotConsent?.checked && images.some(image => !image.sha256))
-            || (!screenshotsAvailable && screenshotConsent?.checked && images.length > 0);
+            || (stagedUploads && images.some(image => !image.sha256))
+            || (!screenshotsAvailable && images.length > 0);
     }
 
     function render_scope () {
@@ -800,7 +798,10 @@ export function open_feedback_dialog (_opts) {
         dialog.querySelector('[data-role="server-context-preview-note"]').hidden = !diagnostics.checked;
     }
 
-    /** One row per image: thumbnail, Edit and Remove. Rebuilt only when the images change. */
+    const image_label = (image, index) => image.name || `Image ${index + 1}`;
+    const size_label = bytes => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+
+    /** One row per selected file: thumbnail, name and size, Edit and Remove. Rebuilt only when the images change. */
     function render_images () {
         const box = dialog.querySelector('.ezil-feedback-image');
         if ( ! box ) return;
@@ -809,23 +810,27 @@ export function open_feedback_dialog (_opts) {
             const item = document.createElement('li');
             item.dataset.key = String(image.key);
             const img = document.createElement('img');
-            img.alt = images.length > 1 ? `Screenshot ${index + 1} to include with this report` : 'Screenshot to include with this report';
+            const label = image_label(image, index);
+            img.alt = `Preview of ${label}, attached to this report`;
             img.src = `data:${image.contentType};base64,${image.dataBase64}`;
             const edit = document.createElement('button');
             edit.type = 'button'; edit.dataset.capture = 'edit'; edit.textContent = 'Edit';
-            edit.setAttribute('aria-label', `Edit screenshot ${index + 1}`);
+            edit.setAttribute('aria-label', `Edit ${label}`);
             const remove = document.createElement('button');
             remove.type = 'button'; remove.dataset.action = 'remove-screenshot';
             remove.textContent = 'Remove';
-            remove.setAttribute('aria-label', images.length > 1 ? `Remove screenshot ${index + 1}` : 'Remove screenshot');
+            remove.setAttribute('aria-label', `Remove ${label}`);
             edit.disabled = capturing || !screenshotsAvailable;
             remove.disabled = capturing;
-            // Short actions beside the thumbnail keep several images compact.
+            // The file name and size, then short actions beside the thumbnail, keep several images compact.
             const meta = document.createElement('div');
             meta.className = 'ezil-feedback-image-meta';
+            const name = document.createElement('span');
+            name.className = 'ezil-feedback-image-name';
+            name.textContent = `${label} · ${size_label(image.bytes)}`;
             const actions = document.createElement('div');
             actions.append(edit, remove);
-            meta.append(actions);
+            meta.append(name, actions);
             item.append(img, meta);
             return item;
         }));
@@ -897,8 +902,8 @@ export function open_feedback_dialog (_opts) {
         render_images(); refresh();
         return { generation, signal: captureController.signal };
     }
-    async function finish_capture (capture, generation, signal, source, replaceKey = null, edit = false) {
-        const current = () => !closed && generation === captureGeneration && !signal.aborted && screenshotConsent.checked;
+    async function finish_capture (capture, generation, signal, source, replaceKey = null, edit = false, name = '') {
+        const current = () => !closed && generation === captureGeneration && !signal.aborted;
         try {
             const canvas = await capture;
             if (!current()) return;
@@ -912,7 +917,7 @@ export function open_feedback_dialog (_opts) {
                 || ![encoded?.width ?? canvas.width, encoded?.height ?? canvas.height].every(n => Number.isInteger(n) && n > 0 && n <= IMAGE_SIDE_MAX)) {
                 result.textContent = 'This image is too large. Try a smaller screenshot.'; return;
             }
-            const image = { contentType: blob.type, dataBase64: await read_blob(blob, signal), bytes: blob.size, source };
+            const image = { contentType: blob.type, dataBase64: await read_blob(blob, signal), bytes: blob.size, source, name };
             image.sha256 = await screenshot_sha256(image);
             if (!current()) return;
             if (!put_image(image, replaceKey)) capture_note.textContent = 'This screenshot is already attached.';
@@ -927,20 +932,20 @@ export function open_feedback_dialog (_opts) {
         const run = ++importRun;
         let unsupported = false;
         for (const file of files) {
-            if (closed || run !== importRun || sending || sent || settling || !screenshotConsent.checked) return;
+            if (closed || run !== importRun || sending || sent || settling) return;
             if (!IMAGE_TYPES.includes(file.type)) { unsupported = true; continue; }
             if (!can_add()) { capture_note.textContent = FULL_NOTE(); refresh(); return; }
             const { generation, signal } = begin_capture(true);
-            await finish_capture(uploaded_image_canvas(file, { signal }), generation, signal, source);
+            const name = String(file.name ?? '').trim().slice(0, 80) || (source === 'paste' ? 'Pasted image' : '');
+            await finish_capture(uploaded_image_canvas(file, { signal }), generation, signal, source, null, false, name);
         }
         if (unsupported && !closed && run === importRun) {
             capture_note.textContent = 'Use PNG, JPEG or WebP images.'; refresh();
         }
     }
     function add_files (files, source) {
-        if (!screenshotsAvailable || !screenshotConsent || !files.length || sending || sent || closed) return;
+        if (!screenshotsAvailable || !files.length || sending || sent || closed) return;
         if (capturing || settling) { capture_note.textContent = 'Wait for this image to finish, then try again.'; refresh(); return; }
-        screenshotConsent.checked = true;
         void import_files(files, source);
     }
     dialog.addEventListener('click', event => {
@@ -950,7 +955,7 @@ export function open_feedback_dialog (_opts) {
         if (button.dataset.action === 'remove-screenshot') {
             ++importRun; cancel_capture(); clear_screenshot(key); capture_note.textContent = ''; refresh(); return;
         }
-        if (capturing || settling || !screenshotConsent.checked) return;
+        if (capturing || settling) return;
         const editing = images.find(image => image.key === key);
         if (!editing) return;
         const { generation, signal } = begin_capture();
@@ -960,7 +965,7 @@ export function open_feedback_dialog (_opts) {
             const canvas = document.createElement('canvas'); canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
             canvas.getContext('2d').drawImage(img, 0, 0); return canvas;
         })();
-        void finish_capture(capture, generation, signal, editing.source, key, true);
+        void finish_capture(capture, generation, signal, editing.source, key, true, editing.name);
     });
     form.elements.screenshotFile?.addEventListener('change', () => {
         const input = form.elements.screenshotFile;
@@ -968,7 +973,7 @@ export function open_feedback_dialog (_opts) {
     });
     dialog.addEventListener('paste', event => {
         const items = [...(event.clipboardData?.items ?? [])].filter(item => item.kind === 'file' && /^image\//.test(item.type));
-        if (!screenshotConsent || !items.length) return;
+        if (!screenshots || !items.length) return;
         event.preventDefault(); add_files(items.map(item => item.getAsFile()).filter(Boolean), 'paste');
     });
     // Intercept only file drags. Text drag/drop keeps its native textarea behavior.
@@ -992,9 +997,6 @@ export function open_feedback_dialog (_opts) {
     }
     for (const type of ['dragenter', 'dragover', 'dragleave']) document.addEventListener(type, on_drag, true);
     document.addEventListener('drop', on_drop, true);
-    screenshotConsent?.addEventListener('change', () => {
-        if (!screenshotConsent.checked) { ++importRun; cancel_capture(); clear_screenshot(); capture_note.textContent = ''; }
-    });
     diagnostics.addEventListener('change', () => {
         snapshot_diagnostics();
         dialog.querySelector('[data-action="refresh-diagnostics"]').hidden = !diagnostics.checked;

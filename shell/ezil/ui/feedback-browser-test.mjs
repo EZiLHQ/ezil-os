@@ -319,7 +319,8 @@ try {
             await page.evaluate(() => { window.__EZIL_BOOT__.desktopState.ui.feedbackScreenshots = true; });
             await openByChip();
             await description.fill('[synthetic] screenshot attachment');
-            assert.equal(await page.locator('input[name="screenshot"]').isChecked(), true, 'the screenshot is selected by default');
+            assert.equal(await page.locator('input[name="screenshot"]').count(), 0, 'no Screenshots checkbox: Attach images and drop are the only image selection');
+            assert.equal(await page.locator('.ezil-feedback-image li').count(), 0, 'no image is selected by default');
             assert.equal(await page.locator('input[name="diagnostics"]').isChecked(), true, 'diagnostics are selected by default');
             await page.locator('input[name="diagnostics"]').uncheck();
             assert.equal(await page.locator('.ezil-feedback-image').isVisible(), false, 'no automatic capture');
@@ -331,6 +332,7 @@ try {
             const file = page.locator('input[name="screenshotFile"]');
             await file.setInputFiles({ name: 'test-private-name.png', mimeType: 'image/png', buffer: Buffer.from(encoded, 'base64') });
             await page.locator('.ezil-feedback-image').waitFor({ state: 'visible' });
+            assert.match(await page.locator('.ezil-feedback-image li').first().innerText(), /test-private-name\.png/, 'the selected file is listed by name');
             const editor = page.getByRole('dialog', { name: 'Edit screenshot' });
             assert.equal(await editor.count(), 0, 'files attach without a compulsory editor');
             assert.equal(posts.length, 0, 'selecting an image sends nothing');
@@ -366,7 +368,9 @@ try {
             assert.equal(JSON.parse(posts[0].body).diagnostics, null);
             await closeDialog(); posts.length = 0;
             await openByChip();
-            assert.equal(await page.locator('input[name="screenshot"]').isChecked(), true, 'every form starts from the defaults: the choice is not remembered');
+            assert.equal(await page.locator('input[name="screenshot"]').count(), 0);
+            assert.equal(await page.locator('.ezil-feedback-image li').count(), 0, 'every form starts with no image: the selection is not remembered');
+            assert.equal(JSON.parse(await preview()).screenshot, null);
             await closeDialog();
             await page.evaluate(() => { window.__EZIL_BOOT__.desktopState.ui.feedbackScreenshots = false; });
         });
@@ -378,7 +382,7 @@ try {
             assert.equal(await page.locator('.ezil-feedback-image').isVisible(), false);
             assert.equal(await page.locator('[data-capture], .ezil-feedback-capture-options, .ezil-feedback-details').count(), 0);
             assert.equal(await page.locator('.ezil-feedback-preview').evaluate(el => el.open), false);
-            assert.equal(await page.locator('input[name="screenshot"]').isChecked(), true);
+            assert.equal(await page.locator('input[name="screenshot"]').count(), 0);
             const fit = await page.evaluate(() => {
                 const d = document.querySelector('dialog.ezil-feedback-dialog'), r = d.getBoundingClientRect();
                 const send = d.querySelector('button[type="submit"]'), b = send.getBoundingClientRect();
@@ -474,13 +478,64 @@ try {
             await page.evaluate(() => { const ui = window.__EZIL_BOOT__.desktopState.ui; ui.feedbackScreenshots = false; delete ui.feedbackStagedUploads; });
         });
 
-        await check(`${tag}: unchecking both options sends neither: the real POST carries no diagnostics and no image`, async () => {
+        await check(`${tag}: selected files are listed with names and Remove; preview and Send carry exactly the current selection`, async () => {
+            await page.evaluate(() => { window.__EZIL_BOOT__.desktopState.ui.feedbackScreenshots = true; });
+            reply = () => ({ status: 201, body: { id: REPORT, screenshotAccepted: true } });
+            posts.length = 0; await openByChip();
+            const png = async (shade) => page.evaluate(async shade => {
+                const c = document.createElement('canvas'); c.width = 160; c.height = 90; const ctx = c.getContext('2d');
+                ctx.fillStyle = `rgb(${shade}, 60, 200)`; ctx.fillRect(0, 0, 160, 90); return c.toDataURL('image/png').split(',')[1];
+            }, shade);
+            const longName = 'a-very-long-synthetic-file-name-that-must-wrap-on-a-phone-1234567890.png';
+            const files = [
+                { name: longName, mimeType: 'image/png', buffer: Buffer.from(await png(10), 'base64') },
+                { name: 'second-synthetic.png', mimeType: 'image/png', buffer: Buffer.from(await png(120), 'base64') },
+                { name: 'third-synthetic.png', mimeType: 'image/png', buffer: Buffer.from(await png(230), 'base64') },
+            ];
+            const rows = page.locator('.ezil-feedback-image li');
+            assert.equal(await rows.count(), 0); assert.equal(JSON.parse(await preview()).screenshot, null);
+            await page.locator('input[name="screenshotFile"]').setInputFiles(files);
+            await page.waitForFunction(() => document.querySelectorAll('.ezil-feedback-image li').length === 3 && !document.querySelector('button[type="submit"]').disabled);
+            const text = await page.locator('.ezil-feedback-image').innerText();
+            for ( const name of [longName, 'second-synthetic.png', 'third-synthetic.png'] ) assert.ok(text.includes(name), `${name} is listed`);
+            const shown = await page.evaluate(() => {
+                const d = document.querySelector('dialog.ezil-feedback-dialog'), r = d.getBoundingClientRect();
+                const removes = [...d.querySelectorAll('[data-action="remove-screenshot"]')].map(b => { const x = b.getBoundingClientRect(); return { w: x.width, h: x.height, inside: x.left >= r.left && x.right <= r.right }; });
+                return { overflowX: d.scrollWidth > d.clientWidth + 1, removes, pageOverflow: document.documentElement.scrollWidth > innerWidth + 1 };
+            });
+            assert.equal(shown.overflowX, false, JSON.stringify(shown)); assert.equal(shown.pageOverflow, false, JSON.stringify(shown));
+            assert.equal(shown.removes.length, 3); assert.ok(shown.removes.every(r => r.inside && r.h >= (coarse ? 36 : 20) && r.w >= 32), JSON.stringify(shown));
+            const remove = i => touch ? rows.nth(i).locator('[data-action="remove-screenshot"]').tap() : rows.nth(i).locator('[data-action="remove-screenshot"]').click();
+            await remove(0);
+            assert.equal(await rows.count(), 2);
+            const afterOne = JSON.parse(await preview()); assert.equal(afterOne.screenshots.length, 2, 'preview follows the removal');
+            assert.doesNotMatch(await page.locator('.ezil-feedback-image').innerText(), /very-long-synthetic/);
+            const send = page.locator('button[type="submit"]');
+            if ( touch ) await send.tap(); else await send.click();
+            await status.filter({ hasText: 'Thanks — we got it' }).waitFor();
+            assert.equal(posts.length, 1); const sentTwo = JSON.parse(posts[0].body);
+            assert.deepEqual(sentTwo.screenshots.map(i => i.dataBase64), afterOne.screenshots.map(i => i.dataBase64), 'Send carries exactly the previewed selection');
+            await closeDialog(); posts.length = 0;
+            // Remove every file: nothing is previewed or sent.
+            await openByChip();
+            await page.locator('input[name="screenshotFile"]').setInputFiles(files.slice(1));
+            await page.waitForFunction(() => document.querySelectorAll('.ezil-feedback-image li').length === 2 && !document.querySelector('button[type="submit"]').disabled);
+            await remove(0); await remove(0);
+            assert.equal(await rows.count(), 0); assert.equal(await page.locator('.ezil-feedback-image').isVisible(), false);
+            const none = JSON.parse(await preview()); assert.equal(none.screenshot, null); assert.equal(none.screenshots, undefined);
+            if ( touch ) await send.tap(); else await send.click();
+            await status.filter({ hasText: 'Thanks — we got it' }).waitFor();
+            assert.equal(posts.length, 1); assert.equal(JSON.parse(posts[0].body).screenshot, null); assert.equal(JSON.parse(posts[0].body).screenshots, undefined);
+            await closeDialog(); posts.length = 0;
+            await page.evaluate(() => { window.__EZIL_BOOT__.desktopState.ui.feedbackScreenshots = false; });
+        });
+
+        await check(`${tag}: unchecking Diagnostics with no file attached sends neither: the real POST carries no diagnostics and no image`, async () => {
             await page.evaluate(() => { window.__EZIL_BOOT__.desktopState.ui.feedbackScreenshots = true; });
             reply = () => ({ status: 201, body: { id: REPORT, screenshotAccepted: false } });
             posts.length = 0;
             await openByChip();
             await page.locator('input[name="diagnostics"]').uncheck();
-            await page.locator('input[name="screenshot"]').uncheck();
             const shown = await preview();
             assert.equal(JSON.parse(shown).diagnostics, null);
             assert.equal(JSON.parse(shown).screenshot, null);

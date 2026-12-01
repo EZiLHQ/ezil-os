@@ -150,6 +150,7 @@
 .ezil-feedback-image-meta { display: grid; gap: 4px; min-width: 0; }
 .ezil-feedback-image-meta > div { display: flex; flex-wrap: wrap; gap: 6px; }
 .ezil-feedback-images span { font-size: 12px; overflow-wrap: anywhere; }
+.ezil-feedback-image-name { line-height: 1.3; }
 .ezil-feedback-upload { position: relative; }
 /* The chooser opens from its label; the input stays focusable for keyboards and screen readers. */
 .ezil-feedback-upload input[type="file"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
@@ -216,7 +217,7 @@
 }
 .ezil-feedback-chip[data-look="outline"]:focus-visible svg { outline-width: 2px; outline-offset: 1px; }
 
-/* Send stays on screen however tall the form is (a default screenshot, the open preview, a phone): the
+/* Send stays on screen however tall the form is (attached images, the open preview, a phone): the
  * dialog scrolls and its status line and actions stick to the bottom edge. */
 .ezil-feedback-footer { position: sticky; bottom: 0; z-index: 1; margin-top: 12px; padding: 4px 0 12px; background: var(--fb-bg); }
 .ezil-feedback-details { margin: 4px 0 8px; }
