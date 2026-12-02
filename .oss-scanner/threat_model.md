@@ -31,6 +31,9 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
   - `repo-open` and `repo-grant`;
   - AI credential delivery;
   - `infra/host-agent/`;
+  - the AWS infrastructure definitions: `infra/app-computers/` (VPC, security groups, EC2 and EBS lifecycle, IAM
+    roles, KMS keys and the lifecycle authority secret) and `infra/workspace-store/` (the checkpoint bucket and its
+    IAM policy);
   - `worker/sidecar/`;
   - the billing HTTP handlers;
   - the cron routes.
@@ -38,8 +41,8 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
 - **Lowest:** `local/` and `native/` (local developer modes).
 
 **Out of scope:**
-- tooling and packaging, not the service: `e2e/`, `infra/` except `infra/host-agent/`, `artifacts/`, `docker/`,
-  `macos/`, `macos-electron/`, `deploy/`, `docs/`, `extensions/`;
+- tooling and packaging, not the service: `e2e/`, `artifacts/`, `docker/`, `macos/`, `macos-electron/`, `deploy/`,
+  `docs/`, `extensions/`;
 - vendored or packaged upstream software listed in `ATTRIBUTIONS.md` (Chrome, code-server, Neko, Guacamole and
   similar). Report those upstream. A weakness in how EZiL configures one of them that makes it exploitable here is in
   scope.
@@ -47,9 +50,14 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
 ## How to exercise it
 - **TypeScript:** run `bun test` in `worker/`, `sdk/`, `mcp/`, `local/`, `native/`, `tools/` and
   `extensions/ezil-models/`, and `bun run test` (vitest) in `app/`.
-- **Host agent:** run `python3 infra/host-agent/test/run-offline.py`.
+- **Host agent:** run `python3 infra/host-agent/test/run-offline.py`. A few of its tests need root, such as
+  `test_native_session.CgroupOciPath`, which creates a directory under `/sys/fs/cgroup`. CI runs the suite with
+  `sudo`, so these tests fail in an unprivileged container; that is expected.
+- **AWS infrastructure:** CI runs `npm ci` in `infra/app-computers/` and then `bash tools/test.sh infra` (typecheck,
+  tests and an offline synth). The scan image does not install these dependencies, so review `infra/app-computers/`
+  and `infra/workspace-store/` as source.
 
-Dependencies are installed in the image. The scan environment has no database, cloud account or Docker socket, so
+Dependencies for the TypeScript and Python suites above are installed in the image. The scan environment has no database, cloud account or Docker socket, so
 tests that need one (for example `worker/src/*.container.test.ts`) will fail; that is expected. Reproducers should be
 unit-level or local-process demonstrations. Do not call any hosted EZiL, Cloudflare, Vercel, Supabase or AWS service.
 
@@ -61,6 +69,8 @@ unit-level or local-process demonstrations. Do not call any hosted EZiL, Cloudfl
   - forging or bypassing the signed preview token, a v2 request signature or the sandbox-bound editor cookie;
   - unauthenticated access to code-server;
   - making the host agent act for a computer other than the one it was leased;
+  - an infrastructure definition in `infra/` that exposes a host, a credential or the checkpoint store to the Internet
+    or to another user;
   - remote code execution on the Worker, the app or a host.
 - **High:**
   - an authentication or authorisation bypass in app routes, tRPC procedures or cron routes;
