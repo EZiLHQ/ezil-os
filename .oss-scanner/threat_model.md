@@ -18,6 +18,15 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
 - the AI credential delivery route (`/sandbox/:name/ai-credential`) and the computer move routes
   (`/sandbox/:name/migrate/*`);
 - the AWS host agent in `infra/host-agent/` (leases, enrolment, the edge and the tunnel supervisor);
+- the AWS operator scripts in `deploy/aws/` (AMI rebuild, promotion and release rebase). They read release manifests,
+  local configuration and AWS API responses, and they change stacks, IAM roles and launch templates;
+  `--namespace prd` selects production;
+- the built-in AI extension in `extensions/ezil-models/`, installed in every desktop. It sends the delivered AI proxy
+  token, with the user's chat content, to the AI gateway;
+- the macOS app in `macos-electron/` and its VS Code connector in `extensions/ezil-vscode/` (an internal Apple Silicon
+  preview): remote web content in its sandboxed renderers, IPC from the shell frame, the local management HTTP and
+  WebSocket routes, and the provider credentials it keeps in the Keychain. Its security model is in
+  `docs/NATIVE-MAC.md`;
 - the browser sidecar in `worker/sidecar/` (verbs sent by the Worker);
 - the desktop shell in `shell/` (messages between windows and the host page);
 - the `sdk/` client and the `mcp/` connector (responses from the service, tool arguments).
@@ -29,20 +38,22 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
   - cookie handling for the editor bridge, and `worker/src/preview-bridge.ts`;
   - `worker/src/sandbox-control.ts`;
   - `repo-open` and `repo-grant`;
-  - AI credential delivery;
+  - AI credential delivery, and `extensions/ezil-models/`, which carries the credential;
   - `infra/host-agent/`;
   - the AWS infrastructure definitions: `infra/app-computers/` (VPC, security groups, EC2 and EBS lifecycle, IAM
     roles, KMS keys and the lifecycle authority secret) and `infra/workspace-store/` (the checkpoint bucket and its
     IAM policy);
+  - the AWS operator scripts in `deploy/aws/`, which apply those definitions and host images to production;
   - `worker/sidecar/`;
   - the billing HTTP handlers;
   - the cron routes.
-- **Next:** `shell/`, `sdk/`, `mcp/`.
+- **Next:** `shell/`, `sdk/`, `mcp/`, and the macOS app (`macos-electron/` and `extensions/ezil-vscode/`).
 - **Lowest:** `local/` and `native/` (local developer modes).
 
 **Out of scope:**
-- tooling and packaging, not the service: `e2e/`, `artifacts/`, `docker/`, `macos/`, `macos-electron/`, `deploy/`,
-  `docs/`, `extensions/`;
+- tooling and packaging, not the service: `e2e/`, `artifacts/`, `docker/`, `docs/`, the legacy macOS implementation
+  in `macos/`, the macOS release packaging in `macos-electron/scripts/`, `deploy/launcher/` and
+  `deploy/stage-local-runtime.sh`;
 - vendored or packaged upstream software listed in `ATTRIBUTIONS.md` (Chrome, code-server, Neko, Guacamole and
   similar). Report those upstream. A weakness in how EZiL configures one of them that makes it exploitable here is in
   scope.
@@ -57,10 +68,18 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
 - **AWS infrastructure:** CI runs `npm ci` in `infra/app-computers/` and then `bash tools/test.sh infra` (typecheck,
   tests and an offline synth). The scan image does not install these dependencies, so review `infra/app-computers/`
   and `infra/workspace-store/` as source.
+- **AWS operator scripts:** `python3 -B deploy/aws/mum/tests/offline_suite.py` runs the `deploy/aws/mum/` suite
+  against local doubles of the provider commands, with the AWS configuration and credential files set to
+  `/dev/null`. CI runs parts of it (`deploy/aws/mum/tests/lower_attestation_schema.py` and `registry33.py`) and the
+  `deploy/aws/os-staging/` unit tests. Do not run the scripts in `deploy/aws/` directly: even their dry run calls AWS.
+- **macOS app:** CI runs `npm --prefix macos-electron run check`, `npm --prefix macos-electron test` and
+  `bun test extensions/ezil-vscode/tests` on a macOS runner (`.github/workflows/macos-internal.yml`). The scan image
+  installs neither, because the Electron postinstall downloads Electron, so review them as source.
 
-Dependencies for the TypeScript and Python suites above are installed in the image. The scan environment has no database, cloud account or Docker socket, so
-tests that need one (for example `worker/src/*.container.test.ts`) will fail; that is expected. Reproducers should be
-unit-level or local-process demonstrations. Do not call any hosted EZiL, Cloudflare, Vercel, Supabase or AWS service.
+Except where noted above, the dependencies for these suites are installed in the image. The scan environment has no
+database, cloud account or Docker socket, so tests that need one (for example `worker/src/*.container.test.ts`) will
+fail; that is expected. Reproducers should be unit-level or local-process demonstrations. Do not call any hosted
+EZiL, Cloudflare, Vercel, Supabase or AWS service.
 
 ## How you rate severity
 - **Critical:**
@@ -70,13 +89,15 @@ unit-level or local-process demonstrations. Do not call any hosted EZiL, Cloudfl
   - forging or bypassing the signed preview token, a v2 request signature or the sandbox-bound editor cookie;
   - unauthenticated access to code-server;
   - making the host agent act for a computer other than the one it was leased;
-  - an infrastructure definition in `infra/` that exposes a host, a credential or the checkpoint store to the Internet
-    or to another user;
+  - an infrastructure definition in `infra/`, or an operator script in `deploy/aws/`, that exposes a host, a
+    credential or the checkpoint store to the Internet or to another user;
   - remote code execution on the Worker, the app or a host.
 - **High:**
   - an authentication or authorisation bypass in app routes, tRPC procedures or cron routes;
   - a sidecar verb that runs outside the closed allowlist;
   - secrets disclosed to an unauthorised party;
+  - in the macOS app, remote web content that reaches Node.js, the IPC bridge or the management routes, or reads the
+    stored provider credentials;
   - accepting a forged billing webhook, or getting paid credits or a plan without paying.
 - **Medium:**
   - cross-site scripting or request forgery with a demonstrated path to user impact;
@@ -88,8 +109,10 @@ Prefer findings that come with a failing test or a minimal reproducer. Patches s
 regression test.
 
 ## Anything to leave alone
-These are deliberate and documented in SECURITY.md:
+These are deliberate and documented in SECURITY.md, or for the macOS app in `docs/NATIVE-MAC.md`:
 - Running arbitrary code inside the user's own container is the product, not a vulnerability.
+- In the macOS app, project commands, terminals and extensions run with the Mac user's own permissions. That is
+  trusted native development, not a containment boundary.
 - `code-server --auth none` inside the container is gated by the bridge and its signed cookie. Only reaching it without
   that cookie is a finding.
 - `GET /health` and `GET /sandbox/:name/status` are unauthenticated by design and return no user data.
