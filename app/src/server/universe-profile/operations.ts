@@ -125,8 +125,7 @@ const EDITOR_NEXT_ACTION: Record<string, { kind: string; guidance: string }> = {
     // Old AWS image (Worker 409 profile_editor_host_unsupported): this request's answer only; the computer runs as before.
     editor_host_unsupported: {
         kind: 'await_computer_update',
-        guidance: 'Your computer is running and your files are unchanged, but its system image is too old for the automatic editor. '
-            + 'It becomes available after your computer is updated to the current release; until then, open Code yourself.',
+        guidance: 'Profile Builder needs an updated system image to connect to Code on this computer. A regular restart uses its assigned image. You can open Code directly in the meantime.',
     },
 };
 

@@ -88,6 +88,18 @@ describe('Universe profile operations', () => {
         }
     });
 
+    it('keeps direct Code available while Builder handles reporting an unsupported editor host', async () => {
+        const { value } = deps({ 'computer.start': { computerId: COMPUTER, status: 'running', reason: 'editor_host_unsupported' } });
+        const { body } = await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value);
+        expect(body).toMatchObject({
+            editorAdmission: 'none',
+            nextAction: {
+                kind: 'await_computer_update',
+                guidance: 'Profile Builder needs an updated system image to connect to Code on this computer. A regular restart uses its assigned image. You can open Code directly in the meantime.',
+            },
+        });
+    });
+
     it('ensures the default computer through getOrCreateDefault', async () => {
         const { value, call } = deps({ 'computer.getOrCreateDefault': { computer: { id: COMPUTER, name: 'Computer', userId: 'u' }, created: true } });
         expect(await runOperation('computer.ensure', {}, KEY, value)).toEqual({ status: 200, body: { computer: { id: COMPUTER, name: 'Computer' }, created: true } });
