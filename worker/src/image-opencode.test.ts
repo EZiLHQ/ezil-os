@@ -1,6 +1,8 @@
 /** Static image contract: opencode must be baked in, outside user save quotas. */
 import { describe, expect, it } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 
 // Join Docker continuations so a cache cleanup in a later layer cannot pass.
@@ -51,5 +53,36 @@ describe('worker/Dockerfile preinstalls opencode', () => {
         for (const mode of ['-c', '-lc']) {
             expect(run).toContain(`&& bash ${mode} 'test "$(command -v opencode)" = /usr/local/bin/opencode'`);
         }
+    });
+});
+
+describe('OpenCode editor extension image', () => {
+    const archive = join(import.meta.dir, '..', 'opencode', 'dist', 'sst-dev.opencode-1.0.0.vsix');
+    const builtIn = '/usr/lib/code-server/lib/vscode/extensions/sst-dev.opencode';
+
+    it('pins the official MIT VSIX and its identity', () => {
+        const digest = createHash('sha256').update(readFileSync(archive)).digest('hex');
+        expect(digest).toBe('ddec815ab9a4a481b351e1ea297996688a443d9ac02cb21b7d9b423ce315e0c4');
+        const manifest = JSON.parse(execFileSync('unzip', ['-p', archive, 'extension/package.json'], { encoding: 'utf8' }));
+        expect([manifest.publisher, manifest.name, manifest.version, manifest.license, manifest.main]).toEqual([
+            'sst-dev', 'opencode', '1.0.0', 'MIT', './dist/extension.js',
+        ]);
+        expect(manifest.engines.vscode).toBe('^1.94.0');
+        expect(readFileSync(join(import.meta.dir, '..', 'opencode', 'LICENSE'), 'utf8')).toContain('MIT License');
+    });
+
+    it('installs the extension after its CLI, as a built-in before image inventory', () => {
+        const cli = instructions.indexOf(installRun());
+        const copy = instructions.findIndex(line => line === 'COPY opencode/dist/sst-dev.opencode-1.0.0.vsix /tmp/opencode.vsix');
+        const license = instructions.findIndex(line => line === 'COPY opencode/LICENSE /tmp/opencode.LICENSE');
+        const install = instructions.findIndex(line => /^RUN echo 'ddec815/.test(line));
+        const inventory = instructions.findIndex(line => line.includes('> /etc/ezil-image-npm-global.txt'));
+        expect(copy).toBeGreaterThan(cli);
+        expect(license).toBeGreaterThan(copy);
+        expect(install).toBeGreaterThan(license);
+        expect(inventory).toBeGreaterThan(install);
+        expect(instructions[install]).toContain(`mv /tmp/opencode-extension/extension ${builtIn}`);
+        expect(instructions[install]).toContain(`mv /tmp/opencode.LICENSE ${builtIn}/LICENSE.txt`);
+        expect(instructions[install]).toContain('sha256sum --check --strict');
     });
 });
