@@ -301,6 +301,8 @@ interface Env extends SandboxEnv {
   SANDBOX_MCP_BROWSER_OPEN?: string;
   /** Independently opt-in built-in Browser MCP in the running Code App. */
   EZIL_CODE_BROWSER_MCP?: string;
+  /** Staging only, unset by default: the one sandbox whose Code gets Browser session tools (./code-browser-sessions.ts). */
+  EZIL_CODE_BROWSER_FIXTURE_SANDBOX?: string;
   /** Exact test origins conveyed to the private sidecar at boot. */
   EZIL_BROWSER_TEST_ALLOWED_ORIGINS?: string;
   /** Explicit isolated staging computer only; absent in production. */
@@ -8005,7 +8007,7 @@ async function workerBrowserOpenCapability(env: Env, sandboxId: string): Promise
 
 export async function browserOpenBootEnv(env: Env, sandboxId: string): Promise<Record<string, string>> {
   const allowedOrigins = env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS?.trim();
-  // Code's Browser session tools: this staging Worker's one acceptance sandbox only (./code-browser-sessions.ts).
+  // Code's Browser session tools: this staging Worker's one named Browser fixture sandbox only (./code-browser-sessions.ts).
   const sessions = codeBrowserSessionsAllowed(env, sandboxId);
   const code = env.EZIL_CODE_BROWSER_MCP === 'on' || sessions;
   const worker = env.SANDBOX_MCP_BROWSER_OPEN === 'on';
