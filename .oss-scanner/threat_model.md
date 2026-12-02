@@ -50,9 +50,10 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
 ## How to exercise it
 - **TypeScript:** run `bun test` in `worker/`, `sdk/`, `mcp/`, `local/`, `native/`, `tools/` and
   `extensions/ezil-models/`, and `bun run test` (vitest) in `app/`.
-- **Host agent:** run `python3 infra/host-agent/test/run-offline.py`. A few of its tests need root, such as
-  `test_native_session.CgroupOciPath`, which creates a directory under `/sys/fs/cgroup`. CI runs the suite with
-  `sudo`, so these tests fail in an unprivileged container; that is expected.
+- **Host agent:** `python3 infra/host-agent/test/run-offline.py` runs its Python unit tests. A few of them need root,
+  such as `test_native_session.CgroupOciPath`, which creates a directory under `/sys/fs/cgroup`. They fail in an
+  unprivileged container; that is expected and is not a finding. CI does not run this suite. It runs a selected set
+  of host checks, mostly of the systemd unit files, with `sudo -E bash infra/host-agent/test/test-units.sh`.
 - **AWS infrastructure:** CI runs `npm ci` in `infra/app-computers/` and then `bash tools/test.sh infra` (typecheck,
   tests and an offline synth). The scan image does not install these dependencies, so review `infra/app-computers/`
   and `infra/workspace-store/` as source.
