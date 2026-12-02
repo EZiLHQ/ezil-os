@@ -52,6 +52,7 @@ test('the sidecar gates every session operation on the Code capability, loopback
     const server = createSidecarServer({ allSecrets: () => { throw Error('unexpected existing browser inspection'); } }, {
         workerBrowserOpenToken: 'a'.repeat(43), codeBrowserOpenToken,
         browserSession: async (operation, input) => { seen.push([operation, input]); return { ok: true, runId: input.requestId }; },
+        codeBrowserSessions: true,
     });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -75,7 +76,21 @@ test('the sidecar gates every session operation on the Code capability, loopback
         server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
     }
-    const noCapability = createSidecarServer({}, { codeBrowserOpenToken: undefined, browserSession: () => { throw Error('unexpected'); } });
+    // Off by default: with the capability but without the session switch, every session route, status included, is 404.
+    const off = createSidecarServer({}, { codeBrowserOpenToken, browserSession: () => { throw Error('unexpected'); } });
+    off.listen(0, '127.0.0.1');
+    await once(off, 'listening');
+    try {
+        for (const operation of ['status', 'launch', 'close']) {
+            const response = await fetch('http://127.0.0.1:' + off.address().port + CODE_BROWSER_SESSION_PATH + '/' + operation, {
+                method: 'POST', headers: { authorization: 'Bearer ' + codeBrowserOpenToken }, body: JSON.stringify(body) });
+            assert.equal(response.status, 404, operation);
+        }
+    } finally {
+        off.closeAllConnections();
+        await new Promise(resolve => off.close(resolve));
+    }
+    const noCapability = createSidecarServer({}, { codeBrowserOpenToken: undefined, codeBrowserSessions: true, browserSession: () => { throw Error('unexpected'); } });
     noCapability.listen(0, '127.0.0.1');
     await once(noCapability, 'listening');
     try {
@@ -210,3 +225,57 @@ test('real Chromium: launch an isolated session, snapshot, click, refuse redirec
         other.server.close();
     }
 });
+
+test('real Chromium: a stuck operation is bounded, Close never waits, the record cap never blocks Close, launches reserve capacity',
+    { skip: !CHROME, timeout: 90_000 }, async () => {
+        const fixture = await listen((req, res) => {
+            res.writeHead(200, { 'content-type': 'text/html' });
+            // A page whose script never yields: anything evaluated in it waits forever.
+            if (req.url.startsWith('/stuck')) return res.end('<title>Stuck</title><script>setTimeout(() => { for (;;) {} }, 50)</script>');
+            res.end('<title>Fine</title><button type="button">Go</button>');
+        });
+        const { browser, surface, close } = await openChrome();
+        const session = createMcpBrowserSession(surface, { allowedOrigins: fixture.origin, opMs: 1500 });
+        const call = (operation, fields) => session(operation, { binding, requestId: randomUUID(), ...fields });
+        try {
+            // Three launches at once against a capacity of two: exactly two sessions, one busy refusal.
+            const launches = await Promise.all([1, 2, 3].map(() => call('launch', { url: fixture.origin + '/fine', timeoutMs: 10_000 })));
+            assert.deepEqual(launches.map(l => l.ok ? 'ok' : l.error).sort(), ['browser_busy', 'ok', 'ok']);
+            assert.equal(session.active(), 2);
+            assert.equal(session.launching(), 0);
+            assert.equal(browser.contexts().length, 3);
+            const [a, b] = launches.filter(l => l.ok);
+
+            // A snapshot on a page that never yields: Close is immediate, the snapshot ends, the context is gone.
+            assert.equal((await call('navigate', { sessionId: a.sessionId, url: fixture.origin + '/stuck', timeoutMs: 5000 })).ok, true);
+            await delay(200);
+            const started = Date.now();
+            const stuck = call('snapshot', { sessionId: a.sessionId });
+            await delay(100);
+            assert.equal((await call('snapshot', { sessionId: a.sessionId })).error, 'browser_busy');
+            const closed = await call('close', { sessionId: a.sessionId });
+            assert.equal(closed.closed, true, JSON.stringify(closed));
+            assert.ok(Date.now() - started < 1500, 'Close did not wait for the operation');
+            assert.equal((await stuck).ok, false);
+            assert.equal(browser.contexts().length, 2);
+
+            // Without a Close, the same stuck operation is bounded and ends its session.
+            assert.equal((await call('navigate', { sessionId: b.sessionId, url: fixture.origin + '/stuck', timeoutMs: 5000 })).ok, true);
+            await delay(200);
+            const bounded = await call('snapshot', { sessionId: b.sessionId });
+            assert.equal(bounded.error, 'connection_lost');
+            assert.equal(session.active(), 0);
+            assert.equal(browser.contexts().length, 1);
+
+            // With every request record in use, the owner's Close still runs.
+            const c = await call('launch', { url: fixture.origin + '/fine', timeoutMs: 10_000 });
+            for (let i = 0; i < 130; i++) await call('snapshot', { sessionId: 'Z'.repeat(22) });
+            assert.equal((await call('snapshot', { sessionId: c.sessionId })).error, 'browser_unavailable');
+            assert.equal((await call('close', { sessionId: c.sessionId })).closed, true);
+            assert.equal(browser.contexts().length, 1);
+        } finally {
+            await session.closeAll();
+            await close();
+            fixture.server.close();
+        }
+    });

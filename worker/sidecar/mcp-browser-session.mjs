@@ -14,7 +14,7 @@ import { applyPublicAction, discardRefs, readPublicTab } from './mcp-tab-actions
  * included) before it is requested, and receipts built from closed fields.
  * There is no attach to an existing tab, no CDP passthrough, no script
  * evaluation and no typing. A session ends on close, on idle or lifetime
- * expiry, when its window is closed, and when Chrome disconnects; the sidecar
+ * expiry, when its window is closed, when an operation outlives its bound, and when Chrome disconnects; the sidecar
  * process (and so every session) ends with the desktop boot.
  */
 
@@ -37,6 +37,11 @@ const SWEEP_MS = 15_000;
 const MAX_RECORDS = 128;
 const RECORD_MS = 120_000;
 const RELEASE_MS = 2_000;
+// Every operation ends: snapshot and click within OP_MS, navigate within its own timeout plus slack, launch within
+// its timeout plus LAUNCH_SLACK_MS. A page that outlives the bound ends its session, so Close and expiry never wait.
+const OP_MS = 20_000;
+const NAVIGATE_SLACK_MS = 5_000;
+const LAUNCH_SLACK_MS = 10_000;
 const DOCUMENT_POLICY = { name: 'Content-Security-Policy', value: 'sandbox allow-scripts allow-same-origin allow-forms' };
 
 /** The exact fields of one operation's body (the sidecar adds `binding`), or null. */
@@ -65,12 +70,13 @@ function within (promise, ms) {
 const cleanTitle = value => String(value ?? '').slice(0, 256).replace(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, '');
 
 export function createMcpBrowserSession (surface, {
-    allowedOrigins = '', now = Date.now, idleMs = IDLE_MS, lifetimeMs = LIFETIME_MS,
+    allowedOrigins = '', now = Date.now, idleMs = IDLE_MS, lifetimeMs = LIFETIME_MS, opMs = OP_MS,
 } = {}) {
     const origins = browserOpenOrigins(allowedOrigins);
     const sessions = new Map();
     const runs = new Map();
     let sweeper = null;
+    let launching = 0;
 
     const approved = value => {
         const url = destination(value);
@@ -101,8 +107,9 @@ export function createMcpBrowserSession (surface, {
     async function sweep () {
         const time = now();
         for (const session of [...sessions.values()]) {
-            if (!session.busy && (session.touched + idleMs <= time || session.created + lifetimeMs <= time
-                || session.page.isClosed())) await release(session);
+            // Lifetime and a closed window end a session even mid-operation; idle time counts only between operations.
+            if (session.created + lifetimeMs <= time || session.page.isClosed()
+                || (!session.busy && session.touched + idleMs <= time)) await release(session);
         }
     }
 
@@ -177,19 +184,45 @@ export function createMcpBrowserSession (surface, {
     async function launch (input, signal) {
         const target = approved(input.url);
         if (!target) return browserOpenFailure(input.requestId, 'destination_denied', 'destination');
-        if (sessions.size >= MAX_SESSIONS) return browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true);
+        // Reserved before the first await and released on every path, so concurrent launches can't exceed capacity.
+        if (sessions.size + launching >= MAX_SESSIONS) return browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true);
+        launching += 1;
+        const state = { abandoned: false };
+        let timer;
+        try {
+            return await Promise.race([
+                start(input, target, signal, state),
+                new Promise(resolve => {
+                    timer = setTimeout(() => {
+                        state.abandoned = true;
+                        resolve(browserOpenFailure(input.requestId, 'navigation_timeout', 'attach', true));
+                    }, input.timeoutMs + LAUNCH_SLACK_MS);
+                }),
+            ]);
+        } finally {
+            clearTimeout(timer);
+            launching -= 1;
+        }
+    }
+
+    /** The launch itself. Once `state.abandoned`, whatever it created is removed instead of kept. */
+    async function start (input, target, signal, state) {
+        const live = () => { if (state.abandoned) throw new Error('abandoned'); };
         let browser;
         let proxy;
         let context;
         try {
             browser = await surface.connect();
+            live();
             proxy = await createBrowserOpenProxy(target);
+            live();
             context = await browser.newContext({
                 acceptDownloads: false,
                 serviceWorkers: 'block',
                 proxy: { server: proxy.url, bypass: '<-loopback>' },
             });
             const page = await context.newPage();
+            live();
             const time = now();
             const session = {
                 id: randomBytes(16).toString('base64url'), binding: input.binding, origin: target.origin,
@@ -208,7 +241,7 @@ export function createMcpBrowserSession (surface, {
             try {
                 const result = await navigate(session, target, input.requestId, input.timeoutMs, signal)
                     .catch(() => browserOpenFailure(input.requestId, 'connection_lost', 'navigation'));
-                if (!result.ok) await release(session);
+                if (!result.ok || state.abandoned) await release(session);
                 return result;
             } finally {
                 session.busy = false;
@@ -277,13 +310,24 @@ export function createMcpBrowserSession (surface, {
         if (!session || session.binding !== input.binding) {
             return browserOpenFailure(input.requestId, 'browser_session_stale', 'authorization');
         }
+        const failed = () => browserOpenFailure(input.requestId, session.page.isClosed() ? 'target_closed' : 'connection_lost', 'runtime');
+        // The owner's Close never waits: it removes the context, which ends any operation still running on it.
+        if (operation === 'close') return act(operation, input, session, signal).catch(failed);
         if (session.busy) return browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true);
         session.busy = true;
+        let timer;
         try {
-            return await act(operation, input, session, signal);
-        } catch {
-            return browserOpenFailure(input.requestId, session.page.isClosed() ? 'target_closed' : 'connection_lost', 'runtime');
+            const bound = operation === 'navigate' ? input.timeoutMs + NAVIGATE_SLACK_MS : opMs;
+            const result = await Promise.race([
+                act(operation, input, session, signal).catch(failed),
+                new Promise(resolve => { timer = setTimeout(() => resolve(null), bound); }),
+            ]);
+            if (result) return result;
+            // A page that stops answering ends its session; its context is removed.
+            await release(session);
+            return browserOpenFailure(input.requestId, operation === 'navigate' ? 'navigation_timeout' : 'connection_lost', 'runtime');
         } finally {
+            clearTimeout(timer);
             session.busy = false;
             session.touched = now();
         }
@@ -300,7 +344,11 @@ export function createMcpBrowserSession (surface, {
             if (previous.fingerprint !== fingerprint) return browserOpenFailure(runId, 'request_conflict', 'request');
             return previous.result ?? browserOpenFailure(runId, 'request_pending', 'request', true);
         }
-        if (runs.size >= MAX_RECORDS) return browserOpenFailure(runId, 'browser_unavailable', 'runtime', true);
+        if (runs.size >= MAX_RECORDS) {
+            // Close is never refused for want of a request record: the owner can always end its session.
+            if (operation === 'close') return perform(operation, input, signal);
+            return browserOpenFailure(runId, 'browser_unavailable', 'runtime', true);
+        }
         const run = { fingerprint, expires: Infinity, result: null };
         runs.set(runId, run);
         try {
@@ -312,6 +360,7 @@ export function createMcpBrowserSession (surface, {
     }
 
     browserSession.active = () => sessions.size;
+    browserSession.launching = () => launching;
     browserSession.closeAll = () => Promise.all([...sessions.values()].map(release));
     return browserSession;
 }
