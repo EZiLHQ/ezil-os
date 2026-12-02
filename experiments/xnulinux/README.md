@@ -60,6 +60,10 @@ build, and names the fix:
 sudo docker run --privileged --rm tonistiigi/binfmt --install arm64
 ```
 
+The runner image is built for the host's own architecture — QEMU and the disk
+tools run natively, and only the guest is emulated — so an ARM64 workstation
+needs no amd64 emulation and an x86-64 one needs no arm64 hardware.
+
 No KVM, no privileged containers, no `/dev` passthrough: `-M virt` with
 `virtualization=off` boots the guest at EL1 under TCG, which is the level
 `fki.ko` insists on, and the disk is assembled with `mke2fs -d` rather than by
@@ -179,10 +183,10 @@ Measured on the machine this package was written on — Ubuntu 26.04, x86-64,
 
 - `./poc doctor` — 10 checks pass, one warning for the absent kernel kit.
 - `tests/run.sh` — 24 passed, 0 failed.
-- `./poc build` — the runner (`linux/amd64`) and guest (`linux/arm64`) images
-  build, and the 16 GiB ext4 boot disk is assembled from the guest filesystem
-  with 1.7 GB in use. Cold build of the guest image: about 11 minutes, nearly
-  all of it the emulated `apt-get`.
+- `./poc build` — the runner image (for the host: `linux/amd64` here) and the
+  guest image (`linux/arm64`) build, and the 16 GiB ext4 boot disk is assembled
+  from the guest filesystem with 1.7 GB in use. Cold build of the guest image:
+  about 11 minutes, nearly all of it the emulated `apt-get`.
 - `./poc smoke` — **passes**. The guest reaches multi-user and the agent's
   result in **62 s** of guest time, and reports `aarch64`, 4096-byte pages,
   `paca`/`pacg`, matching kernel headers, **6,494,260 kB** visible to Linux

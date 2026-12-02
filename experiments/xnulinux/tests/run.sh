@@ -139,6 +139,13 @@ run_verify "$workdir" timeout-b 3
 expect_status 1 "a boot past its timeout exits 1"
 expect_words "did not finish within" "the timeout is named"
 
+# The runner executes on the host, so its platform follows the host: on an
+# ARM64 machine an amd64 runner would need emulation for no reason.
+host_arch() { ( . "$root/lib/common.sh" && printf '%s' "$POC_HOST_ARCH" ); }
+expected_arch=amd64
+[ "$(uname -m)" = aarch64 ] && expected_arch=arm64
+t_check "the runner is built for the host architecture" test "$(host_arch)" = "$expected_arch"
+
 # The disk cache key must move when the staged inputs do: a build without a kit
 # followed by one with it has to reassemble the disk, not reuse the bare one.
 fingerprint() { # workdir

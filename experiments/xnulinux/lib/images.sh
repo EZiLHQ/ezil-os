@@ -23,8 +23,8 @@ cmd_build() {
 }
 
 build_runner() {
-    log "build: the runner image (linux/amd64, QEMU and the disk tools)"
-    docker buildx build --platform linux/amd64 --load --progress=plain \
+    log "build: the runner image (linux/$POC_HOST_ARCH, QEMU and the disk tools, native)"
+    docker buildx build --platform "linux/$POC_HOST_ARCH" --load --progress=plain \
         --build-arg "BASE_IMAGE=$POC_BASE_IMAGE" \
         -t "$POC_RUNNER_TAG" -f "$POC_ROOT/runner/Dockerfile" "$POC_ROOT/runner" ||
         die "the runner image did not build"
@@ -44,7 +44,7 @@ build_guest() {
 # exec-format error ten minutes later. Check it here, where it is cheap.
 verify_platforms() {
     local tag want actual
-    for pair in "$POC_RUNNER_TAG linux/amd64" "$POC_GUEST_TAG linux/arm64"; do
+    for pair in "$POC_RUNNER_TAG linux/$POC_HOST_ARCH" "$POC_GUEST_TAG linux/arm64"; do
         tag=$pair
         tag=${pair%% *}
         want=${pair##* }
@@ -122,7 +122,8 @@ build_disk() {
     # assembly writes into the disk is in this key.
     key="$id $POC_DISK_MB $(inputs_fingerprint)"
     if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$key" ] &&
-        [ -f "$base/Image" ] && [ -f "$base/initrd.img" ] && [ -f "$base/linux-root.ext4" ]; then
+        [ -f "$base/Image" ] && [ -f "$base/initrd.img" ] && [ -f "$base/linux-root.ext4" ] &&
+        [ -f "$base/kernel-release" ]; then
         log "build: the boot disk matches the guest image and its inputs; reusing it"
         return 0
     fi
@@ -139,8 +140,8 @@ build_disk() {
 
 write_build_manifest() {
     local base=$POC_WORKDIR/disks/base
-    local kernel
-    kernel=$(docker run --rm --platform linux/arm64 "$POC_GUEST_TAG" uname -r 2>/dev/null || printf unknown)
+    local kernel=unknown
+    [ -s "$base/kernel-release" ] && kernel=$(cat "$base/kernel-release")
     jq -n \
         --arg at "$(now_iso)" \
         --arg pin "$POC_XNULINUX_PIN" \
@@ -151,6 +152,7 @@ write_build_manifest() {
         --arg guest_tag "$POC_GUEST_TAG" \
         --arg guest_id "$(guest_image_id)" \
         --arg guest_platform "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$POC_GUEST_TAG")" \
+        --arg runner_platform "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$POC_RUNNER_TAG")" \
         --arg kernel "$kernel" \
         --arg image_sha "$(sha256_of "$base/Image")" \
         --arg initrd_sha "$(sha256_of "$base/initrd.img")" \
@@ -158,7 +160,8 @@ write_build_manifest() {
         --argjson disk_mb "$POC_DISK_MB" \
         --argjson vm_mb "$POC_VM_MB" \
         --argjson kit "$([ -f "$(poc_inputs)/kit/kc-free.bin" ] && printf true || printf false)" \
-        '{at:$at, upstream:{url:$upstream,pin:$pin}, runner:{tag:$runner_tag,id:$runner_id},
+        '{at:$at, upstream:{url:$upstream,pin:$pin},
+          runner:{tag:$runner_tag,id:$runner_id,platform:$runner_platform},
           guest:{tag:$guest_tag,id:$guest_id,platform:$guest_platform,base_image:$base_image,kernel:$kernel},
           disks:{root_mb:$disk_mb,image_sha256:$image_sha,initrd_sha256:$initrd_sha,root_sha256:$disk_sha},
           memory:{guest_mb:$vm_mb}, inputs:{kernel_kit:$kit}}' >"$POC_WORKDIR/images/manifest.json"

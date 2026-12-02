@@ -41,6 +41,10 @@ initrd=$(find "$staging/boot" -maxdepth 1 -name 'initrd.img-*' | sort -V | tail 
 
 cp -f "$kernel" "$outdir/Image"
 cp -f "$initrd" "$outdir/initrd.img"
+# The guest's kernel release, read from the file name. `uname -r` inside an
+# emulated container returns the *host's* kernel, which is how this manifest
+# first came to claim a Ubuntu 24.04 guest ran 7.0.0-44-generic.
+basename "$kernel" | sed 's/^vmlinuz-//' >"$outdir/kernel-release"
 
 # The inputs are baked into the disk rather than passed at boot: the guest has
 # no shared filesystem, and a second QEMU process must see exactly what the

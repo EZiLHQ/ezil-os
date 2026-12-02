@@ -18,6 +18,15 @@ POC_BASE_IMAGE=${EZIL_POC_BASE_IMAGE:-ubuntu:24.04@sha256:261d8cb462e9e7dba34577
 POC_PROBE_IMAGE=${EZIL_POC_PROBE_IMAGE:-alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f}
 
 POC_RUNNER_TAG=${EZIL_POC_RUNNER_TAG:-ezil-xnulinux-runner:1}
+
+# The runner executes on the host: it is QEMU and the disk tools, so it is built
+# for the host's own architecture and a native ARM64 machine gets native QEMU.
+# Only the guest is fixed at linux/arm64 -- that is the thing being emulated.
+case "$(uname -m)" in
+    x86_64) POC_HOST_ARCH=amd64 ;;
+    aarch64 | arm64) POC_HOST_ARCH=arm64 ;;
+    *) POC_HOST_ARCH=unknown ;;
+esac
 POC_GUEST_TAG=${EZIL_POC_GUEST_TAG:-ezil-xnulinux-guest:${POC_XNULINUX_PIN:0:12}}
 
 # Memory layout, taken from upstream scripts/vm-install-fki-service.sh: the
