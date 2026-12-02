@@ -245,6 +245,51 @@ describe('Code Browser MCP', () => {
         } finally { mcp.close(); }
     });
 
+    test('a stalled sidecar: ordinary calls cap at 16, Close keeps bounded reserved capacity and coalesces per session', async () => {
+        const stalled: { path: string; body: Record<string, unknown>; answer: (r: Response) => void }[] = [];
+        const mcp = session((async (url, init) => new Promise<Response>(answer => {
+            stalled.push({ path: String(url).split('/').pop()!, body: JSON.parse(String(init?.body)), answer });
+        })));
+        const call = (id: number, name: string, args: object) => mcp.send({ id, method: 'tools/call', params: { name, arguments: args } });
+        const [s1, s2, s3] = ['A', 'B', 'C'].map(c => c.repeat(22));
+        try {
+            await initialize(mcp);
+            for (let id = 10; id < 26; id++) call(id, 'browser_snapshot', { sessionId: s1 });
+            await Bun.sleep(20);
+            expect(stalled.length).toBe(16);
+            call(26, 'browser_snapshot', { sessionId: s1 });
+            expect((await mcp.receive())).toMatchObject({ id: 26, error: { code: -32600 } });
+            // Close is still accepted while ordinary work is stuck; repeated closes of one session share one request.
+            call(30, 'browser_close', { sessionId: s1 });
+            call(31, 'browser_close', { sessionId: s1 });
+            call(32, 'browser_close', { sessionId: s2 });
+            await Bun.sleep(20);
+            expect(stalled.filter(r => r.path === 'close').map(r => r.body.sessionId)).toEqual([s1, s2]);
+            // A third session would exceed the reserved capacity; so would unbounded waiters on one session.
+            call(33, 'browser_close', { sessionId: s3 });
+            expect((await mcp.receive())).toMatchObject({ id: 33, error: { code: -32600 } });
+            for (let id = 34; id < 39; id++) call(id, 'browser_close', { sessionId: s2 });
+            call(39, 'browser_close', { sessionId: s2 });
+            expect((await mcp.receive())).toMatchObject({ id: 39, error: { code: -32600 } });
+            // A cancelled caller stops waiting; the close it joined still runs and answers the others.
+            mcp.send({ method: 'notifications/cancelled', params: { requestId: 31 } });
+            await Bun.sleep(10);
+            expect(stalled.filter(r => r.path === 'close')).toHaveLength(2);
+            // The sidecar recovers: every waiting caller of s1 and s2 gets the same closed receipt, then capacity frees.
+            for (const r of stalled.filter(r => r.path === 'close')) {
+                r.answer(Response.json({ ok: true, runId: r.body.requestId, sessionId: r.body.sessionId, closed: true }));
+            }
+            const answered = new Map<number, Record<string, unknown>>();
+            for (let i = 0; i < 7; i++) { const m = await mcp.receive(); answered.set(m.id, m.result.structuredContent); }
+            expect([...answered.keys()].sort((a, b) => a - b)).toEqual([30, 32, 34, 35, 36, 37, 38]);
+            expect(answered.get(30)).toMatchObject({ ok: true, sessionId: s1, closed: true });
+            expect(answered.get(38)).toMatchObject({ ok: true, sessionId: s2, closed: true });
+            call(40, 'browser_close', { sessionId: s3 });
+            await Bun.sleep(20);
+            expect(stalled.filter(r => r.path === 'close').map(r => r.body.sessionId)).toEqual([s1, s2, s3]);
+        } finally { mcp.close(); }
+    });
+
     test('cancels the local request when the MCP client cancels and keeps the connection usable', async () => {
         const aborted = Promise.withResolvers<void>();
         const mcp = session((async (_url, init) => new Promise<Response>((resolve) => {

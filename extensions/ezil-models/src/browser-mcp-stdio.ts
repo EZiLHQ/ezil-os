@@ -177,6 +177,10 @@ function pageUrl(value: unknown, origin?: string): value is string {
 }
 
 const elementKinds = new Set(['button', 'link', 'text_input']);
+// Close has its own capacity, outside the ordinary request cap, so an owner can end a session while other calls are
+// stuck: one sidecar request per session (the sidecar keeps two), and a bounded number of callers waiting on it.
+const closeSessions = 2;
+const closeWaiters = 8;
 
 function sessionReceipt(value: unknown, runId: string, call: SessionCall) {
     const reply = object(value);
@@ -246,6 +250,9 @@ export function serveBrowserMcp(
     stdin: Readable, stdout: Writable, token: string, request: BrowserRequest = fetch,
 ): void {
     const pending = new Map<string | number, AbortController>();
+    // In-flight closes by session, and the callers waiting on them. A cancelled caller stops waiting; the close goes on.
+    const closing = new Map<string, Promise<Record<string, unknown>>>();
+    const closeCallers = new Map<string | number, AbortController>();
     let sessions: boolean | undefined;
     const lines = createInterface({ input: stdin, crlfDelay: Infinity });
     let initialized = false;
@@ -268,7 +275,10 @@ export function serveBrowserMcp(
         if (id === undefined) {
             if (method === 'notifications/cancelled' && params) {
                 const requestId = params.requestId;
-                if (typeof requestId === 'number' || typeof requestId === 'string') pending.get(requestId)?.abort();
+                if (typeof requestId === 'number' || typeof requestId === 'string') {
+                    pending.get(requestId)?.abort();
+                    closeCallers.get(requestId)?.abort();
+                }
             }
             return;
         }
@@ -292,20 +302,34 @@ export function serveBrowserMcp(
         const args = params?.name === browserOpenTool.name ? input(params.arguments) : undefined;
         const sessionCall = browserSessionTools.find(entry => entry.tool.name === params?.name)?.call(params?.arguments);
         if (!args && !sessionCall) return error(id, -32602, 'Invalid browser tool arguments');
-        // Close is never refused for a full queue: the owner can always end its session.
-        if (pending.has(id) || (pending.size >= 16 && params?.name !== 'browser_close')) return error(id, -32600, 'Request unavailable');
+        if (pending.has(id) || closeCallers.has(id)) return error(id, -32600, 'Request unavailable');
+        const reply = (value: Record<string, unknown>) => result(id, {
+            content: [{ type: 'text', text: JSON.stringify(value) }],
+            structuredContent: value,
+            isError: !value.ok,
+        });
+        if (sessionCall?.operation === 'close') {
+            const sessionId = sessionCall.sessionId!;
+            let shared = closing.get(sessionId);
+            if ((!shared && closing.size >= closeSessions) || closeCallers.size >= closeWaiters) return error(id, -32600, 'Request unavailable');
+            if (!shared) {
+                // Bounded by its own timeout; not tied to any one caller, so a cancelled caller can't strand the session.
+                shared = callSession(sessionCall, token, new AbortController().signal, request).finally(() => closing.delete(sessionId));
+                closing.set(sessionId, shared);
+            }
+            const caller = new AbortController();
+            closeCallers.set(id, caller);
+            void shared.then(value => { if (!caller.signal.aborted) reply(value); }).finally(() => closeCallers.delete(id));
+            return;
+        }
+        if (pending.size >= 16) return error(id, -32600, 'Request unavailable');
         const controller = new AbortController();
         pending.set(id, controller);
         const operation = args
             ? openBrowser(args, token, controller.signal, request)
             : callSession(sessionCall!, token, controller.signal, request);
         void operation.then(value => {
-            if (controller.signal.aborted) return;
-            result(id, {
-                content: [{ type: 'text', text: JSON.stringify(value) }],
-                structuredContent: value,
-                isError: !value.ok,
-            });
+            if (!controller.signal.aborted) reply(value);
         }).finally(() => pending.delete(id));
     });
 }
