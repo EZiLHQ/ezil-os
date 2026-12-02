@@ -36,7 +36,7 @@ import {
   settleCodeFolder,
   type CodeFolderOutcome,
 } from './code-folder';
-import { injectCodeFolderBridge, isHtmlDocument, isWorkbenchDocumentRequest } from './code-folder-bridge';
+import { codeShellOriginsFor, injectCodeFolderBridge, isHtmlDocument, isWorkbenchDocumentRequest } from './code-folder-bridge';
 import { injectCodeDiagBridge } from './code-diag-bridge';
 import { injectCodeBillingBridge } from './code-billing-bridge';
 import {
@@ -54,6 +54,7 @@ import {
 export const AWS_GATEWAY_HEADER = 'x-ezil-gw';
 export const AWS_GATEWAY_SKEW = { pastSeconds: 120, futureSeconds: 5 } as const;
 export const AWS_DESKTOP_PORT = portFor('neko').port;
+const CODE_SHELL_HANDOFF_PORTS = [AWS_DESKTOP_PORT, APP_PREVIEW_PORT, CODE_PREVIEW_PORT, 3000];
 /** The container ports the Cloudflare route exposes: neko desktop, guacamole, app preview, code-server. */
 export const AWS_EDGE_PORTS: readonly number[] = [AWS_DESKTOP_PORT, portFor('guacamole').port, APP_PREVIEW_PORT, CODE_PREVIEW_PORT];
 export const AWS_EDGE_PORT_DEFAULT = 18080;
@@ -394,6 +395,24 @@ export async function handleAwsBrowserHost(request: Request, url: URL, deps: Aws
   const secrets = deps.secrets.filter((s) => s && s.trim());
   if (secrets.length === 0) return json({ ok: false, error: 'hmac_secret_not_configured' }, 401);
   const { port, sandboxId } = route;
+
+  // The Ports view in code-server 4.141 opens /proxy/<port>/ in a new top-level tab.
+  // Its iframe's partitioned preview cookie need not exist in that tab. Hand off
+  // configured shell services and the reserved port only. Other workspace ports
+  // continue through Code's existing authenticated proxy.
+  if (port === CODE_PREVIEW_PORT && request.method === 'GET' && !url.search
+      && request.headers.get('sec-fetch-mode') === 'navigate' && request.headers.get('sec-fetch-dest') === 'document') {
+    const forwardedPort = /^\/proxy\/([1-9]\d{0,4})\/?$/.exec(url.pathname)?.[1];
+    const shell = codeShellOriginsFor(deps.zoneRoot)[0];
+    if (shell && forwardedPort && CODE_SHELL_HANDOFF_PORTS.includes(Number(forwardedPort))) {
+      const destination = new URL('/app/browser/forwarded-port', shell);
+      destination.searchParams.set('fromCode', sandboxId);
+      destination.searchParams.set('port', forwardedPort);
+      return new Response(null, { status: 302, headers: {
+        location: destination.href, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
+      } });
+    }
+  }
 
   if (request.method === 'GET' && url.pathname === '/preview-bootstrap') {
     const auth = await verifyPreviewBootstrapToken(url.searchParams.get('token') ?? undefined, secrets, sandboxId);
