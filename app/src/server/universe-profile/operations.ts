@@ -125,8 +125,7 @@ const EDITOR_NEXT_ACTION: Record<string, { kind: string; guidance: string }> = {
     // Old AWS image (Worker 409 profile_editor_host_unsupported): this request's answer only; the computer runs as before.
     editor_host_unsupported: {
         kind: 'await_computer_update',
-        guidance: 'Profile Builder needs an updated system image to connect to Code on this computer. A regular restart uses its assigned image. '
-            + 'Ask about an update through Contact support in Universe. If Feedback appears in EZiL OS Settings, you can also use Send feedback. You can open Code directly in the meantime.',
+        guidance: 'Profile Builder needs an updated system image to connect to Code on this computer. A regular restart uses its assigned image. You can open Code directly in the meantime.',
     },
 };
 

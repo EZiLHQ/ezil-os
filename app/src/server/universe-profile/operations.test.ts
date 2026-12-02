@@ -88,14 +88,14 @@ describe('Universe profile operations', () => {
         }
     });
 
-    it('offers update support and direct Code when the AWS host lacks automatic editor support', async () => {
+    it('keeps direct Code available while Builder handles reporting an unsupported editor host', async () => {
         const { value } = deps({ 'computer.start': { computerId: COMPUTER, status: 'running', reason: 'editor_host_unsupported' } });
         const { body } = await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value);
         expect(body).toMatchObject({
             editorAdmission: 'none',
             nextAction: {
                 kind: 'await_computer_update',
-                guidance: expect.stringMatching(/A regular restart uses its assigned image.*Contact support in Universe.*open Code directly/),
+                guidance: 'Profile Builder needs an updated system image to connect to Code on this computer. A regular restart uses its assigned image. You can open Code directly in the meantime.',
             },
         });
     });
