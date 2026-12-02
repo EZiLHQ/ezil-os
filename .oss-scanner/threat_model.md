@@ -18,6 +18,8 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
 - the AI credential delivery route (`/sandbox/:name/ai-credential`) and the computer move routes
   (`/sandbox/:name/migrate/*`);
 - the AWS host agent in `infra/host-agent/` (leases, enrolment, the edge and the tunnel supervisor);
+- the local-mode launchers `deploy/launcher/ezil-os.sh` and `deploy/launcher/ezil-os.ps1`, published as release
+  assets. They read the user's arguments and environment, run Docker and start the local host on the user's machine;
 - the AWS operator scripts in `deploy/aws/` (AMI rebuild, promotion and release rebase). They read release manifests,
   local configuration and AWS API responses, and they change stacks, IAM roles and launch templates;
   `--namespace prd` selects production;
@@ -45,15 +47,20 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
     IAM policy);
   - the AWS operator scripts in `deploy/aws/`, which apply those definitions and host images to production;
   - `worker/sidecar/`;
-  - the billing HTTP handlers;
+  - the AWS computer database schemas in `docs/aws-computers/sql/` (`*.sql.txt`, which `deploy/aws/` applies to
+    production). They hold row-level security and the ownership, fencing and attestation constraints on AWS
+    computer state;
+  - billing: all of `app/src/server/billing/`, which includes the HTTP handlers, `processor.ts` (which awards grants
+    and paid access after a verified webhook) and `billing/v3/`, plus the billing migrations in `app/drizzle/`;
   - the cron routes.
 - **Next:** `shell/`, `sdk/`, `mcp/`, and the macOS app (`macos-electron/` and `extensions/ezil-vscode/`).
-- **Lowest:** `local/` and `native/` (local developer modes).
+- **Lowest:** `local/`, `native/` and `deploy/launcher/` (local modes that run on the user's own machine).
 
 **Out of scope:**
-- tooling and packaging, not the service: `e2e/`, `artifacts/`, `docker/`, `docs/`, the legacy macOS implementation
-  in `macos/`, the macOS release packaging in `macos-electron/scripts/`, `deploy/launcher/` and
-  `deploy/stage-local-runtime.sh`;
+- tooling and packaging, not the service: `e2e/`, `artifacts/`, `docker/` (the pinned Neko build), the legacy macOS
+  implementation in `macos/`, the macOS release packaging in `macos-electron/scripts/`, and
+  `deploy/stage-local-runtime.sh` (release staging);
+- the prose and evidence in `docs/`. `docs/aws-computers/sql/` is the exception: it is in scope, as above;
 - vendored or packaged upstream software listed in `ATTRIBUTIONS.md` (Chrome, code-server, Neko, Guacamole and
   similar). Report those upstream. A weakness in how EZiL configures one of them that makes it exploitable here is in
   scope.
