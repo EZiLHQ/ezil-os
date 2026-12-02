@@ -8,6 +8,7 @@
  */
 import { z } from 'zod';
 import { CLOUDFLARE_WAKE_DISPATCHED } from '../agent-session/control-store';
+import { OPENING_MILESTONES_V3, type OpeningMilestoneV3 } from '../billing/v3/contract';
 import { BROWSER_STAGING_OS, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_URL, profilePublicUrl, publicControlText, publicElementRef, sessionId,
     type ProfileBrowserRequest } from '../browser-observe/contract';
 import { parseBrowserTestUrl } from '../browser-open/contract';
@@ -136,6 +137,28 @@ const text = (value: unknown) => (typeof value === 'string' ? value : null);
 const ok = (body: unknown): OperationReply => ({ status: 200, body });
 const statusAt = (deps: OperationDeps) => (deps.now ?? (() => new Date()))().toISOString();
 
+/** Only observed opening milestones and counted transfer bytes belong on the Builder's progress card. */
+function recordedProgress(progress: Record<string, unknown>) {
+    if (progress.paused || progress.needsOperator) return {};
+    let openingMilestone: OpeningMilestoneV3 | undefined;
+    if (Array.isArray(progress.milestones) && (progress.operation === 'opening' || progress.operation === 'migration')) {
+        const stamped = progress.milestones.map(record)
+            .filter(row => typeof row.at === 'string' && Number.isFinite(Date.parse(row.at)));
+        for (const key of OPENING_MILESTONES_V3) {
+            if (stamped.some(row => row.key === key)) openingMilestone = key;
+        }
+    }
+    const { transferred, total } = record(progress.bytes);
+    let transfer: { bytesTransferred: number; bytesTotal: number } | undefined;
+    if ((progress.operation === 'migration' || progress.operation === 'moving')
+        && typeof transferred === 'number' && Number.isSafeInteger(transferred) && transferred >= 0
+        && typeof total === 'number' && Number.isSafeInteger(total) && total > 0 && transferred <= total
+        && progress.percent === Math.floor(100 * transferred / total)) {
+        transfer = { bytesTransferred: transferred, bytesTotal: total };
+    }
+    return openingMilestone || transfer ? { progress: { ...(openingMilestone && { openingMilestone }), ...(transfer && { transfer }) } } : {};
+}
+
 /** A model the editor offers this account, as `agentSession.models` attests it now. */
 export interface OfferedModel { id: string; label: string; engine: string }
 
@@ -231,7 +254,8 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             // Cloudflare computer records none, so `stage` is `unavailable`: this is never proof the computer is running.
             const computer = await call(deps, 'computer.get', 'query', { id: input.computerId });
             const progress = await call(deps, 'computer.progress', 'query', { computerId: input.computerId });
-            return ok({ computer: { id: String(computer.id), name: text(computer.name) }, stage: text(progress.stage) ?? 'unavailable' });
+            return ok({ computer: { id: String(computer.id), name: text(computer.name) }, stage: text(progress.stage) ?? 'unavailable',
+                ...recordedProgress(progress) });
         }
         case 'computer.start': {
             const forEditor = input.forEditor === true;
