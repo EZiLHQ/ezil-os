@@ -178,11 +178,13 @@ export function safeReturnUrl(value: string | string[] | undefined | null): stri
 
 /** The pages a sign-in may return to, matched as whole paths (so no dot
  * segment, encoded separator, trailing slash or extra segment can pass). */
+export const FORWARDED_PORT_PATH = '/app/browser/forwarded-port';
+
 function isReturnPath(path: string): boolean {
     // `/os`: the shell; `?app=` / `?settings=` live in its query. Produced by
     // the `/os` page, the pricing CTA and `EZIL_ID_SIGN_IN_URL`.
     // `/computers`: `computers/layout.tsx`. `/billing/return`: its own page.
-    if (path === Routes.OS || path === Routes.COMPUTERS || path === '/billing/return') return true;
+    if (path === Routes.OS || path === Routes.COMPUTERS || path === '/billing/return' || path === FORWARDED_PORT_PATH) return true;
     // `/app/<id>`: one segment, an allowlisted registry id or alias,
     // case-sensitive (`isShellAppId`: an exact entry of `SHELL_APP_IDS` or an
     // own key of `SHELL_APP_ALIASES`, so `__proto__` and friends fail).

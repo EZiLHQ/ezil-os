@@ -1,14 +1,13 @@
 import Link from 'next/link';
 import { headers } from 'next/headers';
-import { notFound, redirect } from 'next/navigation';
+import { redirect } from 'next/navigation';
 
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
 import { env } from '@/env';
 import { bootPayloadScript, buildShellBootPayload } from '@/server/shell/boot-payload';
 import { shellFeaturesFor } from '@/server/shell/features';
-import { Routes, computerViewerRoute, getReturnUrlQueryParam, returnUrlFor, shellAppRoute } from '@/utils/constants';
-import { deriveGuacamoleSandboxId } from '@/server/lib/cloudflare-guacamole-provider';
+import { Routes, getReturnUrlQueryParam, returnUrlFor, shellAppRoute } from '@/utils/constants';
 import { AssignmentSignInNotice } from '../assignment/work-return/sign-in-notice';
 import { embeddedCodeAttempt } from '@/utils/assignment-work-auth';
 import { BootWatchdog } from './boot-watchdog';
@@ -145,30 +144,6 @@ export default async function Page({ params: routeParams, searchParams }: {
 
     const user = ctx.user;
     const caller = appRouter.createCaller(ctx);
-
-    if (appId === 'browser' && params.fromCode !== undefined) {
-        const { fromCode, port } = params;
-        if (Object.keys(params).some(key => key !== 'fromCode' && key !== 'port')
-            || typeof fromCode !== 'string' || !/^guac-[a-z0-9]{1,16}-[a-z0-9]{1,16}$/.test(fromCode)
-            || typeof port !== 'string' || !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535) notFound();
-        // This label came from a public hostname. It grants no access, and a stale
-        // link must never select a default computer or create a new one.
-        const computers = await caller.computer.list().catch(() => null);
-        if (computers === null) return <CouldNotOpen />;
-        const matches = computers.filter(computer => deriveGuacamoleSandboxId(user.id, computer.id) === fromCode);
-        if (matches.length !== 1) notFound();
-        const computerId = matches[0]!.id;
-        if (port === '8181') redirect(computerViewerRoute(computerId));
-        if (port === '3002') redirect(`/app/preview?computer=${computerId}`);
-        if (port === '8443') redirect(`/app/code?computer=${computerId}`);
-        return (
-            <main className="flex min-h-screen flex-col items-center justify-center gap-4 bg-black p-4 text-center text-offwhite">
-                <h1 className="text-2xl font-semibold">Port {port} has no hosted preview</h1>
-                <p>Run your web app on port 3002 to view it in this computer’s Preview.</p>
-                <Link href={`/app/code?computer=${computerId}`} className="text-teal underline">Return to Code</Link>
-            </main>
-        );
-    }
 
     // Concurrently, and neither touches a container: `getOrCreateDefault` is
     // one indexed read for a returning user, `isConfigured` reads environment
