@@ -175,6 +175,7 @@ describe('safeReturnUrl — compatibility decisions (docs/APP-ROUTES.md §6)', (
             // `/` in a query value stays unencoded (what `returnUrlFor` writes); `%2F` there is data.
             `/app/code?project=${P}&repo=${R}&path=src/main.ts`, `/app/code?project=${P}&repo=${R}&path=src%2Fmain.ts`,
             '/app/desktop?computer=11111111-1111-4111-8111-111111111111', '/app/settings?tab=billing&section=ai-credits',
+            '/app/browser/forwarded-port?fromCode=guac-owner-computer&port=8181',
             '/computers', '/computers?created=1#top',
             '/billing/return', '/billing/return?session_id=cs_test_1',
         ]) {
@@ -186,7 +187,7 @@ describe('safeReturnUrl — compatibility decisions (docs/APP-ROUTES.md §6)', (
         for (const url of [
             '/app', '/app/', '/app?x=1', '/app/unknown', '/app/launcher', '/app/Code', '/app/CODE', '/app/code/', '/app/code/x',
             '/app/../x', '/app/../os', '/app/./code', '/app/%2e%2e/x', '/app/%2E%2E/x', '/app/code%2fx', '/app/code%2F..%2Fadmin', '/app/code%5cx', '/app/%63ode',
-            '/app/__proto__', '/app/constructor', '/app/hasOwnProperty',
+            '/app/__proto__', '/app/constructor', '/app/hasOwnProperty', '/app/browser/forwarded-port/extra',
         ]) {
             expect(safeReturnUrl(url), url).toBe(Routes.OS);
         }
