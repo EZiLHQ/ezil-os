@@ -190,6 +190,17 @@ If you believe an attribution is missing or inaccurate, please open an issue
   The runtime starts with code-server and stays dormant without a GitHub
   token; `worker/` does not configure, call or remove it.
 
+### OpenCode CLI and IDE extension (`anomalyco/opencode`)
+- **URL:** https://github.com/anomalyco/opencode
+- **License:** MIT (the upstream `v1.0.0` `LICENSE` is copied to
+  `worker/opencode/LICENSE` and into the installed extension).
+- **Used for:** `opencode-ai@1.19.0` supplies the command-line tool in
+  `/usr/local/bin/opencode`. The unmodified `sst-dev.opencode` 1.0.0 VSIX
+  from Open VSX is bundled in the Code image as a built-in extension; its
+  editor commands launch that CLI in the terminal. The VSIX and its SHA-256
+  are pinned in `worker/opencode/README.md`. Both packages are separate
+  upstream releases and are not modified here.
+
 ### Google Chrome
 - Installed via the official `google-chrome-stable` `.deb` from
   `dl.google.com`, not the open-source Chromium project. Google Chrome is

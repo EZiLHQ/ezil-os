@@ -34,6 +34,7 @@ env:
     worker/bootstrap
     worker/copilot-chat
     worker/ezil-models
+    worker/opencode
     worker/guacamole
     worker/sandbox-template
     worker/scripts

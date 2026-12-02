@@ -427,6 +427,21 @@ RUN npm install --global --prefix /usr/local --no-audit --no-fund opencode-ai@1.
   && bash -c 'test "$(command -v opencode)" = /usr/local/bin/opencode' \
   && bash -lc 'test "$(command -v opencode)" = /usr/local/bin/opencode'
 
+# The official MIT OpenCode IDE extension launches the CLI already baked above.
+# Install it as a built-in so both new and restored Code profiles see it without
+# writing into their ephemeral/user extension directory or changing saved choices.
+COPY opencode/dist/sst-dev.opencode-1.0.0.vsix /tmp/opencode.vsix
+COPY opencode/LICENSE /tmp/opencode.LICENSE
+RUN echo 'ddec815ab9a4a481b351e1ea297996688a443d9ac02cb21b7d9b423ce315e0c4  /tmp/opencode.vsix' | sha256sum --check --strict \
+  && mkdir -p /tmp/opencode-extension \
+  && unzip -q /tmp/opencode.vsix 'extension/*' -d /tmp/opencode-extension \
+  && mv /tmp/opencode-extension/extension /usr/lib/code-server/lib/vscode/extensions/sst-dev.opencode \
+  && mv /tmp/opencode.LICENSE /usr/lib/code-server/lib/vscode/extensions/sst-dev.opencode/LICENSE.txt \
+  && rm -rf /tmp/opencode-extension /tmp/opencode.vsix \
+  && node -e "const j=require('/usr/lib/code-server/lib/vscode/extensions/sst-dev.opencode/package.json');if(j.publisher!=='sst-dev'||j.name!=='opencode'||j.version!=='1.0.0'||j.license!=='MIT'||j.main!=='./dist/extension.js')throw new Error('unexpected OpenCode IDE extension');" \
+  && test -f /usr/lib/code-server/lib/vscode/extensions/sst-dev.opencode/dist/extension.js \
+  && test -f /usr/lib/code-server/lib/vscode/extensions/sst-dev.opencode/LICENSE.txt
+
 # Required so `wrangler dev` can proxy the exposed port locally. 8080 serves the
 # Apache Guacamole HTML5 client (Tomcat); guacd (4822) and x11vnc (5901) stay
 # internal to the container. 8181 serves the alternate `neko` mode's HTTP UI +
