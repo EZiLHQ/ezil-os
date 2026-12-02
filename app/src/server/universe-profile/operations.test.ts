@@ -88,6 +88,18 @@ describe('Universe profile operations', () => {
         }
     });
 
+    it('offers update support and direct Code when the AWS host lacks automatic editor support', async () => {
+        const { value } = deps({ 'computer.start': { computerId: COMPUTER, status: 'running', reason: 'editor_host_unsupported' } });
+        const { body } = await runOperation('computer.start', { computerId: COMPUTER, forEditor: true }, KEY, value);
+        expect(body).toMatchObject({
+            editorAdmission: 'none',
+            nextAction: {
+                kind: 'await_computer_update',
+                guidance: expect.stringMatching(/A regular restart uses its assigned image.*Contact support in Universe.*open Code directly/),
+            },
+        });
+    });
+
     it('ensures the default computer through getOrCreateDefault', async () => {
         const { value, call } = deps({ 'computer.getOrCreateDefault': { computer: { id: COMPUTER, name: 'Computer', userId: 'u' }, created: true } });
         expect(await runOperation('computer.ensure', {}, KEY, value)).toEqual({ status: 200, body: { computer: { id: COMPUTER, name: 'Computer' }, created: true } });
