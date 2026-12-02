@@ -700,6 +700,7 @@ import {
   type StoredAiCreditsPending,
 } from './ai-proxy';
 import { deriveEditorBridgeToken, editorBridgeTargetAllowed, handleEditorBridgeRequest, privateEditorNonce, type PrivateEditorGrant, isEditorBridgePath, resolveOsBridgeUrl, type EditorBridgeProvider } from './editor-bridge';
+import { codeBrowserSessionsAllowed } from './code-browser-sessions';
 
 import {
   PROFILE_EDITOR_GRANT_KEY, PROFILE_EDITOR_PATH, PROFILE_EDITOR_TTL_MS, PROFILE_EDITOR_WORKER, profileEditorBinding,
@@ -8104,9 +8105,11 @@ async function workerBrowserOpenCapability(env: Env, sandboxId: string): Promise
   return btoa(String.fromCharCode(...raw)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function browserOpenBootEnv(env: Env, sandboxId: string): Promise<Record<string, string>> {
+export async function browserOpenBootEnv(env: Env, sandboxId: string): Promise<Record<string, string>> {
   const allowedOrigins = env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS?.trim();
-  const code = env.EZIL_CODE_BROWSER_MCP === 'on';
+  // Code's Browser session tools: this staging Worker's one acceptance sandbox only (./code-browser-sessions.ts).
+  const sessions = codeBrowserSessionsAllowed(env, sandboxId);
+  const code = env.EZIL_CODE_BROWSER_MCP === 'on' || sessions;
   const worker = env.SANDBOX_MCP_BROWSER_OPEN === 'on';
   const control = env.SANDBOX_MCP_BROWSER_CONTROL === 'on';
   if ((!allowedOrigins && !control) || (!code && !worker && !control)) return {};
@@ -8116,6 +8119,7 @@ async function browserOpenBootEnv(env: Env, sandboxId: string): Promise<Record<s
     ...(allowedOrigins && { EZIL_BROWSER_TEST_ALLOWED_ORIGINS: allowedOrigins }),
     ...(control && capability ? { EZIL_WORKER_BROWSER_CONTROL: 'on' } : {}),
     ...(code ? { EZIL_CODE_BROWSER_MCP: 'on' } : {}),
+    ...(sessions ? { EZIL_CODE_BROWSER_SESSIONS: 'on' } : {}),
     ...(capability ? { EZIL_WORKER_BROWSER_MCP_TOKEN: capability } : {}),
   };
 }
