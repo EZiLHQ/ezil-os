@@ -101,6 +101,37 @@ describe('Universe profile operations', () => {
         expect(call.mock.calls.map(([procedure]) => procedure)).toEqual(['computer.get', 'computer.progress']);
     });
 
+    it('projects only the latest known, stamped opening milestone from the owned progress read', async () => {
+        const { value, call } = deps({ 'computer.get': { id: COMPUTER, name: 'Computer' }, 'computer.progress': {
+            stage: 'mounting', operation: 'opening', milestones: [
+                { key: 'files_attached', at: NOW }, { key: 'requested', at: NOW },
+                { key: 'desktop_ready', at: null }, { key: 'provider_private_message', at: NOW },
+            ], expectedSeconds: 240, hardware: { instanceType: 'private-type' },
+        } });
+        expect((await runOperation('computer.status', { computerId: COMPUTER }, null, value)).body).toEqual({
+            computer: { id: COMPUTER, name: 'Computer' }, stage: 'mounting', progress: { openingMilestone: 'files_attached' },
+        });
+        expect(call.mock.calls.map(([procedure]) => procedure)).toEqual(['computer.get', 'computer.progress']);
+    });
+
+    it('forwards measured transfer bytes only while the owner progress reports a valid transfer fraction', async () => {
+        for (const [raw, expected] of [
+            [{ operation: 'migration', bytes: { transferred: 5, total: 20 }, percent: 25 }, { transfer: { bytesTransferred: 5, bytesTotal: 20 } }],
+            [{ operation: 'moving', bytes: { transferred: 0, total: 20 }, percent: 0 }, { transfer: { bytesTransferred: 0, bytesTotal: 20 } }],
+            [{ operation: 'opening', bytes: { transferred: 5, total: 20 }, percent: 25 }, undefined],
+            [{ operation: 'migration', bytes: { transferred: 0, total: 0 }, percent: null }, undefined],
+            [{ operation: 'migration', bytes: { transferred: 22, total: 20 }, percent: 100 }, undefined],
+            [{ operation: 'migration', bytes: { transferred: 5, total: 20 }, percent: 85 }, undefined],
+            [{ operation: 'moving', bytes: { transferred: 5, total: 20 }, percent: null }, undefined],
+            [{ operation: 'migration', bytes: { transferred: 5, total: 20 }, percent: 25, paused: true }, undefined],
+            [{ operation: 'opening', milestones: [{ key: 'requested', at: NOW }], needsOperator: true }, undefined],
+        ] as const) {
+            const { value } = deps({ 'computer.get': { id: COMPUTER, name: 'Computer' }, 'computer.progress': { stage: 'recorded', ...raw } });
+            const result = await runOperation('computer.status', { computerId: COMPUTER }, null, value);
+            expect(result.body).toEqual({ computer: { id: COMPUTER, name: 'Computer' }, stage: 'recorded', ...(expected && { progress: expected }) });
+        }
+    });
+
     it('closes with agentSession.close and reports closed only on the editor\'s readback', async () => {
         const { value, call } = deps({ 'agentSession.close': { status: 'closed', reason: null } });
         expect(await runOperation('editor.chat.close', { sessionId: SESSION }, KEY, value)).toEqual({
