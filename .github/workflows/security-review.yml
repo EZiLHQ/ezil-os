@@ -1,0 +1,81 @@
+# Claude security review of each ready pull request opened from a branch in
+# this repository, using anthropics/claude-code-security-review.
+#
+# WHY `pull_request`, NOT `pull_request_target`
+# The action checks out the pull request's own code. Its README says it "is not
+# hardened against prompt injection attacks and should only be used to review
+# trusted PRs". On `pull_request`, GitHub gives a fork's pull request no secrets.
+# So a stranger's PR can never reach ANTHROPIC_API_KEY, and only branches
+# pushed to EZiLHQ/ezil-os (people with write access) are reviewed.
+# Outside contributions are covered instead by:
+#   - the maintainer-applied `review:claude` label (claude-review.yml);
+#   - Anthropic's OSS Scanner, which scans `main` (.oss-scanner/).
+#
+# WHEN IT RUNS
+#   - Draft pull requests are skipped.
+#   - A pull request is reviewed when it is opened ready, or marked ready for
+#     review.
+#   - After that it is reviewed again on every push (`run-every-commit`).
+#   - Dependabot pull requests are skipped.
+#   - Without the ANTHROPIC_API_KEY secret the job only prints a notice, like
+#     claude-review.yml.
+#
+# SCOPE AND SEVERITY
+# These come from .oss-scanner/threat_model.md, the same file OSS Scanner
+# reads, so the two reviews agree on what is in scope.
+name: Security review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: security-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  security-review:
+    name: security-review
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.draft == false &&
+      github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Gate on the API key
+        id: gate
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANTHROPIC_API_KEY:-}" ]; then
+            echo "ANTHROPIC_API_KEY is set - proceeding"
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::ANTHROPIC_API_KEY is not set; the security review is skipped"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the pull request
+        if: steps.gate.outputs.present == 'true'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+
+      - name: Run the security review
+        if: steps.gate.outputs.present == 'true'
+        uses: anthropics/claude-code-security-review@0c6a49f1fa56a1d472575da86a94dbc1edb78eda # main, 2026-02-11
+        with:
+          claude-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude-model: claude-opus-5-5
+          comment-pr: true
+          upload-results: true
+          run-every-commit: true
+          exclude-directories: e2e,artifacts,docs,macos,macos-electron,deploy,extensions
+          custom-security-scan-instructions: .oss-scanner/threat_model.md
