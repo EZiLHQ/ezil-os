@@ -87,6 +87,142 @@ async function openBrowser(args: { url: string; timeoutMs: number }, token: stri
     } catch { return unavailable; }
 }
 
+// ── The disposable Browser session (worker/sidecar/mcp-browser-session.mjs) ──────────────────────
+// One fresh browser context on this computer, held between calls: launch on an approved project or test
+// URL, read its controls, click one, navigate within the same origin, close. Same capability as above.
+
+const sessionBase = 'http://127.0.0.1:9223/internal/code/browser/session/';
+const opaque = /^[A-Za-z0-9_-]{22}$/;
+const sessionIdSchema = { type: 'string', pattern: '^[A-Za-z0-9_-]{22}$', description: 'The sessionId browser_launch returned.' };
+const urlSchema = { type: 'string', maxLength: 2048, description: 'The HTTP or HTTPS test URL.' };
+const timeoutSchema = { type: 'integer', minimum: 1000, maximum: 30000, default: 15000 };
+const scope = 'Uses a fresh browser context on this EZiL computer with no cookies, sign-ins or tabs of the user\'s own Browser, limited to the approved test origin it was launched on.';
+
+function sessionTool(name: string, description: string, properties: Record<string, object>, required: string[], annotations: object) {
+    return {
+        name, description: `${description} ${scope}`, annotations,
+        inputSchema: { type: 'object', additionalProperties: false, required, properties },
+    };
+}
+
+type SessionCall = { operation: string; body: Record<string, unknown>; timeoutMs: number; sessionId?: string; origin?: string };
+
+function sessionArgs(value: unknown, names: string[]): Record<string, unknown> | undefined {
+    const args = object(value);
+    if (!args || Object.keys(args).some(key => !names.includes(key))) return;
+    if (names.includes('sessionId') && (typeof args.sessionId !== 'string' || !opaque.test(args.sessionId))) return;
+    if (names.includes('ref') && (typeof args.ref !== 'string' || !opaque.test(args.ref))) return;
+    return args;
+}
+
+function urlCall(operation: string, value: unknown, names: string[]): SessionCall | undefined {
+    const args = sessionArgs(value, names);
+    const target = args && input({ url: args.url, ...(args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs }) });
+    if (!args || !target) return;
+    const sessionId = args.sessionId as string | undefined;
+    return {
+        operation, sessionId, origin: new URL(target.url).origin, timeoutMs: target.timeoutMs,
+        body: { ...(sessionId ? { sessionId } : {}), url: target.url, timeoutMs: target.timeoutMs },
+    };
+}
+
+function plainCall(operation: string, value: unknown, names: string[]): SessionCall | undefined {
+    const args = sessionArgs(value, names);
+    if (!args) return;
+    const body: Record<string, unknown> = { sessionId: args.sessionId };
+    if (names.includes('ref')) body.ref = args.ref;
+    return { operation, sessionId: args.sessionId as string, body, timeoutMs: 15000 };
+}
+
+const writes = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+export const browserSessionTools = [
+    {
+        tool: sessionTool('browser_launch', 'Launch a disposable browser session on an approved test or project preview URL. Returns a sessionId and the final location, title and document status.',
+            { url: urlSchema, timeoutMs: timeoutSchema }, ['url'], writes),
+        call: (value: unknown) => urlCall('launch', value, ['url', 'timeoutMs']),
+    },
+    {
+        tool: sessionTool('browser_navigate', 'Navigate a browser session to another URL on the origin it was launched on.',
+            { sessionId: sessionIdSchema, url: urlSchema, timeoutMs: timeoutSchema }, ['sessionId', 'url'], writes),
+        call: (value: unknown) => urlCall('navigate', value, ['sessionId', 'url', 'timeoutMs']),
+    },
+    {
+        tool: sessionTool('browser_snapshot', 'List the visible buttons, links and text fields of the session\'s page, each with a ref for browser_click. A new snapshot replaces earlier refs.',
+            { sessionId: sessionIdSchema }, ['sessionId'],
+            { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true }),
+        call: (value: unknown) => plainCall('snapshot', value, ['sessionId']),
+    },
+    {
+        // A click can send or delete something, so it is not marked harmless.
+        tool: sessionTool('browser_click', 'Click one button or link by its ref from the latest browser_snapshot. A ref is used once; take a new snapshot afterwards.',
+            { sessionId: sessionIdSchema, ref: { type: 'string', pattern: '^[A-Za-z0-9_-]{22}$', description: 'A ref from the latest browser_snapshot.' } },
+            ['sessionId', 'ref'], { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true }),
+        call: (value: unknown) => plainCall('click', value, ['sessionId', 'ref']),
+    },
+    {
+        tool: sessionTool('browser_close', 'Close a browser session and remove its browser context. The sessionId cannot be used again.',
+            { sessionId: sessionIdSchema }, ['sessionId'],
+            { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }),
+        call: (value: unknown) => plainCall('close', value, ['sessionId']),
+    },
+];
+
+function pageUrl(value: unknown, origin?: string): value is string {
+    if (typeof value !== 'string' || value.length > 2048) return false;
+    try {
+        const url = new URL(value);
+        return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.search && !url.hash
+            && (origin === undefined || url.origin === origin);
+    } catch { return false; }
+}
+
+const elementKinds = new Set(['button', 'link', 'text_input']);
+
+function sessionReceipt(value: unknown, runId: string, call: SessionCall) {
+    const reply = object(value);
+    if (reply?.runId !== runId) return;
+    if (reply.ok === false) {
+        return typeof reply.error === 'string' && failures.has(reply.error) && typeof reply.stage === 'string'
+            && stages.has(reply.stage) && typeof reply.retryable === 'boolean'
+            ? { ok: false, runId, error: reply.error, stage: reply.stage, retryable: reply.retryable } : undefined;
+    }
+    if (reply.ok !== true || typeof reply.sessionId !== 'string' || !opaque.test(reply.sessionId)
+        || (call.sessionId !== undefined && reply.sessionId !== call.sessionId)) return;
+    const base = { ok: true, runId, sessionId: reply.sessionId };
+    if (call.operation === 'close') return reply.closed === true ? { ...base, closed: true } : undefined;
+    if (typeof reply.title !== 'string' || reply.title.length > 512) return;
+    if (call.operation === 'launch' || call.operation === 'navigate') {
+        const opened = receipt(reply, runId, String(call.body.url));
+        return opened ? { ...base, finalUrl: opened.finalUrl, title: opened.title, httpStatus: opened.httpStatus, elapsedMs: opened.elapsedMs } : undefined;
+    }
+    if (!pageUrl(reply.pageUrl)) return;
+    if (call.operation === 'click') return { ...base, pageUrl: reply.pageUrl, title: reply.title };
+    if (!Array.isArray(reply.elements) || reply.elements.length > 16) return;
+    const elements = [];
+    for (const item of reply.elements) {
+        const element = object(item);
+        if (!element || typeof element.ref !== 'string' || !opaque.test(element.ref) || typeof element.kind !== 'string'
+            || !elementKinds.has(element.kind) || typeof element.label !== 'string' || element.label.length > 80) return;
+        elements.push({ ref: element.ref, kind: element.kind, label: element.label });
+    }
+    return { ...base, pageUrl: reply.pageUrl, title: reply.title, elements };
+}
+
+async function callSession(call: SessionCall, token: string, signal: AbortSignal, request: BrowserRequest) {
+    const runId = randomUUID();
+    const unavailable = { ok: false, runId, error: 'browser_unavailable', stage: 'runtime', retryable: false };
+    try {
+        const response = await request(sessionBase + call.operation, {
+            method: 'POST', redirect: 'error',
+            headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+            body: JSON.stringify({ requestId: runId, ...call.body }),
+            signal: AbortSignal.any([signal, AbortSignal.timeout(call.timeoutMs + 5000)]),
+        });
+        if (!response.ok) return unavailable;
+        return sessionReceipt(await response.json(), runId, call) ?? unavailable;
+    } catch { return unavailable; }
+}
+
 export function serveBrowserMcp(
     stdin: Readable, stdout: Writable, token: string, request: BrowserRequest = fetch,
 ): void {
@@ -125,14 +261,18 @@ export function serveBrowserMcp(
         }
         if (method === 'ping') return result(id, {});
         if (!initialized) return error(id, -32600, 'Initialize first');
-        if (method === 'tools/list') return result(id, { tools: [browserOpenTool] });
+        if (method === 'tools/list') return result(id, { tools: [browserOpenTool, ...browserSessionTools.map(entry => entry.tool)] });
         if (method !== 'tools/call') return error(id, -32601, 'Method not found');
         const args = params?.name === browserOpenTool.name ? input(params.arguments) : undefined;
-        if (!args) return error(id, -32602, 'Invalid browser tool arguments');
+        const sessionCall = browserSessionTools.find(entry => entry.tool.name === params?.name)?.call(params?.arguments);
+        if (!args && !sessionCall) return error(id, -32602, 'Invalid browser tool arguments');
         if (pending.has(id) || pending.size >= 16) return error(id, -32600, 'Request unavailable');
         const controller = new AbortController();
         pending.set(id, controller);
-        void openBrowser(args, token, controller.signal, request).then(value => {
+        const operation = args
+            ? openBrowser(args, token, controller.signal, request)
+            : callSession(sessionCall!, token, controller.signal, request);
+        void operation.then(value => {
             if (controller.signal.aborted) return;
             result(id, {
                 content: [{ type: 'text', text: JSON.stringify(value) }],
