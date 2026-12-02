@@ -190,7 +190,7 @@ describe('handleAwsBrowserHost', () => {
   it('hands a Ports root document to the correct OS without a guest cookie or tunnel lookup', async () => {
     for (const [zoneRoot, shell] of [['ezil.work', 'https://os-staging.ezil.work'], ['ezil.org', 'https://os.ezil.work']] as const) {
       const { f, d } = deps({ zoneRoot, lookup: async () => { throw Error('navigation must not use the tunnel'); } });
-      for (const port of [8181, 3002, 3000]) {
+      for (const port of [8181, 3002, 8443, 3000]) {
         const url = new URL(`https://aws-8443-${SID}-aws.${zoneRoot}/proxy/${port}/`);
         const request = new Request(url, { headers: { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } });
         const response = await handleAwsBrowserHost(request, url, d);
@@ -220,6 +220,26 @@ describe('handleAwsBrowserHost', () => {
       expect(response?.headers.get('location')).toBeNull();
     }
     expect(f.calls).toHaveLength(0);
+  });
+
+  it('continues to require Code authorization and proxy ordinary forwarded workspace ports', async () => {
+    const zoneRoot = 'ezil.work';
+    const { f, d } = deps({ zoneRoot });
+    const url = new URL(`https://aws-8443-${SID}-aws.${zoneRoot}/proxy/5173/`);
+    const headers = new Headers({ 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' });
+
+    const unsigned = await handleAwsBrowserHost(new Request(url, { headers }), url, d);
+    expect(unsigned?.status).toBe(401);
+    expect(unsigned?.headers.get('location')).toBeNull();
+    expect(f.calls).toHaveLength(0);
+
+    headers.set('cookie', `ezil_preview=${await mintPreviewCookie(SECRET, SID)}`);
+    const signed = await handleAwsBrowserHost(new Request(url, { headers }), url, d);
+    expect(signed?.status).toBe(200);
+    expect(signed?.headers.get('location')).toBeNull();
+    expect(await signed?.text()).toBe('origin');
+    expect(f.calls).toHaveLength(1);
+    expect(new URL(f.calls[0]!.url).pathname).toBe('/__p/8443/proxy/5173/');
   });
 
   it('disabled routing answers 404 and never forwards', async () => {

@@ -54,6 +54,7 @@ import {
 export const AWS_GATEWAY_HEADER = 'x-ezil-gw';
 export const AWS_GATEWAY_SKEW = { pastSeconds: 120, futureSeconds: 5 } as const;
 export const AWS_DESKTOP_PORT = portFor('neko').port;
+const CODE_SHELL_HANDOFF_PORTS = [AWS_DESKTOP_PORT, APP_PREVIEW_PORT, CODE_PREVIEW_PORT, 3000];
 /** The container ports the Cloudflare route exposes: neko desktop, guacamole, app preview, code-server. */
 export const AWS_EDGE_PORTS: readonly number[] = [AWS_DESKTOP_PORT, portFor('guacamole').port, APP_PREVIEW_PORT, CODE_PREVIEW_PORT];
 export const AWS_EDGE_PORT_DEFAULT = 18080;
@@ -397,15 +398,16 @@ export async function handleAwsBrowserHost(request: Request, url: URL, deps: Aws
 
   // The Ports view in code-server 4.141 opens /proxy/<port>/ in a new top-level tab.
   // Its iframe's partitioned preview cookie need not exist in that tab. Hand off
-  // navigation intent only; the OS page authenticates and matches its own computers.
+  // configured shell services and the reserved port only. Other workspace ports
+  // continue through Code's existing authenticated proxy.
   if (port === CODE_PREVIEW_PORT && request.method === 'GET' && !url.search
       && request.headers.get('sec-fetch-mode') === 'navigate' && request.headers.get('sec-fetch-dest') === 'document') {
-    const forwarded = /^\/proxy\/([1-9]\d{0,4})\/?$/.exec(url.pathname);
+    const forwardedPort = /^\/proxy\/([1-9]\d{0,4})\/?$/.exec(url.pathname)?.[1];
     const shell = codeShellOriginsFor(deps.zoneRoot)[0];
-    if (shell && forwarded && Number(forwarded[1]) <= 65535) {
+    if (shell && forwardedPort && CODE_SHELL_HANDOFF_PORTS.includes(Number(forwardedPort))) {
       const destination = new URL('/app/browser/forwarded-port', shell);
       destination.searchParams.set('fromCode', sandboxId);
-      destination.searchParams.set('port', forwarded[1]!);
+      destination.searchParams.set('port', forwardedPort);
       return new Response(null, { status: 302, headers: {
         location: destination.href, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer',
       } });
