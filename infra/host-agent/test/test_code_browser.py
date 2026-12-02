@@ -71,6 +71,12 @@ class ConfigShape(unittest.TestCase):
                 desktop.validate_desktop_config(relay_config(self.now, codeBrowser=code), self.now)
         with self.assertRaisesRegex(ValueError, "^ice_config_invalid$"):
             desktop.validate_desktop_config({**relay_config(self.now), "browser": CODE}, self.now)
+        # The joined list stays within 2,048 characters (the sidecar's URL limit, and room in the push).
+        long = ["https://%02d%s.%s.example.com" % (i, "a" * 58, "b" * 63) for i in range(14)]
+        self.assertLessEqual(len(",".join([STAGE] + long[:13])), desktop.CODE_BROWSER_MAX_ORIGINS_CHARS)
+        desktop.validate_desktop_config(relay_config(self.now, codeBrowser={"origins": long[:13]}), self.now)
+        with self.assertRaisesRegex(ValueError, "^ice_config_invalid$"):
+            desktop.validate_desktop_config(relay_config(self.now, codeBrowser={"origins": long}), self.now)
         # 19 others plus the staging origin is exactly the sidecar's limit of 20.
         c = desktop.validate_desktop_config(relay_config(self.now, codeBrowser={"origins": many[:19]}), self.now)
         self.assertEqual(len(c["codeBrowser"]["origins"]), desktop.CODE_BROWSER_MAX_ORIGINS)
@@ -84,14 +90,17 @@ class ConfigShape(unittest.TestCase):
                    "http://127.0.0.1", "http://127.0.0.1:80", "http://127.0.0.1:1023", "http://127.0.0.1:05173",
                    "http://127.0.0.1:65536", "http://127.0.0.1:5173/", "http://127.0.0.2:5173", "http://localhost:5173",
                    "https://127.0.0.1:5173", "ws://127.0.0.1:5173", "file:///etc/passwd", " https://docs.example.com",
-                   "https://docs.example.com\n", "", 7, None]
+                   "https://docs.example.com\n", "", 7, None,
+                   "https://example.0xff", "https://a.0x1", "https://1.2.3.0x4", "https://a.0x", "https://xn--a.example",
+                   "https://docs.xn--p1ai", "https://" + ".".join(c * 60 for c in "abcde") + ".com"]
         refused += ["http://127.0.0.1:%d" % p for p in sorted(desktop.CODE_BROWSER_RESERVED_PORTS)]
         for origin in refused:
             with self.subTest(origin=origin):
                 self.assertFalse(desktop.code_browser_origin(origin))
                 with self.assertRaisesRegex(ValueError, "^ice_config_invalid$"):
                     desktop.validate_desktop_config(relay_config(self.now, codeBrowser={"origins": [origin]}), self.now)
-        for origin in (STAGE, "https://docs.example.com", "https://a-b.c-d.example.co.uk",
+        for origin in (STAGE, "https://docs.example.com", "https://a-b.c-d.example.co.uk", "https://example.0xg",
+                       "https://0x1.example.com", "https://x.123a", "https://ab.xn-a.example",
                        "http://127.0.0.1:1024", "http://127.0.0.1:5173", "http://127.0.0.1:65535"):
             with self.subTest(origin=origin):
                 self.assertTrue(desktop.code_browser_origin(origin))
@@ -184,6 +193,15 @@ class SpecWiring(unittest.TestCase):
         self.assertEqual(env["EZIL_CODE_BROWSER_SESSIONS"], "")
         self.assertEqual(env["EZIL_BROWSER_TEST_ALLOWED_ORIGINS"], STAGE)
         self.assertEqual(keys.count("EZIL_CODE_BROWSER_MCP"), 1)
+
+    def test_the_image_cannot_turn_it_on_beside_a_key_on_a_spec_that_may_not_run_it(self):
+        with open(self.cfg.imageConfigFile, "w") as f:
+            json.dump({"Env": ["EZIL_CODE_BROWSER_MCP=on", "EZIL_CODE_BROWSER_SESSIONS=on", "EZIL_WORKER_BROWSER_CONTROL=on"]}, f)
+        for lease, mode in (({"generation": 1, "leaseEpoch": 0}, "desktop"), (dict(LEASE), "shell")):
+            with self.subTest(lease=lease, mode=mode):
+                env, _ = self.build(lease, mode, codeBrowser={**CODE, "sessions": True})
+                self.assertEqual((env["EZIL_CODE_BROWSER_MCP"], env["EZIL_CODE_BROWSER_SESSIONS"],
+                                  env["EZIL_WORKER_BROWSER_CONTROL"]), ("", "", ""))
 
     def test_a_production_app_host_ignores_the_key(self):
         self.cfg.update(enrollUrl="https://os.ezil.work/api/compute/aws/enroll")

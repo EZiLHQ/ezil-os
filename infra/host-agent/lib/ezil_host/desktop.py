@@ -163,9 +163,13 @@ def validate_desktop_config(c, now_ms):
 # the whole set on any bad entry: https on a DNS name with no port, or this desktop's own
 # http://127.0.0.1:<port> above 1023 that is not a reserved desktop port (mcp-browser-open.mjs).
 CODE_BROWSER_MAX_ORIGINS = 20
+# The joined list's bound: the sidecar's own 2,048-character URL limit, and room in the 16 KiB push (MAX_ICE_BODY).
+CODE_BROWSER_MAX_ORIGINS_CHARS = 2048
 CODE_BROWSER_RESERVED_PORTS = frozenset({3000, 3002, 4243, 8080, 8181, 8443, 9090, 9222, 9223})
 CODE_BROWSER_HTTPS_RE = re.compile(r"https://([a-z0-9-]+(?:\.[a-z0-9-]+)+)")
 CODE_BROWSER_LOOPBACK_RE = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})")
+# A last label the URL parser reads as a number (decimal or 0x hex): an IPv4 form it rewrites or refuses.
+CODE_BROWSER_NUMERIC_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")
 
 
 def code_browser_origin(value):
@@ -175,9 +179,12 @@ def code_browser_origin(value):
     m = CODE_BROWSER_HTTPS_RE.fullmatch(value)
     if m:
         labels = m.group(1).split(".")
-        # An all-digit last label is an IPv4 form the URL parser rewrites, never a DNS name.
-        return labels[-1] != "localhost" and not labels[-1].isdigit() and all(
-            len(label) <= 63 and not label.startswith("-") and not label.endswith("-") for label in labels)
+        # Never a numeric last label or an `xn--` label (punycode the parser may refuse): either way the
+        # sidecar would drop the whole set.
+        return (len(m.group(1)) <= 253 and labels[-1] != "localhost"
+                and not CODE_BROWSER_NUMERIC_LABEL_RE.fullmatch(labels[-1]) and all(
+                    len(label) <= 63 and not label.startswith("-") and not label.endswith("-")
+                    and not label.startswith("xn--") for label in labels))
     m = CODE_BROWSER_LOOPBACK_RE.fullmatch(value)
     return bool(m) and 1024 <= int(m.group(1)) <= 65535 and int(m.group(1)) not in CODE_BROWSER_RESERVED_PORTS
 
@@ -195,7 +202,7 @@ def code_browser_config(value):
             or len(set(value["origins"])) != len(value["origins"])):
         raise ValueError("ice_config_invalid")
     origins = [BROWSER_STAGE_ORIGIN] + [o for o in value["origins"] if o != BROWSER_STAGE_ORIGIN]
-    if len(origins) > CODE_BROWSER_MAX_ORIGINS:
+    if len(origins) > CODE_BROWSER_MAX_ORIGINS or len(",".join(origins)) > CODE_BROWSER_MAX_ORIGINS_CHARS:
         raise ValueError("ice_config_invalid")
     return {"origins": origins, **({"sessions": True} if "sessions" in value else {})}
 

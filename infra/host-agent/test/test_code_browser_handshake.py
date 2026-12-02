@@ -42,10 +42,12 @@ class AgentHandshake(unittest.TestCase):
 
     def test_the_key_never_restarts_a_running_desktop(self):
         desktop.write_ice_state(self.cfg, "applied")
-        for code in (desktop.code_browser_config(CODE), desktop.code_browser_config({**CODE, "sessions": True})):
-            with self.subTest(code=code), mock.patch.object(self.a, "_desktop_state", return_value="running"):
-                desktop.build_spec(self.cfg, dict(LEASE), desktop_config=relay_config())
-                self.assertEqual(self.a._accept_relay(relay_config(codeBrowser=code))["state"], "already_running")
+        ai = {"baseUrl": "https://aws-8443-guac-abcdef0123456789-fedcba9876543210-aws.ezil.work/ai/v1", "proxyToken": "cd" * 32}
+        for code, over in ((desktop.code_browser_config(CODE), {}), (desktop.code_browser_config({**CODE, "sessions": True}), {}),
+                           (desktop.code_browser_config({**CODE, "sessions": True}), {"ai": ai})):
+            with self.subTest(code=code, ai=bool(over)), mock.patch.object(self.a, "_desktop_state", return_value="running"):
+                desktop.build_spec(self.cfg, dict(LEASE), desktop_config=relay_config(**over))
+                self.assertEqual(self.a._accept_relay(relay_config(codeBrowser=code, **over))["state"], "already_running")
                 self.assertFalse(self.a.restart_request)
                 self.assertFalse(desktop.ai_configured(self.cfg, "codeBrowser"), "the running spec is left as it is")
                 # The stored config carries it to the desktop's next start.
@@ -57,7 +59,7 @@ class AgentHandshake(unittest.TestCase):
                "leaseEpoch": 2, "ts": time.time(), "seq": 1}
         msg["mac"] = agentmod.sign(self.a.key, msg)
         answer = self.a.handle(json.dumps(msg).encode())
-        self.assertFalse(answer["ok"])
+        self.assertEqual(answer, {"ok": False, "error": "ice_config_invalid"})
         self.assertFalse(os.path.exists(os.path.join(self.cfg.runDir, desktop.DESKTOP_CONFIG)))
 
     def test_edge_status_passes_the_four_booleans_only(self):
