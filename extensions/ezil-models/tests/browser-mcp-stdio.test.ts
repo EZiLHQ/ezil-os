@@ -61,7 +61,9 @@ describe('Code Browser MCP', () => {
             await initialize(mcp);
             mcp.send({ id: 2, method: 'tools/list' });
             const list = await mcp.receive();
-            expect(list.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['browser_open_url']);
+            expect(list.result.tools.map((tool: { name: string }) => tool.name)).toEqual([
+                'browser_open_url', 'browser_launch', 'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_close',
+            ]);
             expect(Object.keys(list.result.tools[0].inputSchema.properties).sort()).toEqual(['timeoutMs', 'url']);
             open(mcp, { url: 'http://127.0.0.1:3032/fixture' });
             const { result } = await mcp.receive();
@@ -134,6 +136,88 @@ describe('Code Browser MCP', () => {
             open(mcp, { url: 'https://example.test/' }, 4);
             expect((await mcp.receive()).result.structuredContent)
                 .toMatchObject({ error: 'browser_busy', stage: 'runtime', retryable: true });
+        } finally { mcp.close(); }
+    });
+
+    test('drives a disposable session through fixed localhost operations and returns only closed receipt fields', async () => {
+        const sessionId = 'S'.repeat(22);
+        const ref = 'R'.repeat(22);
+        const seen: { path: string; body: Record<string, unknown> }[] = [];
+        const mcp = session((async (url, init) => {
+            expect(init?.redirect).toBe('error');
+            expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + cap);
+            expect(new Headers(init?.headers).has('origin')).toBe(false);
+            const body = JSON.parse(String(init?.body));
+            const path = String(url).replace('http://127.0.0.1:9223/internal/code/browser/session/', '');
+            seen.push({ path, body });
+            const runId = body.requestId;
+            if (path === 'launch' || path === 'navigate') return Response.json({
+                ok: true, runId, sessionId, finalUrl: 'http://127.0.0.1:3032/fixture', title: 'Fixture', httpStatus: 200, elapsedMs: 9, debug: cap,
+            });
+            if (path === 'snapshot') return Response.json({
+                ok: true, runId, sessionId, pageUrl: 'http://127.0.0.1:3032/fixture', title: 'Fixture',
+                elements: [{ ref, kind: 'button', label: 'Mark done', selector: '#private' }],
+            });
+            if (path === 'click') return Response.json({ ok: true, runId, sessionId, pageUrl: 'http://127.0.0.1:3032/fixture', title: 'Clicked' });
+            return Response.json({ ok: true, runId, sessionId, closed: true, cookies: cap });
+        }));
+        const call = async (name: string, args: object, id: number) => {
+            mcp.send({ id, method: 'tools/call', params: { name, arguments: args } });
+            return (await mcp.receive()).result;
+        };
+        try {
+            await initialize(mcp);
+            const launched = await call('browser_launch', { url: 'http://127.0.0.1:3032/fixture?q=1#top' }, 3);
+            expect(launched.isError).toBe(false);
+            expect(launched.structuredContent).toEqual({
+                ok: true, runId: seen[0]!.body.requestId, sessionId, finalUrl: 'http://127.0.0.1:3032/fixture',
+                title: 'Fixture', httpStatus: 200, elapsedMs: 9,
+            });
+            expect(seen[0]!.body).toEqual({ requestId: seen[0]!.body.requestId, url: 'http://127.0.0.1:3032/fixture?q=1#top', timeoutMs: 15000 });
+            const snapshot = await call('browser_snapshot', { sessionId }, 4);
+            expect(snapshot.structuredContent.elements).toEqual([{ ref, kind: 'button', label: 'Mark done' }]);
+            expect((await call('browser_click', { sessionId, ref }, 5)).structuredContent.title).toBe('Clicked');
+            expect((await call('browser_navigate', { sessionId, url: 'http://127.0.0.1:3032/fixture', timeoutMs: 2000 }, 6)).isError).toBe(false);
+            const closed = await call('browser_close', { sessionId }, 7);
+            expect(closed.structuredContent).toEqual({ ok: true, runId: seen[4]!.body.requestId, sessionId, closed: true });
+            expect(seen.map(({ path, body }) => [path, Object.keys(body).sort()])).toEqual([
+                ['launch', ['requestId', 'timeoutMs', 'url']],
+                ['snapshot', ['requestId', 'sessionId']],
+                ['click', ['ref', 'requestId', 'sessionId']],
+                ['navigate', ['requestId', 'sessionId', 'timeoutMs', 'url']],
+                ['close', ['requestId', 'sessionId']],
+            ]);
+            for (const result of [launched, snapshot, closed]) expect(JSON.stringify(result)).not.toContain(cap);
+        } finally { mcp.close(); }
+    });
+
+    test('refuses malformed session arguments before dispatch and withholds a receipt for another session', async () => {
+        let calls = 0;
+        const mcp = session((async (_url, init) => {
+            calls++;
+            const runId = JSON.parse(String(init?.body)).requestId;
+            return Response.json({ ok: true, runId, sessionId: 'O'.repeat(22), closed: true });
+        }));
+        try {
+            await initialize(mcp);
+            const sessionId = 'S'.repeat(22);
+            for (const [id, name, args] of [
+                [3, 'browser_launch', { url: 'javascript:alert(1)' }],
+                [4, 'browser_launch', { url: 'https://example.test/', sessionId }],
+                [5, 'browser_click', { sessionId, ref: 'e1' }],
+                [6, 'browser_snapshot', { sessionId: '../../other' }],
+                [7, 'browser_navigate', { sessionId, url: 'https://user:pw@example.test/' }],
+                [8, 'browser_attach', { sessionId }],
+                [9, 'browser_close', {}],
+            ] as const) {
+                mcp.send({ id, method: 'tools/call', params: { name, arguments: args } });
+                expect((await mcp.receive()).error.code).toBe(-32602);
+            }
+            expect(calls).toBe(0);
+            mcp.send({ id: 10, method: 'tools/call', params: { name: 'browser_close', arguments: { sessionId } } });
+            const other = (await mcp.receive()).result;
+            expect(other.structuredContent).toMatchObject({ ok: false, error: 'browser_unavailable' });
+            expect(JSON.stringify(other)).not.toContain('O'.repeat(22));
         } finally { mcp.close(); }
     });
 

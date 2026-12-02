@@ -17,7 +17,7 @@ export function browserOpenFailure (runId, error, stage, retryable = false) {
     return { ok: false, runId, error, stage, retryable };
 }
 
-function destination (value) {
+export function destination (value) {
     if (typeof value !== 'string' || value.length > 2048 || !/^https?:\/\//i.test(value)
         || /[\s\u0000-\u0020\u007f\\]/u.test(value)) return null;
     try {
