@@ -44,6 +44,19 @@ class AgentHandshake(unittest.TestCase):
             desktop.build_spec(self.cfg, dict(LEASE), desktop_config=relay_config(codeBrowser=code))
             self.assertEqual(self.a._accept_relay(relay_config(codeBrowser=code))["state"], "already_running")
 
+    def test_a_desktop_that_cannot_run_the_tool_is_not_restarted_again_for_it(self):
+        code = desktop.code_browser_config(CODE)
+        desktop.write_ice_state(self.cfg, "applied")
+        for enroll, lease in (("https://os.ezil.work/api/compute/aws/enroll", dict(LEASE)),     # another app
+                              (STAGE_ENROLL, {"generation": 1, "leaseEpoch": 0})):               # a warm desktop
+            with self.subTest(enroll=enroll, lease=lease), \
+                    mock.patch.object(self.a, "_desktop_state", return_value="running"):
+                self.cfg.update(enrollUrl=enroll)
+                desktop.build_spec(self.cfg, lease, desktop_config=relay_config(codeBrowser=code))
+                self.assertFalse(desktop.ai_configured(self.cfg, "codeBrowser"))
+                self.assertEqual(self.a._accept_relay(relay_config(codeBrowser=code))["state"], "already_running")
+                self.assertFalse(self.a._desktop_status(time.time())["codeBrowserConfigured"])
+
     def test_a_signed_push_with_a_bad_key_is_refused_and_nothing_stored(self):
         msg = {"op": "ice", "config": relay_config(codeBrowser={"origins": ["http://127.0.0.1:9222"]}),
                "leaseEpoch": 2, "ts": time.time(), "seq": 1}

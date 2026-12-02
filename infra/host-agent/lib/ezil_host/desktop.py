@@ -742,7 +742,9 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, 
     _write_private_atomic(os.path.join(bundle, "config.json"), json.dumps(spec, indent=1).encode())
     _write_private_atomic(_run_file(cfg, AI_STATE), json.dumps(
         {"configured": bool(ai), "profileEditor": bool(ai and ai.get("profileEditorToken")),
-         "codeBrowser": code_browser_on}).encode())
+         # codeBrowserKey: the spec was built from a config holding the key, whether or not it could
+         # turn the tool on here (another app, a warm desktop): a later push of it never restarts again.
+         "codeBrowser": code_browser_on, "codeBrowserKey": code_browser is not None}).encode())
     return bundle
 
 
