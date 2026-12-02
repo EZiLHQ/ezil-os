@@ -76,6 +76,7 @@ import { codeBootstrapPathProblem, CODE_FOLDER_MINT_PARAM, codeFolderMint, plain
 import { injectCodeFolderBridge, isHtmlDocument, isWorkbenchDocumentRequest } from './code-folder-bridge';
 import { injectCodeDiagBridge } from './code-diag-bridge';
 import { injectCodeBillingBridge } from './code-billing-bridge';
+import { injectCodeLinkBridge } from './code-link-bridge';
 
 // ── Hostname parsing ─────────────────────────────────────────────────────────
 
@@ -952,7 +953,8 @@ export async function handlePreviewProxy(
     const bodyText = await upstream.text();
     const workbench = target === 'code' && isHtmlDocument(upstream.status, contentType)
       && isWorkbenchDocumentRequest(request.method, targetPath, request.headers.get('upgrade'));
-    const injected = target === 'code' ? (workbench ? injectCodeBillingBridge(injectCodeDiagBridge(injectCodeFolderBridge(bodyText, codeShellOrigins), codeShellOrigins), codeShellOrigins) : bodyText)
+    // Links route to the Preview window here; aws-origin.ts injects the same bridge in refusal-only mode.
+    const injected = target === 'code' ? (workbench ? injectCodeLinkBridge(injectCodeBillingBridge(injectCodeDiagBridge(injectCodeFolderBridge(bodyText, codeShellOrigins), codeShellOrigins), codeShellOrigins), codeShellOrigins) : bodyText)
       : injectRuntimeShim(bodyText);
     outHeaders.set('cache-control', 'no-cache, no-store');
     return new Response(injected, { status: upstream.status, headers: outHeaders });

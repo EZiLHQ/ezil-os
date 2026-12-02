@@ -91,6 +91,7 @@ import telemetry from '../telemetry.js';
 import { computeBootUiState, FRAME_CONFIRM_DEADLINE_MS } from '../boot-phases.js';
 import AppSpinner from '../ui/app-spinner.js';
 import UIWindow from '../../src/UI/UIWindow.js';
+import { previewTargetUrl } from './preview-target.js';
 
 const PHASE = 'ezil-os:preview';
 
@@ -199,6 +200,20 @@ export async function openPreviewWindow (ctx = {}) {
     const reopen_after_retry = () => { if ( ! disposed ) void start_boot(); };
     let stop_monitor = () => {};
     let stop_confirmation = () => {};
+    /**
+     * A link clicked in Code (`code-link-routing.js`): the dev-server page the next mint shows, for THIS window's
+     * computer only. Applied to the freshly minted bootstrap URL, never stored as a URL of its own.
+     */
+    let link_target = null;
+    const accept_target = (next) => {
+        const target = next?.previewTarget;
+        if ( ! target ) return false;
+        if ( nativeSurface ) { next.onPreviewRefused?.('unsupported_provider'); return false; }
+        if ( target.computerId !== computer.id ) { next.onPreviewRefused?.('wrong_computer'); return false; }
+        link_target = { path: target.path, hash: target.hash };
+        return true;
+    };
+    accept_target(ctx);
 
     const stop_timers = () => {
         stop_confirmation(); stop_confirmation = () => {};
@@ -350,7 +365,11 @@ export async function openPreviewWindow (ctx = {}) {
         // the primary guard — but this window must never invent a URL to fill
         // a gap, and the cheapest way to guarantee that is to have no code
         // path that could.
-        const preview_url = res.url;
+        let preview_url = res.url;
+        if ( link_target && typeof preview_url === 'string' && preview_url !== '' ) {
+            // The link's page on this fresh mint; a mint this can't point at shows the app's own start page.
+            preview_url = previewTargetUrl(preview_url, link_target) ?? preview_url;
+        }
         if ( typeof preview_url !== 'string' || preview_url === '' ) {
             console.warn(`[${PHASE}] preview-url returned ok with no URL; app preview is not available`);
             show_unavailable();
@@ -521,6 +540,9 @@ export async function openPreviewWindow (ctx = {}) {
         dispose();
         return true;
     };
+    // A later Code link while this window is open: a fresh mint for that page (the file header's rule is one
+    // `src` per `start_boot`, never a reused token). A plain relaunch only restores the window, as before.
+    el_window._ezil_relaunch = (next) => { if ( ! disposed && accept_target(next) ) void start_boot(); };
     window.addEventListener('ezil:teardown', dispose);
 
     void start_boot();
