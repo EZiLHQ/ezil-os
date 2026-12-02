@@ -625,7 +625,8 @@ describe('The requested Code model (Profile Assistant to Code: accepted only if 
         });
 
         it('never answers an applied change on another (or an unreported) model as applied', async () => {
-            for (const [effective, code, retryable] of [[KIMI, 'model_mismatch', false], [null, 'model_unverified', true]] as const) {
+            // Both final for the key: an applied row never gains a read-back later, so neither is retryable.
+            for (const [effective, code, retryable] of [[KIMI, 'model_mismatch', false], [null, 'model_unverified', false]] as const) {
                 const { value, call } = deps({ 'agentSession.configure': configured('applied', null, effective), 'agentSession.models': CATALOG });
                 expect(await runOperation('editor.chat.configure', input, KEY, value)).toEqual({ status: 409, body: {
                     error: { code, retryable, requested: QWEN, actual: effective, sessionId: SESSION } } });
@@ -667,6 +668,12 @@ describe('The requested Code model (Profile Assistant to Code: accepted only if 
             expect(call.mock.calls.filter(([procedure]) => procedure === 'agentSession.configure')).toHaveLength(2);
             for (const n of [1, 3]) {
                 expect(call).toHaveBeenNthCalledWith(n, 'agentSession.configure', 'mutation', { sessionId: SESSION, model: QWEN, idempotencyKey: KEY });
+            }
+            // An applied row without a read-back is terminal: every replay of the key is the same non-retryable refusal.
+            const unread = deps({ 'agentSession.configure': configured('applied', null, null), 'agentSession.models': CATALOG });
+            for (let replay = 0; replay < 2; replay += 1) {
+                expect(await runOperation('editor.chat.configure', input, KEY, unread.value)).toEqual({ status: 409, body: {
+                    error: { code: 'model_unverified', retryable: false, requested: QWEN, actual: null, sessionId: SESSION } } });
             }
             // Another builder's (or a missing) session, the same key with another model, and the switch off.
             for (const [code, status, error] of [['NOT_FOUND', 404, 'not_found'], ['CONFLICT', 409, 'idempotency_conflict'],
