@@ -187,6 +187,41 @@ describe('handleAwsBrowserHost', () => {
   const call = (path: string, d: Parameters<typeof handleAwsBrowserHost>[2], init: RequestInit = {}) =>
     handleAwsBrowserHost(new Request(`https://${host}${path}`, init), new URL(`https://${host}${path}`), d);
 
+  it('hands a Ports root document to the correct OS without a guest cookie or tunnel lookup', async () => {
+    for (const [zoneRoot, shell] of [['ezil.work', 'https://os-staging.ezil.work'], ['ezil.org', 'https://os.ezil.work']] as const) {
+      const { f, d } = deps({ zoneRoot, lookup: async () => { throw Error('navigation must not use the tunnel'); } });
+      for (const port of [8181, 3002, 3000]) {
+        const url = new URL(`https://aws-8443-${SID}-aws.${zoneRoot}/proxy/${port}/`);
+        const request = new Request(url, { headers: { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } });
+        const response = await handleAwsBrowserHost(request, url, d);
+        expect(response?.status).toBe(302);
+        expect(response?.headers.get('location')).toBe(`${shell}/app/browser?fromCode=${SID}&port=${port}`);
+        expect(response?.headers.get('set-cookie')).toBeNull();
+        expect(response?.headers.get('cache-control')).toBe('no-store');
+      }
+      expect(f.calls).toHaveLength(0);
+    }
+  });
+
+  it('keeps non-navigation, embedded, non-root and other-service requests on their existing routes', async () => {
+    const zoneRoot = 'ezil.work';
+    const { f, d } = deps({ zoneRoot });
+    for (const [port, path, method, mode, dest] of [
+      [8443, '/proxy/3002/', 'GET', 'cors', 'empty'],
+      [8443, '/proxy/3002/', 'GET', 'navigate', 'iframe'],
+      [8443, '/proxy/3002/', 'POST', 'navigate', 'document'],
+      [8443, '/proxy/3002/page', 'GET', 'navigate', 'document'],
+      [8443, '/proxy/3002/?x=1', 'GET', 'navigate', 'document'],
+      [8443, '/proxy/65536/', 'GET', 'navigate', 'document'],
+      [8181, '/proxy/3002/', 'GET', 'navigate', 'document'],
+    ] as const) {
+      const url = new URL(`https://aws-${port}-${SID}-aws.${zoneRoot}${path}`);
+      const response = await handleAwsBrowserHost(new Request(url, { method, headers: { 'sec-fetch-mode': mode, 'sec-fetch-dest': dest } }), url, d);
+      expect(response?.headers.get('location')).toBeNull();
+    }
+    expect(f.calls).toHaveLength(0);
+  });
+
   it('disabled routing answers 404 and never forwards', async () => {
     const { f, d } = deps({ routingEnabled: false });
     expect((await call('/', d))!.status).toBe(404);
