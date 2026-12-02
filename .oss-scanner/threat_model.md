@@ -13,8 +13,19 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
   - preview and bridge requests, tokens, cookies and WebSocket relays;
   - the signed `/sandbox/:name/*` control routes;
   - the AWS routing in `worker/src/aws-*.ts`;
-- `repo-open` and `repo-grant` (`worker/src/repo-open.ts`, `worker/src/repo-grant.ts`). They place a Git repository,
-  with a short-lived Git grant, into a running computer;
+- the Git grant chain, which places a Git repository with a short-lived Git grant into a running computer:
+  - the app routes `app/src/app/api/shell/code-preview-url/` and `app/src/app/api/shell/code-git-access/`, which check
+    the user and computer and request a grant through `app/src/server/git/access.ts`;
+  - `app/src/server/lib/compute/repo-open.ts`, which signs and forwards it;
+  - the Worker receivers `worker/src/repo-open.ts` and `worker/src/repo-grant.ts`;
+  - `worker/repo-open/stage.py` and `supervise.py`, which run inside the computer, and the Git credential helper they
+    generate;
+- the app-side AWS lifecycle authority:
+  - the sessionless host endpoints under `app/src/app/api/compute/aws/` (enrolment, pool claims, native and runtime
+    authority, storage);
+  - `app/src/app/api/internal/computers/`;
+  - `app/src/server/lib/compute/`, which checks instance identity and fencing, changes placement and lease state, and
+    issues tunnel and control material;
 - the AI credential delivery route (`/sandbox/:name/ai-credential`) and the computer move routes
   (`/sandbox/:name/migrate/*`);
 - the AWS host agent in `infra/host-agent/` (leases, enrolment, the edge and the tunnel supervisor);
@@ -39,9 +50,10 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
   - `worker/src/hmac.ts` (signed, short-lived preview tokens and v2 request signatures);
   - cookie handling for the editor bridge, and `worker/src/preview-bridge.ts`;
   - `worker/src/sandbox-control.ts`;
-  - `repo-open` and `repo-grant`;
+  - the whole Git grant chain above, from the app routes to `worker/repo-open/`;
   - AI credential delivery, and `extensions/ezil-models/`, which carries the credential;
-  - `infra/host-agent/`;
+  - the AWS computer authority on both sides: `worker/src/aws-*.ts`, the app-side lifecycle authority above, and
+    `infra/host-agent/`;
   - the AWS infrastructure definitions: `infra/app-computers/` (VPC, security groups, EC2 and EBS lifecycle, IAM
     roles, KMS keys and the lifecycle authority secret) and `infra/workspace-store/` (the checkpoint bucket and its
     IAM policy);
@@ -58,8 +70,8 @@ the Python 3 host agent for AWS computers. Untrusted input enters through:
 
 **Out of scope:**
 - tooling and packaging, not the service: `e2e/`, `artifacts/`, `docker/` (the pinned Neko build), the legacy macOS
-  implementation in `macos/`, the macOS release packaging in `macos-electron/scripts/`, and
-  `deploy/stage-local-runtime.sh` (release staging);
+  implementation in `macos/`, and `deploy/stage-local-runtime.sh` (release staging). The macOS bundle scripts in
+  `macos-electron/scripts/` are in scope: they select, sign and verify what goes into the app;
 - the prose and evidence in `docs/`. `docs/aws-computers/sql/` is the exception: it is in scope, as above;
 - vendored or packaged upstream software listed in `ATTRIBUTIONS.md` (Chrome, code-server, Neko, Guacamole and
   similar). Report those upstream. A weakness in how EZiL configures one of them that makes it exploitable here is in
