@@ -32,7 +32,8 @@ function server(b: unknown = balance, u: unknown = { data: [row] }, status = 200
 function harness(doFetch: typeof fetch, currentProvider: () => ResolvedProvider | undefined = () => provider) {
     const item = { text: '', tooltip: '', name: '', command: '', show: mock(() => {}), dispose: mock(() => {}) };
     const popover = mock(async () => undefined);
-    const ui = { StatusBarAlignment: { Right: 2 }, window: { createStatusBarItem: () => item, showQuickPick: popover } };
+    const ui = { StatusBarAlignment: { Right: 2 }, extensions: { getExtension: () => undefined },
+        window: { createStatusBarItem: () => item, showQuickPick: popover } };
     const status = new EZiLAIStatus(currentProvider, doFetch, ui as unknown as typeof import('vscode'));
     return { status, item, popover };
 }
