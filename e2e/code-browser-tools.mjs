@@ -112,13 +112,27 @@ try {
         codeBrowserOpenToken: capability,
         browserOpen: createMcpBrowserOpen(surface, { allowedOrigins: fixture.origin }),
         browserSession,
+        codeBrowserSessions: true,
     });
     server.listen(9223, '127.0.0.1');
     await once(server, 'listening');
     cleanups.push(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
     const contexts = () => browser.contexts().length;
 
-    // 4. Discovery: the normal stdio MCP handshake and tool list.
+    // 4. Discovery: the normal stdio MCP handshake and tool list. Off by default: a sidecar started without the
+    // session switch serves browser_open_url only, and the adapter lists only that.
+    server.close();
+    const off = createSidecarServer(surface, { codeBrowserOpenToken: capability, browserSession });
+    off.listen(9223, '127.0.0.1');
+    await once(off, 'listening');
+    const plain = startAdapter(adapter, capability);
+    await plain.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '1' } });
+    assert.deepEqual((await plain.rpc('tools/list')).result.tools.map(tool => tool.name), ['browser_open_url']);
+    off.closeAllConnections();
+    await new Promise(resolve => off.close(resolve));
+    step('default off: without the session switch only browser_open_url is discovered');
+    server.listen(9223, '127.0.0.1');
+    await once(server, 'listening');
     const code = startAdapter(adapter, capability);
     const init = await code.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '1' } });
     assert.equal(init.result.serverInfo.name, 'ezil-browser');

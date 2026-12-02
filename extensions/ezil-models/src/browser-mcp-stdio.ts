@@ -223,10 +223,30 @@ async function callSession(call: SessionCall, token: string, signal: AbortSignal
     } catch { return unavailable; }
 }
 
+/**
+ * Whether this desktop's sidecar serves the session tools (off unless the desktop was started with them on). A 404,
+ * or an older sidecar without the route, is a definite "no"; a sidecar that isn't up yet is asked again next time.
+ */
+async function sessionsAvailable(token: string, request: BrowserRequest): Promise<boolean | undefined> {
+    try {
+        const response = await request(sessionBase + 'status', {
+            method: 'POST', redirect: 'error',
+            headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+            body: JSON.stringify({ requestId: randomUUID() }),
+            signal: AbortSignal.timeout(3000),
+        });
+        if (response.status === 404) return false;
+        if (!response.ok) return;
+        const reply = object(await response.json());
+        return reply?.ok === true && reply.enabled === true;
+    } catch { return; }
+}
+
 export function serveBrowserMcp(
     stdin: Readable, stdout: Writable, token: string, request: BrowserRequest = fetch,
 ): void {
     const pending = new Map<string | number, AbortController>();
+    let sessions: boolean | undefined;
     const lines = createInterface({ input: stdin, crlfDelay: Infinity });
     let initialized = false;
     function result(id: string | number, value: unknown): void {
@@ -261,12 +281,19 @@ export function serveBrowserMcp(
         }
         if (method === 'ping') return result(id, {});
         if (!initialized) return error(id, -32600, 'Initialize first');
-        if (method === 'tools/list') return result(id, { tools: [browserOpenTool, ...browserSessionTools.map(entry => entry.tool)] });
+        if (method === 'tools/list') {
+            void (sessions === undefined ? sessionsAvailable(token, request) : Promise.resolve(sessions)).then(enabled => {
+                if (enabled !== undefined) sessions = enabled;
+                result(id, { tools: [browserOpenTool, ...(enabled ? browserSessionTools.map(entry => entry.tool) : [])] });
+            });
+            return;
+        }
         if (method !== 'tools/call') return error(id, -32601, 'Method not found');
         const args = params?.name === browserOpenTool.name ? input(params.arguments) : undefined;
         const sessionCall = browserSessionTools.find(entry => entry.tool.name === params?.name)?.call(params?.arguments);
         if (!args && !sessionCall) return error(id, -32602, 'Invalid browser tool arguments');
-        if (pending.has(id) || pending.size >= 16) return error(id, -32600, 'Request unavailable');
+        // Close is never refused for a full queue: the owner can always end its session.
+        if (pending.has(id) || (pending.size >= 16 && params?.name !== 'browser_close')) return error(id, -32600, 'Request unavailable');
         const controller = new AbortController();
         pending.set(id, controller);
         const operation = args
