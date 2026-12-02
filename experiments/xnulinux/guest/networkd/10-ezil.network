@@ -1,0 +1,10 @@
+# QEMU's user-mode network is fixed: the guest is 10.0.2.15, its gateway and DNS
+# are 10.0.2.2 and 10.0.2.3. Writing it down statically means the boot does not
+# depend on a DHCP client being installed and configured in the image.
+[Match]
+Name=en*
+
+[Network]
+Address=10.0.2.15/24
+Gateway=10.0.2.2
+DNS=10.0.2.3

@@ -1,0 +1,66 @@
+# The xnulinux PoC, on a pull request: the harness's own tests, then a real
+# ARM64 Linux boot.
+#
+# NOT A REQUIRED CHECK, and it must not become one until the images are public
+# and the emulated build fits a standard runner's 4 CPUs and 16 GiB. It runs
+# only when the package changes, so no unrelated PR pays for it.
+name: xnulinux PoC
+
+on:
+  pull_request:
+    paths:
+      - 'experiments/xnulinux/**'
+      - '.github/workflows/xnulinux-poc.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xnulinux-poc-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  harness:
+    name: harness (verdicts, no Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: jq
+        run: sudo apt-get update -q && sudo apt-get install -y -q jq
+      - name: The two-boot harness's own tests
+        run: bash experiments/xnulinux/tests/run.sh
+
+  image:
+    name: ARM64 Linux image smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: jq
+        run: sudo apt-get update -q && sudo apt-get install -y -q jq
+      - name: Preflight
+        # A failing check here names the fix; the build below is the expensive
+        # part and must not start on a host that cannot run ARM64 code.
+        run: experiments/xnulinux/poc doctor --workdir "$RUNNER_TEMP/poc"
+      - name: Build the runner, the guest image and its boot disk
+        run: experiments/xnulinux/poc build --workdir "$RUNNER_TEMP/poc"
+      - name: Boot the ARM64 Linux guest and check it from inside
+        # 8 GiB is enough for the Linux stage and is what this runner has; the
+        # hosted kernel's 8 GiB carve-out is only needed by `verify`.
+        env:
+          EZIL_POC_VM_MB: '8192'
+        run: experiments/xnulinux/poc smoke --no-build --workdir "$RUNNER_TEMP/poc" --timeout 1800
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnulinux-smoke-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/poc/runs/
+          if-no-files-found: warn

@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# The xnulinux proof of concept: one entry point, five commands.
+#
+#   ./poc doctor   is this host able to run the PoC at all?
+#   ./poc build    build the runner, the ARM64 guest image and its boot disk
+#   ./poc smoke    boot the ARM64 Linux guest and check it from inside
+#   ./poc boot     an interactive session on the hosted Darwin console
+#   ./poc verify   the two-boot test: write in boot A, read it back in boot B
+#
+# ═══════════════════════════════════════════════════════════════════════════
+# WHY THIS FILE IS ONE SCRIPT AND NOT A TEST FRAMEWORK
+# ═══════════════════════════════════════════════════════════════════════════
+# There is no product code here to unit-test and no service to deploy: the
+# deliverable is evidence that ARM64 XNU runs under QEMU and that a value
+# written to the hosted system's disk survives a reboot. The evidence is a
+# result.json plus the serial logs beside it.
+#
+# Two rules the code below keeps, both earned the hard way by the tools it
+# replaces:
+#
+#   1. A run that produced no proof FAILS. There is no "nothing was reported,
+#      so nothing failed" path: every stage must print an EZIL-RESULT line, and
+#      an absent or unparsable line exits non-zero with the serial log named.
+#   2. Where the harness cannot distinguish something, it says so instead of
+#      assuming. `--no-build` without the base disks, or `verify` without a
+#      kernel kit, stops at the stage that is missing and records it as
+#      "blocked" rather than passing the stages it could skip.
+
+set -uo pipefail
+
+# shellcheck source=lib/common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/common.sh"
+# shellcheck source=lib/doctor.sh
+. "$POC_ROOT/lib/doctor.sh"
+# shellcheck source=lib/images.sh
+. "$POC_ROOT/lib/images.sh"
+# shellcheck source=lib/qemu.sh
+. "$POC_ROOT/lib/qemu.sh"
+# shellcheck source=lib/stages.sh
+. "$POC_ROOT/lib/stages.sh"
+
+usage() {
+    cat <<'USAGE'
+usage: ./poc <command> [options]
+
+commands:
+  doctor    check this host: OS, Docker, ARM64 execution, memory, disk, kit
+  build     build the runner and the ARM64 guest image, and a boot disk from it
+  smoke     boot the ARM64 Linux guest and collect its preflight from inside
+  boot      an interactive session on the hosted Darwin console (operator use)
+  verify    the two-boot test: write in boot A, read the value back in boot B
+  clean     remove .poc (through a container: it holds root-owned files)
+
+options:
+  --workdir DIR   where images and runs live (default: .poc beside this script)
+  --kit PATH      kernel kit directory or tarball (kc-free.bin, kexts/, kit.json)
+  --timeout SECS  per-stage timeout; overrides the stage defaults
+  --no-build      use the images and base disks already in the work directory
+  --keep          keep the run's writable disk after a passing verify
+  --json          machine-readable output (doctor)
+  -h, --help      this text
+
+Environment:
+  EZIL_POC_VM_MB, EZIL_POC_LINUX_MEM, EZIL_POC_CARVE_BASE, EZIL_POC_CARVE_MB,
+  EZIL_POC_CPUS, EZIL_POC_XNU_RAM_MB, EZIL_POC_DISK_MB   the memory layout
+  EZIL_POC_KIT                                            same as --kit
+  EZIL_POC_XNULINUX_PIN                                   upstream commit
+USAGE
+}
+
+main() {
+    local cmd=${1:-}
+    [ -n "$cmd" ] || {
+        usage >&2
+        exit 2
+    }
+    shift
+    case "$cmd" in
+        doctor) cmd_doctor "$@" ;;
+        build) cmd_build "$@" ;;
+        smoke) cmd_smoke "$@" ;;
+        boot) cmd_boot "$@" ;;
+        verify) cmd_verify "$@" ;;
+        clean) cmd_clean "$@" ;;
+        -h | --help | help) usage ;;
+        *)
+            usage >&2
+            printf 'poc: unknown command: %s\n' "$cmd" >&2
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"

@@ -244,6 +244,26 @@ lineage is real and we'd rather over-credit than under-credit.
   erasing that history would be dishonest even though it isn't legally
   required.
 
+### xnulinux (`AFK-surf/xnulinux`)
+- **URL:** https://github.com/AFK-surf/xnulinux
+- **License:** **GPL-2.0-only** for the Linux side (`fki.ko`, the scripts, the
+  GPU bridge) and **APSL-2.0** for the XNU-derived parts. Both are stated
+  per-file upstream with `SPDX-License-Identifier` headers; the texts are in
+  upstream's `LICENSES/`.
+- **Relationship:** [`experiments/xnulinux/`](./experiments/xnulinux) is a
+  proof of concept that runs upstream's hosted kernel. **It carries no
+  upstream code.** The guest image clones the pinned upstream commit at build
+  time from upstream's own URL and runs upstream's scripts; the PoC's own
+  scripts speak only the documented ABI — the console character device, the
+  kernel-log prefix, the configuration environment variables — and were written
+  from that description. Keeping it that way is deliberate, not incidental:
+  GPL-2.0-only and this repository's AGPL-3.0-only are incompatible in the
+  direction that matters, so copying upstream source into this tree is not an
+  option licence-wise, whatever its technical merit. Because no code is
+  carried, neither license imposes an obligation here; we credit upstream
+  voluntarily and because the research this repository links to (issue #457)
+  is theirs.
+
 > **Puter used to be listed here.** It no longer belongs in a "no code
 > carried" section: EZiL-OS now forks it, so the credit is a licence
 > obligation rather than a courtesy. See **§1** above.

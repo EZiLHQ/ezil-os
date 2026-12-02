@@ -1,0 +1,81 @@
+# The full two-boot xnulinux test, by hand and on purpose.
+#
+# WHY NOT ON EVERY PUSH: it needs a kernel kit and a PureDarwin image (both
+# operator-supplied builds), and it spends hours in emulation. A job that cannot
+# run without secrets should not be able to turn a pull request red.
+#
+# The runner needs 24 GiB of RAM: the guest reserves 16 GiB and QEMU needs room
+# on top. `ubuntu-24.04` has 16 GiB, so the job checks before it starts and says
+# so instead of dying inside QEMU three hours later.
+name: xnulinux verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      kit_url:
+        description: 'URL of the kernel kit tarball (kc-free.bin, kexts/, kit.json)'
+        required: true
+      puredarwin_url:
+        description: 'URL of the PureDarwin arm64 image'
+        required: true
+      runner:
+        description: 'Runner label (needs 24 GiB of RAM)'
+        required: false
+        default: ubuntu-24.04
+      stage_timeout:
+        description: 'Per-stage timeout in seconds'
+        required: false
+        default: '7200'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xnulinux-verify
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: PureDarwin two-boot test
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: jq
+        run: sudo apt-get update -q && sudo apt-get install -y -q jq
+      - name: The runner is big enough
+        run: |
+          mem_kb=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+          need_kb=$((24 * 1024 * 1024))
+          echo "MemTotal: $((mem_kb / 1024 / 1024)) GiB, need $((need_kb / 1024 / 1024)) GiB"
+          test "$mem_kb" -ge "$need_kb" || {
+            echo "::error::this job needs a runner with 24 GiB of RAM; ${{ inputs.runner }} has less"
+            exit 1
+          }
+      - name: Preflight
+        run: experiments/xnulinux/poc doctor --workdir "$RUNNER_TEMP/poc"
+      - name: Kernel kit and PureDarwin image
+        run: |
+          mkdir -p "$RUNNER_TEMP/inputs"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/inputs/kit.tar" "${{ inputs.kit_url }}"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/inputs/puredarwin-image.img" "${{ inputs.puredarwin_url }}"
+          ls -l "$RUNNER_TEMP/inputs"
+      - name: Build
+        run: |
+          experiments/xnulinux/poc build --workdir "$RUNNER_TEMP/poc" \
+            --kit "$RUNNER_TEMP/inputs/kit.tar" \
+            --puredarwin-image "$RUNNER_TEMP/inputs/puredarwin-image.img"
+      - name: Two boots, same disk
+        run: |
+          experiments/xnulinux/poc verify --no-build --workdir "$RUNNER_TEMP/poc" \
+            --timeout "${{ inputs.stage_timeout }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xnulinux-verify-${{ github.run_id }}
+          path: ${{ runner.temp }}/poc/runs/
+          if-no-files-found: error
