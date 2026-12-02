@@ -195,7 +195,7 @@ describe('handleAwsBrowserHost', () => {
         const request = new Request(url, { headers: { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } });
         const response = await handleAwsBrowserHost(request, url, d);
         expect(response?.status).toBe(302);
-        expect(response?.headers.get('location')).toBe(`${shell}/app/browser?fromCode=${SID}&port=${port}`);
+        expect(response?.headers.get('location')).toBe(`${shell}/app/browser/forwarded-port?fromCode=${SID}&port=${port}`);
         expect(response?.headers.get('set-cookie')).toBeNull();
         expect(response?.headers.get('cache-control')).toBe('no-store');
       }

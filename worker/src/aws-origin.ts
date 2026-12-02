@@ -403,7 +403,7 @@ export async function handleAwsBrowserHost(request: Request, url: URL, deps: Aws
     const forwarded = /^\/proxy\/([1-9]\d{0,4})\/?$/.exec(url.pathname);
     const shell = codeShellOriginsFor(deps.zoneRoot)[0];
     if (shell && forwarded && Number(forwarded[1]) <= 65535) {
-      const destination = new URL('/app/browser', shell);
+      const destination = new URL('/app/browser/forwarded-port', shell);
       destination.searchParams.set('fromCode', sandboxId);
       destination.searchParams.set('port', forwarded[1]!);
       return new Response(null, { status: 302, headers: {
