@@ -62,6 +62,7 @@ verify_platforms() {
 stage_inputs() {
     local dest
     dest=$(poc_inputs)
+    mkdir_p "$dest"
     if [ -n "$OPT_KIT" ]; then
         rm -rf "$dest/kit"
         mkdir_p "$dest/kit"
@@ -80,6 +81,9 @@ stage_inputs() {
 
     if [ -n "$OPT_PUREDARWIN_IMAGE" ]; then
         [ -f "$OPT_PUREDARWIN_IMAGE" ] || die "--puredarwin-image $OPT_PUREDARWIN_IMAGE does not exist"
+        # The guest's prepare_disk prefers a ready disk over an image, so a disk
+        # left by an earlier build would silently win over the image given now.
+        rm -f "$dest/puredarwin.img" "$dest/puredarwin.conf"
         cp --reflink=auto "$OPT_PUREDARWIN_IMAGE" "$dest/puredarwin-image.img" ||
             die "could not copy the PureDarwin image into $dest"
         log "build: PureDarwin image staged ($(du -h "$dest/puredarwin-image.img" | cut -f1))"
@@ -89,6 +93,7 @@ stage_inputs() {
         [ -f "$OPT_PUREDARWIN_DISK" ] || die "--puredarwin-disk $OPT_PUREDARWIN_DISK does not exist"
         [ -n "$OPT_PUREDARWIN_CONF" ] ||
             die "--puredarwin-disk needs --puredarwin-conf (the MAC_CONF mk-puredarwin-disk.sh printed)"
+        rm -f "$dest/puredarwin-image.img"
         cp --reflink=auto "$OPT_PUREDARWIN_DISK" "$dest/puredarwin.img" || die "could not copy the disk"
         cp "$OPT_PUREDARWIN_CONF" "$dest/puredarwin.conf" || die "could not copy the MAC_CONF"
         log "build: PureDarwin disk staged ($(du -h "$dest/puredarwin.img" | cut -f1))"
@@ -134,7 +139,8 @@ build_disk() {
         die "docker export failed"
     }
     docker rm -f poc-export >/dev/null 2>&1 || true
-    runner /opt/poc/assemble-disk.sh /work/images/guest-rootfs.tar /work/disks/base "$POC_DISK_MB"
+    runner /opt/poc/assemble-disk.sh /work/images/guest-rootfs.tar /work/disks/base "$POC_DISK_MB" ||
+        die "the boot disk did not assemble; the stamp was not written, so the next build retries"
     printf '%s\n' "$key" >"$stamp"
 }
 

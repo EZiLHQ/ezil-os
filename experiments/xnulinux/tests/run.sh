@@ -146,6 +146,33 @@ expected_arch=amd64
 [ "$(uname -m)" = aarch64 ] && expected_arch=arm64
 t_check "the runner is built for the host architecture" test "$(host_arch)" = "$expected_arch"
 
+# Whichever PureDarwin source is given now is the only one staged: the guest
+# prefers a ready disk, so a leftover disk would shadow a newly staged image.
+stage_inputs_with() { # workdir image disk conf
+    (
+        . "$root/lib/common.sh"
+        . "$root/lib/images.sh"
+        POC_WORKDIR=$1
+        OPT_KIT=""
+        OPT_PUREDARWIN_IMAGE=$2
+        OPT_PUREDARWIN_DISK=$3
+        OPT_PUREDARWIN_CONF=$4
+        stage_inputs
+    ) >/dev/null 2>&1
+}
+staged=$(mktemp -d)
+mkdir -p "$staged"
+printf 'image' >"$staged/os.img"
+printf 'disk' >"$staged/os.disk"
+printf 'ROOT_UUID=1\n' >"$staged/os.conf"
+stage_inputs_with "$staged" "$staged/os.img" "" ""
+stage_inputs_with "$staged" "" "$staged/os.disk" "$staged/os.conf"
+t_check "a staged disk replaces a staged image" test ! -f "$staged/inputs/puredarwin-image.img"
+t_check "the staged disk is the one just given" test -f "$staged/inputs/puredarwin.img"
+stage_inputs_with "$staged" "$staged/os.img" "" ""
+t_check "a staged image replaces a staged disk" test ! -f "$staged/inputs/puredarwin.img"
+t_check "the staged image is the one just given" test -f "$staged/inputs/puredarwin-image.img"
+
 # The disk cache key must move when the staged inputs do: a build without a kit
 # followed by one with it has to reassemble the disk, not reuse the bare one.
 fingerprint() { # workdir
