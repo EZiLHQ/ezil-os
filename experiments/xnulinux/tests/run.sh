@@ -139,6 +139,25 @@ run_verify "$workdir" timeout-b 3
 expect_status 1 "a boot past its timeout exits 1"
 expect_words "did not finish within" "the timeout is named"
 
+# The disk cache key must move when the staged inputs do: a build without a kit
+# followed by one with it has to reassemble the disk, not reuse the bare one.
+fingerprint() { # workdir
+    (
+        . "$root/lib/common.sh"
+        . "$root/lib/images.sh"
+        POC_WORKDIR=$1
+        inputs_fingerprint
+    )
+}
+cache=$(mktemp -d)
+mkdir -p "$cache/inputs"
+before=$(fingerprint "$cache")
+mkdir -p "$cache/inputs/kit"
+printf 'kc' >"$cache/inputs/kit/kc-free.bin"
+after=$(fingerprint "$cache")
+t_check "the disk cache key changes when a kernel kit is staged" test "$before" != "$after"
+t_check "the disk cache key is stable when nothing changes" test "$after" = "$(fingerprint "$cache")"
+
 # ── blocked, not failed ─────────────────────────────────────────────────────
 
 workdir=$(new_workdir no)

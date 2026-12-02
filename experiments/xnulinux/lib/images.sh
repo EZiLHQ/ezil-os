@@ -95,6 +95,20 @@ stage_inputs() {
     fi
 }
 
+# The boot disk bakes the staged inputs into the guest filesystem, so it goes
+# stale the moment they change: a build without a kit, then `--kit`, must not
+# keep the disk that has no kit in it. Names, sizes and mtimes are the cache
+# key -- this decides whether to rebuild, it does not prove anything.
+inputs_fingerprint() {
+    local dir
+    dir=$(poc_inputs)
+    [ -d "$dir" ] || {
+        printf 'none'
+        return 0
+    }
+    (cd "$dir" && find . -type f -printf '%P %s %T@\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)
+}
+
 guest_image_id() {
     docker image inspect --format '{{.Id}}' "$POC_GUEST_TAG" 2>/dev/null
 }
@@ -102,11 +116,14 @@ guest_image_id() {
 build_disk() {
     local base=$POC_WORKDIR/disks/base
     local stamp=$base/.guest-image-id
-    local id
+    local id key
     id=$(guest_image_id) || die "the guest image is missing; run ./poc build"
-    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$id" ] &&
+    # The guest image, the disk size and the staged inputs: everything the
+    # assembly writes into the disk is in this key.
+    key="$id $POC_DISK_MB $(inputs_fingerprint)"
+    if [ -f "$stamp" ] && [ "$(cat "$stamp")" = "$key" ] &&
         [ -f "$base/Image" ] && [ -f "$base/initrd.img" ] && [ -f "$base/linux-root.ext4" ]; then
-        log "build: the boot disk matches the guest image; reusing it"
+        log "build: the boot disk matches the guest image and its inputs; reusing it"
         return 0
     fi
     log "build: exporting the guest filesystem and assembling the boot disk (${POC_DISK_MB} MB)"
@@ -117,7 +134,7 @@ build_disk() {
     }
     docker rm -f poc-export >/dev/null 2>&1 || true
     runner /opt/poc/assemble-disk.sh /work/images/guest-rootfs.tar /work/disks/base "$POC_DISK_MB"
-    printf '%s\n' "$id" >"$stamp"
+    printf '%s\n' "$key" >"$stamp"
 }
 
 write_build_manifest() {
