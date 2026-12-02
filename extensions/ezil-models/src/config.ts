@@ -99,6 +99,9 @@ export type ResolvedModel = {
     gatewayPromptCache?: true;
     /** Verified endpoint byte cap from ezil.gateway.transport.v1, never inferred from token limits. */
     gatewayMaxRequestBytes?: number;
+    /** Signed Gateway catalog metadata for the picker only; never changes admission or compaction. */
+    gatewayProviderContextWindowTokens?: number;
+    gatewayContextWindowTokens?: number;
     family: string;
     version: string;
     tooltip?: string;

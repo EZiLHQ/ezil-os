@@ -89,6 +89,8 @@ export type GatewayAvailability = { state: typeof AVAILABILITY_STATES[number]; r
 export type GatewayCapabilities = { tool_calling?: boolean; image_input?: boolean; image_input_mime_types?: readonly string[]; streaming?: boolean; prompt_cache?: boolean };
 export type GatewayModel = { id: string; enabled: boolean; max_input_tokens: number; max_output_tokens: number; protocols?: readonly GatewayProtocol[];
     availability?: GatewayAvailability; name?: string; capabilities?: GatewayCapabilities;
+    /** Optional total windows from a v1 Gateway row. Display metadata only in this consumer. */
+    context_window_tokens?: number; provider_context_window_tokens?: number;
     /** Derived only from the complete raw reason list; unknown restriction reasons must not be lost. */
     globalPauseOnly?: true };
 export type GatewayModels = { transport?: GatewayTransport; killswitch: boolean; pause: 'operations' | 'reconciliation' | null; data: GatewayModel[];
@@ -238,6 +240,10 @@ export function parseGatewayModels(json: unknown): GatewayModels | undefined {
         const protocols = entry.protocols as GatewayProtocol[] | undefined;
         if (protocols !== undefined) row.protocols = protocols.filter(protocol => KNOWN_PROTOCOLS.includes(protocol));
         if (!v1) return row;
+        if (Number.isSafeInteger(entry.context_window_tokens) && (entry.context_window_tokens as number) > 0)
+            row.context_window_tokens = entry.context_window_tokens as number;
+        if (Number.isSafeInteger(entry.provider_context_window_tokens) && (entry.provider_context_window_tokens as number) > 0)
+            row.provider_context_window_tokens = entry.provider_context_window_tokens as number;
         const availability = availabilityOf(entry.availability);
         if (availability) row.availability = availability;
         if (record(entry.availability) && entry.availability.state === 'unavailable' && Array.isArray(entry.availability.reasons)
@@ -299,6 +305,8 @@ export function withGatewayModelLimits(model: ResolvedModel, catalog: GatewayMod
     const cache = gatewayPromptCache && capabilities?.prompt_cache !== true ? { cache: { ...model.cache, enabled: false } } : {};
     const keep = gatewayPromptCache && capabilities?.prompt_cache === true ? { gatewayPromptCache } : {};
     return { ...rest, ...keep, ...cache, maxInputTokens: Math.min(model.maxInputTokens, entry.max_input_tokens),
+        gatewayContextWindowTokens: entry.context_window_tokens,
+        gatewayProviderContextWindowTokens: entry.provider_context_window_tokens,
         maxOutputTokens: Math.min(model.maxOutputTokens, entry.max_output_tokens),
         gatewayMaxRequestBytes: catalog?.transport?.max_request_bytes[model.gatewayProtocol === 'openai-responses' ? '/v1/responses' : '/v1/messages'],
         capabilities: { toolCalling: capabilities?.tool_calling === false ? false : model.capabilities.toolCalling,
@@ -353,6 +361,8 @@ export function gatewayCatalogModels(provider: ResolvedProvider, catalog: Gatewa
             family: entry.id, version: '1',
             gatewayMaxRequestBytes: catalog.transport?.max_request_bytes[protocol === 'openai-responses' ? '/v1/responses' : '/v1/messages'],
             maxInputTokens: entry.max_input_tokens, maxOutputTokens: Math.max(16, Math.min(16_384, entry.max_output_tokens)),
+            ...(entry.context_window_tokens !== undefined ? { gatewayContextWindowTokens: entry.context_window_tokens } : {}),
+            ...(entry.provider_context_window_tokens !== undefined ? { gatewayProviderContextWindowTokens: entry.provider_context_window_tokens } : {}),
             capabilities: { toolCalling: entry.capabilities?.tool_calling === true,
                 imageInput: provider.catalogImageInput === true && offersPng(entry, protocol) },
             // Cache markers only where the Gateway says its serving route carries them (native Anthropic, Bedrock InvokeModel

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { parseModelsConfig, type ResolvedConfig, type ResolvedModel } from '../src/config';
-import { forgetGatewayModels } from '../src/gateway';
+import { forgetGatewayModels, gatewayCatalogModels, parseGatewayModels } from '../src/gateway';
 import type { Usage } from '../src/types';
 import { startMockAnthropic, type MockServer as AnthropicMock } from './fixtures/mock-anthropic';
 import { startMockOpenAI, type MockServer as OpenAIMock } from './fixtures/mock-openai';
@@ -260,6 +260,25 @@ test('requestForLog shortens base64 payloads', () => {
 const { gw } = await import('./fixtures/gateway');
 const { frames, messageJson } = await import('./fixtures/gateway-response');
 const { gatewayTokenCount, KIMI } = await import('../src/gateway-messages');
+
+test('picker labels signed provider and EZiL total context without changing the chat input budget', () => {
+    const row = { id: 'claude-sonnet-5-5', enabled: true, max_input_tokens: 272_000, max_input_bytes: 1_000_000, max_output_tokens: 64_000,
+        context_window_tokens: 272_000, provider_context_window_tokens: 1_000_000,
+        protocols: ['anthropic-messages'], availability: { state: 'available', reasons: [] } };
+    const catalog = parseGatewayModels({ contract: 'ezil.gateway.models.v1', data: [row] });
+    const model = gatewayCatalogModels(gw().provider, catalog, [])[0]!;
+    const info = toInformation(model);
+    expect(info.detail).toContain('Provider context: 1,000,000 tokens · EZiL context cap: 272,000 tokens');
+    expect(info.tooltip).toContain('Provider context: 1,000,000 tokens · EZiL context cap: 272,000 tokens');
+    expect(info.maxInputTokens).toBe(toInformation({ ...model, gatewayProviderContextWindowTokens: undefined }).maxInputTokens);
+    expect(toInformation({ ...model, gatewayProviderContextWindowTokens: undefined }).detail).not.toContain('Provider context:');
+    expect(toInformation({ ...model, gatewayProviderContextWindowTokens: 100_000 }).detail).not.toContain('Provider context:');
+    const legacy = parseGatewayModels({ data: [row] });
+    expect(legacy?.data[0]?.provider_context_window_tokens).toBeUndefined();
+    expect(legacy?.data[0]?.context_window_tokens).toBeUndefined();
+    const malformed = parseGatewayModels({ contract: 'ezil.gateway.models.v1', data: [{ ...row, provider_context_window_tokens: '1000000' }] });
+    expect(malformed?.data[0]?.provider_context_window_tokens).toBeUndefined();
+});
 
 describe('EZiL gateway VS Code bridge', () => {
     // Fixtures reuse the same URL/auth identity but provide independent catalogs in each test.

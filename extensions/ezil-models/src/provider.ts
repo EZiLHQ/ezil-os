@@ -196,13 +196,20 @@ export function toNeutralRequest(messages: readonly vscode.LanguageModelChatRequ
 }
 
 export function toInformation(model: ResolvedModel): vscode.LanguageModelChatInformation {
+    // Show two signed Gateway totals separately. Local contextWindowTokens is not evidence of native capacity.
+    // Neither value changes this build's input budget, compaction, or Gateway request admission.
+    const context = model.provider.type === 'ezil-gateway'
+        && model.gatewayProviderContextWindowTokens !== undefined && model.gatewayContextWindowTokens !== undefined
+        && model.gatewayProviderContextWindowTokens >= model.gatewayContextWindowTokens
+        ? `Provider context: ${model.gatewayProviderContextWindowTokens.toLocaleString('en-US')} tokens · EZiL context cap: ${model.gatewayContextWindowTokens.toLocaleString('en-US')} tokens`
+        : undefined;
     const info: vscode.LanguageModelChatInformation & Record<string, unknown> = {
         id: model.id,
         name: model.name,
         family: model.family,
         version: model.version,
-        tooltip: model.tooltip ?? `${model.providerName} / ${model.model}`,
-        detail: model.detail ?? model.providerName,
+        tooltip: `${model.tooltip ?? `${model.providerName} / ${model.model}`}${context ? ` · ${context}` : ''}`,
+        detail: `${model.detail ?? model.providerName}${context ? ` · ${context}` : ''}`,
         maxInputTokens: model.provider.type === 'ezil-gateway' ? gatewayInputTokens(model) : model.maxInputTokens,
         maxOutputTokens: model.provider.type === 'ezil-gateway' ? gatewayOutputTokens(model) : model.maxOutputTokens,
         // A Gateway model's image input is already gated by its config and the catalog (withGatewayModelLimits).
@@ -272,7 +279,8 @@ function osBillingLink(query: string): vscode.Uri | undefined {
 /** A catalog as listed, for noticing that a later read changed it (ids, availability, caps, capabilities and the plan's limit). */
 function catalogSignature(catalog: GatewayModels | undefined): string {
     return catalog ? JSON.stringify([catalog.killswitch, catalog.pause, catalog.default_model ?? null, catalog.included ?? null, catalog.transport ?? null, catalog.data.map(entry => [entry.id, entry.enabled, entry.protocols, entry.availability, entry.globalPauseOnly,
-        entry.name, entry.max_input_tokens, entry.max_output_tokens, entry.capabilities])]) : 'unread';
+        entry.name, entry.max_input_tokens, entry.max_output_tokens, entry.context_window_tokens,
+        entry.provider_context_window_tokens, entry.capabilities])]) : 'unread';
 }
 
 export class EZiLModelsProvider implements vscode.LanguageModelChatProvider {
