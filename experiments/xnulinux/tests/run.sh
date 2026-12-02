@@ -94,6 +94,8 @@ expect_status 2 "an unknown command exits 2"
 workdir=$(new_workdir yes)
 run_verify "$workdir" pass 30
 expect_status 0 "a clean two-boot run exits 0"
+args_file=$(ls -1dt "$workdir"/runs/*/boot-xnu-a/qemu.args | head -1)
+t_check "the advertised XNU RAM reaches the guest" grep -q 'ezil.ram_mb=7900' "$args_file"
 expect_result "$workdir" '.verdict == "pass" and .ok == true' "a clean run records verdict pass"
 expect_result "$workdir" '[.stages[].name] == ["smoke","xnu-a","xnu-b"]' "a clean run records the three stages, in order"
 token_a=$(jq -r '.stages[1].result.response | split(" ")[2]' "$(result_of "$workdir")")
@@ -123,6 +125,15 @@ expect_words "proves nothing" "the smuggled token is named"
 run_verify "$workdir" replace-disk 30
 expect_status 1 "a replaced disk exits 1"
 expect_words "replaced between the boots" "the replaced disk is named"
+
+# A boot writes to its disk; that is not a replacement.
+run_verify "$workdir" touch-disk 30
+expect_status 0 "a disk written by the boot is not a replaced disk"
+
+# A valid result and a nonzero emulator exit disagree; the exit wins.
+run_verify "$workdir" exit-7 30
+expect_status 1 "a boot that printed its proof and then failed exits 1"
+expect_words "QEMU exited 7" "the emulator's exit status is named"
 
 run_verify "$workdir" timeout-b 3
 expect_status 1 "a boot past its timeout exits 1"

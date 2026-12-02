@@ -38,6 +38,11 @@ jobs:
     name: ARM64 Linux image smoke test
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      # 8 GiB is enough for the Linux stage and is what this runner has: the
+      # hosted kernel's 8 GiB carve-out is only needed by `verify`. Set on the
+      # job, not one step, so the preflight and the boot agree about the guest.
+      EZIL_POC_VM_MB: '8192'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -53,10 +58,6 @@ jobs:
       - name: Build the runner, the guest image and its boot disk
         run: experiments/xnulinux/poc build --workdir "$RUNNER_TEMP/poc"
       - name: Boot the ARM64 Linux guest and check it from inside
-        # 8 GiB is enough for the Linux stage and is what this runner has; the
-        # hosted kernel's 8 GiB carve-out is only needed by `verify`.
-        env:
-          EZIL_POC_VM_MB: '8192'
         run: experiments/xnulinux/poc smoke --no-build --workdir "$RUNNER_TEMP/poc" --timeout 1800
       - uses: actions/upload-artifact@v4
         if: always()

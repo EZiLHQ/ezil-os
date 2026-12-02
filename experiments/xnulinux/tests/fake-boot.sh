@@ -48,6 +48,9 @@ case "$stage" in
         [ "$mode" = no-result ] && exit 0
         [ "$mode" = timeout-a ] && wait_forever
         [ "$mode" = replace-disk ] && : >"$run_dir/guest.ext4"
+        # A real boot writes to its root disk, so mtime always moves: this must
+        # not look like a replacement.
+        [ "$mode" = touch-disk ] && touch "$run_dir/guest.ext4"
         printf '%s' "$token" >"$record"
         send "EZIL_CHAL=$challenge"
         send "printf '%s' '$token' > /srv/ezil-token.txt; sync"
@@ -74,6 +77,9 @@ case "$stage" in
         [ "$mode" = smuggle ] && send "printf '%s' '$stored' > /srv/ezil-token.txt"
         emit "$(jq -cn --arg r "EZIL-B $challenge $stored Darwin" --argjson s 37 \
             '{stage:"xnu-b",ok:true,response:$r,halt:"clean",seconds:$s}')"
+        # A guest that prints its proof and then crashes the emulator: the
+        # result alone must not make this a pass.
+        [ "$mode" = exit-7 ] && exit 7
         ;;
     *)
         exit 0

@@ -41,6 +41,11 @@ def main():
         saved = termios.tcgetattr(stdin_fd)
         tty.setraw(stdin_fd)
 
+    # Ctrl-A x leaves: QEMU's own stdio escape is not active here (the monitor
+    # is off and the serial port is a socket), and `poc boot` prints it as the
+    # way out, so the bridge has to honour it. Ctrl-A Ctrl-A sends one Ctrl-A
+    # through, which is the usual convention for a chord that owns the prefix.
+    pending_prefix = False
     try:
         while True:
             readable, _, _ = select.select([sock, stdin_fd], [], [])
@@ -54,7 +59,23 @@ def main():
                 data = os.read(stdin_fd, 65536)
                 if not data:
                     return 0
-                sock.sendall(data)
+                out = bytearray()
+                for byte in data:
+                    if pending_prefix:
+                        pending_prefix = False
+                        if byte == ord("x"):
+                            return 0
+                        if byte == 0x01:
+                            out.append(0x01)
+                            continue
+                        out.extend((0x01, byte))
+                        continue
+                    if byte == 0x01:
+                        pending_prefix = True
+                        continue
+                    out.append(byte)
+                if out:
+                    sock.sendall(bytes(out))
     finally:
         if saved is not None:
             import termios

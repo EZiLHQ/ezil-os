@@ -35,7 +35,13 @@ prepare_run_disk() {
         die "could not copy the base disk into $run_dir"
 }
 
-disk_identity() { stat -c '%d:%i:%s:%Y' "$1"; }
+# Device, inode and size: what changes when the file is replaced. mtime is
+# deliberately absent -- every boot writes to its root disk, so comparing mtime
+# would report a replacement on a run where nothing was replaced, which is
+# exactly the false failure this check must not produce. An in-place `cp` over
+# the disk is not covered; recreating it is, and that is what a harness bug or
+# an operator swap does.
+disk_identity() { stat -c '%d:%i:%s' "$1"; }
 
 record_stage() { # name ok seconds timeout log result
     jq -cn --arg name "$1" --argjson ok "$2" --argjson seconds "$3" --argjson timeout "$4" \
@@ -66,8 +72,32 @@ finish_result() { # run_dir mode
         >"$run_dir/result.json"
 }
 
-result_line() { # boot_dir
-    read_result "$1" || return 1
+# One boot's outcome, decided here and nowhere else. Timeout, nonzero emulator
+# exit and a missing result are three different failures, and a result is only
+# accepted when the exit status agrees with it: QEMU returns 0 after a guest
+# poweroff, so anything else is a crash -- including one after the proof.
+# Sets BOOT_JSON on success and BOOT_WHY on failure.
+boot_outcome() { # rc boot_dir name seconds
+    local rc=$1 boot_dir=$2 name=$3 secs=$4
+    BOOT_JSON=""
+    if [ "$POC_BOOT_TIMED_OUT" -eq 1 ]; then
+        BOOT_WHY="$name: the boot did not finish within ${secs}s"
+        return 1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        BOOT_WHY="$name: QEMU exited $rc (see $boot_dir/qemu.log)"
+        return 1
+    fi
+    if ! BOOT_JSON=$(read_result "$boot_dir"); then
+        BOOT_WHY="$name: no result from the guest (see $boot_dir/serial.log)"
+        return 1
+    fi
+    return 0
+}
+
+# A stage's own verdict: did its assertions add a failure?
+stage_ok() { # failures-before
+    [ "${#FAILURES[@]}" -eq "$1" ] && printf true || printf false
 }
 
 # EL1 is not readable from user space, so the PoC asserts the flag that decides
@@ -109,17 +139,10 @@ cmd_smoke() {
     start=$(epoch)
     log "smoke: booting the ARM64 Linux guest (timeout ${secs}s)"
     boot_guest "$RUN_DIR" smoke "" "" "$secs"
-    local rc=$?
+    local rc=$? before=${#FAILURES[@]} json=""
     assert_virtualization_off "$RUN_DIR/boot-smoke"
-    if [ "$POC_BOOT_TIMED_OUT" -eq 1 ]; then
-        stage_fail "smoke: the boot did not finish within ${secs}s"
-    elif [ "$rc" -ne 0 ]; then
-        stage_fail "smoke: QEMU exited $rc (see $RUN_DIR/boot-smoke/qemu.log)"
-    fi
-
-    local json
-    if json=$(read_result "$RUN_DIR/boot-smoke"); then
-        record_stage smoke true "$(($(epoch) - start))" "$secs" "boot-smoke/serial.log" "$json"
+    if boot_outcome "$rc" "$RUN_DIR/boot-smoke" smoke "$secs"; then
+        json=$BOOT_JSON
         printf '%s' "$json" | jq -e '
             .ok == true
             and .arch == "aarch64"
@@ -128,9 +151,10 @@ cmd_smoke() {
             and .headers == true
             and (.mem_total_kb | tonumber) >= 6000000' >/dev/null 2>&1 ||
             stage_fail "smoke: the guest's preflight is not the shape fki.ko requires; it said: $json"
+        record_stage smoke "$(stage_ok "$before")" "$(($(epoch) - start))" "$secs" "boot-smoke/serial.log" "$json"
     else
         record_stage smoke false "$(($(epoch) - start))" "$secs" "boot-smoke/serial.log" null
-        stage_fail "smoke: no result from the guest (see $RUN_DIR/boot-smoke/serial.log)"
+        stage_fail "$BOOT_WHY"
     fi
 
     [ "${#FAILURES[@]}" -eq 0 ] || VERDICT=fail
@@ -178,16 +202,16 @@ cmd_verify() {
     start=$(epoch)
     log "verify: stage 1/3, the ARM64 Linux guest (timeout ${secs}s)"
     boot_guest "$RUN_DIR" smoke "" "" "$secs"
+    local rc=$? before=${#FAILURES[@]} json=""
     assert_virtualization_off "$RUN_DIR/boot-smoke"
-    if [ "$POC_BOOT_TIMED_OUT" -eq 1 ]; then
-        stage_fail "smoke: the boot did not finish within ${secs}s"
-    elif json=$(read_result "$RUN_DIR/boot-smoke"); then
-        record_stage smoke true "$(($(epoch) - start))" "$secs" "boot-smoke/serial.log" "$json"
+    if boot_outcome "$rc" "$RUN_DIR/boot-smoke" smoke "$secs"; then
+        json=$BOOT_JSON
         printf '%s' "$json" | jq -e '.ok == true and .arch == "aarch64" and .page_size == 4096 and .pauth == true' >/dev/null 2>&1 ||
             stage_fail "smoke: the guest is not the ARM64 4 KiB system the PoC requires; it said: $json"
+        record_stage smoke "$(stage_ok "$before")" "$(($(epoch) - start))" "$secs" "boot-smoke/serial.log" "$json"
     else
         record_stage smoke false "$(($(epoch) - start))" "$secs" "boot-smoke/serial.log" null
-        stage_fail "smoke: no result from the guest (see $RUN_DIR/boot-smoke/serial.log)"
+        stage_fail "$BOOT_WHY"
     fi
 
     # Stage 2 and 3 need kc-free.bin and the disk built from it. Without a kit
@@ -229,14 +253,14 @@ cmd_verify() {
     start=$(epoch)
     log "verify: stage 2/3, hosted XNU boot A: write, read back, halt (timeout ${secs}s)"
     boot_guest "$RUN_DIR" xnu-a "$challenge_a" "$token" "$secs"
-    if [ "$POC_BOOT_TIMED_OUT" -eq 1 ]; then
-        stage_fail "xnu-a: the boot did not finish within ${secs}s"
-    elif json=$(read_result "$RUN_DIR/boot-xnu-a"); then
-        record_stage xnu-a true "$(($(epoch) - start))" "$secs" "boot-xnu-a/serial.log" "$json"
+    rc=$? before=${#FAILURES[@]} json=""
+    if boot_outcome "$rc" "$RUN_DIR/boot-xnu-a" xnu-a "$secs"; then
+        json=$BOOT_JSON
         check_xnu_a "$RUN_DIR/boot-xnu-a" "$json" "$challenge_a" "$token"
+        record_stage xnu-a "$(stage_ok "$before")" "$(($(epoch) - start))" "$secs" "boot-xnu-a/serial.log" "$json"
     else
         record_stage xnu-a false "$(($(epoch) - start))" "$secs" "boot-xnu-a/serial.log" null
-        stage_fail "xnu-a: no result from the guest (see $RUN_DIR/boot-xnu-a/serial.log)"
+        stage_fail "$BOOT_WHY"
     fi
 
     # The disk has to be the same file before boot B: a replaced disk would make
@@ -251,14 +275,14 @@ cmd_verify() {
     start=$(epoch)
     log "verify: stage 3/3, hosted XNU boot B: read the token from disk (timeout ${secs}s)"
     boot_guest "$RUN_DIR" xnu-b "$challenge_b" "" "$secs"
-    if [ "$POC_BOOT_TIMED_OUT" -eq 1 ]; then
-        stage_fail "xnu-b: the boot did not finish within ${secs}s"
-    elif json=$(read_result "$RUN_DIR/boot-xnu-b"); then
-        record_stage xnu-b true "$(($(epoch) - start))" "$secs" "boot-xnu-b/serial.log" "$json"
+    rc=$? before=${#FAILURES[@]} json=""
+    if boot_outcome "$rc" "$RUN_DIR/boot-xnu-b" xnu-b "$secs"; then
+        json=$BOOT_JSON
         check_xnu_b "$RUN_DIR/boot-xnu-b" "$json" "$challenge_b" "$token"
+        record_stage xnu-b "$(stage_ok "$before")" "$(($(epoch) - start))" "$secs" "boot-xnu-b/serial.log" "$json"
     else
         record_stage xnu-b false "$(($(epoch) - start))" "$secs" "boot-xnu-b/serial.log" null
-        stage_fail "xnu-b: no result from the guest (see $RUN_DIR/boot-xnu-b/serial.log)"
+        stage_fail "$BOOT_WHY"
     fi
 
     [ "${#FAILURES[@]}" -eq 0 ] || VERDICT=fail

@@ -98,15 +98,20 @@ cmd_doctor() {
         doc_check cpus fail "$cpus" "give the host at least 2 CPUs"
     fi
 
-    local mem_kb mem_gib
+    # The requirement follows the guest this run will actually start: a fixed
+    # floor rejected a 16 GiB CI runner that only boots an 8 GiB guest, and a
+    # check that fails for a configuration it was never asked about is a check
+    # people learn to ignore.
+    local mem_kb mem_gib need_gib
     mem_kb=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
     mem_gib=$((mem_kb / 1024 / 1024))
-    if [ "$mem_kb" -ge $((24 * 1024 * 1024)) ]; then
-        doc_check memory pass "${mem_gib} GiB (the guest reserves 16 GiB)" ""
-    elif [ "$mem_kb" -ge $((16 * 1024 * 1024)) ]; then
-        doc_check memory warn "${mem_gib} GiB: enough for a 16 GiB guest and little else" "32 GiB is the planning figure; close other work first"
+    need_gib=$((POC_VM_MB / 1024 + 4))
+    if [ "$mem_gib" -ge $((need_gib + 8)) ]; then
+        doc_check memory pass "${mem_gib} GiB (a ${POC_VM_MB} MB guest needs ${need_gib} GiB)" ""
+    elif [ "$mem_gib" -ge "$need_gib" ]; then
+        doc_check memory warn "${mem_gib} GiB: ${need_gib} GiB for a ${POC_VM_MB} MB guest, little headroom" "close other work, or lower EZIL_POC_VM_MB"
     else
-        doc_check memory fail "${mem_gib} GiB, and the guest asks for 16 GiB" "run the PoC on a host with at least 24 GiB"
+        doc_check memory fail "${mem_gib} GiB, and a ${POC_VM_MB} MB guest needs ${need_gib} GiB" "lower EZIL_POC_VM_MB, or run on a host with at least ${need_gib} GiB"
     fi
 
     # ── disk ────────────────────────────────────────────────────────────────

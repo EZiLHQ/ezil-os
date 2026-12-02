@@ -12,8 +12,8 @@ qemu_append() { # stage challenge token
     printf ' ezil.stage=%s' "$1"
     [ -z "${2:-}" ] || printf ' ezil.challenge=%s' "$2"
     [ -z "${3:-}" ] || printf ' ezil.token=%s' "$3"
-    printf ' ezil.carve_base=%s ezil.carve_mb=%s ezil.cpus=%s' \
-        "$POC_CARVE_BASE" "$POC_CARVE_MB" "$POC_CPUS"
+    printf ' ezil.carve_base=%s ezil.carve_mb=%s ezil.cpus=%s ezil.ram_mb=%s' \
+        "$POC_CARVE_BASE" "$POC_CARVE_MB" "$POC_CPUS" "$POC_XNU_RAM_MB"
 }
 
 qemu_args() { # boot_dir stage challenge token serial_spec
@@ -96,7 +96,9 @@ boot_guest() {
     fi
     [ "$rc" -ne 124 ] || POC_BOOT_TIMED_OUT=1
     POC_BOOT_STATUS=$rc
-    return 0
+    # The status is the return value AND stays in POC_BOOT_STATUS: the callers
+    # read $?, and one that reads the variable instead gets the same answer.
+    return "$rc"
 }
 
 # The result comes back on two channels and the virtio one wins: a JSON line on

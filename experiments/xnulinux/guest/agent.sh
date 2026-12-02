@@ -41,6 +41,8 @@ CARVE_MB=$(cmdline_get ezil.carve_mb)
 CARVE_MB=${CARVE_MB:-8156}
 CPUS=$(cmdline_get ezil.cpus)
 CPUS=${CPUS:-1}
+RAM_MB=$(cmdline_get ezil.ram_mb)
+RAM_MB=${RAM_MB:-7900}
 
 # ── the two output channels ────────────────────────────────────────────────
 
@@ -214,7 +216,7 @@ boot_hosted() {
             TRUSTCACHE= \
             GPU=off \
             CPUS="$CPUS" \
-            RAM_MB=7900 \
+            RAM_MB="$RAM_MB" \
             scripts/xnulinux-boot.sh --wait
     ) >"$WORK/boot.log" 2>&1 &
     BOOT_PID=$!
