@@ -625,10 +625,10 @@ describe('The requested Code model (Profile Assistant to Code: accepted only if 
         });
 
         it('never answers an applied change on another (or an unreported) model as applied', async () => {
-            for (const effective of [KIMI, null]) {
+            for (const [effective, code, retryable] of [[KIMI, 'model_mismatch', false], [null, 'model_unverified', true]] as const) {
                 const { value, call } = deps({ 'agentSession.configure': configured('applied', null, effective), 'agentSession.models': CATALOG });
                 expect(await runOperation('editor.chat.configure', input, KEY, value)).toEqual({ status: 409, body: {
-                    error: { code: 'model_mismatch', retryable: false, requested: QWEN, actual: effective, sessionId: SESSION } } });
+                    error: { code, retryable, requested: QWEN, actual: effective, sessionId: SESSION } } });
                 expect(call.mock.calls.map(([procedure]) => procedure)).toEqual(['agentSession.configure']);
             }
         });
@@ -664,8 +664,10 @@ describe('The requested Code model (Profile Assistant to Code: accepted only if 
             const { value, call } = deps({ 'agentSession.configure': () => rows.shift(), 'agentSession.models': CATALOG });
             expect((await runOperation('editor.chat.configure', input, KEY, value)).body).toMatchObject({ status: 'uncertain', model: { actual: null } });
             expect((await runOperation('editor.chat.configure', input, KEY, value)).body).toMatchObject({ status: 'applied', model: qwen });
-            expect(call.mock.calls.filter(([procedure]) => procedure === 'agentSession.configure').map(([, , sent]) => sent))
-                .toEqual([{ sessionId: SESSION, model: QWEN, idempotencyKey: KEY }, { sessionId: SESSION, model: QWEN, idempotencyKey: KEY }]);
+            expect(call.mock.calls.filter(([procedure]) => procedure === 'agentSession.configure')).toHaveLength(2);
+            for (const n of [1, 3]) {
+                expect(call).toHaveBeenNthCalledWith(n, 'agentSession.configure', 'mutation', { sessionId: SESSION, model: QWEN, idempotencyKey: KEY });
+            }
             // Another builder's (or a missing) session, the same key with another model, and the switch off.
             for (const [code, status, error] of [['NOT_FOUND', 404, 'not_found'], ['CONFLICT', 409, 'idempotency_conflict'],
                 ['UNAUTHORIZED', 501, 'op_unavailable'], ['INTERNAL_SERVER_ERROR', 503, 'unavailable']] as const) {

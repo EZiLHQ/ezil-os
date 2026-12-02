@@ -367,10 +367,9 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             }
             // Only the editor's read-back after an applied change; a change in flight (or refused) reports no model.
             const actual = status === 'applied' ? text(record(row.effective).model) : null;
-            if (status === 'applied' && actual !== requested) {
-                // The chat stays as the editor left it: the caller never sends to it as the requested model.
-                return modelRefusal('model_mismatch', false, { requested, actual, sessionId });
-            }
+            // The chat stays as the editor left it: the caller never sends to it as the requested model.
+            if (status === 'applied' && actual === null) return modelRefusal('model_unverified', true, { requested, actual, sessionId });
+            if (status === 'applied' && actual !== requested) return modelRefusal('model_mismatch', false, { requested, actual, sessionId });
             return ok({ sessionId, status, reason, model: await modelOf(deps, async () => computerId, requested, actual) });
         }
         case 'browser.navigate': {
