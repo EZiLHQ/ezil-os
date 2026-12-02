@@ -183,9 +183,13 @@ def code_browser_origin(value):
 
 
 def code_browser_config(value):
-    """{"origins": [...]} normalized with the staging origin first, or ValueError('ice_config_invalid').
-    The Profile Builder's origin is always kept: the sidecar reads both from the same env."""
-    if (not isinstance(value, dict) or set(value) != {"origins"} or not isinstance(value["origins"], list)
+    """{"origins": [...]} normalized with the staging origin first, plus `"sessions": True` when the
+    Worker admitted this computer to the Browser session tools (launch, navigate, snapshot, click,
+    close: the sidecar's EZIL_CODE_BROWSER_SESSIONS); without it the tool is open-url only.
+    Anything else is ValueError('ice_config_invalid'). The Profile Builder's origin is always kept:
+    the sidecar reads both from the same env."""
+    if (not isinstance(value, dict) or set(value) not in ({"origins"}, {"origins", "sessions"})
+            or value.get("sessions", True) is not True or not isinstance(value["origins"], list)
             or not 1 <= len(value["origins"]) <= CODE_BROWSER_MAX_ORIGINS
             or not all(code_browser_origin(o) for o in value["origins"])
             or len(set(value["origins"])) != len(value["origins"])):
@@ -193,7 +197,7 @@ def code_browser_config(value):
     origins = [BROWSER_STAGE_ORIGIN] + [o for o in value["origins"] if o != BROWSER_STAGE_ORIGIN]
     if len(origins) > CODE_BROWSER_MAX_ORIGINS:
         raise ValueError("ice_config_invalid")
-    return {"origins": origins}
+    return {"origins": origins, **({"sessions": True} if "sessions" in value else {})}
 
 
 def _run_file(cfg, name):
@@ -228,7 +232,7 @@ BROWSER_STAGE_APP_HOST = "os-staging.ezil.work"
 BROWSER_STAGE_ORIGIN = "https://universe-staging.ezil.work"
 BROWSER_CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 BROWSER_ENV_OFF = {"EZIL_WORKER_BROWSER_MCP_TOKEN": "", "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": "",
-                   "EZIL_WORKER_BROWSER_CONTROL": "", "EZIL_CODE_BROWSER_MCP": ""}
+                   "EZIL_WORKER_BROWSER_CONTROL": "", "EZIL_CODE_BROWSER_MCP": "", "EZIL_CODE_BROWSER_SESSIONS": ""}
 
 
 def browser_stage_app(url):
@@ -258,6 +262,8 @@ def browser_env(cfg, app_origin=None, staged=True, code_browser=None):
     env = {**BROWSER_ENV_OFF, "EZIL_WORKER_BROWSER_MCP_TOKEN": token, "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": BROWSER_STAGE_ORIGIN}
     if code_browser is not None:
         env.update(EZIL_CODE_BROWSER_MCP="on", EZIL_BROWSER_TEST_ALLOWED_ORIGINS=",".join(code_browser["origins"]))
+        if code_browser.get("sessions") is True:
+            env["EZIL_CODE_BROWSER_SESSIONS"] = "on"
     return env
 
 
@@ -742,9 +748,7 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, 
     _write_private_atomic(os.path.join(bundle, "config.json"), json.dumps(spec, indent=1).encode())
     _write_private_atomic(_run_file(cfg, AI_STATE), json.dumps(
         {"configured": bool(ai), "profileEditor": bool(ai and ai.get("profileEditorToken")),
-         # codeBrowserKey: the spec was built from a config holding the key, whether or not it could
-         # turn the tool on here (another app, a warm desktop): a later push of it never restarts again.
-         "codeBrowser": code_browser_on, "codeBrowserKey": code_browser is not None}).encode())
+         "codeBrowser": code_browser_on, "codeBrowserSessions": "EZIL_CODE_BROWSER_SESSIONS=on" in env}).encode())
     return bundle
 
 

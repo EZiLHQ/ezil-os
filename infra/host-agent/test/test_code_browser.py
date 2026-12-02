@@ -5,6 +5,8 @@ the pushed desktop config (worker/src/aws-ice.ts sends it only to a host that ad
   * every config without the key is accepted exactly as before, and its desktop keeps the tool off;
   * the key is strict: one finite origin list, https DNS names or this desktop's own non-reserved
     http://127.0.0.1:<port>, anything else refuses the whole push;
+  * an optional `sessions: true` adds the session verbs (EZIL_CODE_BROWSER_SESSIONS); without it the
+    tool is open-url only;
   * it turns the tool on only for a computer's own staged desktop on the staging app, never a
     pool's warm desktop, a shell, another app or a spec without the key, and never opens the
     generic AWS browser control.
@@ -52,13 +54,19 @@ class ConfigShape(unittest.TestCase):
                     c = desktop.validate_desktop_config(relay_config(self.now, codeBrowser=code, **over), self.now)
                     self.assertEqual(c["codeBrowser"], {"origins": origins})
                     self.assertEqual(desktop.validate_desktop_config(c, self.now), c, "a stored config re-reads the same")
+        c = desktop.validate_desktop_config(relay_config(self.now, codeBrowser={**CODE, "sessions": True}), self.now)
+        self.assertEqual(c["codeBrowser"], {"origins": CODE["origins"], "sessions": True})
+        self.assertEqual(desktop.validate_desktop_config(c, self.now), c)
 
     def test_any_bad_shape_refuses_the_whole_push(self):
         many = ["https://h%d.example.com" % i for i in range(20)]
         for code in (None, True, "on", [], {}, {"origins": []}, {"origins": "https://docs.example.com"},
                      {"origins": [STAGE], "enabled": True}, {"code": True, "origins": [STAGE]},
                      {"origins": [STAGE, STAGE]}, {"origins": many}, {"origins": many[:19] + [None]},
-                     {"origins": ["https://h%d.example.com" % i for i in range(21)]}):
+                     {"origins": ["https://h%d.example.com" % i for i in range(21)]},
+                     {**CODE, "sessions": False}, {**CODE, "sessions": "on"}, {**CODE, "sessions": 1},
+                     {**CODE, "sessions": None}, {**CODE, "sessions": {}}, {"sessions": True},
+                     {**CODE, "sessions": True, "control": True}):
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, "^ice_config_invalid$"):
                 desktop.validate_desktop_config(relay_config(self.now, codeBrowser=code), self.now)
         with self.assertRaisesRegex(ValueError, "^ice_config_invalid$"):
@@ -103,9 +111,15 @@ class BrowserEnvSwitch(unittest.TestCase):
         self.assertEqual(env["EZIL_WORKER_BROWSER_MCP_TOKEN"], desktop.read_browser_capability(self.cfg))
         self.assertNotIn("EZIL_CODE_BROWSER_MCP_TOKEN", env, "the Code capability is minted inside the desktop")
 
+    def test_open_only_unless_the_key_carries_sessions(self):
+        self.assertEqual(desktop.browser_env(self.cfg, code_browser=self.code)["EZIL_CODE_BROWSER_SESSIONS"], "")
+        env = desktop.browser_env(self.cfg, code_browser=desktop.code_browser_config({**CODE, "sessions": True}))
+        self.assertEqual((env["EZIL_CODE_BROWSER_MCP"], env["EZIL_CODE_BROWSER_SESSIONS"]), ("on", "on"))
+        self.assertEqual(env["EZIL_WORKER_BROWSER_CONTROL"], "", "session verbs are not the generic AWS control")
+
     def test_without_the_key_the_env_is_unchanged_and_the_tool_off(self):
         env = desktop.browser_env(self.cfg)
-        self.assertEqual(env["EZIL_CODE_BROWSER_MCP"], "")
+        self.assertEqual((env["EZIL_CODE_BROWSER_MCP"], env["EZIL_CODE_BROWSER_SESSIONS"]), ("", ""))
         self.assertEqual(env["EZIL_BROWSER_TEST_ALLOWED_ORIGINS"], STAGE)
         self.assertEqual(env["EZIL_WORKER_BROWSER_CONTROL"], "")
 
@@ -115,6 +129,8 @@ class BrowserEnvSwitch(unittest.TestCase):
             with self.subTest(kwargs=kwargs, enroll=enroll):
                 self.cfg.update(enrollUrl=enroll)
                 self.assertEqual(desktop.browser_env(self.cfg, code_browser=self.code, **kwargs), desktop.BROWSER_ENV_OFF)
+                sessions = desktop.code_browser_config({**CODE, "sessions": True})
+                self.assertEqual(desktop.browser_env(self.cfg, code_browser=sessions, **kwargs), desktop.BROWSER_ENV_OFF)
                 self.assertIsNone(desktop.read_browser_capability(self.cfg))
 
 
@@ -138,15 +154,21 @@ class SpecWiring(unittest.TestCase):
             self.assertEqual(keys.count(k), 1, k)
         self.assertTrue(desktop.ai_configured(self.cfg, "codeBrowser"))
         self.assertTrue(desktop.ai_configured(self.cfg))
+        self.assertEqual(env["EZIL_CODE_BROWSER_SESSIONS"], "")
+        self.assertFalse(desktop.ai_configured(self.cfg, "codeBrowserSessions"))
+        env, keys = self.build(dict(LEASE), codeBrowser={**CODE, "sessions": True})
+        self.assertEqual((env["EZIL_CODE_BROWSER_MCP"], env["EZIL_CODE_BROWSER_SESSIONS"]), ("on", "on"))
+        self.assertEqual(keys.count("EZIL_CODE_BROWSER_SESSIONS"), 1)
+        self.assertTrue(desktop.ai_configured(self.cfg, "codeBrowserSessions"))
 
     def test_old_config_warm_shell_and_local_specs_keep_it_off(self):
         cases = ((dict(LEASE), "desktop", {}), (dict(LEASE), "desktop", {"ai": AI}),
-                 ({"generation": 1, "leaseEpoch": 0}, "desktop", {"codeBrowser": CODE}),
-                 (dict(LEASE), "shell", {"codeBrowser": CODE}))
+                 ({"generation": 1, "leaseEpoch": 0}, "desktop", {"codeBrowser": {**CODE, "sessions": True}}),
+                 (dict(LEASE), "shell", {"codeBrowser": {**CODE, "sessions": True}}))
         for lease, mode, over in cases:
             with self.subTest(mode=mode, lease=lease, keys=sorted(over)):
                 env, keys = self.build(lease, mode, **over)
-                self.assertEqual(env["EZIL_CODE_BROWSER_MCP"], "")
+                self.assertEqual((env["EZIL_CODE_BROWSER_MCP"], env["EZIL_CODE_BROWSER_SESSIONS"]), ("", ""))
                 self.assertEqual(keys.count("EZIL_CODE_BROWSER_MCP"), 1)
                 self.assertFalse(desktop.ai_configured(self.cfg, "codeBrowser"))
         desktop.build_spec(self.cfg, dict(LEASE), "desktop")                        # local mode: no pushed config
@@ -155,10 +177,11 @@ class SpecWiring(unittest.TestCase):
 
     def test_the_image_cannot_turn_it_on(self):
         with open(self.cfg.imageConfigFile, "w") as f:
-            json.dump({"Env": ["EZIL_CODE_BROWSER_MCP=on", "EZIL_WORKER_BROWSER_CONTROL=on",
+            json.dump({"Env": ["EZIL_CODE_BROWSER_MCP=on", "EZIL_WORKER_BROWSER_CONTROL=on", "EZIL_CODE_BROWSER_SESSIONS=on",
                                "EZIL_BROWSER_TEST_ALLOWED_ORIGINS=https://evil.example"]}, f)
         env, keys = self.build(dict(LEASE))
         self.assertEqual((env["EZIL_CODE_BROWSER_MCP"], env["EZIL_WORKER_BROWSER_CONTROL"]), ("", ""))
+        self.assertEqual(env["EZIL_CODE_BROWSER_SESSIONS"], "")
         self.assertEqual(env["EZIL_BROWSER_TEST_ALLOWED_ORIGINS"], STAGE)
         self.assertEqual(keys.count("EZIL_CODE_BROWSER_MCP"), 1)
 

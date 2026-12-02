@@ -518,7 +518,8 @@ class Edge:
                {k: resp[k] for k in ("ok", "state", "error", "configured", "expiresAt", "desktop", "ice",
                                      "unit", "restartsExhausted", "bootId", "aiConfigured",
                                      "profileEditor", "profileEditorConfigured",
-                                     "codeBrowser", "codeBrowserConfigured") if k in resp})
+                                     "codeBrowser", "codeBrowserConfigured",
+                                     "codeBrowserSessions", "codeBrowserSessionsConfigured") if k in resp})
 
     def _ice(self, client, head, digest, query):
         """POST /__ezil/control/ice/<sha256>: a Content-Length body (no chunking, at most
