@@ -27,6 +27,8 @@ export const OPERATIONS = {
     'editor.chat.send': { mutating: true, input: z.object({ sessionId: uuid, text: z.string().min(1).max(16_384), model: modelId.optional() }).strict() },
     'editor.chat.result': { mutating: false, input: z.object({ sessionId: uuid, operationId: uuid, model: modelId.optional() }).strict() },
     'editor.chat.close': { mutating: true, input: z.object({ sessionId: uuid }).strict() },
+    // Select a catalog model on an existing chat after its no-model open (agentSession.configure: setModel on that same session).
+    'editor.chat.configure': { mutating: true, input: z.object({ sessionId: uuid, model: modelId }).strict() },
     'browser.navigate': { mutating: true, input: z.object({
         computerId: uuid, url: z.string().min(1).max(2048), browserSessionId: sessionId.optional(),
     }).strict().refine(input => !input.browserSessionId || !!profilePublicUrl(input.url)) },
@@ -85,7 +87,7 @@ export interface OperationReply { status: number; body: unknown }
 const FINAL_OPERATION = new Set(['completed', 'finished_unverified', 'failed', 'rejected', 'refused_allowance', 'expired', 'cancelled', 'uncertain']);
 /** A send the editor ran: its model must have been reported, or the reply cannot be shown as the requested model's. */
 const RAN_OPERATION = new Set(['completed', 'finished_unverified', 'failed', 'cancelled']);
-/** agentSession.create's own refusals of a requested model (control-store.ts modelVerdict): nothing was created. */
+/** agentSession.create's and .configure's own refusals of a requested model (control-store.ts modelVerdict): nothing was created or changed. */
 const MODEL_REFUSALS = new Set(['model_not_offered', 'catalog_unavailable']);
 export const MAX_RESULT_TEXT = 8_000;
 /** Navigation budget, so open + Worker hop stay inside Universe's 10 s client timeout. */
@@ -350,6 +352,26 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
             // A real close of the session's own chat tab (agentSession.close), never an operation cancel.
             const row = await call(deps, 'agentSession.close', 'mutation', { sessionId: input.sessionId, idempotencyKey: key });
             return ok({ sessionId: String(input.sessionId), status: text(row.status), closed: row.status === 'closed', reason: text(row.reason) });
+        }
+        case 'editor.chat.configure': {
+            const sessionId = String(input.sessionId);
+            const requested = String(input.model);
+            // Owner-scoped and replayed per key by agentSession.configure, which refuses a model the editor does not attest now.
+            const row = await call(deps, 'agentSession.configure', 'mutation', { sessionId, model: requested, idempotencyKey: key });
+            const status = text(row.status);
+            const reason = text(row.reason);
+            const computerId = text(row.computerId);
+            if (status === 'rejected' && reason !== null && MODEL_REFUSALS.has(reason)) {
+                return modelRefusal('model_unavailable', reason === 'catalog_unavailable',
+                    { reason, requested, available: computerId ? await offered(deps, computerId) : [] });
+            }
+            // Only the editor's read-back after an applied change; a change in flight (or refused) reports no model.
+            const actual = status === 'applied' ? text(record(row.effective).model) : null;
+            if (status === 'applied' && actual !== requested) {
+                // The chat stays as the editor left it: the caller never sends to it as the requested model.
+                return modelRefusal('model_mismatch', false, { requested, actual, sessionId });
+            }
+            return ok({ sessionId, status, reason, model: await modelOf(deps, async () => computerId, requested, actual) });
         }
         case 'browser.navigate': {
             if (input.url === PROFILE_BROWSER_URL || input.url === PROFILE_BROWSER_URL + '/') {

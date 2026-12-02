@@ -65,6 +65,7 @@ describe('Universe profile tools endpoint', () => {
             [close, { 'idempotency-key': 'not-a-uuid' }],
             [{ op: 'editor.status', input: { computerId: SESSION } }, { 'idempotency-key': KEY }],
             ['{"op":"editor.chat.close"', { 'idempotency-key': KEY }],
+            [{ op: 'editor.chat.configure', input: { sessionId: SESSION, model: 'ezil/qwen.qwen3-coder-next' } }, {}],
         ];
         for (const [body, headers] of cases) {
             const { value } = deps();
@@ -131,6 +132,8 @@ describe('Universe profile tools endpoint', () => {
             [{}, { op: 'computer.delete', input: {} }, { 'idempotency-key': KEY }, 400],
             [{ verify: async () => ({ kind: 'rejected', code: 'subject_mismatch', detail: 'x' }) }, close, { 'idempotency-key': KEY }, 403],
             [{}, { op: 'editor.chat.close', input: { sessionId: 'not-a-uuid' } }, { 'idempotency-key': KEY }, 400],
+            [{}, { op: 'editor.chat.configure', input: { sessionId: SESSION } }, { 'idempotency-key': KEY }, 400],
+            [{}, { op: 'editor.chat.configure', input: { sessionId: SESSION, model: 'ezil/qwen.qwen3-coder-next', effort: 'high' } }, { 'idempotency-key': KEY }, 400],
             [{ resolveAccount: async () => null }, close, { 'idempotency-key': KEY }, 403],
             [{ resolveAccount: async () => { throw new Error('db down'); } }, close, { 'idempotency-key': KEY }, 503],
         ];

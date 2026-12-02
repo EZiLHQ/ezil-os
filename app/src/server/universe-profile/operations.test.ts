@@ -34,11 +34,11 @@ const trpcError = (code: string) => Object.assign(new Error(code), { code });
 describe('Universe profile operations', () => {
     it('lists exactly the agreed ops, and only those that change something require a key', () => {
         expect(Object.keys(OPERATIONS).sort()).toEqual(['browser.click', 'browser.navigate', 'browser.observe', 'browser.screenshot',
-            'browser.type', 'computer.ensure', 'computer.start', 'computer.status', 'editor.chat.close', 'editor.chat.open',
-            'editor.chat.result', 'editor.chat.send', 'editor.status']);
+            'browser.type', 'computer.ensure', 'computer.start', 'computer.status', 'editor.chat.close', 'editor.chat.configure',
+            'editor.chat.open', 'editor.chat.result', 'editor.chat.send', 'editor.status']);
         expect(Object.entries(OPERATIONS).filter(([, spec]) => spec.mutating).map(([name]) => name).sort())
             .toEqual(['browser.click', 'browser.navigate', 'browser.type', 'computer.ensure', 'computer.start', 'editor.chat.close',
-                'editor.chat.open', 'editor.chat.send']);
+                'editor.chat.configure', 'editor.chat.open', 'editor.chat.send']);
         expect(OPERATIONS['editor.chat.send'].input.safeParse({ sessionId: SESSION, text: 'x', path: '/api/trpc/x' }).success).toBe(false);
     });
 
@@ -399,11 +399,15 @@ describe('AI credential hooks (the route renews the builder\'s own computer\'s c
             'agentSession.create': { sessionId: SESSION, status: 'open', reason: null, expiresAt: null },
             'agentSession.operation': { id: OPERATION, sessionId: SESSION, kind: 'send', status: 'completed', replyText: 'done' },
             'agentSession.close': { status: 'closed', reason: null },
+            'agentSession.configure': { id: KEY, kind: 'configure', status: 'uncertain', reason: 'in_progress', sessionId: SESSION, computerId: COMPUTER,
+                expiresAt: null, requested: { model: 'm', effort: null }, effective: null },
+            'agentSession.models': { catalog: 'unavailable', observedAt: NOW, models: [], reason: 'x' },
         };
         const browserSessionId = 'p'.repeat(43);
         const ops: [Parameters<typeof runOperation>[0], Record<string, unknown>, string | null][] = [
             ['computer.ensure', {}, KEY], ['computer.status', { computerId: COMPUTER }, null], ['editor.chat.open', { computerId: COMPUTER }, KEY],
             ['editor.chat.result', { sessionId: SESSION, operationId: OPERATION }, null], ['editor.chat.close', { sessionId: SESSION }, KEY],
+            ['editor.chat.configure', { sessionId: SESSION, model: 'm' }, KEY],
             ['browser.navigate', { computerId: COMPUTER, url: 'https://universe-staging.ezil.work/builder/profile-builder' }, KEY],
             ['browser.observe', { computerId: COMPUTER }, null], ['browser.click', { computerId: COMPUTER, browserSessionId, ref: 'e1' }, KEY],
             ['browser.type', { computerId: COMPUTER, browserSessionId, ref: 'e1', text: 'x' }, KEY],
@@ -592,6 +596,84 @@ describe('The requested Code model (Profile Assistant to Code: accepted only if 
         const plain = deps({ 'agentSession.operation': operation('completed', KIMI), 'agentSession.get': session, 'agentSession.models': UNAVAILABLE });
         expect((await runOperation('editor.chat.result', { sessionId: SESSION, operationId: OPERATION }, null, plain.value)).body).toMatchObject({
             text: 'hello', model: { requested: null, actual: KIMI, requestedLabel: null, actualLabel: null, engine: null } });
+    });
+
+    describe('editor.chat.configure: a model selected on the same chat after its no-model open', () => {
+        const configured = (status: string, reason: string | null, effective: string | null, withEffective = status === 'applied') => ({
+            id: KEY, kind: 'configure', status, reason, sessionId: SESSION, computerId: COMPUTER, updatedAt: NOW, expiresAt: null,
+            requested: { model: QWEN, effort: null },
+            effective: withEffective ? { model: effective, effort: null, observedAt: NOW, source: 'runtime' } : null });
+        const input = { sessionId: SESSION, model: QWEN };
+        /** Only the configure and the catalog labels: never a settings read, close, create, cancel or send. */
+        const onlyConfigure = (call: ReturnType<typeof deps>['call']) =>
+            expect(call.mock.calls.map(([procedure]) => procedure).filter(p => p !== 'agentSession.configure' && p !== 'agentSession.models')).toEqual([]);
+
+        it('takes exactly a session and a catalog id: no effort, key or free text', () => {
+            const schema = OPERATIONS['editor.chat.configure'].input;
+            expect(schema.safeParse(input).success).toBe(true);
+            for (const bad of [{ sessionId: SESSION }, { model: QWEN }, { ...input, effort: 'high' }, { ...input, idempotencyKey: KEY },
+                { ...input, computerId: COMPUTER }, { ...input, sessionId: 'not-a-uuid' }]) expect(schema.safeParse(bad).success, JSON.stringify(bad)).toBe(false);
+            for (const model of ['', 'x'.repeat(257), 'a\nb', 'a‮b', 7, null]) expect(schema.safeParse({ ...input, model }).success).toBe(false);
+        });
+
+        it('applies only when the editor read back exactly the selected model on that session', async () => {
+            const { value, call } = deps({ 'agentSession.configure': configured('applied', null, QWEN), 'agentSession.models': CATALOG });
+            expect(await runOperation('editor.chat.configure', input, KEY, value)).toEqual({ status: 200, body: {
+                sessionId: SESSION, status: 'applied', reason: null, model: qwen } });
+            expect(call).toHaveBeenCalledWith('agentSession.configure', 'mutation', { sessionId: SESSION, model: QWEN, idempotencyKey: KEY });
+            expect(call.mock.calls.map(([procedure]) => procedure)).toEqual(['agentSession.configure', 'agentSession.models']);
+        });
+
+        it('never answers an applied change on another (or an unreported) model as applied', async () => {
+            for (const effective of [KIMI, null]) {
+                const { value, call } = deps({ 'agentSession.configure': configured('applied', null, effective), 'agentSession.models': CATALOG });
+                expect(await runOperation('editor.chat.configure', input, KEY, value)).toEqual({ status: 409, body: {
+                    error: { code: 'model_mismatch', retryable: false, requested: QWEN, actual: effective, sessionId: SESSION } } });
+                expect(call.mock.calls.map(([procedure]) => procedure)).toEqual(['agentSession.configure']);
+            }
+        });
+
+        it('answers a model the editor does not attest with model_unavailable and the offered list', async () => {
+            const { value } = deps({ 'agentSession.configure': configured('rejected', 'model_not_offered', null), 'agentSession.models': CATALOG });
+            expect(await runOperation('editor.chat.configure', { sessionId: SESSION, model: 'ezil/claude-code' }, KEY, value)).toEqual({ status: 409, body: {
+                error: { code: 'model_unavailable', retryable: false, reason: 'model_not_offered', requested: 'ezil/claude-code', available: OFFERED } } });
+            const pending = deps({ 'agentSession.configure': configured('rejected', 'catalog_unavailable', null), 'agentSession.models': UNAVAILABLE });
+            expect(await runOperation('editor.chat.configure', input, KEY, pending.value)).toEqual({ status: 409, body: {
+                error: { code: 'model_unavailable', retryable: true, reason: 'catalog_unavailable', requested: QWEN, available: [] } } });
+            const broken = deps({ 'agentSession.configure': configured('rejected', 'catalog_unavailable', null) });
+            expect((await runOperation('editor.chat.configure', input, KEY, broken.value)).body)
+                .toMatchObject({ error: { code: 'model_unavailable', available: [] } });
+            for (const d of [pending, broken]) onlyConfigure(d.call);
+        });
+
+        it('reports no model for a change in flight or refused, and never reads the selection back from the request', async () => {
+            for (const [status, reason] of [['uncertain', 'in_progress'], ['uncertain', 'no_report_in_time'], ['uncertain', 'owner_changed'],
+                ['busy', 'session_running'], ['disconnected', 'no_connected_editor'], ['rejected', 'session_not_open'],
+                ['rejected', 'session_state_unknown'], ['rejected', 'editor_controls_unsupported'], ['failed', 'deadline_passed']] as const) {
+                // A stored effective on a row that is not applied is ignored too.
+                const { value, call } = deps({ 'agentSession.configure': configured(status, reason, QWEN, true), 'agentSession.models': CATALOG });
+                expect(await runOperation('editor.chat.configure', input, KEY, value), `${status} ${reason}`).toEqual({ status: 200, body: {
+                    sessionId: SESSION, status, reason, model: { requested: QWEN, actual: null, requestedLabel: 'Qwen3 Coder Next', actualLabel: null, engine: null } } });
+                onlyConfigure(call);
+            }
+        });
+
+        it('replays the same key as agentSession.configure stores it, and keeps its ownership and conflict refusals', async () => {
+            // The same key and input read the stored row as it stands now: in flight first, then the editor's applied read-back.
+            const rows = [configured('uncertain', 'in_progress', null), configured('applied', null, QWEN)];
+            const { value, call } = deps({ 'agentSession.configure': () => rows.shift(), 'agentSession.models': CATALOG });
+            expect((await runOperation('editor.chat.configure', input, KEY, value)).body).toMatchObject({ status: 'uncertain', model: { actual: null } });
+            expect((await runOperation('editor.chat.configure', input, KEY, value)).body).toMatchObject({ status: 'applied', model: qwen });
+            expect(call.mock.calls.filter(([procedure]) => procedure === 'agentSession.configure').map(([, , sent]) => sent))
+                .toEqual([{ sessionId: SESSION, model: QWEN, idempotencyKey: KEY }, { sessionId: SESSION, model: QWEN, idempotencyKey: KEY }]);
+            // Another builder's (or a missing) session, the same key with another model, and the switch off.
+            for (const [code, status, error] of [['NOT_FOUND', 404, 'not_found'], ['CONFLICT', 409, 'idempotency_conflict'],
+                ['UNAUTHORIZED', 501, 'op_unavailable'], ['INTERNAL_SERVER_ERROR', 503, 'unavailable']] as const) {
+                const refused = deps({ 'agentSession.configure': trpcError(code) });
+                await expect(runOperation('editor.chat.configure', input, KEY, refused.value)).rejects.toMatchObject({ status, code: error });
+                expect(refused.call.mock.calls.map(([procedure]) => procedure)).toEqual(['agentSession.configure']);
+            }
+        });
     });
 
     it('lists what the builder may ask for on editor.status: the attested catalog, or nothing', async () => {
