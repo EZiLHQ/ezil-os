@@ -8,6 +8,7 @@
  * security boundary, and this one does not pretend to be.
  */
 import { call, type CallOptions } from './transport';
+import type { AppManifest, AppInstallRecord } from './app-manifest';
 import { EzilError } from './errors';
 import type { Computer, DesktopStatus, DesktopUrl, EzilClientOptions, SystemInfo, ComputerProgress } from './types';
 
@@ -17,6 +18,12 @@ export interface RequestOptions {
 }
 
 export interface EzilClient {
+    apps: {
+        catalog(opts?: RequestOptions): Promise<AppManifest[]>;
+        install(computerId: string, appIdOrManifestUrl: string, opts?: RequestOptions): Promise<AppInstallRecord>;
+        status(computerId: string, opts?: RequestOptions): Promise<AppInstallRecord[]>;
+        uninstall(computerId: string, appId: string, opts?: RequestOptions): Promise<{ ok: true }>;
+    };
     computers: {
         /** Every live computer the user owns, newest slot first. Never includes soft-deleted ones. */
         list(opts?: RequestOptions): Promise<Computer[]>;
@@ -104,11 +111,17 @@ export const createEzilClient = (options: EzilClientOptions): EzilClient => {
         call<T>('mutation', path, input, await base(opts));
 
     return {
+        apps: {
+            catalog: (opts) => query<AppManifest[]>('apps.catalog', undefined, opts),
+            install: (computerId, appIdOrManifestUrl, opts) => mutate<AppInstallRecord>('apps.install', { computerId, appIdOrManifestUrl }, opts),
+            status: (computerId, opts) => query<AppInstallRecord[]>('apps.status', { computerId }, opts),
+            uninstall: (computerId, appId, opts) => mutate<{ ok: true }>('apps.uninstall', { computerId, appId }, opts),
+        },
         computers: {
             list: (opts) => query<Computer[]>('computer.list', undefined, opts),
             get: (id, opts) => query<Computer>('computer.get', { id }, opts),
             create: (input, opts) => mutate<Computer>('computer.create', { ...(input?.name ? { name: input.name } : {}) }, opts),
-            getOrCreateDefault: (opts) => mutate<Computer>('computer.getOrCreateDefault', undefined, opts),
+            getOrCreateDefault: async (opts) => (await mutate<{ computer: Computer }>('computer.getOrCreateDefault', undefined, opts)).computer,
             rename: (id, name, opts) => mutate<Computer>('computer.rename', { id, name }, opts),
             systemInfo: (computerId, opts) => query<SystemInfo>('computer.systemInfo', { computerId }, opts),
             progress: (computerId, opts) => query<ComputerProgress>('computer.progress', { computerId }, opts),

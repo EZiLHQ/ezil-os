@@ -5,6 +5,9 @@
     "license": "AGPL-3.0-only",
     "private": true,
     "type": "module",
+    "bin": {
+        "ezil-app": "./src/ezil-app.ts"
+    },
     "main": "./src/index.ts",
     "types": "./src/index.ts",
     "exports": {
@@ -15,6 +18,7 @@
         "README.md"
     ],
     "scripts": {
+        "ezil-app": "bun src/ezil-app.ts",
         "typecheck": "tsc --noEmit",
         "test": "bun test"
     },
@@ -23,6 +27,7 @@
     },
     "devDependencies": {
         "@types/bun": "^1.3.0",
+        "ajv": "8.20.0",
         "typescript": "^5"
     }
 }

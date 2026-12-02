@@ -1165,9 +1165,10 @@ export function buildPreviewStatus(
   hydrationComplete: boolean | null = null,
   devserverMode: string | null = null,
 ): PreviewStatus {
-  const isRealApp = portUp && hasPackageJson && devserverMode !== 'placeholder';
+  const hasApp = hasPackageJson || devserverMode === 'store-app';
+  const isRealApp = portUp && hasApp && devserverMode !== 'placeholder';
   let errorReason: PreviewDiagnosticReason | null = null;
-  if (!hasPackageJson) errorReason = 'no_package_json';
+  if (!hasApp) errorReason = 'no_package_json';
   // Also covers the placeholder-still-serving race described above: the
   // launcher hasn't swapped to the real app yet, so — same as a genuinely
   // down port — the real app is not listening. Keeps error_reason and

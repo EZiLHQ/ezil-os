@@ -100,7 +100,7 @@ const SYSTEM_OUTCOMES: Array<[string, SysCapture, 'stops' | 'bounded']> = [
   ['busy', { exitCode: 0, stdout: '{"skipped":"busy"}' }, 'bounded'],
   ['failed', { exitCode: 1, stdout: '' }, 'bounded'],
 ];
-const UNSAVED = new Set(['stale', 'not_restored', 'busy', 'failed']);
+const UNSAVED = new Set(['stale', 'not_restored', 'too_large', 'busy', 'failed']);
 
 async function idleCycle(fake: unknown) { await (await proto()).flushWorkspaceScheduled.call(fake); }
 async function teardown(fake: unknown) {

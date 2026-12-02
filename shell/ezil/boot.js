@@ -83,6 +83,8 @@ import { PuterBackendRemovedError, puter } from '../src/ezil-stubs.js';
 import session from './session.js';
 import { isNative } from './native-runtime.js';
 import registry from './apps/registry.js';
+import { appRecords, refreshAppRecords, storeAppKey, appErrorMessage } from './apps/installed.js';
+import trpc from './ui/Settings/trpc.js';
 import { watchBillingSessionEnd } from './ui/Settings/session-end.js';
 import { parseBillingDeepLink } from './ui/Settings/upgrade-sheet.js';
 import { warm } from './warm.js';
@@ -155,6 +157,7 @@ let mount_attempts = 0;
 /** The current app list + launch context, for listeners bound exactly once. */
 let current_apps = [];
 let current_ctx = null;
+let appListeners;
 let start_click_bound = false;
 /**
  * 🔴 THE LAUNCHER TOGGLE. The Start button's menu had no state at all: every
@@ -739,7 +742,7 @@ function open_start_menu (apps, ctx, el_anchor) {
         // Chromium: handing it the descriptor's data URI printed the entire
         // URI as visible text next to the app name. It has to be markup.
         icon: `<img src="${html_encode(app.icon)}" alt="" style="width:16px;height:16px;border-radius:3px;vertical-align:middle">`,
-        onClick: () => { void registry.launch(app.id, registry.launchContext(ctx)); },
+        onClick: () => openLauncherItem(app, ctx),
     }));
     if ( items.length === 0 ) items.push({ html: 'Nothing to open', disabled: true });
 
@@ -826,6 +829,88 @@ async function mount (payload) {
     }
 }
 
+function openLauncherItem (app, ctx) {
+    const active = registry.launchContext(ctx);
+    if (app.installedAppId) {
+        void registry.launchInstalled(app.installedAppId, active).catch(err => {
+            void UIAlert({ message: appErrorMessage(err), buttons: [{ label: 'OK' }] });
+        });
+    } else {
+        void registry.launch(app.id, active);
+    }
+}
+
+function pinApp (app, ctx) {
+    return UITaskbarItem({
+        app: app.id, name: app.name, icon: app.icon, keep_in_taskbar: true,
+        lock_keep_in_taskbar: true, open_windows_count: 0,
+        onClick: () => openLauncherItem(app, ctx),
+    });
+}
+
+/** Load the install table and the last checkpoint outcome without starting the computer. */
+function watchInstalledApps (ctx, builtins) {
+    appListeners?.abort();
+    appListeners = new AbortController();
+    const options = { signal: appListeners.signal };
+    if (!ctx.payload.appsEnabled || isNative(ctx)) return;
+    const pins = new Map();
+    const computerId = () => registry.launchContext(ctx).computer?.id;
+    const sync = () => {
+        const apps = appRecords(computerId()).filter(r => r.state === 'installed').map(r => ({
+            id: storeAppKey(r.appId), name: r.manifest.name, icon: registry.getApp('app-store').icon, installedAppId: r.appId,
+        }));
+        const byId = new Map(apps.map(app => [app.id, app]));
+        // A menu captures its items at open time. Discard it if one of
+        // those launch targets has changed or disappeared in another tab.
+        if (start_menu && (pins.size !== byId.size || [...pins].some(([id, el]) => byId.get(id)?.name !== el.title))) {
+            close_start_menu();
+        }
+        for (const [id, el] of pins) {
+            if (byId.get(id)?.name === el.title) continue;
+            el.remove();
+            pins.delete(id);
+        }
+        for (const app of apps) {
+            if (!pins.has(app.id)) pins.set(app.id, pinApp(app, ctx));
+        }
+        current_apps = [...builtins, ...apps];
+    };
+    const reload = () => {
+        const id = computerId();
+        sync();
+        if (id) void refreshAppRecords(id).catch(() => {}); // The store reports read errors and permits retry.
+    };
+    const checkCheckpoint = async () => {
+        document.querySelector('.ezil-checkpoint-warning')?.remove();
+        const id = computerId();
+        if (!id) return;
+        const result = await trpc.query('apps.persistenceWarning', { computerId: id });
+        if (options.signal.aborted || computerId() !== id || !result.ok || !result.data?.tooLarge) return;
+        const notice = document.createElement('aside');
+        notice.className = 'ezil-checkpoint-warning';
+        notice.setAttribute('role', 'status');
+        notice.textContent = 'The last system checkpoint exceeded its 512 MiB size limit or its file-count limit. Changes outside your workspace may be missing.';
+        const dismiss = document.createElement('button');
+        dismiss.type = 'button';
+        dismiss.textContent = 'Dismiss';
+        dismiss.onclick = () => notice.remove();
+        notice.appendChild(dismiss);
+        document.body.appendChild(notice);
+    };
+    window.addEventListener('ezil:app-records', e => {
+        if (e.detail.computerId === computerId()) sync();
+    }, options);
+    window.addEventListener('ezil:current-computer', () => {
+        close_start_menu();
+        reload();
+        void checkCheckpoint();
+    }, options);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) reload(); }, options);
+    reload();
+    void checkCheckpoint();
+}
+
 async function build (payload) {
     nativePersistence?.dispose(false); nativePersistence = null;
     const t0 = performance.now();
@@ -853,7 +938,7 @@ async function build (payload) {
     appHistory.install({
         win: window,
         payload,
-        getApps: () => current_apps,
+        getApps: () => apps,
         launch: registry.launch,
         launchContext: () => registry.launchContext(current_ctx),
     });
@@ -883,18 +968,7 @@ async function build (payload) {
     // the desktop. UIWindow sees the item already exists and just increments
     // its open-window count.
     for ( const app of apps.filter(a => a.pinned) ) {
-        const el_item = UITaskbarItem({
-            app: app.id,
-            name: app.name,
-            icon: app.icon,
-            keep_in_taskbar: true,
-            lock_keep_in_taskbar: true,
-            open_windows_count: 0,
-            // Returning anything other than `false` suppresses UITaskbarItem's
-            // built-in `showWindow()` — `launch` already restores an existing
-            // window and opens one otherwise.
-            onClick: () => { void registry.launch(app.id, registry.launchContext(ctx)); },
-        });
+        const el_item = pinApp(app, ctx);
         // 🔴 WARM ON INTENT — see `bind_warm_intent`'s doc comment and "LOGIN
         // NO LONGER WARMS" below. The dock icon is the far more common path to
         // opening Browser than the Start menu (`open_start_menu` binds the
@@ -902,6 +976,8 @@ async function build (payload) {
         // actually earn their head start on the ~22s cold boot.
         if ( app.id === 'desktop' ) bind_warm_intent(el_item, ctx, apps);
     }
+
+    watchInstalledApps(ctx, apps);
 
     // Bound ONCE, whatever happens afterwards: a rebuild that re-bound it
     // would open one Start menu per rebuild. It reads the current app list

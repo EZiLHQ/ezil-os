@@ -22,7 +22,7 @@ const CLIENT = join(import.meta.dir, 'client.ts');
 /** Procedure keys declared in one router file, e.g. `list: protectedProcedure`. */
 const proceduresIn = (file: string): string[] => {
     const src = readFileSync(join(ROUTERS, file), 'utf8');
-    return [...src.matchAll(/^\s{4}([a-zA-Z][\w]*):\s*(?:protectedProcedure|publicProcedure)/gm)].map((m) => m[1]!);
+    return [...src.matchAll(/^\s{4}([a-zA-Z][\w]*):\s*(?:protectedProcedure|publicProcedure|owner)\b/gm)].map((m) => m[1]!);
 };
 
 /** Every `'router.procedure'` string the client actually calls. */
@@ -37,6 +37,7 @@ const pathsCalledByClient = (): string[] => {
 
 const serverSurface = (): Set<string> => {
     const all = new Set<string>();
+    for (const p of proceduresIn('apps.ts')) all.add(`apps.${p}`);
     for (const p of proceduresIn('computer.ts')) all.add(`computer.${p}`);
     for (const p of proceduresIn('cloudflare-guacamole.ts')) all.add(`cloudflareGuacamole.${p}`);
     return all;
@@ -48,6 +49,8 @@ const serverSurface = (): Set<string> => {
  * desktop, and a third-party client has no coherent use for them.
  */
 const KNOWN_UNCOVERED: Record<string, string> = {
+    'apps.open': 'opens a window in the desktop shell',
+    'apps.persistenceWarning': 'a shell notification about the last system-layer checkpoint',
     'cloudflareGuacamole.confirmFrame': 'the shell confirming its own iframe painted',
     'cloudflareGuacamole.confirmDisplay': 'the shell confirming a stream is live',
     'cloudflareGuacamole.focusApp': 'foregrounds an app in the X session; drives the in-stream switcher',

@@ -1,5 +1,5 @@
-// EZiL-authored. The store browses the current shell's tools; it does not
-// create installation records or confer authority to run a repository.
+// EZiL-authored. Install records and launch authority belong to the server.
+import { appErrorMessage, appRecords, hasAppRecords, appRequest, refreshAppRecords, storeAppKey } from './installed.js';
 import UIWindow from '../../src/UI/UIWindow.js';
 
 const INFORMATION = {
@@ -40,57 +40,71 @@ const INFORMATION = {
     },
 };
 
-const RETICLE = {
-    id: 'reticle', name: 'Reticle', category: 'Development', included: false,
-    summary: 'Connect your development apps to Reticle.',
-    description: 'The planned Reticle integration will bring projects, connected sessions, and runs into a dedicated EZiL window backed by the Reticle daemon.',
-    requirements: 'Not available to install yet. The daemon and project connection workflow must be integrated and validated first.',
-    access: 'The planned integration will require an explicit connection to a selected project before changing its configuration.',
-    source: 'https://github.com/reticlehq/reticle',
-};
+const CATEGORIES = ['All apps', 'Linux apps', 'Productivity', 'Development', 'System'];
 
-const CATEGORIES = ['All apps', 'Productivity', 'Development', 'System'];
+function linuxApp (manifest, record) {
+    return {
+        id: storeAppKey(manifest.id), appId: manifest.id, name: manifest.name, category: 'Linux apps',
+        summary: `${manifest.publisher} · ${manifest.version}`, access: manifest.access,
+        requirements: `Linux x86_64 · ${Math.ceil(manifest.installedSize / (1024 * 1024))} MiB installed`,
+        source: manifest.sourceRepository, license: manifest.license, publisher: manifest.publisher,
+        reviewed: record?.reviewed ?? true, state: record?.state, error: record?.error,
+    };
+}
+
 const glyph = (path) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
 const SEARCH = glyph('<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>');
 const GRID = glyph('<rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/>');
 const LIBRARY = glyph('<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>');
 const ARROW = glyph('<path d="M5 12h14m-5-5 5 5-5 5"/>');
 
-function icon (app, extra = '') {
+function icon (app) {
     return app.icon
-        ? `<img class="ezil-store-icon ${extra}" src="${html_encode(app.icon)}" alt="" draggable="false">`
-        : `<span class="ezil-store-icon ezil-store-monogram ${extra}" aria-hidden="true">R</span>`;
+        ? `<img class="ezil-store-icon" src="${html_encode(app.icon)}" alt="" draggable="false">`
+        : `<span class="ezil-store-icon ezil-store-monogram" aria-hidden="true">${html_encode(app.name.charAt(0))}</span>`;
 }
 
 function badge (app) {
-    return `<span class="ezil-store-badge ${app.included ? '' : 'ezil-store-badge-planned'}">${app.included ? 'Included' : 'Planned'}</span>`;
+    const label = app.included ? 'Included' : app.reviewed ? 'Reviewed' : 'Unreviewed';
+    return `<span class="ezil-store-badge ${label === 'Unreviewed' ? 'ezil-store-badge-unreviewed' : ''}">${label}</span>`;
 }
 
-function openButton (app) {
-    return app.included
-        ? `<button type="button" class="ezil-store-open" data-action="open" data-id="${app.id}" aria-label="Open ${html_encode(app.name)}">Open</button>`
-        : '<span class="ezil-store-unavailable">Not available yet</span>';
+function primaryAction (app) {
+    const busy = app.state === 'installing' || app.state === 'removing';
+    const label = app.included || app.state === 'installed' ? 'Open'
+        : app.state === 'installing' ? 'Installing…' : app.state === 'removing' ? 'Removing…' : 'Install';
+    return `<button type="button" class="ezil-store-open" data-action="${label === 'Open' ? 'open' : 'install'}" data-id="${html_encode(app.id)}"
+        ${busy ? 'disabled' : ''} aria-label="${label} ${html_encode(app.name)}">${label}</button>`;
 }
 
 function card (app) {
-    return `<article class="ezil-store-card" data-catalog-app="${app.id}">
+    return `<article class="ezil-store-card" data-catalog-app="${html_encode(app.id)}">
         <div class="ezil-store-card-heading">${icon(app)}<div><h3>${html_encode(app.name)}</h3><span class="ezil-store-category">${app.category}</span></div>${badge(app)}</div>
-        <p>${html_encode(app.summary)}</p>
-        <div class="ezil-store-card-actions"><button type="button" class="ezil-store-details" data-action="details" data-id="${app.id}" aria-label="Details for ${html_encode(app.name)}">Details ${ARROW}</button>${openButton(app)}</div>
+        <p>${html_encode(app.summary)}${app.state === 'failed' ? `<br>Failed · ${html_encode(appErrorMessage(app.error || 'Installation failed.'))}` : ''}</p>
+        <div class="ezil-store-card-actions"><button type="button" class="ezil-store-details" data-action="details" data-id="${html_encode(app.id)}" aria-label="Details for ${html_encode(app.name)}">Details ${ARROW}</button>${primaryAction(app)}</div>
     </article>`;
 }
 
 /** Dependencies come from the registry so the store cannot bypass resolve(). */
 export async function openAppStoreWindow (ctx = {}) {
-    const catalog = Object.entries(INFORMATION).flatMap(([id, information]) => {
+    const included = Object.entries(INFORMATION).flatMap(([id, information]) => {
         const app = ctx.apps?.find(item => item.id === id);
         return app ? [{ ...information, id, name: app.name, icon: app.icon, included: true }] : [];
     });
-    catalog.push(RETICLE);
-    const included = catalog.filter(app => app.included);
+    const enabled = ctx.payload?.appsEnabled === true && ctx.desktopState?.provider !== 'native-macos';
+    const categories = enabled ? CATEGORIES : CATEGORIES.filter(category => category !== 'Linux apps');
+    const computer = () => ctx.currentComputer?.() ?? ctx.computer;
+    let manifests = [];
+    const catalog = () => {
+        const records = appRecords(computer()?.id);
+        const entries = new Map(manifests.map(m => [m.id, linuxApp(m)]));
+        for (const record of records) entries.set(record.appId, linuxApp(record.manifest, record));
+        return [...included, ...entries.values()];
+    };
     const state = { view: 'discover', category: 'All apps', query: '', detail: null };
     const events = new AbortController();
     let closed = false;
+    let poll;
     const width = Math.min(1080, window.innerWidth - 40);
     const height = Math.min(740, window.innerHeight - 100);
     const el = await UIWindow({
@@ -100,17 +114,17 @@ export async function openAppStoreWindow (ctx = {}) {
         is_resizable: true, is_maximized: false, has_head: true,
         single_instance: true, show_in_taskbar: true, is_droppable: false, selectable_body: true,
         window_class: 'ezil-store-window', body_css: { padding: '0', overflow: 'hidden' },
-        on_close: () => { closed = true; events.abort(); },
+        on_close: () => { closed = true; events.abort(); clearTimeout(poll); },
         body_content: `<div class="ezil-store"><div class="ezil-store-layout">
             <aside class="ezil-store-sidebar">
                 <div class="ezil-store-brand"><img src="${html_encode(ctx.icon ?? '')}" alt=""><span>App Store<small>EZiL-OS</small></span></div>
                 <nav aria-label="App Store"><button type="button" data-view="discover" aria-pressed="true">${GRID} Discover</button><button type="button" data-view="yours" aria-pressed="false">${LIBRARY} Your apps <span class="ezil-store-nav-count">${included.length}</span></button></nav>
-                <p class="ezil-store-sidebar-note">A home for your tools.<br><span>More possibilities ahead.</span></p>
+
             </aside>
             <div class="ezil-store-main">
                 <header class="ezil-store-toolbar"><label class="ezil-store-search">${SEARCH}<input type="search" aria-label="Search apps" placeholder="Search apps" maxlength="120" autocomplete="off" spellcheck="false"><button type="button" data-action="clear" aria-label="Clear search" hidden>×</button></label><span class="ezil-store-computer" title="${html_encode(ctx.computer?.name ?? 'Your computer')}">${LIBRARY}<span>${html_encode(ctx.computer?.name ?? 'Your computer')}</span></span></header>
+                <div class="ezil-store-status" role="status" aria-live="polite" hidden><span></span> <button type="button" data-action="retry" hidden>Retry</button></div>
                 <div class="ezil-store-content"></div>
-                <div class="ezil-store-status" role="status" aria-live="polite"></div>
             </div>
         </div></div>`,
     });
@@ -119,38 +133,91 @@ export async function openAppStoreWindow (ctx = {}) {
     const search = el.querySelector('input[type="search"]');
     const status = el.querySelector('.ezil-store-status');
     const pending = new Set();
+    let manifestUrl = ctx.manifestUrl || '';
+    let showUrl = !!manifestUrl;
+
+    let statusError = '', catalogError = '', actionError = '';
+    function showStatus () {
+        if (closed) return;
+        const text = [actionError, catalogError, statusError].filter(Boolean).join(' ');
+        status.querySelector('span').textContent = text;
+        status.querySelector('button').hidden = !(statusError || catalogError);
+        status.hidden = !text;
+    }
+    function message (text) {
+        actionError = text;
+        showStatus();
+    }
+
+    async function refresh () {
+        if (!enabled || closed) return;
+        const id = computer()?.id;
+        try {
+            await refreshAppRecords(id);
+        } catch (err) {
+            if (!closed && computer()?.id === id) {
+                statusError = 'Could not read installed apps. ' + appErrorMessage(err);
+                render();
+            }
+        }
+    }
+
+    function schedulePoll () {
+        clearTimeout(poll);
+        if (appRecords(computer()?.id).some(r => r.state === 'installing' || r.state === 'removing')) {
+            poll = setTimeout(async () => {
+                await refresh();
+                if (!closed) schedulePoll();
+            }, 2500);
+        }
+    }
 
     function render () {
         el.querySelectorAll('[data-view]').forEach(button => button.setAttribute('aria-pressed', String(button.dataset.view === state.view)));
         el.querySelector('[data-action="clear"]').hidden = !state.query;
-        status.textContent = '';
-        const app = catalog.find(item => item.id === state.detail);
+        showStatus();
+        const canChangeApps = hasAppRecords(computer()?.id) && !statusError;
+        const items = catalog();
+        el.querySelector('.ezil-store-nav-count').textContent = String(items.filter(a => a.included || a.state === 'installed').length);
+        const name = computer()?.name ?? 'Your computer';
+        const label = el.querySelector('.ezil-store-computer');
+        label.title = name;
+        label.querySelector('span').textContent = name;
+        const app = items.find(item => item.id === state.detail);
         if (app) {
             const needsSetup = app.computer && ctx.desktopState?.configured !== true && ctx.desktopState?.provider !== 'native-macos';
             content.innerHTML = `<button type="button" class="ezil-store-back" data-action="back">← Back to ${state.view === 'yours' ? 'your apps' : 'Discover'}</button>
                 <div class="ezil-store-detail-heading">${icon(app)}<div>${badge(app)}<h1 tabindex="-1">${html_encode(app.name)}</h1><p>${html_encode(app.summary)}</p></div></div>
-                <div class="ezil-store-detail-action">${openButton(app)}<span>${app.included ? 'Included with EZiL-OS' : 'Planned integration · Installation is not available'}</span></div>
+                <div class="ezil-store-detail-action">${primaryAction(app)}
+                    ${['installed', 'failed'].includes(app.state) ? `<button class="ezil-store-details" type="button" data-id="${html_encode(app.id)}" data-action="uninstall" aria-label="Uninstall ${html_encode(app.name)}">Uninstall</button>` : ''}
+                    <span>${app.included ? 'Included with EZiL-OS' : html_encode(app.state || 'Available to install')}</span></div>
+                ${app.error ? `<p class="ezil-store-notice">Failed · ${html_encode(appErrorMessage(app.error))}</p>` : ''}
                 ${needsSetup ? '<p class="ezil-store-notice">This computer needs to be connected before this app can run. Opening it will show the current setup status.</p>' : ''}
-                <dl class="ezil-store-facts"><div><dt>Category</dt><dd>${app.category}</dd></div><div><dt>${app.included ? 'Provided by' : 'Source'}</dt><dd>${app.included ? 'EZiL-OS' : 'reticlehq / reticle'}</dd></div><div><dt>Availability</dt><dd>${app.included ? 'Built-in tool' : 'Not released'}</dd></div></dl>
-                <section class="ezil-store-detail-section"><h2>About this app</h2><p>${html_encode(app.description)}</p></section>
+                <dl class="ezil-store-facts"><div><dt>Category</dt><dd>${app.category}</dd></div><div><dt>Publisher</dt><dd>${html_encode(app.publisher || 'EZiL-OS')}</dd></div><div><dt>${app.included ? 'Availability' : 'License'}</dt><dd>${html_encode(app.license || 'Built-in tool')}</dd></div></dl>
+                ${app.description ? `<section class="ezil-store-detail-section"><h2>About this app</h2><p>${html_encode(app.description)}</p></section>` : ''}
                 <section class="ezil-store-detail-section"><h2>What you need</h2><p>${html_encode(app.requirements)}</p></section>
                 <section class="ezil-store-detail-section"><h2>Access &amp; data</h2><p>${html_encode(app.access)}</p></section>
-                ${app.source ? `<a class="ezil-store-source" href="${app.source}" target="_blank" rel="noopener noreferrer">View source on GitHub ↗</a>` : ''}`;
+                ${app.source ? `<a class="ezil-store-source" href="${html_encode(app.source)}" target="_blank" rel="noopener noreferrer">View source repository ↗</a>` : ''}`;
         } else {
             const query = state.query.trim().toLocaleLowerCase();
-            const apps = catalog.filter(item => (state.view !== 'yours' || item.included)
+            const apps = items.filter(item => (state.view !== 'yours' || item.included || item.state)
                 && (state.category === 'All apps' || state.category === item.category)
                 && `${item.name} ${item.category} ${item.summary}`.toLocaleLowerCase().includes(query));
-            content.innerHTML = `<div class="ezil-store-page-heading"><h1 tabindex="-1">${state.view === 'yours' ? 'Your apps' : 'Discover'}</h1><p>${state.view === 'yours' ? 'The tools included with your EZiL computer.' : 'Find a little more possibility.'}</p></div>
-                ${state.view === 'discover' && !query && state.category === 'All apps' ? `<section class="ezil-store-hero"><div><span class="ezil-store-eyebrow">INCLUDED WITH EZiL-OS</span><h2>Good tools.<br>One place.</h2><p>Browse, build, and make it yours.</p><button type="button" data-action="yours">Explore your apps ${ARROW}</button></div><div class="ezil-store-hero-art" aria-hidden="true">${included.slice(0, 3).map(app => icon(app)).join('')}</div></section>` : ''}
-                <div class="ezil-store-categories" role="group" aria-label="App categories">${CATEGORIES.map(category => `<button type="button" data-category="${category}" aria-pressed="${category === state.category}">${category}</button>`).join('')}</div>
-                <div class="ezil-store-section-heading"><h2>${query ? 'Search results' : state.view === 'yours' ? 'Included apps' : 'Explore apps'}</h2><span role="status">${apps.length} ${apps.length === 1 ? 'app' : 'apps'}</span></div>
-                ${apps.length ? `<div class="ezil-store-grid">${apps.map(card).join('')}</div>` : `<div class="ezil-store-empty">${SEARCH}<h2>No apps found</h2><p>Try a different search or category.</p><button type="button" class="ezil-store-open" data-action="reset">Clear filters</button></div>`}
-                <p class="ezil-store-footer">More apps are on the way. Repository installations are not available yet.</p>`;
+            content.innerHTML = `<div class="ezil-store-page-heading"><h1 tabindex="-1">${state.view === 'yours' ? 'Your apps' : 'Discover'}</h1></div>
+                ${enabled && state.view === 'discover' ? `<details class="ezil-store-install-form" ${showUrl ? 'open' : ''}><summary>Install from URL</summary>
+                    <form><p>Unreviewed apps run on this computer and can access its files. Install only from a publisher you trust.</p>
+                    <label for="ezil-manifest-url">Manifest URL</label><input id="ezil-manifest-url" type="url" required placeholder="https://publisher.example/ezil-app.json" maxlength="2048" value="${html_encode(manifestUrl)}">
+                    <button type="submit" class="ezil-store-open" ${pending.has('url') || !canChangeApps ? 'disabled' : ''}>${pending.has('url') ? 'Installing…' : 'Install from URL'}</button></form></details>` : ''}
+                <div class="ezil-store-categories" role="group" aria-label="App categories">${categories.map(category => `<button type="button" data-category="${category}" aria-pressed="${category === state.category}">${category}</button>`).join('')}</div>
+                <div class="ezil-store-section-heading"><h2>${query ? 'Search results' : state.view === 'yours' ? 'Your library' : 'Explore apps'}</h2><span role="status">${apps.length} ${apps.length === 1 ? 'app' : 'apps'}</span></div>
+                ${apps.length ? `<div class="ezil-store-grid">${apps.map(card).join('')}</div>` : `<div class="ezil-store-empty">${SEARCH}<h2>No apps found</h2><p>Try a different search or category.</p><button type="button" class="ezil-store-open" data-action="reset">Clear filters</button></div>`}`;
         }
-        content.querySelectorAll('[data-action="open"]').forEach(button => {
-            button.disabled = pending.has(button.dataset.id);
-            if (button.disabled) button.textContent = 'Opening…';
+        content.querySelectorAll('[data-action="open"],[data-action="install"],[data-action="uninstall"]').forEach(button => {
+            if (!canChangeApps && button.dataset.id.startsWith('installed-')) button.disabled = true;
+            if (pending.has(button.dataset.id)) {
+                button.disabled = true;
+                button.textContent = { open: 'Opening…', install: 'Installing…', uninstall: 'Removing…' }[button.dataset.action];
+            }
         });
     }
 
@@ -194,7 +261,11 @@ export async function openAppStoreWindow (ctx = {}) {
             return;
         }
         switch (button.dataset.action) {
-            case 'yours': return changeView('yours');
+            case 'retry':
+                message('');
+                void load();
+                void refresh();
+                return;
             case 'back': return goBack();
             case 'clear':
             case 'reset':
@@ -203,26 +274,94 @@ export async function openAppStoreWindow (ctx = {}) {
             case 'details':
                 state.detail = button.dataset.id;
                 render(); content.scrollTop = 0; content.querySelector('h1')?.focus(); return;
+            case 'install':
+            case 'uninstall':
             case 'open': {
-                const app = catalog.find(item => item.id === button.dataset.id && item.included);
-                if (!app || pending.has(app.id)) return;
-                pending.add(app.id);
-                button.disabled = true; button.textContent = 'Opening…';
-                try {
-                    const opened = await ctx.launchApp(app.id);
-                    if (!opened && !app.opensExternally && !closed) status.textContent = `Could not open ${app.name}. Try opening it from the launcher.`;
-                } catch {
-                    if (!closed) status.textContent = `Could not open ${app.name}. Please try again.`;
-                } finally {
-                    pending.delete(app.id);
-                    if (!closed) content.querySelectorAll(`[data-action="open"][data-id="${app.id}"]`).forEach(item => {
-                        item.disabled = false; item.textContent = 'Open';
-                    });
-                }
+                const app = catalog().find(item => item.id === button.dataset.id);
+                if (app) await act(app, button.dataset.action);
+                break;
             }
         }
     }, { signal: events.signal });
 
+    async function act (app, action, url) {
+        const id = computer()?.id;
+        const key = url ? 'url' : app.id;
+        if (pending.has(key) || (!app?.included && (!hasAppRecords(id) || statusError))) return;
+        pending.add(key);
+        message('');
+        render();
+        try {
+            if (action === 'open') {
+                const result = await (app.included ? ctx.launchApp(app.id) : ctx.launchInstalled(app.appId));
+                if (!result && !app.opensExternally) throw new Error(`Could not open ${app.name}.`);
+            } else if (action === 'install') {
+                const record = await appRequest('install', { computerId: id, appIdOrManifestUrl: url || app.appId });
+                if (!closed && url && computer()?.id === id) {
+                    state.detail = storeAppKey(record.appId);
+                    manifestUrl = '';
+                }
+            } else {
+                await appRequest('uninstall', { computerId: id, appId: app.appId });
+            }
+        } catch (err) {
+            if (computer()?.id === id) message(appErrorMessage(err));
+        } finally {
+            if (action !== 'open') {
+                try { await refreshAppRecords(id); }
+                catch (err) { if (computer()?.id === id) statusError = 'Could not read installed apps. ' + appErrorMessage(err); }
+            }
+            pending.delete(key);
+            if (!closed) render();
+        }
+    }
+
+    function showLink (link) {
+        if (!link.manifestUrl) return;
+        manifestUrl = link.manifestUrl;
+        showUrl = true;
+        changeView('discover');
+    }
+    el._ezil_relaunch = showLink;
+    el.addEventListener('input', event => {
+        if (event.target.id === 'ezil-manifest-url') manifestUrl = event.target.value;
+    }, { signal: events.signal });
+    el.addEventListener('toggle', event => {
+        if (event.target.matches?.('.ezil-store-install-form')) showUrl = event.target.open;
+    }, { capture: true, signal: events.signal });
+    el.addEventListener('submit', event => {
+        if (!event.target.closest('.ezil-store-install-form')) return;
+        event.preventDefault();
+        const url = manifestUrl.trim();
+        if (!/^https:\/\//i.test(url)) return message('Enter an HTTPS manifest URL.');
+        showUrl = true;
+        void act(null, 'install', url);
+    }, { signal: events.signal });
+    window.addEventListener('ezil:app-records', e => {
+        if (computer()?.id === e.detail.computerId) {
+            statusError = '';
+            render();
+            schedulePoll();
+        }
+    }, { signal: events.signal });
+    window.addEventListener('ezil:current-computer', () => {
+        statusError = '';
+        message('');
+        changeView('discover');
+        void refresh();
+    }, { signal: events.signal });
+    async function load () {
+        if (!enabled) return;
+        try {
+            manifests = await appRequest('catalog');
+            catalogError = '';
+        } catch (err) {
+            catalogError = 'Could not load the catalog. ' + appErrorMessage(err);
+        }
+        if (!closed) render();
+    }
+    void load();
+    void refresh();
     render();
     return el;
 }

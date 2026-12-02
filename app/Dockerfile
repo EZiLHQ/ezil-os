@@ -18,6 +18,7 @@ COPY app/src ./src
 COPY app/public ./public
 COPY app/next.config.ts app/tsconfig.json app/postcss.config.mjs ./
 # boot-payload.ts imports contract.ts, which imports surfaces.ts (and back).
+COPY sdk/src/app-manifest.ts sdk/src/catalog.ts sdk/src/catalog.json sdk/src/ezil-app.schema.json /workspace/sdk/src/
 COPY native/src/contract.ts native/src/surfaces.ts /workspace/native/src/
 # Eager server env validation needs a DB URL during build. This inert local
 # placeholder is scoped to RUN; no runtime credential is baked into the image.

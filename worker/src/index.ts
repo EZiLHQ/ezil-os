@@ -1,3 +1,5 @@
+import { appPayloadKey, materializeApp, parseAppOperation, runAppCommand, storeAppError,
+  type AppAnswer, type AppOperation, type AppReference, type AppVerb } from './store-apps';
 import { openAwsStandaloneRepo } from './aws-repo-open';
 import { NATIVE_BODY_MAX_BYTES, deliverAwsNativeSession, readAwsNativeSessionStatus, readAwsNativeReadiness, callAwsNativeRuntime } from './aws-native-session';
 import { ACCEPTANCE_RESET_DELAY_MS } from './acceptance-config';
@@ -810,6 +812,10 @@ const PUBLIC_ERROR_CODES = [
   'ai_credential_signature_expired', 'ai_credential_signature_mismatch', 'ai_credential_signature_missing',
   'ai_credential_storage_failed', 'ai_proxy_not_configured', 'already_exists', 'already_imported',
   'already_migrated',
+  'apps_invalid_request', 'apps_unsupported_provider', 'apps_operation_failed', 'apps_storage_unavailable',
+  'apps_checksum_mismatch', 'apps_too_large', 'apps_invalid_artifact', 'apps_download_failed', 'apps_entry_missing',
+  'apps_not_installed', 'apps_preview_port_in_use', 'apps_launch_failed', 'apps_timeout', 'apps_version_conflict',
+  'apps_workspace_not_ready',
   'aws_desktop_config_refused', 'aws_desktop_failed', 'aws_desktop_starting', 'aws_desktop_unreachable',
   'aws_origin_starting', 'aws_origin_unavailable', 'aws_preview_auth_required', 'aws_routing_disabled',
   'bad_request', 'body_too_large', 'browser_response_too_large', 'browser_sidecar_disabled',
@@ -972,6 +978,7 @@ function deriveSandboxId(userId: string, scopeId?: string): string {
  * not a new transport.
  */
 interface EzilWorkspacePersistRpc {
+  storeApp(operation: AppOperation, claims: PreviewTokenV2Claims, origin: string): Promise<AppAnswer>;
   openBrowserUrl(body: string, deadline: number, sandboxId: string, cancelKey: string): Promise<Response>;
   browserOpenCapabilities(body: string, deadline: number, sandboxId: string, cancelKey: string): Promise<Response>;
   cancelBrowserOpen(cancelKey: string): Promise<void>;
@@ -1945,7 +1952,7 @@ async function ensureWorkspaceHydratedFromR2(
  *
  * - 'unsaved':   'stale' (another writer's head, or this container's own
  *                `sys-hydrated` record failed after its commit) and
- *                'not_restored' (the restore failed; nothing retries it). Both
+ *                'not_restored' (restore failed), or 'too_large'. These
  *                are PERMANENT for this container: waiting saves nothing and
  *                would bill forever, refusing DELETE, the reaper and computer
  *                delete. Never block; record "not saved".
@@ -1954,12 +1961,11 @@ async function ensureWorkspaceHydratedFromR2(
  *                (`SYSTEM_FINAL_MAX_RETRIES` / `SYSTEM_FINAL_MAX_WAIT_MS`),
  *                then proceed and record "not saved".
  * - 'clean':     everything else (ok, no_computer, no_baseline, no_manifest,
- *                too_large — permanent, committed layer authoritative — and
- *                migrated, fenced by C-7).
+ *                and migrated, fenced by C-7).
  */
 export type FinalSystemClass = 'clean' | 'unsaved' | 'retryable';
 function classifyFinalSystemCheckpoint(system: SystemFlushOutcome): FinalSystemClass {
-  if (system.skippedReason === 'stale' || system.skippedReason === 'not_restored') return 'unsaved';
+  if (system.skippedReason === 'stale' || system.skippedReason === 'not_restored' || system.skippedReason === 'too_large') return 'unsaved';
   if (system.skippedReason === 'busy' || system.skippedReason === 'failed') return 'retryable';
   return 'clean';
 }
@@ -2849,6 +2855,97 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
   async repoGrant(request: RepoGrantRequest, root: RepoOpenRoot, subject: string): Promise<RepoGrantAnswer> {
     return repoGrantWhenRunning(this.repoOpenDeps(), request, root, subject);
   }
+  /** These references belong to this computer across stop, DO eviction and
+   * container replacement. Application metadata in the OS DB drives the UI. */
+  private async storeAppReferences(): Promise<AppReference[]> {
+    if (!await this.ctx.storage.get('ezil:hasApps')) return [];
+    const records: AppReference[] = [];
+    let startAfter: string | undefined;
+    for (;;) {
+      const page = await this.ctx.storage.list<AppReference>({ prefix: 'ezil:app:', startAfter, limit: 32 });
+      records.push(...page.values());
+      if (page.size < 32) return records;
+      startAfter = [...page.keys()][page.size - 1];
+    }
+  }
+
+  private storeAppExec(): ReturnType<typeof ownSessionExec> {
+    const execute = ownSessionExec(this, () => 'ezil-app-' + crypto.randomUUID());
+    return async (command, options) => {
+      // Fetching/caching a large payload may have outlived the runtime. Check
+      // immediately before every SDK command, which could otherwise start it.
+      if (await this.ctx.storage.get(WORKSPACE_TERMINATED_KEY) || !this.containerIsRunning()) throw new Error('runtime_not_running');
+      return execute(command, options);
+    };
+  }
+
+  private installStoreApp(ref: AppReference, deadline: number) {
+    return materializeApp(this.storeAppExec(), this.env.SANDBOX_WORKSPACE_R2_BUCKET,
+      resolvePreviewSecrets(this.env)[0], ref, deadline);
+  }
+
+  private async restoreStoreApps(prefix: string) {
+    const deadline = Date.now() + 240_000;
+    for (const ref of await this.storeAppReferences()) {
+      if (!realR2KeyPrefix(prefix).startsWith(ref.claims.computerId + '/branches/')) continue;
+      try { await this.installStoreApp(ref, deadline); }
+      catch (error) { console.error('[apps] restore failed:', storeAppError(error)); }
+    }
+  }
+
+  async storeApp(operation: AppOperation, claims: PreviewTokenV2Claims, origin: string): Promise<AppAnswer> {
+    const deadline = Date.now() + 240_000;
+    const state = async () => {
+      const context = await this.ctx.storage.get<WorkspaceFlushContext>(WORKSPACE_FLUSH_CONTEXT_KEY);
+      if (context && !realR2KeyPrefix(context.prefix).startsWith(claims.computerId + '/branches/')) return null;
+      const refs = await this.storeAppReferences();
+      if (refs.some(r => r.claims.userId !== claims.userId || r.claims.computerId !== claims.computerId)) return null;
+      return { context, refs };
+    };
+    if (operation.verb === 'status') {
+      const current = await state();
+      if (!current) return { ok: false, error: 'hmac_v2_identity_mismatch' };
+      return { ok: true, apps: current.refs.map(({ manifest: m }) => ({
+        id: m.id, version: m.version, sha256: m.artifacts.x86_64.sha256,
+      })), tooLarge: Boolean(await this.ctx.storage.get(SYSTEM_TOO_LARGE_KEY))
+        || (await this.persistenceHealth()).systemChangesNotSaved?.reason === 'too_large' };
+    }
+    return this.withRuntimeMutation(() => this.withWorkspacePersistence(async (): Promise<AppAnswer> => {
+      const current = await state();
+      if (!current) return { ok: false, error: 'hmac_v2_identity_mismatch' };
+      if (!this.containerIsRunning() || await this.ctx.storage.get(WORKSPACE_TERMINATED_KEY)) return { ok: false, error: 'runtime_not_running' };
+      if (!current.context || !await this.ctx.storage.get(WORKSPACE_HYDRATED_KEY)) return { ok: false, error: 'apps_workspace_not_ready' };
+      if (await this.migrationStartBlocked()) return { ok: false, error: 'migrating' };
+      const appId = operation.verb === 'install' ? operation.manifest.id : operation.appId;
+      const existing = current.refs.find(r => r.manifest.id === appId);
+
+      this.renewActivityTimeout();
+      if (operation.verb === 'install') {
+        if (existing && JSON.stringify(existing.manifest) !== JSON.stringify(operation.manifest)) {
+          return { ok: false, error: 'apps_version_conflict' };
+        }
+        const ref = { claims, origin, manifest: operation.manifest };
+        await this.installStoreApp(ref, deadline);
+        if (!existing) await this.ctx.storage.put({ ['ezil:app:' + appId]: ref, 'ezil:hasApps': true });
+      } else if (operation.verb === 'uninstall') {
+        await runAppCommand(this.storeAppExec(), 'uninstall', appId, deadline);
+        await this.ctx.storage.transaction(async txn => {
+          await txn.delete('ezil:app:' + appId);
+          await txn.put('ezil:hasApps', current.refs.some(r => r.manifest.id !== appId));
+        });
+      } else {
+        if (!existing) return { ok: false, error: 'apps_not_installed' };
+        // Deployment URLs can change between image releases. Recover through
+        // this authenticated request's origin, then refresh the boot reference.
+        const refreshed = { ...existing, origin, claims };
+        await this.installStoreApp(refreshed, deadline);
+        if (existing.origin !== origin) await this.ctx.storage.put('ezil:app:' + appId, refreshed);
+        await runAppCommand(this.storeAppExec(), 'open', appId, deadline);
+      }
+      return { ok: true };
+    }));
+  }
+
   private repoOpenDeps() {
     return {
       running: () => this.withRuntimeMutation(async () =>
@@ -3016,6 +3113,7 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
           bootLog('system_hydrate', 'end', { status: system.ok ? 'ok' : 'error', phaseMs: Date.now() - systemStartedAt,
             detail: `restored=${system.restored},skippedImageScoped=${system.skippedImageScoped},conflicts=${system.conflicts}${system.skippedReason ? `,reason=${system.skippedReason}` : ''}${system.sameImage === false ? ',crossImage' : ''}` });
         }
+        if (result.detail !== 'already_hydrated') this.storeRestoreNeeded = true;
         // An already-hydrated container with a fresh checkpoint is ready as is:
         // the open is still activity, but a second ~3 s checkpoint is not needed.
         if (result.detail === 'already_hydrated' && this.freshReadinessCheckpoint()) {
@@ -3040,9 +3138,23 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
   /** Set by teardown so its final checkpoint also captures the system layer. */
   private systemFinalNext = false;
 
+  private storeRestoreNeeded = true;
+
   async baselineSystem(): Promise<boolean> {
     if (!this.containerIsRunning()) return false;
-    return baselineSystemLayer(this);
+    const result = await baselineSystemLayer(this);
+    // This hook runs after desktop readiness. A multi-gigabyte app restore
+    // must not consume the preview mint's deadline. Open can always retry it.
+    if (this.storeRestoreNeeded && await this.ctx.storage.get('ezil:hasApps')) {
+      this.storeRestoreNeeded = false;
+      this.ctx.waitUntil(this.withWorkspacePersistence(async () => {
+        const context = await this.ctx.storage.get<WorkspaceFlushContext>(WORKSPACE_FLUSH_CONTEXT_KEY);
+        if (context && this.containerIsRunning() && !await this.migrationStartBlocked()) {
+          await this.restoreStoreApps(context.prefix);
+        }
+      }).catch(() => { this.storeRestoreNeeded = true; }));
+    }
+    return result;
   }
 
   private async runWorkspaceFlush(trigger: 'alarm' | 'explicit', options?: { allowDefer?: boolean }): Promise<FlushOutcome> {
@@ -3712,6 +3824,7 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
         const outcome = await this.runWorkspaceFlush('explicit');
         if (outcome.skippedReason === 'too_large') return { ok: false as const, reason: 'workspace_too_large' };
         if (outcome.skippedReason === 'migrated') return { ok: false as const, reason: 'already_migrated' };
+        if (outcome.systemFinalReason === 'too_large') return { ok: false as const, reason: 'system_too_large' };
         if (!outcome.ok || outcome.systemCheckpointFailed || outcome.systemFinalReason) return { ok: false as const, reason: 'final_checkpoint_failed' };
       }
       // Only a recorded `false` proves the head is current. Unknown (a computer that last
@@ -7129,7 +7242,10 @@ async function probeAppPreviewStatus(sandbox: Sandbox<unknown>, env: Env) {
   }
 
   const nowS = Date.now() / 1000;
-  const decision = shouldTriggerDevserverRestart(rawPhase, phaseTimestampS, nowS, restartAttempts);
+  // When a foreground Store preview exits, re-enter the normal dev-server
+  // launcher on the next poll. It chooses the project or empty-workspace page.
+  const decision = shouldTriggerDevserverRestart(
+    devserverMode === 'store-app' && !portUp ? 'crashed' : rawPhase, phaseTimestampS, nowS, restartAttempts);
   if (decision.restart) {
     try {
       // start-devserver.sh backgrounds the actual install/launch and returns
@@ -7418,7 +7534,8 @@ async function preauthorizeV2(request: Request, env: Env, url: URL): Promise<Res
   if (url.search !== '') return json({ ok: false, error: 'hmac_v2_query_not_allowed' }, 401);
   let body: Uint8Array;
   try {
-    const read = await readBoundedBody(request, V2_MAX_BODY_BYTES);
+    const maxBytes = /^\/sandbox\/[^/]+\/apps\//.test(url.pathname) ? 32 * 1024 : V2_MAX_BODY_BYTES;
+    const read = await readBoundedBody(request, maxBytes);
     if (read === 'too_large') return json({ ok: false, error: 'request_too_large' }, 413);
     body = read;
   } catch {
@@ -8222,6 +8339,34 @@ const worker = {
         return json({ ok: false, error: 'twen_disabled' }, 404);
       }
       return handleTwen(request, env, decodeURIComponent(twenMatch[1]));
+    }
+
+    const appsMatch = path.match(/^\/sandbox\/([a-zA-Z0-9-]+)\/apps\/(install|uninstall|status|open|payload\/([0-9a-f]{64}))$/);
+    if (appsMatch && method === (appsMatch[3] ? 'GET' : 'POST')) {
+      const claims = verifiedV2Claims.get(request);
+      if (!claims) return json({ ok: false, error: 'hmac_v2_required' }, 401);
+      if (deriveSandboxId(claims.userId, claims.computerId) !== appsMatch[1]) {
+        return json({ ok: false, error: 'hmac_v2_identity_mismatch' }, 401);
+      }
+      if (claims.provider !== 'cloudflare') return json({ ok: false, error: 'apps_unsupported_provider' }, 409);
+      try {
+        // A download capability signs exactly one hash, GET path and computer.
+        if (appsMatch[3]) {
+          const object = await env.SANDBOX_WORKSPACE_R2_BUCKET?.get(appPayloadKey(appsMatch[3]));
+          if (!object) return json({ ok: false, error: 'apps_storage_unavailable' }, 404);
+          return new Response(object.body, { headers: {
+            'content-type': 'application/octet-stream', 'content-length': String(object.size), 'cache-control': 'private, no-store',
+          } });
+        }
+        const read = await readProjectFilesBody(request, 32 * 1024);
+        if (!read.ok) return read.response;
+        const operation = parseAppOperation(appsMatch[2] as AppVerb, read.body);
+        if (!operation) return json({ ok: false, error: 'apps_invalid_request' }, 400);
+        const answer = await openSandbox(env, claims.sandboxId).storeApp(operation, claims, url.origin);
+        return json(answer, answer.ok ? 200 : answer.error === 'hmac_v2_identity_mismatch' ? 401 : 409);
+      } catch (error) {
+        return json({ ok: false, error: publicErrorCode(storeAppError(error), 'apps_operation_failed') }, 502);
+      }
     }
 
     const repoOpenMatch = path.match(/^\/sandbox\/([^/]+)\/repo-open$/);

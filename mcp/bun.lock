@@ -16,7 +16,7 @@
     },
   },
   "packages": {
-    "@ezil-os/sdk": ["@ezil-os/sdk@file:../sdk", { "dependencies": { "superjson": "^2.2.1" }, "devDependencies": { "@types/bun": "^1.3.0", "typescript": "^5" } }],
+    "@ezil-os/sdk": ["@ezil-os/sdk@file:../sdk", { "dependencies": { "superjson": "^2.2.1" }, "devDependencies": { "@types/bun": "^1.3.0", "ajv": "8.20.0", "typescript": "^5" }, "bin": { "ezil-app": "./src/ezil-app.ts" } }],
 
     "@hono/node-server": ["@hono/node-server@2.1.1", "", { "peerDependencies": { "hono": "^4" } }, "sha512-ELuehkj5VCBdgEw9zs+ivkKwyzzUCSQuE96YmiPvn1ECBoZCczbFXJLeEGMTYjphP6gydh4pHMqEYPVMYUVgQg=="],
 

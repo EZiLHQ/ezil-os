@@ -30,7 +30,7 @@ async function check (name, run) {
     catch (error) { failed++; console.error(`FAIL ${name}: ${error.message}`); }
 }
 
-async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width = 1280, mobile = false, configured = true } = {}) {
+async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width = 1280, mobile = false, configured = true, checkpointWarning = false, installed = false, statusUnavailable = false, location = '/os' } = {}) {
     const page = await browser.newPage({
         viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile,
         ...(mobile ? { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1' } : {}),
@@ -38,12 +38,50 @@ async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width
     page.setDefaultTimeout(8000);
     page.on('pageerror', error => errors.push(error.message));
     const requests = [];
+    const manifest = {
+        id: 'sketch', name: 'Sketch', version: '1.0.0', publisher: 'Sketch authors',
+        license: 'MIT', kind: 'tarball', open: { mode: 'preview', port: 3002 },
+        sourceRepository: 'https://github.com/example/sketch', access: 'Reads and writes drawings.',
+        installedSize: 512 * 1024,
+    };
+    const server = { records: installed ? [{ appId: manifest.id, version: manifest.version, manifest, state: 'installed', reviewed: true, error: null }] : [],
+        error: null, hold: null, statusUnavailable };
+    const ok = (route, data) => route.fulfill({ json: { result: { data: { json: data } } } });
     await page.route('**/*', async route => {
         const url = new URL(route.request().url());
-        if (url.origin === origin && url.pathname === '/os') {
+        if (url.origin === origin && ['/os', '/app/app-store'].includes(url.pathname)) {
             return route.fulfill({ contentType: 'text/html', body: `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><style>${assets['bundle.min.css']}</style></head><body><div id="ezil-os-root"></div></body></html>` });
         }
-        requests.push({ path: url.pathname, method: route.request().method() });
+        const body = route.request().postDataJSON()?.json;
+        requests.push({ path: url.pathname, method: route.request().method(), body });
+        switch (url.pathname) {
+            case '/api/trpc/apps.catalog': return ok(route, [manifest]);
+            case '/api/trpc/apps.persistenceWarning': return ok(route, { tooLarge: checkpointWarning });
+            case '/api/trpc/apps.status':
+                if (server.statusUnavailable) return route.fulfill({ status: 503, json: { error: { json: { message: 'unavailable' } } } });
+                return ok(route, server.records);
+            case '/api/shell/desktop':
+                if (!['runtime_not_running', 'apps_workspace_not_ready'].includes(server.error)) break;
+                server.error = null;
+                return route.fulfill({ json: { ok: true, guacamoleUrl: origin + '/viewer' } });
+            case '/api/trpc/apps.open': return ok(route, manifest.open);
+            case '/api/trpc/apps.install': {
+                const reviewed = body.appIdOrManifestUrl === manifest.id;
+                const m = reviewed ? manifest : { ...manifest, id: 'private-sketch', name: 'My Sketch' };
+                const record = { appId: m.id, manifest: m, version: m.version, reviewed, state: 'installing', error: null };
+                server.records = [record];
+                if (server.hold) await server.hold;
+                if (server.error) {
+                    Object.assign(record, { state: 'failed', error: server.error });
+                    return route.fulfill({ status: 400, json: { error: { json: { message: record.error, data: { code: 'BAD_REQUEST' } } } } });
+                }
+                record.state = 'installed';
+                return ok(route, record);
+            }
+            case '/api/trpc/apps.uninstall':
+                server.records = [];
+                return ok(route, { ok: true });
+        }
         if (url.pathname.startsWith('/api/trpc/computer.list')) {
             return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ result: { data: { json: [] } } }) });
         }
@@ -51,45 +89,53 @@ async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width
         // Unexpected provider calls fail instead of fabricating a ready app.
         return route.fulfill({ status: 503, contentType: 'application/json', body: '{"ok":false,"errorCode":"not_configured"}' });
     });
-    await page.goto(`${origin}/os`);
+    await page.goto(`${origin}${location}`);
     await page.evaluate(payload => { window.__EZIL_BOOT__ = payload; }, {
         user: { id: 'store-test-user', email: 'test@ezil.test' },
         computer: { id: 'store-test-computer', name, slot: 1, createdAt: '2026-09-23T00:00:00.000Z', isNew: false },
-        apps, desktopState: { provider: 'cloudflare-guacamole', configured, hasHmacSecret: configured, status: 'idle', endpoints: {} },
+        apps, appsEnabled: true, desktopState: { provider: 'cloudflare-guacamole', configured, hasHmacSecret: configured, status: 'idle', endpoints: {} },
     });
     await page.addScriptTag({ content: assets['icons.js'] });
     await page.addScriptTag({ content: assets['bundle.min.js'] });
     await page.locator('.taskbar-item[data-app="app-store"]').waitFor();
-    return { page, requests, store: page.locator('.window[data-app="app-store"]') };
+    return { page, requests, server, store: page.locator('.window[data-app="app-store"]') };
 }
 
 try {
-    const { page, store, requests } = await boot();
+    const { page, store, requests } = await boot({ checkpointWarning: true });
     const dock = page.locator('.taskbar-item[data-app="app-store"]');
     await check('login exposes the pinned store without opening any application', async () => {
         assert.equal(await page.locator('.window').count(), 0);
         assert.equal(await dock.getAttribute('title'), 'App Store');
+    });
+    await check('an oversized checkpoint has a dismissible notice on the desktop', async () => {
+        const warning = page.locator('.ezil-checkpoint-warning');
+        await warning.waitFor();
+        assert.match(await warning.innerText(), /512 MiB.*outside your workspace/);
+        await warning.getByRole('button', { name: 'Dismiss' }).click();
+        assert.equal(await warning.count(), 0);
     });
     await dock.click();
     await store.getByRole('heading', { name: 'Discover', exact: true }).waitFor();
     await check('dock opens a real catalog; repeated launch keeps one window', async () => {
         await dock.click();
         assert.equal(await store.count(), 1);
+        await store.locator('[data-catalog-app="installed-sketch"]').waitFor();
         assert.equal(await store.locator('[data-catalog-app]').count(), 5);
     });
-    await check('search finds Reticle and its details honestly show no install or open action', async () => {
-        await store.getByRole('searchbox', { name: 'Search apps' }).fill('RETICLE');
-        assert.deepEqual(await store.locator('[data-catalog-app]').evaluateAll(items => items.map(item => item.dataset.catalogApp)), ['reticle']);
-        await store.getByRole('button', { name: 'Details for Reticle' }).click();
-        assert.equal(await store.getByRole('heading', { name: 'Reticle', exact: true }).count(), 1);
-        assert.equal(await store.getByRole('button', { name: /^(Install|Open) Reticle$/ }).count(), 0);
-        assert.match(await store.innerText(), /Not released/);
-        const source = store.getByRole('link', { name: 'View source on GitHub' });
-        assert.equal(await source.getAttribute('href'), 'https://github.com/reticlehq/reticle');
+    await check('search finds the reviewed catalog manifest and shows its install action', async () => {
+        await store.getByRole('searchbox', { name: 'Search apps' }).fill('SKETCH');
+        assert.deepEqual(await store.locator('[data-catalog-app]').evaluateAll(items => items.map(item => item.dataset.catalogApp)), ['installed-sketch']);
+        await store.getByRole('button', { name: 'Details for Sketch' }).click();
+        assert.equal(await store.getByRole('heading', { name: 'Sketch', exact: true }).count(), 1);
+        assert.equal(await store.getByRole('button', { name: 'Install Sketch', exact: true }).count(), 1);
+        assert.match(await store.innerText(), /Reads and writes drawings/);
+        const source = store.getByRole('link', { name: 'View source repository' });
+        assert.equal(await source.getAttribute('href'), 'https://github.com/example/sketch');
         assert.equal(await source.getAttribute('rel'), 'noopener noreferrer');
         await store.getByRole('button', { name: 'Back to Discover' }).click();
-        assert.equal(await store.getByRole('searchbox').inputValue(), 'RETICLE');
-        assert.equal(await store.getByRole('button', { name: 'Details for Reticle' }).evaluate(button => button === document.activeElement), true);
+        assert.equal(await store.getByRole('searchbox').inputValue(), 'SKETCH');
+        assert.equal(await store.getByRole('button', { name: 'Details for Sketch' }).evaluate(button => button === document.activeElement), true);
     });
     await check('empty search has a working recovery action', async () => {
         await store.getByRole('searchbox').fill('<script>missing</script>');
@@ -100,13 +146,14 @@ try {
     });
     await check('categories and Your apps exclude unrelated or unreleased apps', async () => {
         await store.getByRole('button', { name: 'Development', exact: true }).click();
-        assert.deepEqual(await store.locator('[data-catalog-app]').evaluateAll(items => items.map(item => item.dataset.catalogApp)), ['code', 'preview', 'reticle']);
+        assert.deepEqual(await store.locator('[data-catalog-app]').evaluateAll(items => items.map(item => item.dataset.catalogApp)), ['code', 'preview']);
         await store.getByRole('button', { name: 'Your apps 4', exact: true }).click();
         assert.equal(await store.locator('[data-catalog-app]').count(), 4);
-        assert.equal(await store.locator('[data-catalog-app="reticle"]').count(), 0);
+        assert.equal(await store.locator('[data-catalog-app="installed-sketch"]').count(), 0);
     });
     await check('browsing the store does not start a computer or install anything', async () => {
-        assert.deepEqual(requests.filter(request => request.path.startsWith('/api/') && !request.path.startsWith('/api/telemetry')), []);
+        assert.deepEqual(requests.filter(request => request.path.startsWith('/api/') && !request.path.startsWith('/api/telemetry')
+            && !(request.method === 'GET' && ['/api/trpc/apps.catalog', '/api/trpc/apps.status', '/api/trpc/apps.persistenceWarning'].includes(request.path))), []);
         assert.deepEqual(await page.locator('.window').evaluateAll(items => items.map(item => item.dataset.app)), ['app-store']);
     });
     await check('Open launches the actual Settings window', async () => {
@@ -155,8 +202,120 @@ try {
             assert.equal(geometry.fits, true);
             assert.ok(geometry.left >= -1 && geometry.right <= geometry.viewport + 1);
         });
+        if (width !== 700) await check(`catalog install lifecycle at ${width}px`, async () => {
+            const { page, store, server } = responsive;
+            await store.getByRole('button', { name: 'Discover', exact: true }).click();
+            await store.getByRole('button', { name: 'Details for Sketch' }).click();
+            server.error = 'apps_checksum_mismatch';
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).click();
+            await store.locator('.ezil-store-notice').filter({ hasText: 'apps_checksum_mismatch' }).waitFor();
+            server.error = null;
+            let release;
+            server.hold = new Promise(resolve => { release = resolve; });
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).click();
+            await store.getByText('Installing…', { exact: true }).waitFor();
+            release();
+            await store.getByRole('button', { name: 'Open Sketch' }).waitFor();
+            const pin = page.locator('.taskbar-item[data-app="installed-sketch"]');
+            await pin.waitFor({ state: 'attached' });
+            await store.getByRole('button', { name: 'Your apps 5' }).click();
+            await store.locator('[data-catalog-app="installed-sketch"]').waitFor();
+            if (!mobile) {
+                await page.locator('[title="Start"]').click();
+                await page.locator('.context-menu .contextmenu-label').filter({ hasText: /^Sketch$/ }).click();
+                const preview = page.locator('.window[data-app="preview"]');
+                await preview.waitFor();
+                assert.deepEqual(responsive.requests.find(request => request.path === '/api/trpc/apps.open').body,
+                    { computerId: 'store-test-computer', appId: 'sketch' });
+                await preview.getByRole('button', { name: 'Close', exact: true }).click();
+            }
+            await store.getByRole('button', { name: 'Details for Sketch' }).click();
+            await store.getByRole('button', { name: 'Uninstall Sketch' }).click();
+            await pin.waitFor({ state: 'detached' });
+            await store.getByRole('button', { name: 'Your apps 4' }).click();
+            assert.equal(await store.locator('[data-catalog-app="installed-sketch"]').count(), 0);
+        });
         await responsive.page.close();
     }
+    await check('the store waits for authoritative status and recovers with Retry', async () => {
+        const { page, store, server, requests } = await boot({ installed: true, statusUnavailable: true });
+        try {
+            await page.locator('.taskbar-item[data-app="app-store"]').click();
+            await store.getByRole('button', { name: 'Retry', exact: true }).waitFor();
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).waitFor();
+            assert.equal(await store.getByRole('button', { name: 'Install Sketch', exact: true }).isDisabled(), true);
+            server.statusUnavailable = false;
+            await store.getByRole('button', { name: 'Retry', exact: true }).click();
+            await store.getByRole('button', { name: 'Open Sketch', exact: true }).waitFor();
+            assert.equal(requests.some(request => request.path === '/api/trpc/apps.install'), false);
+        } finally { await page.close(); }
+    });
+    await check('a fresh shell restores installed dock and launcher entries from the computer’s records', async () => {
+        const { page, requests } = await boot({ installed: true });
+        try {
+            await page.locator('.taskbar-item[data-app="installed-sketch"]').waitFor();
+            await page.locator('[title="Start"]').click();
+            await page.locator('.context-menu .contextmenu-label').filter({ hasText: /^Sketch$/ }).waitFor();
+            assert.equal(requests.some(request => request.path === '/api/trpc/apps.open'), false);
+        } finally { await page.close(); }
+    });
+    for (const reason of ['runtime_not_running', 'apps_workspace_not_ready']) {
+        await check(`Install resumes after desktop admission for ${reason}`, async () => {
+            const { page, store, server, requests } = await boot();
+            try {
+                server.error = reason;
+                await page.locator('.taskbar-item[data-app="app-store"]').click();
+                await store.getByRole('button', { name: 'Install Sketch', exact: true }).click();
+                await store.getByRole('button', { name: 'Open Sketch', exact: true }).waitFor();
+                const actions = requests.map(r => r.path).filter(p => p === '/api/trpc/apps.install' || p === '/api/shell/desktop');
+                assert.deepEqual(actions, ['/api/trpc/apps.install', '/api/shell/desktop', '/api/trpc/apps.install']);
+            } finally { await page.close(); }
+        });
+    }
+    await check('an unsupported provider returns its named refusal in the store', async () => {
+        const { page, store, server } = await boot();
+        try {
+            server.error = 'apps_unsupported_provider';
+            await page.locator('.taskbar-item[data-app="app-store"]').click();
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).click();
+            await store.locator('.ezil-store-status').filter({ hasText: 'apps_unsupported_provider' }).waitFor();
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).waitFor();
+            assert.equal(await page.locator('.taskbar-item[data-app="installed-sketch"]').count(), 0);
+        } finally { await page.close(); }
+    });
+    await check('a publisher link prefills the Unreviewed form and waits for Install', async () => {
+        const url = 'https://publisher.example/releases/1.0.0/ezil-app.json';
+        const { page, store, requests } = await boot({ location: `/app/app-store?manifest=${encodeURIComponent(url)}` });
+        try {
+            const input = store.getByLabel('Manifest URL');
+            await input.waitFor();
+            assert.equal(await input.inputValue(), url);
+            assert.match(await store.innerText(), /Unreviewed apps/);
+            assert.equal(requests.some(request => request.path === '/api/trpc/apps.install'), false);
+            await store.getByRole('button', { name: 'Install from URL' }).click();
+            await store.getByRole('heading', { name: 'My Sketch' }).waitFor();
+            assert.match(await store.innerText(), /Unreviewed/);
+            assert.deepEqual(requests.find(request => request.path === '/api/trpc/apps.install').body,
+                { computerId: 'store-test-computer', appIdOrManifestUrl: url });
+        } finally {
+            await page.close();
+        }
+    });
+    await check('a failed self-hosted install can retry from the computer’s saved pin', async () => {
+        const url = 'https://publisher.example/releases/1.0.0/ezil-app.json';
+        const { page, store, requests, server } = await boot({ location: `/app/app-store?manifest=${encodeURIComponent(url)}` });
+        try {
+            server.error = 'apps_download_failed';
+            await store.getByRole('button', { name: 'Install from URL' }).click();
+            await store.getByRole('button', { name: 'Details for My Sketch' }).click();
+            await store.locator('.ezil-store-notice').filter({ hasText: 'apps_download_failed' }).waitFor();
+            server.error = null;
+            await store.getByRole('button', { name: 'Install My Sketch', exact: true }).click();
+            await store.getByRole('button', { name: 'Open My Sketch', exact: true }).waitFor();
+            assert.deepEqual(requests.filter(r => r.path === '/api/trpc/apps.install').map(r => r.body.appIdOrManifestUrl),
+                [url, 'private-sketch']);
+        } finally { await page.close(); }
+    });
     await check('no uncaught browser errors', () => assert.deepEqual(errors, []));
 } catch (error) {
     failed++;

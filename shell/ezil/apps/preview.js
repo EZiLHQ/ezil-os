@@ -523,6 +523,10 @@ export async function openPreviewWindow (ctx = {}) {
     };
     window.addEventListener('ezil:teardown', dispose);
 
+    // Opening a different app can replace the server behind the Preview port.
+    el_window._ezil_relaunch = next => {
+        if (next.installedAppId && !disposed) void start_boot();
+    };
     void start_boot();
     return el_window;
 }

@@ -54,6 +54,7 @@ ROOTS = ['/usr', '/etc', '/opt', '/var/lib/dpkg', '/var/lib/apt', '/root', '/hom
 # the receiving image, even when its package-set image id has not changed.
 # Keep this list to fixed managed files: user extensions and installs survive.
 MANAGED_CODE_FILES = [
+    '/usr/local/bin/ezil-app-install',
     '/usr/lib/code-server/lib/vscode/extensions/ezil.ezil-models/dist/extension.js',
     '/usr/lib/code-server/lib/vscode/extensions/copilot/dist/extension.js',
     '/usr/lib/code-server/lib/vscode/out/vs/code/browser/workbench/workbench.js',
@@ -62,6 +63,8 @@ MANAGED_CODE_FILES = [
 # Caches, logs, per-boot platform files and anything credential-like the
 # platform writes at boot. Persisting browser logins is a separate decision.
 EXCLUDE = MANAGED_CODE_FILES + [
+    # Rebuilt from this computer's pinned App Store references on boot.
+    '/opt/ezil-apps',
     # Baked identity and inventories belong to the receiving image, never the user's layer.
     '/etc/ezil-image-id', IMAGE_MANIFEST, '/etc/ezil-image-apt-manual.txt', '/etc/ezil-image-npm-global.txt',
     STATE, '/var/lib/apt/lists', '/var/lib/dpkg/lock', '/var/lib/dpkg/lock-frontend', '/var/lib/apt/lists/lock',
@@ -82,7 +85,7 @@ work = p['work']
 assert os.path.dirname(work) == '/tmp' and os.path.basename(work).startswith('ezil-system-'), 'invalid staging path'
 
 def excluded(path):
-    return os.path.basename(path) in EXCLUDE_NAMES or any(path == e or path.startswith(e + '/') for e in EXCLUDE)
+    return path.startswith('/usr/local/share/applications/ezil-store-') or os.path.basename(path) in EXCLUDE_NAMES or any(path == e or path.startswith(e + '/') for e in EXCLUDE)
 
 def managed_code_restore_path(path):
     # Resolve ancestors, not the final component: replacing or unlinking an

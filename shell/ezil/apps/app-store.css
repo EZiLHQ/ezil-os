@@ -18,8 +18,6 @@
 .ezil-store-sidebar nav button:hover { background: #ffffff08; }
 .ezil-store-sidebar nav button[aria-pressed="true"] { background: rgba(var(--ezil-accent-rgb, 0, 173, 181), 0.1); color: var(--ezil-accent, #8be1df); }
 .ezil-store-nav-count { margin-left: auto; font-size: 11px; color: #a1aaa8; }
-.ezil-store-sidebar-note { margin: auto 6px 0; padding-top: 24px; color: #b3bcba; font-size: 11px; line-height: 1.8; }
-.ezil-store-sidebar-note span { color: #858f8d; }
 .ezil-store-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .ezil-store-toolbar { display: flex; align-items: center; gap: 24px; min-height: 66px; padding: 14px 28px; border-bottom: 1px solid #ffffff0d; }
 .ezil-store-search { display: flex; align-items: center; gap: 9px; width: 310px; max-width: 100%; min-width: 0; padding: 0 10px; border: 1px solid #ffffff16; border-radius: 7px; color: #9aa5a2; background: #1f2221; }
@@ -32,21 +30,7 @@
 .ezil-store-computer span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ezil-store-content { flex: 1; min-height: 0; overflow: auto; padding: 27px 28px 20px; overscroll-behavior: contain; scrollbar-color: #515956 transparent; scrollbar-width: thin; }
 .ezil-store-page-heading h1 { margin: 0; font-size: 25px; font-weight: 600; letter-spacing: -.6px; }
-.ezil-store-page-heading p { margin: 7px 0 21px; color: #a0aaa7; font-size: 12px; }
-.ezil-store-hero { position: relative; display: flex; align-items: center; justify-content: space-between; min-height: 180px; overflow: hidden; padding: 20px 26px; border: 1px solid #73cbb51e; border-radius: 12px; background: radial-gradient(ellipse at 84% 35%, #255c534f, transparent 67%), linear-gradient(115deg, #203c37, #1c2827); }
-.ezil-store-eyebrow { color: #a7d8c8; font-size: 9px; letter-spacing: .1em; font-weight: 600; }
-.ezil-store-hero h2 { margin: 11px 0 8px; color: #eef6f0; font-size: 33px; line-height: 1.12; letter-spacing: -1px; font-weight: 500; }
-.ezil-store-hero p { margin: 0 0 15px; color: #adcbc1; font-size: 12px; }
-.ezil-store-hero button { display: inline-flex; align-items: center; gap: 9px; padding: 0; border: 0; background: transparent; color: #d3efde; font-size: 11px; font-weight: 600; }
-.ezil-store-hero button svg { width: 15px; height: 15px; }
-.ezil-store-hero-art { position: relative; width: 200px; height: 140px; flex-shrink: 0; margin-right: 6px; }
-.ezil-store-hero-art::before, .ezil-store-hero-art::after { content: ''; position: absolute; inset: 8px -15px; border: 1px solid #b5dcc512; border-radius: 50%; transform: rotate(-30deg); }
-.ezil-store-hero-art::after { inset: -30px -30px; }
 .ezil-store-icon { display: block; width: 42px; height: 42px; flex-shrink: 0; border-radius: 10px; }
-.ezil-store-hero-art .ezil-store-icon { position: absolute; width: 68px; height: 68px; box-shadow: 0 12px 20px #0005; z-index: 1; }
-.ezil-store-hero-art .ezil-store-icon:nth-child(1) { left: 58px; top: 6px; transform: rotate(-10deg); }
-.ezil-store-hero-art .ezil-store-icon:nth-child(2) { left: 9px; top: 83px; transform: rotate(-15deg); }
-.ezil-store-hero-art .ezil-store-icon:nth-child(3) { left: 114px; top: 73px; transform: rotate(12deg); }
 .ezil-store-monogram { display: grid; place-items: center; background: #e0e8df; color: #26372e; font-size: 23px; font-weight: 600; }
 .ezil-store-categories { display: flex; flex-wrap: wrap; gap: 6px; margin: 23px 0 20px; }
 .ezil-store-categories button { padding: 7px 12px; border: 1px solid transparent; border-radius: 18px; color: #aeb7b4; background: transparent; font-size: 11px; }
@@ -64,7 +48,7 @@
 .ezil-store-category { color: #9fa9a5; font-size: 10px; }
 .ezil-store-badge { display: inline-block; color: #9cafaa; font-size: 9px; font-weight: 500; white-space: nowrap; }
 .ezil-store-card-heading > .ezil-store-badge { margin-left: auto; align-self: flex-start; padding-top: 3px; }
-.ezil-store-badge-planned { padding: 3px 6px; border-radius: 4px; background: #cfae6517; color: #d7bb86; }
+.ezil-store-badge-unreviewed { padding: 3px 6px; border-radius: 4px; background: #cfae6517; color: #d7bb86; }
 .ezil-store-card p { flex: 1; margin: 15px 0 18px; color: #b0b9b5; font-size: 12px; line-height: 1.65; }
 .ezil-store-card-actions { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .ezil-store-details { display: inline-flex; align-items: center; gap: 5px; padding: 6px 0; border: 0; background: transparent; color: #aebbb5; font-size: 11px !important; }
@@ -72,10 +56,8 @@
 .ezil-store-details:hover { color: #e4f7ee; }
 .ezil-store-open { min-width: 63px; padding: 7px 15px; border: 1px solid #7ce0d333; border-radius: 16px; background: #4cbbb920; color: #8ee3d8; font-size: 11px !important; font-weight: 600 !important; }
 .ezil-store-open:hover { border-color: #7ce0d377; background: #4cbbb937; }
-.ezil-store-unavailable { color: #a5aaa1; font-size: 10px; }
-.ezil-store-footer { margin: 24px 0 0; padding-top: 15px; border-top: 1px solid #ffffff0c; color: #96a19b; font-size: 11px; line-height: 1.7; }
 .ezil-store-status { flex-shrink: 0; padding: 10px 28px; color: #e4bf90; background: #332a20; font-size: 12px; line-height: 1.5; }
-.ezil-store-status:empty { display: none; }
+.ezil-store-status[hidden] { display: none; }
 .ezil-store-empty { padding: 30px 15px; text-align: center; }
 .ezil-store-empty > svg { width: 28px; height: 28px; color: #9dafaa; }
 .ezil-store-empty h2 { margin: 15px 0 8px; font-size: 17px; }
@@ -88,7 +70,6 @@
 .ezil-store-detail-action { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; margin: 25px 0; }
 .ezil-store-detail-action > span { color: #a8b3ac; font-size: 11px; }
 .ezil-store-detail-action .ezil-store-open { min-width: 100px; }
-.ezil-store-detail-action .ezil-store-unavailable { padding: 8px 12px; border: 1px solid #ffffff1c; border-radius: 16px; }
 .ezil-store-notice { padding: 13px 15px; border: 1px solid #d7bb8624; border-radius: 7px; color: #d7c6a2; background: #cfae650a; font-size: 12px; line-height: 1.6; }
 .ezil-store-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding: 20px 0; margin: 0 0 24px; border-top: 1px solid #ffffff12; border-bottom: 1px solid #ffffff12; }
 .ezil-store-facts dt { margin-bottom: 7px; color: #98a49c; font-size: 11px; }
@@ -103,7 +84,7 @@
     .ezil-store-sidebar { flex-direction: row; align-items: center; padding: 9px 20px; border-right: 0; border-bottom: 1px solid #ffffff0d; }
     .ezil-store-brand { padding: 0; margin-right: auto; font-size: 12px; }
     .ezil-store-brand img { width: 28px; height: 28px; }
-    .ezil-store-brand small, .ezil-store-sidebar-note { display: none; }
+    .ezil-store-brand small { display: none; }
     .ezil-store-sidebar nav { display: flex; gap: 4px; }
     .ezil-store-sidebar nav button { padding: 9px 11px; font-size: 12px; }
     .ezil-store-sidebar nav svg { width: 15px; height: 15px; }
@@ -119,13 +100,6 @@
     .ezil-store-search { width: 100%; }
     .ezil-store-content { padding: 22px 18px; }
     .ezil-store-page-heading h1 { font-size: 23px; }
-    .ezil-store-hero { min-height: 185px; padding: 22px; }
-    .ezil-store-hero h2 { font-size: 31px; }
-    .ezil-store-hero-art { width: 100px; margin-right: -8px; }
-    .ezil-store-hero-art .ezil-store-icon { width: 43px; height: 43px; }
-    .ezil-store-hero-art .ezil-store-icon:nth-child(1) { left: 32px; top: 25px; }
-    .ezil-store-hero-art .ezil-store-icon:nth-child(2) { left: 1px; top: 89px; }
-    .ezil-store-hero-art .ezil-store-icon:nth-child(3) { left: 58px; top: 100px; }
     .ezil-store-grid { grid-template-columns: minmax(0, 1fr); }
     .ezil-store-categories { gap: 3px; }
     .ezil-store-categories button { padding: 7px 9px; }
@@ -136,3 +110,10 @@
     .ezil-store-facts { gap: 10px; }
 }
 @media (prefers-reduced-motion: reduce) { .ezil-store-card { transition: none; } }
+.ezil-store-install-form { margin: 16px 0 24px; padding: 14px; border: 1px solid #ffffff16; border-radius: 8px; }
+.ezil-store-install-form label { display: block; margin: 0 0 8px; font-weight: 600; }
+.ezil-store-install-form p { color: #b0b9b5; font-size: 12px; }
+.ezil-store-install-form input { width: min(100%, 350px); min-width: 0; margin: 0 8px 8px 0; padding: 7px; border: 1px solid #ffffff28; background: #1f2221; color: inherit; }
+.ezil-store-card, .ezil-store-status, .ezil-store-detail-heading { overflow-wrap: anywhere; }
+.ezil-checkpoint-warning { position: fixed; z-index: 10000000; top: 12px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 24px); box-sizing: border-box; padding: 12px 16px; border-radius: 8px; background: #382e24; color: #ffe7c4; font: 14px/1.5 system-ui, sans-serif; box-shadow: 0 4px 24px #0007; }
+.ezil-checkpoint-warning button { margin-left: 12px; color: inherit; background: transparent; border: 1px solid currentColor; border-radius: 4px; cursor: pointer; }
