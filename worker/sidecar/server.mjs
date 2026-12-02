@@ -78,6 +78,8 @@ export function createSidecarServer (surface, {
     observe = createMcpObservation(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
     browserOpen = createMcpBrowserOpen(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
     browserSession = createMcpBrowserSession(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
+    // Code's session tools are off unless this desktop was started with them on; `browser_open_url` is unaffected.
+    codeBrowserSessions = process.env.EZIL_CODE_BROWSER_SESSIONS === 'on',
     workerBrowserOpenToken = process.env.EZIL_WORKER_BROWSER_MCP_TOKEN,
     workerBrowserControl = process.env.EZIL_WORKER_BROWSER_CONTROL === 'on',
     profileBuilderOpen = (process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS ?? '').split(/[\s,]+/u).includes(UNIVERSE_STAGING_ORIGIN),
@@ -283,7 +285,8 @@ export function createSidecarServer (surface, {
     async function handleBrowserSession (req, res, method, path) {
         const fail = (status, error, stage) => respond(res, status, browserOpenFailure(null, error, stage), 'browser-open');
         const operation = path.slice(CODE_BROWSER_SESSION_PATH.length + 1);
-        if (req.url !== path || method !== 'POST' || !BROWSER_SESSION_OPERATIONS.includes(operation)) {
+        if (!codeBrowserSessions || req.url !== path || method !== 'POST'
+            || !(BROWSER_SESSION_OPERATIONS.includes(operation) || operation === 'status')) {
             return fail(404, 'browser_unavailable', 'authorization');
         }
         const loopback = ['127.0.0.1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
@@ -302,6 +305,8 @@ export function createSidecarServer (surface, {
             if (!input || typeof input !== 'object' || Array.isArray(input) || Object.hasOwn(input, 'binding')) {
                 return fail(400, 'invalid_request', 'request');
             }
+            // Discovery: the Code adapter lists the session tools only when this answers.
+            if (operation === 'status') return respond(res, 200, { ok: true, enabled: true }, 'browser-open');
             const result = await browserSession(operation, { ...input, binding: codeBinding }, disconnect.signal);
             if (!res.destroyed) return respond(res, 200, result, 'browser-open');
         } catch (error) {

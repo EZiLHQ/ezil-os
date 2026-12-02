@@ -42,6 +42,8 @@ describe('Code Browser MCP', () => {
     test('lists a URL-only tool and calls the fixed localhost operation with the boot token', async () => {
         let requestId: string | undefined;
         const mcp = session((async (url, init) => {
+            // The session tools are off on this desktop: the sidecar has no status route for them.
+            if (String(url).endsWith('/session/status')) return new Response(null, { status: 404 });
             expect(url).toBe('http://127.0.0.1:9223/internal/code/browser/open-url');
             expect(init?.redirect).toBe('error');
             expect(init?.method).toBe('POST');
@@ -61,9 +63,7 @@ describe('Code Browser MCP', () => {
             await initialize(mcp);
             mcp.send({ id: 2, method: 'tools/list' });
             const list = await mcp.receive();
-            expect(list.result.tools.map((tool: { name: string }) => tool.name)).toEqual([
-                'browser_open_url', 'browser_launch', 'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_close',
-            ]);
+            expect(list.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['browser_open_url']);
             expect(Object.keys(list.result.tools[0].inputSchema.properties).sort()).toEqual(['timeoutMs', 'url']);
             open(mcp, { url: 'http://127.0.0.1:3032/fixture' });
             const { result } = await mcp.receive();
@@ -136,6 +136,30 @@ describe('Code Browser MCP', () => {
             open(mcp, { url: 'https://example.test/' }, 4);
             expect((await mcp.receive()).result.structuredContent)
                 .toMatchObject({ error: 'browser_busy', stage: 'runtime', retryable: true });
+        } finally { mcp.close(); }
+    });
+
+    test('lists the session tools only when the sidecar says they are on; an unreachable sidecar is asked again', async () => {
+        let answer: 'down' | 'on' = 'down';
+        let asked = 0;
+        const mcp = session((async (url, init) => {
+            expect(String(url)).toBe('http://127.0.0.1:9223/internal/code/browser/session/status');
+            expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + cap);
+            asked++;
+            if (answer === 'down') throw new TypeError('connection refused');
+            return Response.json({ ok: true, enabled: true });
+        }));
+        try {
+            await initialize(mcp);
+            const names = async (id: number) => {
+                mcp.send({ id, method: 'tools/list' });
+                return (await mcp.receive()).result.tools.map((tool: { name: string }) => tool.name);
+            };
+            expect(await names(2)).toEqual(['browser_open_url']);
+            answer = 'on';
+            expect(await names(3)).toEqual(['browser_open_url', 'browser_launch', 'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_close']);
+            expect(await names(4)).toHaveLength(6);
+            expect(asked).toBe(2);
         } finally { mcp.close(); }
     });
 
