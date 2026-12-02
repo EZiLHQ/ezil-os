@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { ResolvedProvider } from './config';
 import { readAIStatus, statusView, newestBalance, type Balance, type AIStatus } from './status-data';
+import { blockedNativeEditors } from './native-runtime-status';
 
 /** Gateway status is refreshed at startup, on config changes, after requests, and once a minute. */
 export class EZiLAIStatus implements vscode.Disposable {
@@ -54,12 +55,14 @@ export class EZiLAIStatus implements vscode.Disposable {
         this.render();
     }
 
-    /** A keyboard-accessible click popover; hovering also exposes the same plain-text snapshot. */
+    /** Open account status and any confirmed native editor launch issues on this computer. */
     async show(): Promise<void> {
-        await this.refresh();
+        const [, blocked] = await Promise.all([this.refresh(), blockedNativeEditors(this.ui)]);
         if (this.disposed) return;
         const view = statusView(this.state);
-        await this.ui.window.showQuickPick(view.lines.slice(1).map(label => ({ label })), { title: 'EZiL AI', placeHolder: 'Credits, effective limits and recent Gateway usage' });
+        const items = [...blocked, ...view.lines.slice(1).map(label => ({ label }))];
+        const selection = await this.ui.window.showQuickPick(items, { title: 'EZiL AI', placeHolder: 'Credits, effective limits and recent Gateway usage' });
+        if (selection && blocked.includes(selection)) await this.ui.commands.executeCommand('workbench.action.chat.open');
     }
 
     dispose(): void {
