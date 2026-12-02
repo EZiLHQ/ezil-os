@@ -50,6 +50,7 @@ import { createMcpObservation, observationPayload, OBSERVE_PATH, UNIVERSE_STAGIN
 import { PUBLIC_WEB_ACTIONS, publicWebPayload } from './public-web-tab.mjs';
 import { browserUiPayload } from './mcp-observation-payload.mjs';
 import { BROWSER_OPEN_PATH, CODE_BROWSER_OPEN_PATH, browserOpenFailure, createMcpBrowserOpen } from './mcp-browser-open.mjs';
+import { BROWSER_SESSION_OPERATIONS, CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
 
 const PORT = Number.parseInt(process.env.EZIL_SIDECAR_PORT ?? '9223', 10) || 9223;
 const HOST = process.env.EZIL_SIDECAR_HOST ?? '0.0.0.0';
@@ -76,6 +77,7 @@ export const ROUTES = Object.keys(VERBS);
 export function createSidecarServer (surface, {
     observe = createMcpObservation(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
     browserOpen = createMcpBrowserOpen(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
+    browserSession = createMcpBrowserSession(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
     workerBrowserOpenToken = process.env.EZIL_WORKER_BROWSER_MCP_TOKEN,
     workerBrowserControl = process.env.EZIL_WORKER_BROWSER_CONTROL === 'on',
     profileBuilderOpen = (process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS ?? '').split(/[\s,]+/u).includes(UNIVERSE_STAGING_ORIGIN),
@@ -161,6 +163,9 @@ export function createSidecarServer (surface, {
         // page text. It deliberately does not inspect passwords to redact it.
         if (path === BROWSER_OPEN_PATH || path === CODE_BROWSER_OPEN_PATH) {
             return handleBrowserOpen(req, res, method, path);
+        }
+        if (path.startsWith(CODE_BROWSER_SESSION_PATH + '/')) {
+            return handleBrowserSession(req, res, method, path);
         }
         if (req.url === OBSERVE_PATH && method === 'POST') {
             let outcome = { ok: false, error: 'browser_invalid_request' };
@@ -268,6 +273,39 @@ export function createSidecarServer (surface, {
             if (!res.destroyed) return respond(res, 200, result, 'browser-open');
         } catch (error) {
             if (!res.destroyed) return fail(error?.httpStatus ?? 400, 'destination_denied', 'request');
+        } finally {
+            req.off('aborted', onDisconnect);
+            res.off('close', onDisconnect);
+        }
+    }
+
+    /** Code's disposable Browser session: the Code open-url gate, one fixed operation per path. */
+    async function handleBrowserSession (req, res, method, path) {
+        const fail = (status, error, stage) => respond(res, status, browserOpenFailure(null, error, stage), 'browser-open');
+        const operation = path.slice(CODE_BROWSER_SESSION_PATH.length + 1);
+        if (req.url !== path || method !== 'POST' || !BROWSER_SESSION_OPERATIONS.includes(operation)) {
+            return fail(404, 'browser_unavailable', 'authorization');
+        }
+        const loopback = ['127.0.0.1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+        if (req.headers.origin !== undefined || !loopback || !codeBinding
+            || !validBrowserOpenAuthorization(req.headers.authorization, codeBrowserOpenToken)) {
+            return fail(401, 'browser_unavailable', 'authorization');
+        }
+
+        const disconnect = new AbortController();
+        const onDisconnect = () => disconnect.abort();
+        res.once('close', onDisconnect);
+        req.once('aborted', onDisconnect);
+        try {
+            const bytes = await readBody(req, BROWSER_OPEN_BODY_BYTES);
+            const input = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+            if (!input || typeof input !== 'object' || Array.isArray(input) || Object.hasOwn(input, 'binding')) {
+                return fail(400, 'invalid_request', 'request');
+            }
+            const result = await browserSession(operation, { ...input, binding: codeBinding }, disconnect.signal);
+            if (!res.destroyed) return respond(res, 200, result, 'browser-open');
+        } catch (error) {
+            if (!res.destroyed) return fail(error?.httpStatus ?? 400, 'invalid_request', 'request');
         } finally {
             req.off('aborted', onDisconnect);
             res.off('close', onDisconnect);

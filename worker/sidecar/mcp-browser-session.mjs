@@ -1,0 +1,317 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { createBrowserOpenProxy } from './mcp-browser-open-proxy.mjs';
+import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-browser-open.mjs';
+import { applyPublicAction, discardRefs, readPublicTab } from './mcp-tab-actions.mjs';
+
+/**
+ * Code's Browser session: launch, navigate, snapshot, click and close one
+ * disposable browser context on this desktop's own Chrome.
+ *
+ * It is `browser_open_url` held open between calls, under the same rules: a
+ * fresh context that inherits no profile, cookies or tabs, a context-local
+ * proxy that serves only the one configured origin the session was launched
+ * on, a CDP request guard that refuses any other document (a redirect
+ * included) before it is requested, and receipts built from closed fields.
+ * There is no attach to an existing tab, no CDP passthrough, no script
+ * evaluation and no typing. A session ends on close, on idle or lifetime
+ * expiry, when its window is closed, and when Chrome disconnects; the sidecar
+ * process (and so every session) ends with the desktop boot.
+ */
+
+export const CODE_BROWSER_SESSION_PATH = '/internal/code/browser/session';
+export const BROWSER_SESSION_OPERATIONS = ['launch', 'navigate', 'snapshot', 'click', 'close'];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const BINDING = /^[0-9a-f]{64}$/;
+const TOKEN = /^[A-Za-z0-9_-]{22}$/;
+const FIELDS = {
+    launch: ['requestId', 'url', 'timeoutMs'],
+    navigate: ['requestId', 'sessionId', 'url', 'timeoutMs'],
+    snapshot: ['requestId', 'sessionId'],
+    click: ['requestId', 'sessionId', 'ref'],
+    close: ['requestId', 'sessionId'],
+};
+const MAX_SESSIONS = 2;
+const IDLE_MS = 5 * 60_000;
+const LIFETIME_MS = 15 * 60_000;
+const SWEEP_MS = 15_000;
+const MAX_RECORDS = 128;
+const RECORD_MS = 120_000;
+const RELEASE_MS = 2_000;
+const DOCUMENT_POLICY = { name: 'Content-Security-Policy', value: 'sandbox allow-scripts allow-same-origin allow-forms' };
+
+/** The exact fields of one operation's body (the sidecar adds `binding`), or null. */
+export function browserSessionInput (operation, value) {
+    const names = FIELDS[operation];
+    if (!names || !value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const keys = Object.keys(value);
+    if (keys.length !== names.length + 1 || !keys.every(key => key === 'binding' || names.includes(key))
+        || typeof value.binding !== 'string' || !BINDING.test(value.binding)
+        || typeof value.requestId !== 'string' || !UUID.test(value.requestId)) return null;
+    if (names.includes('sessionId') && (typeof value.sessionId !== 'string' || !TOKEN.test(value.sessionId))) return null;
+    if (names.includes('ref') && (typeof value.ref !== 'string' || !TOKEN.test(value.ref))) return null;
+    if (names.includes('timeoutMs')
+        && (!Number.isInteger(value.timeoutMs) || value.timeoutMs < 1000 || value.timeoutMs > 30_000)) return null;
+    return value;
+}
+
+function within (promise, ms) {
+    let timeout;
+    return Promise.race([
+        promise,
+        new Promise(resolve => { timeout = setTimeout(resolve, ms); }),
+    ]).finally(() => clearTimeout(timeout));
+}
+
+const cleanTitle = value => String(value ?? '').slice(0, 256).replace(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, '');
+
+export function createMcpBrowserSession (surface, {
+    allowedOrigins = '', now = Date.now, idleMs = IDLE_MS, lifetimeMs = LIFETIME_MS,
+} = {}) {
+    const origins = browserOpenOrigins(allowedOrigins);
+    const sessions = new Map();
+    const runs = new Map();
+    let sweeper = null;
+
+    const approved = value => {
+        const url = destination(value);
+        return url && origins.has(url.origin) ? url : null;
+    };
+
+    function forget () {
+        const time = now();
+        for (const [id, run] of runs) if (run.expires <= time) runs.delete(id);
+    }
+
+    async function release (session) {
+        if (session.released) return session.released;
+        sessions.delete(session.id);
+        if (sessions.size === 0 && sweeper) { clearInterval(sweeper); sweeper = null; }
+        session.released = (async () => {
+            session.browser.off('disconnected', session.onDisconnect);
+            session.context.off('page', session.onPage);
+            await discardRefs(session.refs);
+            session.refs = null;
+            session.proxy.close();
+            await within(session.context.close().catch(() => undefined), RELEASE_MS);
+            return session.page.isClosed() && !session.browser.contexts().includes(session.context);
+        })();
+        return session.released;
+    }
+
+    async function sweep () {
+        const time = now();
+        for (const session of [...sessions.values()]) {
+            if (!session.busy && (session.touched + idleMs <= time || session.created + lifetimeMs <= time
+                || session.page.isClosed())) await release(session);
+        }
+    }
+
+    /** One guarded navigation of the session's own page, modelled on `browser_open_url`. */
+    async function navigate (session, target, runId, timeoutMs, signal) {
+        const start = now();
+        const { page } = session;
+        await discardRefs(session.refs);
+        session.refs = null;
+        let denied = false;
+        const cdp = await session.context.newCDPSession(page);
+        try {
+            const { frameTree } = await cdp.send('Page.getFrameTree');
+            const frameId = frameTree.frame.id;
+            cdp.on('Fetch.requestPaused', event => {
+                const url = destination(event.request.url);
+                if (url?.origin === session.origin && !denied) {
+                    void (event.responseStatusCode === undefined
+                        ? cdp.send('Fetch.continueRequest', {
+                            requestId: event.requestId, interceptResponse: event.resourceType === 'Document',
+                        })
+                        : cdp.send('Fetch.continueResponse', {
+                            requestId: event.requestId, responseCode: event.responseStatusCode,
+                            responsePhrase: event.responseStatusText ?? '',
+                            responseHeaders: [...(event.responseHeaders ?? []), DOCUMENT_POLICY],
+                        })).catch(() => undefined);
+                } else {
+                    // Every HTTP hop, a redirect included, pauses here before it is requested.
+                    if (event.resourceType === 'Document' && event.frameId === frameId) denied = true;
+                    void cdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'BlockedByClient' })
+                        .catch(() => undefined);
+                }
+            });
+            await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+            let response;
+            let stopped = null;
+            const onAbort = () => { stopped = 'cancelled'; };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            try {
+                if (signal?.aborted) onAbort();
+                if (!stopped) {
+                    const going = page.goto(target.href, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+                    going.catch(() => undefined);
+                    const cancelled = new Promise(resolve => signal?.addEventListener('abort', resolve, { once: true }));
+                    response = await Promise.race([going, cancelled]);
+                }
+            } catch (error) {
+                if (denied) return browserOpenFailure(runId, 'destination_denied', 'navigation');
+                if (page.isClosed()) return browserOpenFailure(runId, 'target_closed', 'navigation');
+                const timedOut = error?.name === 'TimeoutError';
+                return browserOpenFailure(runId, timedOut ? 'navigation_timeout' : 'connection_lost', 'navigation');
+            } finally {
+                signal?.removeEventListener('abort', onAbort);
+            }
+            if (stopped) return browserOpenFailure(runId, stopped, 'navigation');
+            const finalUrl = approved(page.url());
+            if (denied || finalUrl?.origin !== session.origin || page.url() !== finalUrl.href) {
+                return browserOpenFailure(runId, 'destination_denied', 'navigation');
+            }
+            const title = cleanTitle(await page.title());
+            return {
+                ok: true, runId, sessionId: session.id,
+                finalUrl: finalUrl.origin + finalUrl.pathname,
+                title, httpStatus: response?.status() ?? null, elapsedMs: Math.max(0, now() - start),
+            };
+        } finally {
+            await cdp.send('Fetch.disable').catch(() => undefined);
+            await cdp.detach().catch(() => undefined);
+        }
+    }
+
+    async function launch (input, signal) {
+        const target = approved(input.url);
+        if (!target) return browserOpenFailure(input.requestId, 'destination_denied', 'destination');
+        if (sessions.size >= MAX_SESSIONS) return browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true);
+        let browser;
+        let proxy;
+        let context;
+        try {
+            browser = await surface.connect();
+            proxy = await createBrowserOpenProxy(target);
+            context = await browser.newContext({
+                acceptDownloads: false,
+                serviceWorkers: 'block',
+                proxy: { server: proxy.url, bypass: '<-loopback>' },
+            });
+            const page = await context.newPage();
+            const time = now();
+            const session = {
+                id: randomBytes(16).toString('base64url'), binding: input.binding, origin: target.origin,
+                browser, proxy, context, page, refs: null, created: time, touched: time, busy: true, released: null,
+            };
+            // A page can't open an unmanaged window; the session's own window closing ends the session.
+            session.onPage = other => { if (other !== page) void other.close().catch(() => undefined); };
+            session.onDisconnect = () => { void release(session); };
+            context.on('page', session.onPage);
+            browser.on('disconnected', session.onDisconnect);
+            page.once('close', () => { void release(session); });
+            sessions.set(session.id, session);
+            if (!sweeper) { sweeper = setInterval(() => { void sweep(); }, SWEEP_MS); sweeper.unref?.(); }
+            proxy = null;
+            context = null;
+            try {
+                const result = await navigate(session, target, input.requestId, input.timeoutMs, signal)
+                    .catch(() => browserOpenFailure(input.requestId, 'connection_lost', 'navigation'));
+                if (!result.ok) await release(session);
+                return result;
+            } finally {
+                session.busy = false;
+                session.touched = now();
+            }
+        } catch {
+            proxy?.close();
+            if (context) await within(context.close().catch(() => undefined), RELEASE_MS);
+            return browserOpenFailure(input.requestId, browser ? 'cdp_attach_failed' : 'browser_unavailable', 'attach', true);
+        }
+    }
+
+    async function act (operation, input, session, signal) {
+        const runId = input.requestId;
+        if (operation === 'close') {
+            const clean = await release(session);
+            return clean
+                ? { ok: true, runId, sessionId: session.id, closed: true }
+                : browserOpenFailure(runId, 'connection_lost', 'cleanup');
+        }
+        if (operation === 'navigate') {
+            const target = approved(input.url);
+            if (target?.origin !== session.origin) return browserOpenFailure(runId, 'destination_denied', 'destination');
+            return navigate(session, target, runId, input.timeoutMs, signal);
+        }
+        const { page } = session;
+        const permitted = value => {
+            const url = approved(value);
+            return url?.origin === session.origin ? url : null;
+        };
+        if (operation === 'snapshot') {
+            await discardRefs(session.refs);
+            session.refs = null;
+            const view = await readPublicTab(page, permitted).catch(() => null);
+            if (!view) return browserOpenFailure(runId, 'browser_session_stale', 'runtime', true);
+            session.refs = view.refs;
+            return { ok: true, runId, sessionId: session.id, pageUrl: view.pageUrl, title: view.pageTitle, elements: view.elements };
+        }
+        // click: a ref from this session's latest snapshot, re-read on the live page before the event.
+        if (!session.refs?.has(input.ref)) return browserOpenFailure(runId, 'browser_session_stale', 'runtime');
+        let dispatched = false;
+        let clicked = false;
+        try {
+            clicked = await applyPublicAction(page, { kind: 'click', ref: input.ref }, session.refs, permitted,
+                () => { dispatched = true; }, async () => sessions.get(session.id) === session && !page.isClosed());
+        } catch { /* below: an event may have been delivered */ }
+        await discardRefs(session.refs);
+        session.refs = null;
+        if (!clicked) {
+            // Once the click may have been delivered, the outcome is recorded under this
+            // request ID and never retried for the caller: the next step is a fresh snapshot.
+            return dispatched
+                ? browserOpenFailure(runId, 'connection_lost', 'runtime')
+                : browserOpenFailure(runId, 'browser_session_stale', 'runtime');
+        }
+        const final = permitted(page.url());
+        if (!final) return browserOpenFailure(runId, 'destination_denied', 'navigation');
+        return { ok: true, runId, sessionId: session.id, pageUrl: final.origin + final.pathname, title: cleanTitle(await page.title()) };
+    }
+
+    async function perform (operation, input, signal) {
+        if (operation === 'launch') return launch(input, signal);
+        await sweep();
+        const session = sessions.get(input.sessionId);
+        // Another binding's session is indistinguishable from an ended or unknown one.
+        if (!session || session.binding !== input.binding) {
+            return browserOpenFailure(input.requestId, 'browser_session_stale', 'authorization');
+        }
+        if (session.busy) return browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true);
+        session.busy = true;
+        try {
+            return await act(operation, input, session, signal);
+        } catch {
+            return browserOpenFailure(input.requestId, session.page.isClosed() ? 'target_closed' : 'connection_lost', 'runtime');
+        } finally {
+            session.busy = false;
+            session.touched = now();
+        }
+    }
+
+    async function browserSession (operation, value, signal) {
+        const input = browserSessionInput(operation, value);
+        const runId = typeof value?.requestId === 'string' && UUID.test(value.requestId) ? value.requestId : null;
+        if (!input) return browserOpenFailure(runId, 'invalid_request', 'request');
+        forget();
+        const fingerprint = createHash('sha256').update(JSON.stringify([operation, ...Object.entries(input).sort()])).digest('hex');
+        const previous = runs.get(runId);
+        if (previous) {
+            if (previous.fingerprint !== fingerprint) return browserOpenFailure(runId, 'request_conflict', 'request');
+            return previous.result ?? browserOpenFailure(runId, 'request_pending', 'request', true);
+        }
+        if (runs.size >= MAX_RECORDS) return browserOpenFailure(runId, 'browser_unavailable', 'runtime', true);
+        const run = { fingerprint, expires: Infinity, result: null };
+        runs.set(runId, run);
+        try {
+            run.result = await perform(operation, input, signal);
+            return run.result;
+        } finally {
+            run.expires = now() + RECORD_MS;
+        }
+    }
+
+    browserSession.active = () => sessions.size;
+    browserSession.closeAll = () => Promise.all([...sessions.values()].map(release));
+    return browserSession;
+}
