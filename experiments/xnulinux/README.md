@@ -208,17 +208,24 @@ Measured on the machine this package was written on — Ubuntu 26.04, x86-64,
 6.8.0-151-generic in the guest:
 
 - `./poc doctor` — 10 checks pass, one warning for the absent kernel kit.
-- `tests/run.sh` — 24 passed, 0 failed.
+- `tests/run.sh` — 42 passed, 0 failed.
 - `./poc build` — the runner image (for the host: `linux/amd64` here) and the
   guest image (`linux/arm64`) build, and the 16 GiB ext4 boot disk is assembled
   from the guest filesystem with 1.7 GB in use. Cold build of the guest image:
   about 11 minutes, nearly all of it the emulated `apt-get`.
 - `./poc smoke` — **passes**. The guest reaches multi-user and the agent's
-  result in **62 s** of guest time, and reports `aarch64`, 4096-byte pages,
+  result in **58 s** of guest time, and reports `aarch64`, 4096-byte pages,
   `paca`/`pacg`, matching kernel headers, **6,494,260 kB** visible to Linux
   (`mem=7G` of a 16 GiB machine) and `psci_method=hvc`.
-- `./poc verify` — passes stage 1, then stops with exit 3 `blocked`, naming the
-  two inputs it was not given: a kernel kit and a PureDarwin image.
+- `./poc verify` with both inputs — **passes end to end** (run
+  `20261203T210010Z`): the guest accepts the carve-out, builds `fki.ko` and
+  `xnu.ko` against its own headers, makes the PureDarwin disk, and boots the
+  hosted kernel. Boot A: the hosted PureDarwin console answers in **592 s**,
+  writes the token to `/srv/ezil-token.txt` on the hosted HFS+ disk, and
+  halts **clean** (`the hosted system halted: run ended`), 637 s in all. Boot
+  B: the same disk, the same token read back, **294 s**, halt clean. Both
+  answers arrive as `uname -s` → `Darwin`. The two-boot persistence the
+  harness exists to prove is a `pass` in `result.json`.
 
 Three real defects came out of those runs, all of them the kind a plan cannot
 predict: QEMU exits before the guest starts if the NIC's option ROM is missing
@@ -227,11 +234,18 @@ predict: QEMU exits before the guest starts if the NIC's option ROM is missing
 line arrives empty; and Linux names pointer authentication `paca`/`pacg` in
 `/proc/cpuinfo`, not `pauth`.
 
-🔴 **Not measured: the XNU stages.** No kernel kit and no PureDarwin image were
-available here, so no hosted kernel has been booted and the two-boot
-persistence test has not run. Everything above about `xnu-a`/`xnu-b` is code
-plus the harness's own tests against QEMU-shaped logs. The first run with the
-two inputs is what settles it — and the memory layout (16 GiB, `mem=7G`,
-carve-out at `0x200000000`) is upstream's, untested under `virt` here: the
-first thing to check is whether `fki.ko` accepts the carve-out or refuses it,
-which it says loudly.
+The XNU stages are measured now: the first runs with real inputs stopped at
+five distinct points, each recorded in the commit history — `xnu-ko`'s
+modpost needs `KBUILD_EXTRA_SYMBOLS`, the collection must go through
+`/lib/firmware` (see above), the host must provide the top window's L1 table
+(see `topwin`), the minimal PureDarwin rootfs has no `/srv`, and the stage
+emit's `jq` said `eq` where it wanted `==`. The run above passes them all.
+
+🔴 **Not measured here:** anything the free PureDarwin route does not cover.
+The GPU bridge (`GPU=off` throughout — no virtio-gpu Venus render node
+exists under TCG), Apple's own system disk and kernel collection
+(`kc-free.bin` is the only collection linked), performance beyond the fact
+that a TCG-emulated hosted boot answers its console in 592 s — upstream
+reports 31–48 s native on Apple Silicon, so these numbers describe the
+x86-64 emulation loop, not the hosted system. Those need an ARM64 host,
+which is what the issue this PoC answers asks for next.
