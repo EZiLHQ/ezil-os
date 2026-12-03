@@ -322,7 +322,10 @@ stage_xnu() { # a|b
             emit_failure "the console channel refused a command"
             finish 1
         }
-        send_line "printf '%s' '$TOKEN' > /srv/ezil-token.txt; sync" || finish 1
+        # /srv is not in the minimal PureDarwin rootfs, and without the
+        # directory the write is a "no such file" on the hosted console and
+        # the token never reaches the disk that boot B attaches.
+        send_line "mkdir -p /srv; printf '%s' '$TOKEN' > /srv/ezil-token.txt; sync" || finish 1
         send_line 'echo EZIL-A $EZIL_CHAL $(cat /srv/ezil-token.txt) $(uname -s)' || finish 1
         response=$(wait_for_darwin "$start" '^EZIL-A ' 1800) || {
             emit_failure "no EZIL-A response from the hosted system within 1800s"
@@ -350,7 +353,7 @@ stage_xnu() { # a|b
     fi
     emit_object "$([ "$halted" = yes ] && printf true || printf false)" \
         "$(jq -cn --arg response "$response" --arg halt "$halted" --argjson seconds "$(( $(date +%s) - start ))" \
-            '{response:$response,halt:(if $halt eq "yes" then "clean" else "unclean" end),seconds:$seconds}')"
+            '{response:$response,halt:(if $halt == "yes" then "clean" else "unclean" end),seconds:$seconds}')"
     finish 0
 }
 

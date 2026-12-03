@@ -105,6 +105,18 @@ topwin_order() {
 }
 t_check "the agent loads topwin after fki" topwin_order
 
+# The stage emit's jq program only runs once the hosted system has answered --
+# the first real run reached it with "eq" where jq wants "==", and the stage
+# result was lost to a parse error. Compile the real program, not a copy: pull
+# it out of agent.sh, substitute its $variables, and let jq parse it.
+emit_jq_compiles() {
+    prog=$(grep -o 'if \$halt [^*]*end' "$root/guest/agent.sh" | head -1)
+    [ -n "$prog" ] || return 1
+    prog=$(printf '%s' "$prog" | sed 's/\$[A-Za-z_][A-Za-z_0-9]*/1/g')
+    jq -n --exit-status "$prog" >/dev/null 2>&1
+}
+t_check "the stage emit's jq program parses" emit_jq_compiles
+
 "$poc" --help >/dev/null 2>&1
 t_check "--help exits 0" test $? -eq 0
 out=$("$poc" bogus 2>&1)
