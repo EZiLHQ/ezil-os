@@ -93,8 +93,10 @@ done
 # lift that with set_memory_rw and put it back.
 t_check "topwin installs TTBR1's top slot" grep -q 'TOPWIN_SLOT 511' "$root/guest/topwin/topwin.c"
 t_check "topwin refuses a slot it does not own" grep -q 'return -EPERM' "$root/guest/topwin/topwin.c"
-t_check "topwin lifts the write protection for the write" grep -q '"set_memory_rw"' "$root/guest/topwin/topwin.c"
-t_check "topwin puts the write protection back" grep -q '"set_memory_ro"' "$root/guest/topwin/topwin.c"
+t_check "topwin walks the tables the fki way" grep -q 'GENMASK_ULL(47, 12)' "$root/guest/topwin/topwin.c"
+t_check "topwin lifts the write protection for the write" grep -q 'topwin_pte_write(l0, (unsigned long)l0, true)' "$root/guest/topwin/topwin.c"
+t_check "topwin puts the write protection back" grep -q 'topwin_pte_write(l0, (unsigned long)l0, false)' "$root/guest/topwin/topwin.c"
+t_check "topwin drops a contiguous hint rather than corrupt one" grep -q 'PTE_CONT' "$root/guest/topwin/topwin.c"
 t_check "the guest image carries topwin" grep -q 'COPY topwin/ /opt/ezil-poc/topwin/' "$root/guest/Dockerfile"
 topwin_order() {
     awk '/insmod .*fki-ko\/fki\.ko/{fki=NR}

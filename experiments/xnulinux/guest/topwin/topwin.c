@@ -23,23 +23,27 @@
  *
  * The level-0 table is the kernel's own swapper_pg_dir, in the write-protected
  * part of the kernel image: the first version of this module read the slot
- * fine and took a kernel fault on the write. Stock kernels do not export
- * set_memory_ro/rw, so -- exactly like fki.ko, which cannot call
- * set_memory_x for the same reason -- the addresses are found once through
- * kallsyms via a kprobe. The protection is lifted for the one write and put
- * straight back.
+ * fine and took a kernel fault on the write, and set_memory_ro/rw cannot
+ * help, because arm64's change_memory_common() refuses any address that is
+ * not inside a vmalloc area. But the read-only bit actually lives in the
+ * linear-map PTE of that page, and every page-table level below the kernel's
+ * rodata level-0 table was allocated by the kernel's own memory code and is
+ * writable. So the module walks down there -- the same walk
+ * fki_window_l1() makes -- and clears PTE_RDONLY for the one write, the
+ * very flip the kernel's own rodata_full path (__change_memory_common)
+ * applies to the same PTE, then puts it straight back.
  */
 #include <linux/bits.h>
-#include <linux/compiler.h>
 #include <linux/gfp.h>
 #include <linux/init.h>
-#include <linux/kprobes.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/printk.h>
 #include <asm/barrier.h>
 #include <asm/page.h>
+#include <asm/pgtable-hwdef.h>
 #include <asm/sysreg.h>
+#include <asm/tlbflush.h>
 
 MODULE_LICENSE("GPL");
 
@@ -50,29 +54,49 @@ MODULE_LICENSE("GPL");
  */
 #define TOPWIN_SLOT 511
 
-typedef unsigned long (*kallsyms_lookup_name_t)(const char *name);
-typedef int (*set_memory_t)(unsigned long addr, int numpages);
-
-/* register_kprobe resolves symbol names through kallsyms even when the
- * kernel does not export them; fki.ko finds set_memory_x the same way. */
-static kallsyms_lookup_name_t __init lookup_kallsyms_fn(void)
+/*
+ * Flip the linear-map PTE of one kernel page between read-only and writable.
+ * The walk starts from the level-0 table fki_window_l1() itself uses, and
+ * only reads it; every write lands in the levels below, which the kernel
+ * allocated at boot. This kernel has RODATA_FULL_DEFAULT_ENABLED, so the
+ * linear map is page-granular all the way down and the walk reaches a pte.
+ * Returns 0, or -ENOENT when the walk does not end at a present pte.
+ */
+static int topwin_pte_write(u64 *l0, unsigned long va, bool writable)
 {
-	kallsyms_lookup_name_t fn;
-	struct kprobe kp = {
-		.symbol_name = "kallsyms_lookup_name",
-	};
+	u64 *tbl = l0;
+	u64 pte;
+	int level;
 
-	if (register_kprobe(&kp))
-		return NULL;
-	fn = (kallsyms_lookup_name_t)kp.addr;
-	unregister_kprobe(&kp);
-	return fn;
+	for (level = 0; level < 3; level++) { /* L0 -> the L3 table */
+		u64 e = READ_ONCE(tbl[(va >> (39 - 9 * level)) & 511]);
+
+		if ((e & 3) != 3)
+			return -ENOENT;
+		tbl = phys_to_virt(e & GENMASK_ULL(47, 12));
+	}
+
+	pte = READ_ONCE(tbl[(va >> 12) & 511]);
+	if (!(pte & 1)) {
+		pr_err("topwin: the level-0 table's own mapping has no pte\n");
+		return -ENOENT;
+	}
+	/* A contiguous hint would make the change apply to its whole group;
+	 * the kernel does not set one on rodata_full mappings, but drop it
+	 * rather than corrupt a group that had one. */
+	pte &= ~(u64)PTE_CONT;
+	if (writable)
+		pte = (pte | (u64)PTE_WRITE) & ~(u64)PTE_RDONLY;
+	else
+		pte = (pte | (u64)PTE_RDONLY) & ~(u64)PTE_WRITE;
+	WRITE_ONCE(tbl[(va >> 12) & 511], pte);
+	dsb(ishst);
+	flush_tlb_kernel_range(va, va + PAGE_SIZE);
+	return 0;
 }
 
 static int __init topwin_init(void)
 {
-	kallsyms_lookup_name_t kallsyms_lookup_name_fn;
-	set_memory_t set_memory_rw_fn, set_memory_ro_fn;
 	u64 ttbr1 = read_sysreg(ttbr1_el1) & GENMASK_ULL(47, 1);
 	u64 *l0 = phys_to_virt(ttbr1 & ~0xfffULL);
 	u64 entry = READ_ONCE(l0[TOPWIN_SLOT]);
@@ -92,33 +116,19 @@ static int __init topwin_init(void)
 		return -EPERM;
 	}
 
-	kallsyms_lookup_name_fn = lookup_kallsyms_fn();
-	if (!kallsyms_lookup_name_fn) {
-		pr_err("topwin: kallsyms_lookup_name is not reachable through a kprobe\n");
-		return -ENOENT;
-	}
-	set_memory_rw_fn = (set_memory_t)kallsyms_lookup_name_fn("set_memory_rw");
-	set_memory_ro_fn = (set_memory_t)kallsyms_lookup_name_fn("set_memory_ro");
-	if (!set_memory_rw_fn || !set_memory_ro_fn) {
-		pr_err("topwin: set_memory_ro/rw were not found\n");
-		return -ENOENT;
-	}
-
 	page = alloc_pages(GFP_KERNEL | __GFP_ZERO, 0);
 	if (!page)
 		return -ENOMEM;
 	table = page_to_phys(page);
 
-	/* One write into the kernel's own level-0 table, with the protection
-	 * it normally carries lifted for exactly that long. */
-	err = set_memory_rw_fn((unsigned long)l0, 1);
+	err = topwin_pte_write(l0, (unsigned long)l0, true);
 	if (err) {
 		pr_err("topwin: could not make the level-0 table writable: %d\n", err);
 		return err;
 	}
 	l0[TOPWIN_SLOT] = table | 3;
 	dsb(ishst);
-	err = set_memory_ro_fn((unsigned long)l0, 1);
+	err = topwin_pte_write(l0, (unsigned long)l0, false);
 	if (err)
 		pr_err("topwin: the level-0 table is left writable: %d\n", err);
 

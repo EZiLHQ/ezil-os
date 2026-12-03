@@ -151,10 +151,13 @@ hosted kernel ever started. `topwin` installs one zeroed page there when
 the slot is empty, accepts a slot the host already provides, and refuses to
 touch anything else. The kernel's own level-0 table is write-protected
 rodata — the module's first version read the slot fine and took a kernel
-fault on the write — so it lifts that protection for the one write with
-`set_memory_rw` (found through kallsyms via a kprobe, the same way fki.ko
-finds `set_memory_x`) and puts it straight back. It never removes the entry:
-the hosted kernel's own entries live in that table until it halts.
+fault on the write — and arm64's `set_memory_ro/rw` cannot help, because
+they refuse any address outside a vmalloc area. But the read-only bit lives
+in the linear-map PTE of that page, and every table below the rodata
+level-0 table is writable kernel memory, so the module walks down there —
+the same walk `fki_window_l1()` itself makes — clears `PTE_RDONLY` for the
+one write, and puts it straight back. It never removes the entry: the
+hosted kernel's own entries live in that table until it halts.
 
 ## How the two boots talk to the hosted system
 
