@@ -146,6 +146,11 @@ that can differ from the run being measured. So the kernel command line carries
 the stage, the challenge and — in boot A only — the token, and the guest agent
 prints one `EZIL-RESULT` JSON line per boot.
 
+The kernel collection is installed into the guest's `/lib/firmware/xnu/` and
+passed as `IMAGE=xnu/kc-free.bin`, because `fki_blob_get` reads it with
+`request_firmware()` — which resolves that path against `/lib/firmware`, so an
+absolute path returns `ENOENT` and the hosted kernel never starts.
+
 Inside the guest the channel is upstream's documented ABI, not upstream's code:
 a line written to `/dev/xnu-chan0` is typed into the hosted console, and what
 the hosted console prints appears in the kernel log as `fki: darwin console:`.

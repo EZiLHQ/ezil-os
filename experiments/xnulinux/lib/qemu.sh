@@ -12,8 +12,8 @@ qemu_append() { # stage challenge token
     printf ' ezil.stage=%s' "$1"
     [ -z "${2:-}" ] || printf ' ezil.challenge=%s' "$2"
     [ -z "${3:-}" ] || printf ' ezil.token=%s' "$3"
-    printf ' ezil.carve_base=%s ezil.carve_mb=%s ezil.cpus=%s ezil.ram_mb=%s' \
-        "$POC_CARVE_BASE" "$POC_CARVE_MB" "$POC_CPUS" "$POC_XNU_RAM_MB"
+    printf ' ezil.carve_base=%s ezil.carve_mb=%s ezil.cpus=%s ezil.ram_mb=%s ezil.console_timeout=%s' \
+        "$POC_CARVE_BASE" "$POC_CARVE_MB" "$POC_CPUS" "$POC_XNU_RAM_MB" "$POC_CONSOLE_TIMEOUT"
 }
 
 qemu_args() { # boot_dir stage challenge token serial_spec

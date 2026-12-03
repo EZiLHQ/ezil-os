@@ -43,6 +43,8 @@ CPUS=$(cmdline_get ezil.cpus)
 CPUS=${CPUS:-1}
 RAM_MB=$(cmdline_get ezil.ram_mb)
 RAM_MB=${RAM_MB:-7900}
+CONSOLE_TIMEOUT=$(cmdline_get ezil.console_timeout)
+CONSOLE_TIMEOUT=${CONSOLE_TIMEOUT:-1800}
 
 # ── the two output channels ────────────────────────────────────────────────
 
@@ -142,9 +144,22 @@ wait_for_darwin() { # epoch regex seconds
     return 1
 }
 
+# A background job that has exited stays a zombie until it is waited on, and
+# kill -0 succeeds on a zombie: read its state instead.
+boot_script_alive() {
+    local state
+    state=$(awk '{ print $3 }' "/proc/$BOOT_PID/stat" 2>/dev/null) || return 1
+    [ "$state" != Z ]
+}
+
 probe_console() { # seconds
     local deadline=$(( $(date +%s) + $1 ))
     while [ "$(date +%s)" -lt "$deadline" ]; do
+        boot_script_alive || {
+            echo "the boot script exited before the hosted console answered; its last words:" >&2
+            tail -5 "$WORK/boot.log" >&2
+            return 1
+        }
         send_line 'echo EZIL-PROBE' >/dev/null 2>&1 || true
         sleep 10
         darwin_since "$2" | grep -qx 'EZIL-PROBE' && return 0
@@ -162,7 +177,10 @@ build_modules() {
         return 1
     }
     make -s -C "$kdir" M="$REPO/fki-ko" modules >&2 || return 1
-    make -s -C "$kdir" M="$REPO/xnu-ko" modules >&2 || return 1
+    # xnu.ko calls fki's interface, so its modpost needs fki.ko's symbols:
+    # without this flag every fki_* symbol comes back "undefined" and the
+    # build stops at Module.symvers. Upstream's boot script passes the same.
+    make -s -C "$kdir" M="$REPO/xnu-ko" "KBUILD_EXTRA_SYMBOLS=$REPO/fki-ko/Module.symvers" modules >&2 || return 1
 }
 
 prepare_modules() {
@@ -196,12 +214,36 @@ prepare_disk() {
     fi
     if [ -f "$INPUTS/puredarwin-image.img" ]; then
         "$REPO/scripts/puredarwin-root.sh" "$INPUTS/puredarwin-image.img" "$WORK/root.tar.gz" >&2 || return 1
-        "$REPO/scripts/mk-puredarwin-disk.sh" "$WORK/root.tar.gz" "$WORK/puredarwin.img" >"$WORK/puredarwin.conf" 2>&1 || return 1
-        [ -f "$WORK/puredarwin.img" ] || return 1
+        # stdout only: xnulinux-boot.sh sources this file, and the disk script's
+        # stderr (sudo's hostname warnings) is not shell. The first run of this
+        # captured stderr into the conf and the boot died on line 1 before the
+        # hosted kernel ever started.
+        "$REPO/scripts/mk-puredarwin-disk.sh" "$WORK/root.tar.gz" "$WORK/puredarwin.img" >"$WORK/puredarwin.conf" || return 1
+        [ -s "$WORK/puredarwin.img" ] || return 1
+        grep -q '^ROOT_UUID=' "$WORK/puredarwin.conf" || {
+            echo "puredarwin.conf has no ROOT_UUID:" >&2
+            head -5 "$WORK/puredarwin.conf" >&2
+            return 1
+        }
+        grep -q '^BOOT_UUID=' "$WORK/puredarwin.conf" || {
+            echo "puredarwin.conf has no BOOT_UUID:" >&2
+            head -5 "$WORK/puredarwin.conf" >&2
+            return 1
+        }
         return 0
     fi
     echo "no PureDarwin image or disk in $INPUTS" >&2
     return 1
+}
+
+# fki_blob_get reads the collection with request_firmware(), which resolves
+# image= against /lib/firmware -- an absolute path is looked up under there and
+# comes back ENOENT, which is exactly how the first XNU boot failed. Upstream's
+# own build writes /lib/firmware/xnu/kc-free.bin and boots IMAGE=xnu/kc-free.bin.
+install_collection() {
+    mkdir -p /lib/firmware/xnu
+    cp "$INPUTS/kit/kc-free.bin" /lib/firmware/xnu/kc-free.bin || return 1
+    [ -s /lib/firmware/xnu/kc-free.bin ] || return 1
 }
 
 BOOT_PID=""
@@ -212,7 +254,7 @@ boot_hosted() {
         cd "$REPO" || exit 1
         MAC_CONF="$WORK/puredarwin.conf" \
             DISK="$WORK/puredarwin.img" \
-            IMAGE="$INPUTS/kit/kc-free.bin" \
+            IMAGE=xnu/kc-free.bin \
             TRUSTCACHE= \
             GPU=off \
             CPUS="$CPUS" \
@@ -250,10 +292,14 @@ stage_xnu() { # a|b
         emit_failure "the PureDarwin disk is not available: $(tail -3 "$WORK/disk.err" | tr '\n' ' ')"
         finish 1
     fi
+    if ! install_collection; then
+        emit_failure "the kernel collection could not be installed into /lib/firmware/xnu"
+        finish 1
+    fi
 
     boot_hosted
-    if ! probe_console 1800 "$start"; then
-        emit_failure "the hosted system did not answer on its console within 1800s (boot log: $WORK/boot.log)"
+    if ! probe_console "$CONSOLE_TIMEOUT" "$start"; then
+        emit_failure "the hosted system did not answer on its console within ${CONSOLE_TIMEOUT}s (boot log: $WORK/boot.log)"
         finish 1
     fi
 
@@ -304,8 +350,12 @@ stage_shell() {
         emit_failure "the PureDarwin disk is not available: $(tail -3 "$WORK/disk.err" | tr '\n' ' ')"
         finish 1
     }
+    install_collection || {
+        emit_failure "the kernel collection could not be installed into /lib/firmware/xnu"
+        finish 1
+    }
     boot_hosted
-    probe_console 1800 "$start" || true
+    probe_console "$CONSOLE_TIMEOUT" "$start" || true
     # The operator's channel: what is typed on ttyAMA1 goes to the hosted
     # console, and what the hosted console prints comes back.
     (
