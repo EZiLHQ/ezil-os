@@ -86,11 +86,15 @@ done
 # The top-window contract: xnu.ko's native path needs an L1 table in TTBR1's
 # top slot that neither fki.ko nor this kernel ever creates. The guest ships
 # its own module for it, and the tests pin the parts a silent break would
-# take away: the slot, the refusal to overwrite, the copy into the image, and
-# the load order (fki first, then topwin, then xnu.ko much later in
-# scripts/xnulinux-boot.sh).
+# take away: the slot, the refusal to overwrite, the copy into the image, the
+# load order (fki first, then topwin, then xnu.ko much later in
+# scripts/xnulinux-boot.sh), and the protection dance around the one write --
+# the kernel's level-0 table is write-protected rodata, so the module must
+# lift that with set_memory_rw and put it back.
 t_check "topwin installs TTBR1's top slot" grep -q 'TOPWIN_SLOT 511' "$root/guest/topwin/topwin.c"
 t_check "topwin refuses a slot it does not own" grep -q 'return -EPERM' "$root/guest/topwin/topwin.c"
+t_check "topwin lifts the write protection for the write" grep -q '"set_memory_rw"' "$root/guest/topwin/topwin.c"
+t_check "topwin puts the write protection back" grep -q '"set_memory_ro"' "$root/guest/topwin/topwin.c"
 t_check "the guest image carries topwin" grep -q 'COPY topwin/ /opt/ezil-poc/topwin/' "$root/guest/Dockerfile"
 topwin_order() {
     awk '/insmod .*fki-ko\/fki\.ko/{fki=NR}

@@ -149,8 +149,12 @@ starts at `0xfffffc0000000000`, every other region sits below it — so the
 first boot stopped at `xnu: no L1 table for the top window` before the
 hosted kernel ever started. `topwin` installs one zeroed page there when
 the slot is empty, accepts a slot the host already provides, and refuses to
-touch anything else. It never removes the entry: the hosted kernel's own
-entries live in that table until it halts.
+touch anything else. The kernel's own level-0 table is write-protected
+rodata — the module's first version read the slot fine and took a kernel
+fault on the write — so it lifts that protection for the one write with
+`set_memory_rw` (found through kallsyms via a kprobe, the same way fki.ko
+finds `set_memory_x`) and puts it straight back. It never removes the entry:
+the hosted kernel's own entries live in that table until it halts.
 
 ## How the two boots talk to the hosted system
 
