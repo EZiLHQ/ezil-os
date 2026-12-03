@@ -138,6 +138,20 @@ All of it is overridable (`EZIL_POC_VM_MB`, `EZIL_POC_LINUX_MEM`,
 `EZIL_POC_CARVE_BASE`, `EZIL_POC_CARVE_MB`, `EZIL_POC_XNU_RAM_MB`,
 `EZIL_POC_CPUS`), because the first real run is what measures them.
 
+One more thing the guest supplies, as its own module
+(`guest/topwin/topwin.c`): the top window's L1 table. `xnu.ko`'s native path
+links the hosted kernel at its own high address and asks `fki_window_l1()`
+for the L1 table covering it — but `fki_window_l1()` only *reads* TTBR1's
+top level-0 slot, it never allocates the table, so the host kernel must
+already have one there. Upstream's tested hosts (Linux 7.0) evidently do;
+this guest's stock 6.8 kernel maps nothing in that top window — its vmemmap
+starts at `0xfffffc0000000000`, every other region sits below it — so the
+first boot stopped at `xnu: no L1 table for the top window` before the
+hosted kernel ever started. `topwin` installs one zeroed page there when
+the slot is empty, accepts a slot the host already provides, and refuses to
+touch anything else. It never removes the entry: the hosted kernel's own
+entries live in that table until it halts.
+
 ## How the two boots talk to the hosted system
 
 The host has no path into the guest's filesystem, and adding one (a mount, ssh,

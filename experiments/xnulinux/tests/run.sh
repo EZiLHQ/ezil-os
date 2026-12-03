@@ -83,6 +83,22 @@ for script in "$poc" "$root"/lib/*.sh "$root"/runner/*.sh "$root"/guest/agent.sh
     t_check "$(basename "$script") parses under bash -n" bash_n "$script"
 done
 
+# The top-window contract: xnu.ko's native path needs an L1 table in TTBR1's
+# top slot that neither fki.ko nor this kernel ever creates. The guest ships
+# its own module for it, and the tests pin the parts a silent break would
+# take away: the slot, the refusal to overwrite, the copy into the image, and
+# the load order (fki first, then topwin, then xnu.ko much later in
+# scripts/xnulinux-boot.sh).
+t_check "topwin installs TTBR1's top slot" grep -q 'TOPWIN_SLOT 511' "$root/guest/topwin/topwin.c"
+t_check "topwin refuses a slot it does not own" grep -q 'return -EPERM' "$root/guest/topwin/topwin.c"
+t_check "the guest image carries topwin" grep -q 'COPY topwin/ /opt/ezil-poc/topwin/' "$root/guest/Dockerfile"
+topwin_order() {
+    awk '/insmod .*fki-ko\/fki\.ko/{fki=NR}
+         /insmod \/opt\/ezil-poc\/topwin\/topwin\.ko/{topwin=NR}
+         END{exit !(fki && topwin && fki < topwin)}' "$root/guest/agent.sh"
+}
+t_check "the agent loads topwin after fki" topwin_order
+
 "$poc" --help >/dev/null 2>&1
 t_check "--help exits 0" test $? -eq 0
 out=$("$poc" bogus 2>&1)

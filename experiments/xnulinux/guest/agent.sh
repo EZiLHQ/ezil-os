@@ -181,21 +181,35 @@ build_modules() {
     # without this flag every fki_* symbol comes back "undefined" and the
     # build stops at Module.symvers. Upstream's boot script passes the same.
     make -s -C "$kdir" M="$REPO/xnu-ko" "KBUILD_EXTRA_SYMBOLS=$REPO/fki-ko/Module.symvers" modules >&2 || return 1
+    # The PoC's own module, built from this repository's source: the guest's
+    # stock 6.8 kernel maps nothing in TTBR1's top window, and xnu.ko's native
+    # path requires an L1 table there (guest/topwin/topwin.c has the why).
+    make -s -C "$kdir" M=/opt/ezil-poc/topwin modules >&2 || return 1
 }
 
 prepare_modules() {
     build_modules || return 1
-    if [ -d /sys/module/fki ]; then
+    if [ ! -d /sys/module/fki ]; then
+        if ! insmod "$REPO/fki-ko/fki.ko" carve_base="$CARVE_BASE" carve_mb="$CARVE_MB" >&2; then
+            # insmod only has the errno's words; fki's own line is the one that says
+            # what is wrong with the carve-out.
+            dmesg | grep -a 'fki:' | tail -5 >&2
+            return 1
+        fi
+        [ -d /sys/module/fki ] || {
+            echo "fki.ko loaded but /sys/module/fki is absent" >&2
+            return 1
+        }
+    fi
+    if [ -d /sys/module/topwin ]; then
         return 0
     fi
-    if ! insmod "$REPO/fki-ko/fki.ko" carve_base="$CARVE_BASE" carve_mb="$CARVE_MB" >&2; then
-        # insmod only has the errno's words; fki's own line is the one that says
-        # what is wrong with the carve-out.
-        dmesg | grep -a 'fki:' | tail -5 >&2
+    if ! insmod /opt/ezil-poc/topwin/topwin.ko >&2; then
+        dmesg | grep -a 'topwin:' | tail -5 >&2
         return 1
     fi
-    [ -d /sys/module/fki ] || {
-        echo "fki.ko loaded but /sys/module/fki is absent" >&2
+    [ -d /sys/module/topwin ] || {
+        echo "topwin.ko loaded but /sys/module/topwin is absent" >&2
         return 1
     }
 }

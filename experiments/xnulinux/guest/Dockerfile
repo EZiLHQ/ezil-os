@@ -69,6 +69,7 @@ RUN echo ezil-xnulinux >/etc/hostname \
 COPY networkd/10-ezil.network /etc/systemd/network/10-ezil.network
 COPY ezil-poc-agent.service /etc/systemd/system/ezil-poc-agent.service
 COPY agent.sh /opt/ezil-poc/agent.sh
+COPY topwin/ /opt/ezil-poc/topwin/
 
 # Enabling units by symlink rather than `systemctl enable`: there is no running
 # systemd in the build. ttyAMA0 is masked so nothing competes with the agent for
