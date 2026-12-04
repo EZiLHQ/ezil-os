@@ -193,6 +193,13 @@ export const SHELL_API_ROUTES = {
      * `docs/aws-computers/SWITCH-CONTRACT.md`.
      */
     switch: '/api/shell/switch',
+    /**
+     * GET `?computerId=` = the computer's image update status (read only); POST `{ computerId }` = request the
+     * guarded automatic update of a STOPPED AWS computer on an older lower. Same feature-detection contract as
+     * `switch`: present only while `src/app/api/shell/computer-update/route.ts` exists. Answer shape:
+     * `ComputerUpdateStatus` (`server/lib/compute/owner-image-update.ts`).
+     */
+    computerUpdate: '/api/shell/computer-update',
 } as const;
 
 export interface ShellBootUser {

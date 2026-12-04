@@ -281,6 +281,22 @@ describe('gateComputerStart', () => {
         expect(admit).not.toHaveBeenCalled();
     });
 
+    it('freshStart decides the next start through the normal path even while this computer\'s epoch is open', async () => {
+        const { deps, calls } = fixture({ config: enforced(), subs: [subscription()], grants: [grant({ amount: BigInt(14400) })],
+            epochs: [epoch(START, '2026-10-10T01:00:00Z'), running()] });
+        // The running session itself is never re-gated (default): the shortcut answers before any state read.
+        expect(await gate(deps)).toEqual({ allowed: true });
+        expect(calls.map(call => call.name)).toEqual(['openEpochFor']);
+        // The image update's pre-Stop check: the exhausted allowance refuses the next start.
+        expect(await gate(deps, { freshStart: true })).toEqual({ allowed: false, reason: 'allowance_exhausted' });
+        expect(calls.filter(call => call.name === 'openEpochFor')).toHaveLength(1);
+    });
+
+    it('freshStart with allowance left admits the next start; this computer\'s own open epoch is not another running computer', async () => {
+        const { deps } = fixture({ config: enforced(), subs: [subscription()], grants: [grant()], epochs: [running()] });
+        expect(await gate(deps, { freshStart: true })).toEqual({ allowed: true });
+    });
+
     it.each([true, false])('exhausted Standard with enforcement %s', async enforcement => {
         const info = vi.spyOn(console, 'info').mockImplementation(() => {});
         const { deps } = fixture({ config: readBillingConfig({ BILLING_TAB_ENABLED: '1', BILLING_ENFORCEMENT: enforcement ? '1' : '0' }),

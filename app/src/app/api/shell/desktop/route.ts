@@ -1,6 +1,8 @@
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
+import type { PlacementDb } from '@/server/lib/compute/placement';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
+import { imageUpdateForOpenAnswer, imageUpdateForOpenError } from '@/server/shell/image-update-open';
 
 /**
  * `/api/shell/desktop` — start a computer's desktop, and poll whether it is up.
@@ -56,7 +58,11 @@ import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/sh
  *                          error. `intent` is forwarded to the procedure:
  *                          `'open'` on the r9 shell's real open (the only ask
  *                          that may start the move, Phase B r9) and `'warm'`
- *                          on the Browser icon's warm (Phase B r8).
+ *                          on the Browser icon's warm (Phase B r8). An open
+ *                          refused `computer_rebase_required` (staging, opted-in
+ *                          cohort) starts the guarded automatic image update and
+ *                          answers the same `computer_updating` wait as
+ *                          `../code-preview-url` (`server/shell/image-update-open.ts`).
  *
  * Input is deliberately NOT re-validated here: it is forwarded as given and
  * the procedures' own zod schemas reject anything malformed, surfacing as a
@@ -157,14 +163,27 @@ export async function POST(req: Request) {
             intent?: unknown;
         };
 
-        const preview = await caller.cloudflareGuacamole.previewUrl({
-            // The session id is a correlation key only; it defaults to the
-            // computer id, so one computer's requests correlate in logs.
-            sessionId: sessionId ?? computerId,
-            computerId,
-            screen,
-            intent,
-        });
+        const db = ctx.db as unknown as PlacementDb;
+        let preview: unknown;
+        try {
+            preview = await caller.cloudflareGuacamole.previewUrl({
+                // The session id is a correlation key only; it defaults to the
+                // computer id, so one computer's requests correlate in logs.
+                sessionId: sessionId ?? computerId,
+                computerId,
+                screen,
+                intent,
+            });
+        } catch (error) {
+            // An automatic image update holds the placement: an owner open joins it (never starts one).
+            const joined = await imageUpdateForOpenError(db, computerId, ctx.user.id, intent, error);
+            if (joined) return joined;
+            throw error;
+        }
+        // A STOPPED AWS computer on an older lower is refused before any lease (`computer_rebase_required`):
+        // an owner open starts the same guarded update the Code open does. A warm never does.
+        const started = await imageUpdateForOpenAnswer(db, computerId, ctx.user.id, intent, preview);
+        if (started) return started;
 
         return shellJson(preview);
     } catch (err) {

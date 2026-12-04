@@ -1,7 +1,12 @@
-import { initTRPC } from '@trpc/server';
+import { initTRPC, TRPCError } from '@trpc/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ImageJobConflictError } from '@/server/lib/compute/placement';
 
-const state = vi.hoisted(() => ({ owned: true, signedIn: true, previewUrl: null as null | ((input: unknown) => Promise<unknown>) }));
+const state = vi.hoisted(() => ({ owned: true, signedIn: true, previewUrl: null as null | ((input: unknown) => Promise<unknown>),
+    advance: vi.fn() }));
+vi.mock('@/server/lib/compute/aws-auto-update', async original => ({
+    ...await original<Record<string, unknown>>(), advanceStagingImageUpdate: state.advance,
+}));
 const userId = '11111111-1111-4111-8111-111111111111';
 const computerId = '22222222-2222-4222-8222-222222222222';
 vi.mock('@/server/billing/deps', () => ({ getBillingDeps: () => { throw new Error('Unexpected billing operation'); } }));
@@ -34,6 +39,7 @@ const request = (confirm = 'frame', candidate = frameUrl) => new Request(`https:
 
 beforeEach(() => {
     state.owned = true; state.signedIn = true; state.previewUrl = null;
+    state.advance.mockReset().mockResolvedValue(null);
     resetNekoAdminTokenCacheForTests();
     vi.stubEnv('EZIL_AWS_BROWSER_ZONE', 'preview.example');
     vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'synthetic-test-key');
@@ -117,5 +123,62 @@ describe('POST: the route hands the body to previewUrl as given (Phase B r8 Opti
         state.previewUrl = async input => { seen.push(input); return { ok: true }; };
         expect((await post({ computerId, intent: 'warm' })).status).toBe(401);
         expect(seen).toEqual([]);
+    });
+});
+
+describe('POST: automatic AWS image update on a desktop open (same engine and answer as the Code open)', () => {
+    const post = (body: unknown) => POST(new Request('https://app.example/api/shell/desktop', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }));
+    const rebaseRequired = { ok: false, errorCode: 'computer_rebase_required' };
+    const db = { query: { computers: { findFirst: expect.any(Function) } } };
+
+    it('an opted-in owner open of an old-lower computer starts the update and answers the bounded wait', async () => {
+        state.previewUrl = async () => rebaseRequired;
+        state.advance.mockResolvedValue({ milestone: { percent: 20, stage: 'saving_files' } });
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        expect(await (await post({ computerId, intent: 'open' })).json()).toEqual({
+            ok: false, error: 'computer_updating', errorCode: 'sandbox_starting', retryable: true,
+            provider: 'cloudflare-guacamole', computeProvider: 'aws-ec2', computeUpdating: true, computeLaunching: true,
+            computeUpdatePercent: 20, computeUpdateStage: 'saving_files',
+        });
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, true);
+    });
+
+    it('a warm, an intent-less ask, or the gate closed never advances and keeps the refusal', async () => {
+        state.previewUrl = async () => rebaseRequired;
+        state.advance.mockResolvedValue({ milestone: { percent: 20, stage: 'saving_files' } });
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        expect(await (await post({ computerId, intent: 'warm' })).json()).toEqual(rebaseRequired);
+        expect(await (await post({ computerId })).json()).toEqual(rebaseRequired);
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '0');
+        expect(await (await post({ computerId, intent: 'open' })).json()).toEqual(rebaseRequired);
+        expect(state.advance).not.toHaveBeenCalled();
+    });
+
+    it('an ineligible update (engine answers nothing) keeps the original refusal unchanged', async () => {
+        state.previewUrl = async () => rebaseRequired;
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        expect(await (await post({ computerId, intent: 'open' })).json()).toEqual(rebaseRequired);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, true);
+    });
+
+    it('a placement fence during an open joins the job in flight (allowStart false); a warm gets the error', async () => {
+        state.previewUrl = async () => { throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', cause: new ImageJobConflictError() }); };
+        state.advance.mockResolvedValue({ milestone: { percent: 60, stage: 'checking_computer' } });
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        expect(await (await post({ computerId, intent: 'open' })).json()).toMatchObject({
+            ok: false, error: 'computer_updating', computeUpdatePercent: 60, computeUpdateStage: 'checking_computer',
+        });
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, false);
+        expect((await post({ computerId, intent: 'warm' })).status).toBe(500);
+        expect(state.advance).toHaveBeenCalledTimes(1);
+    });
+
+    it('an ordinary answer is returned as is, with no update attached', async () => {
+        state.previewUrl = async () => ({ ok: true, previewUrl: 'https://x/preview-bootstrap?token=t' });
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        expect(await (await post({ computerId, intent: 'open' })).json()).toEqual({ ok: true, previewUrl: 'https://x/preview-bootstrap?token=t' });
+        expect(state.advance).not.toHaveBeenCalled();
     });
 });

@@ -240,13 +240,20 @@ export async function openComputeEpochAtReady({ deps, userId, computerId, size, 
     }
 }
 
-export async function gateComputerStart({ deps, userId, computerId, kind, instanceType, now }: {
+export async function gateComputerStart({ deps, userId, computerId, kind, instanceType, now, freshStart }: {
     deps: BillingDeps; userId: string; computerId: string; kind: 'cloudflare' | 'aws-ec2'; instanceType: string | null; now: Date;
+    /**
+     * Decide the computer's NEXT start even while its current session runs (the image update's pre-Stop check: a stop
+     * must never be advised for a computer that could not boot again). Skips only the running-session shortcut below;
+     * the decision itself is the unchanged path, and this computer's own open epoch is already excluded from
+     * `runningComputers` in `decideStart`.
+     */
+    freshStart?: true;
 }): Promise<{ allowed: true; shadow?: AdmitDecision | AdmitDecisionV3 } | { allowed: false; reason: AdmitRefusal | AdmitRefusalV3 | 'billing_unavailable' }> {
     if (!billingMeteringActive(deps.config)) return { allowed: true };
     try {
         // Preview URLs are polled. An existing running session is never re-gated.
-        if (await deps.store.openEpochFor(computerId)) return { allowed: true };
+        if (!freshStart && await deps.store.openEpochFor(computerId)) return { allowed: true };
         const state = await loadComputeBillingState(deps, userId, now);
         // AWS opens resize to the entitled size: gating the old type would reject
         // a downgrade before the replacement can run, or under-rate an upgrade.

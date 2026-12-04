@@ -19,6 +19,11 @@ const MILESTONES: Partial<Record<ImageJobPhase, UpdateMilestone>> = {
 
 export type AutomaticImageUpdateWait = { milestone?: UpdateMilestone };
 
+/** The milestone a stored job phase has proved, for read-only status (no dispatch). */
+export function imageUpdateMilestone(phase: ImageJobPhase | null): UpdateMilestone | undefined {
+    return phase === null ? undefined : MILESTONES[phase];
+}
+
 /**
  * Count five ordered checkpoints: reserved job, verified snapshot, verified
  * launch, verified computer, and ready Code. The last belongs to the Code
@@ -29,6 +34,6 @@ export function automaticImageUpdateWait(result: ImageRebaseResponse): Automatic
     if (body.jobId === null || !(body.eligible || (result.status === 202 && body.failureCode === 'desktop_unhealthy'))) {
         return null;
     }
-    const milestone = body.phase === null ? undefined : MILESTONES[body.phase];
+    const milestone = imageUpdateMilestone(body.phase);
     return milestone ? { milestone } : {};
 }

@@ -329,6 +329,8 @@ describe('toShellDesktopState — never implies an observation it does not have'
             capacityRetry: '/api/shell/capacity-retry',
             // Round 3: one computer, selectable configuration (SWITCH-CONTRACT.md).
             switch: '/api/shell/switch',
+            // Settings' computer image update status/request (owner-image-update.ts).
+            computerUpdate: '/api/shell/computer-update',
         });
     });
 

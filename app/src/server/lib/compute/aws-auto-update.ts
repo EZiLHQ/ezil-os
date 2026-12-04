@@ -12,6 +12,32 @@ import { plusPlanIds, resolveEntitlement, tierForEntitlement } from './tier';
 
 const isStaging = () => readAwsEnrollUrl(process.env) === 'https://os-staging.ezil.work/api/compute/aws/enroll';
 
+/** The one rollout gate for automatic image updates: staging, opted in, this computer in the cohort, admission open. */
+export function automaticImageUpdateOffered(computerId: string): boolean {
+    const env = process.env;
+    if (!isStaging()) return false;
+    const admission = readAwsAdmissionConfig(env);
+    return env.EZIL_AWS_AUTO_REBASE === '1' && automaticImageUpdateCohortIncludes(computerId, env) && admission.enabled && !admission.killSwitch;
+}
+
+/**
+ * The plan rule an automatic update boots under (the engine's `canBoot`): a settled paid entitlement whose tier's
+ * machine type is the computer's own (an update keeps the machine type), and the billing start gate. Read only.
+ * `freshStart` (Settings' update preflight only) decides the next start even while a session still runs, so a Stop is
+ * never advised for a computer that could not boot again. The engine's own `canBoot` keeps the default: it runs after a
+ * real Stop has closed the epoch, so both answer alike there, and the Code-open path stays exactly as it was.
+ */
+export async function automaticImageUpdatePlanAllows(computerId: string, ownerUserId: string, instanceType: string | null,
+    options: { freshStart?: true } = {}): Promise<boolean> {
+    const deps = getBillingDeps();
+    const entitlement = await resolveEntitlement(ownerUserId, billingV2EntitlementReader(() => deps));
+    const tier = tierForEntitlement(entitlement, plusPlanIds(process.env));
+    // Image updates retain the machine type. Regular starts can resize to the newly entitled tier.
+    if (entitlement?.grantPending || tier === 'free' || instanceType !== instanceTypeForTier(tier)) return false;
+    return (await gateComputerStart({ deps, computerId, userId: ownerUserId,
+        kind: 'aws-ec2', instanceType, now: deps.now(), ...(options.freshStart ? { freshStart: true as const } : {}) })).allowed;
+}
+
 function dependencies(db: PlacementDb): ImageRebaseDeps | null {
     const env = process.env;
     const { starter, executions, describer } = sharedAwsSdkCollaborators(env);
@@ -48,8 +74,7 @@ export async function advanceStagingImageJob(db: PlacementDb, computerId: string
     tracking?: { expectedJobId?: string; bindJob?: (jobId: string) => Promise<void> }): Promise<ImageRebaseResponse | null> {
     const env = process.env;
     if (!isStaging()) return null;
-    const admission = readAwsAdmissionConfig(env);
-    if (env.EZIL_AWS_AUTO_REBASE !== '1' || !automaticImageUpdateCohortIncludes(computerId, env) || !admission.enabled || admission.killSwitch) {
+    if (!automaticImageUpdateOffered(computerId)) {
         // A rollout change cannot authorize a dispatch. A bound control can still report the truth about its
         // own previously launched computer, including a terminal verification by the existing minute sweep.
         if (!tracking?.expectedJobId) return null;
@@ -67,15 +92,7 @@ export async function advanceStagingImageJob(db: PlacementDb, computerId: string
     if (!engine) return null;
     const result = await handleImageRebase(engine, { schemaVersion: 1, operation: 'prepare', computerId, jobId: null }, {
         ownerUserId, allowStart, ...tracking,
-        canBoot: async p => {
-            const deps = getBillingDeps();
-            const entitlement = await resolveEntitlement(ownerUserId, billingV2EntitlementReader(() => deps));
-            const tier = tierForEntitlement(entitlement, plusPlanIds(env));
-            // Image updates retain the machine type. Regular starts can resize to the newly entitled tier.
-            if (entitlement?.grantPending || tier === 'free' || p.instanceType !== instanceTypeForTier(tier)) return false;
-            return (await gateComputerStart({ deps, computerId, userId: ownerUserId,
-                kind: 'aws-ec2', instanceType: p.instanceType, now: deps.now() })).allowed;
-        },
+        canBoot: p => automaticImageUpdatePlanAllows(computerId, ownerUserId, p.instanceType),
     });
     const { body } = result;
     if (body.failureCode && body.failureCode !== 'desktop_unhealthy') {
