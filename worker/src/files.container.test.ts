@@ -106,7 +106,9 @@ describe.skipIf(!imagePresent)('files helper in the real desktop image', () => {
     const list = await answer({ op: 'list', root: 'workspace', path: 'docs', offset: 0, limit: 50, sort: 'name', direction: 'asc', showHidden: false, filter: '' });
     if (!list.ok) throw new Error(JSON.stringify(list));
     expect(list.entries.map(entry => entry.name)).toEqual(['hello.txt']);
-    expect(list.entries[0]).toMatchObject({ kind: 'file', size: 15 });
+    // Computed, never a byte count written by hand: the written string is the
+    // contract, and a hardcoded 15 disagreed with its own 16-byte fixture.
+    expect(list.entries[0]).toMatchObject({ kind: 'file', size: utf8('hello from Files').length });
 
     const stat = await answer({ op: 'stat', root: 'workspace', path: 'docs/hello.txt', sha256: true });
     if (!stat.ok || stat.op !== 'stat') throw new Error(JSON.stringify(stat));
