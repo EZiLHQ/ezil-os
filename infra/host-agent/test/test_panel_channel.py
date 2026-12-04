@@ -330,6 +330,19 @@ class Busy(unittest.TestCase):
             send(fourth, pc.STDIN_EOF)
             self.assertEqual(exit_of(frames(fourth)), 3)
 
+    def test_a_reconnect_right_after_exit_or_error_is_never_busy(self):
+        h = Harness(self)
+        for i in range(40):
+            with h.connect() as s:
+                if i % 2:
+                    send(s, pc.OPEN, open_frame(["--mcp-config", "/x"]))
+                    self.assertEqual(frames(s), [(pc.ERROR, b"refused")])
+                else:
+                    send(s, pc.OPEN, open_frame(AUTH))
+                    send(s, pc.STDIN_EOF)
+                    self.assertEqual(exit_of(frames(s)), 3)
+        self.assertNotIn("busy", h.server.refusals)
+
     def test_a_refused_peer_never_takes_the_slot(self):
         state = {"ok": False}
         h = Harness(self, expected=lambda: own_namespaces() if state["ok"] else {"pid": (0, 0), "mnt": (0, 0)})

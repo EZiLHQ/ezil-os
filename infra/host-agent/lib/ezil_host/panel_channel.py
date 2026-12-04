@@ -319,14 +319,17 @@ class PanelServer:
                 continue
             threading.Thread(target=self._run, args=(session,), name="panel-session", daemon=True).start()
 
+    def _release(self, session):
+        with self._lock:
+            if self._active is session:
+                self._active = None
+
     def _run(self, session):
         try:
             session.run()
         finally:
+            session.release()
             session.conn.close()
-            with self._lock:
-                if self._active is session:
-                    self._active = None
 
 
 class _Session:
@@ -338,8 +341,19 @@ class _Session:
         self.done = threading.Event()
         self._killed = False
 
+    def release(self):
+        """Free the computer's slot. Every end path calls this (after killing the child)
+        BEFORE the peer can see the end, so a reconnect after EXIT or ERROR is never busy."""
+        self.server._release(self)
+
+    def fail(self, code):
+        self.kill()
+        self.release()
+        self.conn.error(code)
+
     def abort(self):
         self.kill()
+        self.release()
         self.conn.shutdown()
 
     def kill(self):
@@ -370,20 +384,20 @@ class _Session:
                 raise ProtocolError("protocol")
             argv = parse_open(payload)
         except ProtocolError as e:
-            conn.error(e.code)
+            self.fail(e.code)
             return
         except (OSError, socket.timeout):
-            conn.error("protocol")
+            self.fail("protocol")
             return
         try:
             cmd, env = panel_launch.build_command(argv, server.session)
         except Refused:
-            conn.error("refused")
+            self.fail("refused")
             return
         try:
             self.child = server.launcher(cmd, env, server.session)
         except Exception:  # noqa: BLE001
-            conn.error("launch_failed")
+            self.fail("launch_failed")
             return
         pumps = [threading.Thread(target=self._pump, args=(self.child.stdout, STDOUT), daemon=True),
                  threading.Thread(target=self._pump, args=(self.child.stderr, STDERR), daemon=True)]
@@ -394,11 +408,9 @@ class _Session:
         try:
             self._read_guest()
         except ProtocolError as e:
-            self.kill()
-            conn.error(e.code)
+            self.fail(e.code)
         except OSError:
-            self.kill()
-            conn.shutdown()
+            self.abort()
         waiter.join()
 
     def _read_guest(self):
@@ -409,6 +421,7 @@ class _Session:
                 # Peer gone. After EXIT this is the normal end; before it, kill the child.
                 if not self.done.is_set():
                     self.kill()
+                    self.release()
                 return
             ftype, payload = frame
             self._count(len(payload))
@@ -460,5 +473,6 @@ class _Session:
             except OSError:
                 pass
         self.done.set()
-        # The session is over: unblock the guest reader so the slot is released.
+        # The session is over: free the slot, then unblock the guest reader.
+        self.release()
         self.conn.shutdown()
