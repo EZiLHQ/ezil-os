@@ -56,7 +56,10 @@ vi.mock('@/server/lib/compute/aws-auto-update', () => ({
     automaticImageUpdatePlanAllows: h.plan,
 }));
 vi.mock('@/server/lib/compute/aws-rebase-store', () => ({ createImageJobStore: () => ({ inspect: h.inspect }) }));
-vi.mock('@/server/lib/compute/aws-rebase-orchestrator', () => ({ isAutomaticImageJob: () => h.automatic }));
+vi.mock('@/server/lib/compute/aws-rebase-orchestrator', async original => ({
+    hasImageSourceIdentity: (await original<typeof import('./aws-rebase-orchestrator')>()).hasImageSourceIdentity,
+    isAutomaticImageJob: () => h.automatic,
+}));
 
 import { ImageJobConflictError, PlacementOwnerError } from '@/server/lib/compute/placement';
 import { ownerImageUpdate } from './owner-image-update';
@@ -73,7 +76,8 @@ beforeEach(() => {
     vi.stubEnv('EZIL_AWS_COMPUTERS_ENABLED', '1');
     h.provider = 'aws-ec2'; h.readError = null; h.recorded = OLD; h.offered = true; h.job = null; h.automatic = true;
     h.placement = { computerId: C, ownerUserId: U, provider: 'aws-ec2', state: 'STOPPED', region: 'ap-south-1', lifecycleJobId: null,
-        instanceType: 'm6i.large', generation: 3, leaseEpoch: 7 };
+        instanceType: 'm6i.large', generation: 3, leaseEpoch: 7, instanceId: 'i-0123456789abcdef0', volumeId: 'vol-0123456789abcdef0',
+        fsUuid: '44444444-4444-4444-8444-444444444444', fenceToken: '55555555-5555-4555-8555-555555555555' };
     h.deployments = { ok: true, deployments: { 'ap-south-1': { region: 'ap-south-1', lowerImageDigest: NEW } } };
     h.release.mockReset().mockImplementation((kind: string) => (kind === 'candidates' ? { sources: [{ amiId: 'ami-1' }] } : {}));
     h.plan.mockReset().mockResolvedValue(true);
@@ -185,6 +189,19 @@ describe('fail-closed preflight: never available (and never a Stop advertised) u
         expect(await ownerImageUpdate(db, C, U, true)).toEqual(expected);
         expect(h.advance).not.toHaveBeenCalled();
         expect(h.inspect).not.toHaveBeenCalled();
+    });
+
+    it('a RUNNING computer without the source identity prepare needs (null fsUuid): update_unsupported, and the POST stops and reserves nothing', async () => {
+        h.placement = { ...h.placement, state: 'RUNNING', fsUuid: null };
+        expect(await ownerImageUpdate(db, C, U, false)).toEqual({ ...base, state: 'unavailable', reason: 'update_unsupported' });
+        expect(await ownerImageUpdate(db, C, U, true)).toEqual({ ...base, state: 'unavailable', reason: 'update_unsupported' });
+        expect(h.advance).not.toHaveBeenCalled();
+        expect(h.inspect).not.toHaveBeenCalled();
+    });
+
+    it.each(['instanceId', 'volumeId', 'fsUuid', 'fenceToken', 'instanceType'])('a missing %s, STOPPED or RUNNING: update_unsupported', async field => {
+        h.placement = { ...h.placement, [field]: null };
+        await blocked('update_unsupported');
     });
 
     it('an allowance or billing read that fails: plan_not_eligible, never available', async () => {

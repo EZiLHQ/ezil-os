@@ -98,6 +98,9 @@ async function updateBlocker(db: PlacementDb, p: Placement, lower: string | null
         if (meta.transition && TRANSITION_IN_FLIGHT.includes(resolveTransition(meta.transition, p, new Date()).phase)) return 'computer_busy';
     } catch { return 'computer_busy'; }
     try { assertReleaseSupported(p.region!, lower); } catch { return 'update_unsupported'; }
+    // The engine's prepare refuses a source without its full identity (e.g. a null fsUuid): never offer a Stop for it.
+    const { hasImageSourceIdentity } = await import('./aws-rebase-orchestrator');
+    if (!hasImageSourceIdentity(p)) return 'update_unsupported';
     try {
         // The NEXT start's allowance, even while the current session runs (never the running-session shortcut).
         if (!await auto.automaticImageUpdatePlanAllows(p.computerId, ownerUserId, p.instanceType, { freshStart: true })) return 'plan_not_eligible';

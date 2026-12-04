@@ -30,7 +30,9 @@ vi.mock('@/server/lib/compute/placement', async original => ({
     ...await original<Record<string, unknown>>(),
     readPlacementProvider: async () => 'aws-ec2',
     readPlacement: async () => ({ provider: 'aws-ec2', store: 'ebs', record: {
-        computerId, ownerUserId: userId, provider: 'aws-ec2', state: state.placementState, region: 'ap-south-1', lifecycleJobId: null } }),
+        computerId, ownerUserId: userId, provider: 'aws-ec2', state: state.placementState, region: 'ap-south-1', lifecycleJobId: null,
+        instanceId: 'i-0123456789abcdef0', volumeId: 'vol-0123456789abcdef0', fsUuid: '44444444-4444-4444-8444-444444444444',
+        fenceToken: '55555555-5555-4555-8555-555555555555', instanceType: 'm6i.large' } }),
     readRecordedLowerDigest: async () => OLD,
 }));
 vi.mock('@/server/lib/compute/aws-intent', async original => ({

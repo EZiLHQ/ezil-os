@@ -175,6 +175,21 @@ describe('POST: automatic AWS image update on a desktop open (same engine and an
         expect(state.advance).toHaveBeenCalledTimes(1);
     });
 
+    it('a cross-origin (same-site) open keeps its wake and refusal but never starts or joins an update', async () => {
+        const crossSite = (body: unknown) => POST(new Request('https://app.example/api/shell/desktop', {
+            method: 'POST', headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-site' }, body: JSON.stringify(body) }));
+        const asked = vi.fn(async () => rebaseRequired);
+        state.previewUrl = asked;
+        state.advance.mockResolvedValue({ milestone: { percent: 20, stage: 'saving_files' } });
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        expect(await (await crossSite({ computerId, intent: 'open' })).json()).toEqual(rebaseRequired);
+        expect(asked).toHaveBeenCalledOnce();
+        state.previewUrl = async () => { throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', cause: new ImageJobConflictError() }); };
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        expect((await crossSite({ computerId, intent: 'open' })).status).toBe(500);
+        expect(state.advance).not.toHaveBeenCalled();
+    });
+
     it('an ordinary answer is returned as is, with no update attached', async () => {
         state.previewUrl = async () => ({ ok: true, previewUrl: 'https://x/preview-bootstrap?token=t' });
         vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');

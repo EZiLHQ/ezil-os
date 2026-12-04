@@ -3,6 +3,7 @@ import { createTRPCContext } from '@/server/api/trpc';
 import type { PlacementDb } from '@/server/lib/compute/placement';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
 import { imageUpdateForOpenAnswer, imageUpdateForOpenError } from '@/server/shell/image-update-open';
+import { isCrossOriginWrite } from '@/utils/request-origin';
 
 /**
  * `/api/shell/desktop` — start a computer's desktop, and poll whether it is up.
@@ -164,6 +165,9 @@ export async function POST(req: Request) {
         };
 
         const db = ctx.db as unknown as PlacementDb;
+        // Only the image update this route adds is denied to a cross-origin write (as the Code open gates its preload);
+        // the wake/warm itself keeps its established path.
+        const updateIntent = isCrossOriginWrite(req) ? undefined : intent;
         let preview: unknown;
         try {
             preview = await caller.cloudflareGuacamole.previewUrl({
@@ -176,13 +180,13 @@ export async function POST(req: Request) {
             });
         } catch (error) {
             // An automatic image update holds the placement: an owner open joins it (never starts one).
-            const joined = await imageUpdateForOpenError(db, computerId, ctx.user.id, intent, error);
+            const joined = await imageUpdateForOpenError(db, computerId, ctx.user.id, updateIntent, error);
             if (joined) return joined;
             throw error;
         }
         // A STOPPED AWS computer on an older lower is refused before any lease (`computer_rebase_required`):
         // an owner open starts the same guarded update the Code open does. A warm never does.
-        const started = await imageUpdateForOpenAnswer(db, computerId, ctx.user.id, intent, preview);
+        const started = await imageUpdateForOpenAnswer(db, computerId, ctx.user.id, updateIntent, preview);
         if (started) return started;
 
         return shellJson(preview);

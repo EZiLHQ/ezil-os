@@ -68,6 +68,13 @@ export function isAutomaticImageJob(job: ImageJob) {
     return job.jobId === automaticJobId(job, job.targetRelease.amiId);
 }
 
+type SourceIdentityField = 'instanceId' | 'volumeId' | 'fsUuid' | 'fenceToken' | 'instanceType';
+
+/** The source identity a new job's prepare needs; without it prepare refuses `source_identity_mismatch`. */
+export function hasImageSourceIdentity<T extends Pick<ImagePlacement, SourceIdentityField>>(p: T): p is T & { [K in SourceIdentityField]: NonNullable<T[K]> } {
+    return Boolean(p.instanceId && p.volumeId && p.fsUuid && p.fenceToken && p.instanceType);
+}
+
 export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, automatic?: AutomaticOpen): Promise<ImageRebaseResponse> {
     let input = ImageRebaseRequestSchema.parse(raw);
     let j: ImageJob | null = null;
@@ -250,7 +257,7 @@ export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, aut
             if (input.operation === 'verify') return reply(200, false, null);
             if (input.operation !== 'prepare') throw new ImageJobConflictError();
             const r = await resolve();
-            if (!p.instanceId || !p.volumeId || !p.fsUuid || !p.fenceToken || !p.instanceType) return reply(409, false, 'source_identity_mismatch');
+            if (!hasImageSourceIdentity(p)) return reply(409, false, 'source_identity_mismatch');
             const volume = await deps.describer.describeVolume(p.region, p.volumeId);
             if (!volume || !volume.sizeGiB) return reply(503, false, 'volume_not_available');
             const allocation = { computerId: p.computerId, sourceGeneration: p.generation,
