@@ -319,6 +319,34 @@ COPY ezil-models/models.json /etc/ezil/models.json
 ENV EZIL_MODELS_CONFIG=/etc/ezil/models.json
 RUN node -e "const fs=require('fs'),raw=fs.readFileSync('/etc/ezil/models.json','utf8'),j=JSON.parse(raw);if(!j.providers||!Object.keys(j.providers).length||!Array.isArray(j.models)||!j.models.length)throw new Error('models.json needs providers and models');if(/ANTHROPIC_|OPENAI_|AZURE_|sk-[A-Za-z0-9]{8}|[0-9a-f]{32}/.test(raw))throw new Error('models.json contains a direct-provider reference or literal secret');for(const p of Object.values(j.providers)){if(p.type!=='ezil-gateway'||p.baseUrl!=='{env:EZIL_AI_BASE_URL}'||p.apiKey!=='{env:EZIL_AI_PROXY_TOKEN}'||Object.keys(p).some(k=>!['type','baseUrl','apiKey','catalogImageInput'].includes(k)))throw new Error('providers must use only the EZiL gateway environment references and verified catalog image opt-in');if(p.catalogImageInput!==true)throw new Error('built-in Gateway providers must opt in to verified catalog image inputs');}if(j.models.filter(m=>m.default===true).length!==1||j.models.some(m=>!j.providers[m.provider]))throw new Error('models need valid providers and exactly one default');console.log('models.json gateway-only config verified')"
 
+# ── Pinned Claude Code CLI for the official extension's process wrapper ──────
+# AWS desktops mount the editor extensions dir noexec, so the official Claude
+# Code extension's bundled CLI fails with EACCES there. The image carries that
+# version's CLI on root-owned image storage instead, verified against the
+# official linux-x64 VSIX and the program's own digest; editor-state.sh sets the
+# machine-scoped claudeCode.claudeProcessWrapper to this wrapper only when the
+# extensions dir is noexec. The wrapper never runs anything from the profile.
+# Update the version (here and in the wrapper) and both digests together.
+ARG CLAUDE_CODE_VERSION=2.1.334
+ARG CLAUDE_CODE_VSIX_SHA256=6fbe5ea84d00eedaf6d64c3500c93f28e8cc4760df25437d3bf0ca0adbcb67ef
+ARG CLAUDE_CODE_CLI_SHA256=38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05
+COPY claude-code/claude-process-wrapper.sh /usr/local/lib/ezil/claude-process-wrapper
+RUN curl --fail --location --silent --show-error \
+      "https://open-vsx.org/api/Anthropic/claude-code/linux-x64/${CLAUDE_CODE_VERSION}/file/Anthropic.claude-code-${CLAUDE_CODE_VERSION}@linux-x64.vsix" \
+      --output /tmp/claude-code.vsix \
+  && echo "${CLAUDE_CODE_VSIX_SHA256}  /tmp/claude-code.vsix" | sha256sum --check --strict \
+  && mkdir -p /tmp/claude-code \
+  && unzip -q /tmp/claude-code.vsix extension/resources/native-binary/claude -d /tmp/claude-code \
+  && echo "${CLAUDE_CODE_CLI_SHA256}  /tmp/claude-code/extension/resources/native-binary/claude" | sha256sum --check --strict \
+  && install -D -o root -g root -m 0755 /tmp/claude-code/extension/resources/native-binary/claude "/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude" \
+  && CLAUDE_CONFIG_DIR=/tmp/claude-code/config "/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude" --version | grep -qx "${CLAUDE_CODE_VERSION} (Claude Code)" \
+  && rm -rf /tmp/claude-code /tmp/claude-code.vsix \
+  && chown root:root /usr/local/lib/ezil/claude-process-wrapper \
+  && chmod 0755 /usr/local/lib/ezil/claude-process-wrapper \
+  && grep -qx "version=${CLAUDE_CODE_VERSION}" /usr/local/lib/ezil/claude-process-wrapper \
+  && grep -qx "pinned=/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude" /usr/local/lib/ezil/claude-process-wrapper \
+  && command -v findmnt >/dev/null
+
 # ── EZiL OS desktop assets + deterministic validators ────────────────────────
 # Explicit Openbox config (app-switch keybindings + root menu), the mandatory
 # native-browser landing page (deterministic, non-blank content/title), and the

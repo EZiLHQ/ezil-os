@@ -45,6 +45,26 @@ CODESERVER_SETTINGS_JSON
 # code-server 4.141 (VS Code 1.141) the setting is application-scoped, which
 # the Machine layer cannot set, so the user settings are what decide; this
 # copy is kept for an editor that scopes it otherwise.
+# The official Claude Code extension starts its bundled CLI from the extensions
+# dir. Where that dir is noexec (the AWS profile mount) the start fails with
+# EACCES, so its machine-scoped process wrapper points at the image's pinned CLI
+# (worker/claude-code/). Elsewhere the vendor default is left alone. Only the
+# path is tested here: nothing from the profile is ever executed to find out.
+EZIL_CLAUDE_PROCESS_WRAPPER=/usr/local/lib/ezil/claude-process-wrapper
+ezil_editor_path_noexec() {
+  local path="$1" options
+  while [ ! -e "$path" ] && [ "$path" != / ]; do path="$(dirname "$path")"; done
+  options="$(findmnt -n -o OPTIONS -T "$path" 2>/dev/null)" || return 1
+  case ",$options," in *,noexec,*) return 0 ;; esac
+  return 1
+}
+
+seed_claude_process_wrapper() {
+  [ -x "$EZIL_CLAUDE_PROCESS_WRAPPER" ] || return 0
+  ezil_editor_path_noexec "${CODE_SERVER_EXTENSIONS_DIR:-/tmp/code-server-extensions}" || return 0
+  node -e 'const fs=require("fs"),[f,w]=process.argv.slice(1),j=JSON.parse(fs.readFileSync(f,"utf8"));j["claudeCode.claudeProcessWrapper"]=w;fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$1" "$EZIL_CLAUDE_PROCESS_WRAPPER"
+}
+
 seed_codeserver_machine_settings() {
   local dst="$1/Machine/settings.json" temporary
   mkdir -p "$(dirname "$dst")" || return 1
@@ -79,7 +99,8 @@ seed_codeserver_machine_settings() {
 }
 CODESERVER_MACHINE_SETTINGS_JSON
   then
-    if node "$(dirname "${BASH_SOURCE[0]}")/profile-workbench-request.cjs" seed "$dst" "$2" "$temporary"; then
+    if seed_claude_process_wrapper "$temporary" \
+      && node "$(dirname "${BASH_SOURCE[0]}")/profile-workbench-request.cjs" seed "$dst" "$2" "$temporary"; then
       mv -f "$temporary" "$dst" && return 0
     fi
   fi
