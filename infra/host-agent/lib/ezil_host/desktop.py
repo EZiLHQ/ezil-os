@@ -17,7 +17,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
-from . import canary, config as cfgmod, vendor_cli
+from . import canary, config as cfgmod, vendor_cli, vendor_codex
 from .fsops import DIR_FLAGS, Refused, clear_dir, open_dir_below, read_regular_at, remove_singletons
 
 # Docker's default set MINUS CAP_NET_RAW: no raw/packet sockets, so no forged packets
@@ -654,9 +654,11 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, 
         bind(f"{gen_dir}/ezil-history.sh", "/etc/profile.d/ezil-history.sh", ["ro"]),
     ] + [bind(s, d, o) for s, d, o in extra_binds]
     # A computer's own desktop only (never a pool host's warm desktop): the host-verified
-    # official Claude Code CLI, read-only, outside the noexec profiles bind (vendor_cli.py).
+    # official Claude Code CLI, read-only, outside the noexec profiles bind (vendor_cli.py),
+    # and the official Codex extension's native tree, read-only over its own folder
+    # (vendor_codex.py; listed after the profiles bind so it mounts on top of it).
     if mode == "desktop" and "computerId" in lease:
-        mounts += [bind(s, d, o) for s, d, o in vendor_cli.provision(cfg, lease)]
+        mounts += [bind(s, d, o) for s, d, o in vendor_cli.provision(cfg, lease) + vendor_codex.provision(cfg, lease)]
     spec = {
         "ociVersion": "1.2.0",
         "process": {
