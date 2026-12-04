@@ -5,8 +5,9 @@
  * Dockerfile pins the same version the wrapper names.
  */
 import { describe, expect, it } from 'bun:test';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -227,5 +228,233 @@ describe('worker/Dockerfile ships the wrapper, never the vendor program', () => 
         expect(copy).toBeGreaterThan(finalStage);
         expect(instructions.indexOf(install[0]!)).toBeGreaterThan(copy);
         expect(manifest).toBeGreaterThan(instructions.indexOf(install[0]!));
+    });
+});
+
+// ── Managed panel: the wrapper relays to the host when the panel socket is bound ──────────
+const PANEL_SOCKET = '/run/ezil/claude-panel/panel.sock';
+const PANEL_NODE = '/usr/lib/code-server/lib/node';
+const PANEL_RELAY = '/usr/local/lib/ezil/panel-relay.mjs';
+const relaySource = join(worker, 'claude-code', 'panel-relay.mjs');
+const testNode = Bun.which('node') ?? process.execPath;
+const F = { OPEN: 1, STDIN: 2, STDIN_EOF: 3, STDOUT: 4, STDERR: 5, EXIT: 6, ERROR: 7 } as const;
+type Frame = { type: number; payload: Buffer };
+
+function encodeFrame(type: number, payload: Buffer | string = Buffer.alloc(0)) {
+    const body = typeof payload === 'string' ? Buffer.from(payload) : payload;
+    const head = Buffer.alloc(5);
+    head.writeUInt8(type, 0);
+    head.writeUInt32BE(body.length, 1);
+    return Buffer.concat([head, body]);
+}
+
+// A fake host on a real unix socket: records each connection's frames; `onFrame` answers.
+function fakeHost(socketPath: string, onFrame: (conn: Socket, frame: Frame, all: Frame[]) => void) {
+    const connections: Frame[][] = [];
+    const server: Server = createServer((conn) => {
+        const all: Frame[] = [];
+        connections.push(all);
+        let buf = Buffer.alloc(0);
+        conn.on('data', (chunk) => {
+            buf = Buffer.concat([buf, chunk]);
+            while (buf.length >= 5 && buf.length >= 5 + buf.readUInt32BE(1)) {
+                const frame = { type: buf.readUInt8(0), payload: Buffer.from(buf.subarray(5, 5 + buf.readUInt32BE(1))) };
+                buf = buf.subarray(5 + frame.payload.length);
+                all.push(frame);
+                onFrame(conn, frame, all);
+            }
+        });
+        conn.on('error', () => {});
+    });
+    const listening = new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    return { server, connections, listening, close: () => new Promise<void>((resolve) => server.close(() => resolve())) };
+}
+
+// The shipped wrapper with its pinned, panel socket, node and relay paths redirected.
+function panelFixture() {
+    const f = wrapperFixture();
+    const socketPath = join(f.root, 'panel', 'panel.sock');
+    mkdirSync(join(f.root, 'panel'));
+    for (const line of [`panel_socket=${PANEL_SOCKET}\n`, `panel_node=${PANEL_NODE}\n`, `panel_relay=${PANEL_RELAY}\n`]) {
+        expect(wrapperSource).toContain(line);
+    }
+    const source = wrapperSource
+        .replace(`pinned=${PINNED}\n`, `pinned=${join(f.root, 'image', 'claude')}\n`)
+        .replace(`panel_socket=${PANEL_SOCKET}\n`, `panel_socket=${socketPath}\n`)
+        .replace(`panel_node=${PANEL_NODE}\n`, `panel_node=${testNode}\n`)
+        .replace(`panel_relay=${PANEL_RELAY}\n`, `panel_relay=${relaySource}\n`);
+    const wrapper = join(f.root, 'panel-wrapper');
+    executable(wrapper, source);
+    const marker = 'EZIL_PANEL_ENV_MARKER_51c3';
+    const run = (args: string[], input = '') => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+        const child = spawn(wrapper, args, {
+            env: { PATH: process.env.PATH, CODE_SERVER_EXTENSIONS_DIR: f.extensions, EZIL_AI_BASE_URL: marker, ANTHROPIC_API_KEY: marker },
+        });
+        let stdout = '', stderr = '';
+        child.stdout.on('data', (d) => { stdout += d; });
+        child.stderr.on('data', (d) => { stderr += d; });
+        child.on('close', (status) => resolve({ status, stdout, stderr }));
+        child.stdin.on('error', () => {});
+        child.stdin.end(input);
+    });
+    return { ...f, socketPath, run, marker };
+}
+
+// Answers like the host: STDOUT echoes stdin once STDIN_EOF arrives, then STDERR and EXIT 5.
+function echoHost(conn: Socket, frame: Frame, all: Frame[]) {
+    if (frame.type !== F.STDIN_EOF) return;
+    const stdin = Buffer.concat(all.filter((x) => x.type === F.STDIN).map((x) => x.payload));
+    const out = Buffer.concat([Buffer.from('out:'), stdin]);
+    for (let at = 0; at < out.length; at += 1 << 20) conn.write(encodeFrame(F.STDOUT, out.subarray(at, at + (1 << 20))));
+    conn.write(encodeFrame(F.STDERR, 'err-line\n'));
+    const code = Buffer.alloc(4);
+    code.writeInt32BE(5);
+    conn.write(encodeFrame(F.EXIT, code));
+}
+
+describe('claude-process-wrapper managed panel relay', () => {
+    for (const layout of LAYOUTS) {
+        it(`relays only the remaining ${layout} args and stdio to the bound socket, never running a CLI here`, async () => {
+            const f = panelFixture();
+            const host = fakeHost(f.socketPath, echoHost);
+            try {
+                await host.listening;
+                const args = ['--output-format', 'stream-json', '--verbose', '--model', 'a b'];
+                const result = await f.run([bundledUnder(f.extensions, VERSION, layout), ...args], 'hello stdin');
+                expect(result.status).toBe(5);
+                expect(result.stdout).toBe('out:hello stdin');
+                expect(result.stderr).toBe('err-line\n');
+                expect(host.connections).toHaveLength(1);
+                const [open, ...rest] = host.connections[0]!;
+                expect(open!.type).toBe(F.OPEN);
+                expect(open!.payload.toString()).toBe(JSON.stringify({ argv: args }));
+                expect(open!.payload.toString()).not.toContain(f.marker);
+                expect(open!.payload.toString()).not.toContain('native-binary');
+                expect(Buffer.concat(rest.filter((x) => x.type === F.STDIN).map((x) => x.payload)).toString()).toBe('hello stdin');
+                expect(rest.at(-1)!.type).toBe(F.STDIN_EOF);
+                expect(f.recorded()).toBeNull();
+                expect(f.profileRan()).toBe(false);
+            } finally { await host.close(); rmSync(f.root, { recursive: true }); }
+        });
+    }
+
+    it('relays large stdin in frames of at most 1 MiB, in order', async () => {
+        const f = panelFixture();
+        const host = fakeHost(f.socketPath, echoHost);
+        try {
+            await host.listening;
+            const input = 'abcdefghij'.repeat(250_000);
+            const result = await f.run([bundledUnder(f.extensions, VERSION), '--verbose'], input);
+            expect(result.status).toBe(5);
+            expect(result.stdout).toBe(`out:${input}`);
+            const stdinFrames = host.connections[0]!.filter((x) => x.type === F.STDIN);
+            expect(stdinFrames.every((x) => x.payload.length <= 1 << 20)).toBe(true);
+        } finally { await host.close(); rmSync(f.root, { recursive: true }); }
+    }, 30_000);
+
+    it('turns a host ERROR into one fixed EZiL line and exit 126', async () => {
+        const f = panelFixture();
+        const host = fakeHost(f.socketPath, (conn, frame) => {
+            if (frame.type === F.OPEN) conn.end(encodeFrame(F.ERROR, 'busy'));
+        });
+        try {
+            await host.listening;
+            const result = await f.run([bundledUnder(f.extensions, VERSION), '--verbose']);
+            expect(result.status).toBe(126);
+            expect(result.stderr).toBe('EZiL: Claude Code is already running in another panel on this computer. Close it and try again.\n');
+            expect(result.stdout).toBe('');
+            expect(f.recorded()).toBeNull();
+        } finally { await host.close(); rmSync(f.root, { recursive: true }); }
+    });
+
+    it('exits 126 with a fixed line when the host closes without EXIT or sends an unknown code', async () => {
+        for (const [answer, line] of [
+            [(conn: Socket) => conn.destroy(), 'EZiL: Claude Code stopped: the managed panel closed the connection.\n'],
+            [(conn: Socket) => conn.end(encodeFrame(F.ERROR, 'something\nelse')), 'EZiL: Claude Code cannot start here: the managed panel refused the request.\n'],
+            [(conn: Socket) => conn.write(encodeFrame(F.STDOUT, 'x').subarray(0, 5).fill(0xff, 1)), 'EZiL: Claude Code stopped: the managed panel refused an invalid request.\n'],
+            [(conn: Socket) => conn.write(encodeFrame(F.OPEN, 'x')), 'EZiL: Claude Code stopped: the managed panel refused an invalid request.\n'],
+        ] as const) {
+            const f = panelFixture();
+            const host = fakeHost(f.socketPath, (conn, frame) => { if (frame.type === F.OPEN) answer(conn); });
+            try {
+                await host.listening;
+                const result = await f.run([bundledUnder(f.extensions, VERSION), '--verbose']);
+                expect(result.status).toBe(126);
+                expect(result.stderr).toBe(line);
+            } finally { await host.close(); rmSync(f.root, { recursive: true }); }
+        }
+    });
+
+    it('exits 126 with a fixed line when the bound socket has no listener', async () => {
+        const f = panelFixture();
+        try {
+            // A stale socket: bound by a process that has exited, so connect() is refused.
+            const bound = spawnSync('python3', ['-c', 'import socket,sys;socket.socket(socket.AF_UNIX).bind(sys.argv[1])', f.socketPath]);
+            expect(bound.status).toBe(0);
+            const result = await f.run([bundledUnder(f.extensions, VERSION), '--verbose']);
+            expect(result.status).toBe(126);
+            expect(result.stderr).toBe('EZiL: Claude Code cannot start here: the managed panel is not reachable on this computer. Restart the computer and try again.\n');
+            expect(f.recorded()).toBeNull();
+        } finally { rmSync(f.root, { recursive: true }); }
+    });
+
+    it('still refuses another version or a look-alike path with the socket bound, never connecting', async () => {
+        const f = panelFixture();
+        const host = fakeHost(f.socketPath, echoHost);
+        try {
+            await host.listening;
+            for (const args of [[bundledUnder(f.extensions, '2.1.340')], [bundledUnder(join(f.root, 'elsewhere'), VERSION)], ['--version'], []]) {
+                const result = await f.run(args);
+                expect(result.status).toBe(126);
+                expect(result.stderr).toContain('EZiL: Claude Code cannot start here');
+            }
+            expect(host.connections).toHaveLength(0);
+            expect(f.recorded()).toBeNull();
+            expect(f.profileRan()).toBe(false);
+        } finally { await host.close(); rmSync(f.root, { recursive: true }); }
+    });
+
+    it('keeps running the pinned CLI when the socket path is absent or not a socket', async () => {
+        const f = panelFixture();
+        try {
+            let result = await f.run([bundledUnder(f.extensions, VERSION), '--version']);
+            expect(result.status).toBe(7);
+            expect(f.recorded()).toEqual(['--version', f.marker]);
+            rmSync(join(f.root, 'pinned-argv'));
+            writeFileSync(f.socketPath, 'not a socket');
+            result = await f.run([bundledUnder(f.extensions, VERSION), '--version']);
+            expect(result.status).toBe(7);
+            expect(f.recorded()).toEqual(['--version', f.marker]);
+        } finally { rmSync(f.root, { recursive: true }); }
+    });
+
+    it('explains a missing relay instead of running anything', async () => {
+        const f = panelFixture();
+        const host = fakeHost(f.socketPath, echoHost);
+        try {
+            await host.listening;
+            const wrapper = join(f.root, 'panel-wrapper');
+            writeFileSync(wrapper, readFileSync(wrapper, 'utf8').replace(`panel_relay=${relaySource}\n`, `panel_relay=${join(f.root, 'missing.mjs')}\n`));
+            const result = await f.run([bundledUnder(f.extensions, VERSION), '--verbose']);
+            expect(result.status).toBe(126);
+            expect(result.stderr).toContain("EZiL: Claude Code cannot start here: this computer's managed panel relay is missing.");
+            expect(host.connections).toHaveLength(0);
+            expect(f.recorded()).toBeNull();
+        } finally { await host.close(); rmSync(f.root, { recursive: true }); }
+    });
+});
+
+describe('worker/Dockerfile ships the panel relay next to the wrapper', () => {
+    it('copies the relay to the path the wrapper runs, in the final stage, and the socket matches the host bind', () => {
+        const copy = instructions.indexOf(`COPY claude-code/panel-relay.mjs ${PANEL_RELAY}`);
+        const wrapperCopy = instructions.indexOf('COPY claude-code/claude-process-wrapper.sh /usr/local/lib/ezil/claude-process-wrapper');
+        expect(copy).toBeGreaterThan(instructions.findLastIndex((line) => /^FROM\s/.test(line)));
+        expect(copy).toBe(wrapperCopy + 1);
+        expect(wrapperSource).toContain(`\npanel_relay=${PANEL_RELAY}\n`);
+        expect(wrapperSource).toContain(`\npanel_node=${PANEL_NODE}\n`);
+        const channel = readFileSync(join(worker, '..', 'infra', 'host-agent', 'lib', 'ezil_host', 'panel_channel.py'), 'utf8');
+        expect(channel).toContain('\nCONTAINER_DIR = "/run/ezil/claude-panel"\n');
+        expect(channel).toContain('\nSOCKET_NAME = "panel.sock"\n');
+        expect(PANEL_SOCKET).toBe('/run/ezil/claude-panel/panel.sock');
     });
 });

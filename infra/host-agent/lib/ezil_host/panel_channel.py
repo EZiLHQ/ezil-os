@@ -1,0 +1,464 @@
+"""Host end of the managed Claude Code panel channel (guest side is HOSTILE).
+
+The host serves one unix socket per computer and boot in a host-owned directory
+(socket_dir) that is bind-mounted read-only into that computer's guest at CONTAINER_DIR.
+The image's process wrapper relays the extension's CLI request over it
+(worker/claude-code/panel-relay.mjs); the host validates the request, builds the argv
+and env itself (panel_launch.build_command) and runs the CLI through a `launcher` adapter
+(production: the host's isolated native runtime, not built here). The guest never gets
+a credential, a host path or a host environment variable.
+
+Per connection, in this order and before reading a byte from the peer:
+  1. SO_PEERCRED gives the connecting process; its /proc/<pid>/ns/pid and ns/mnt
+     (st_dev, st_ino) must equal the expected container namespaces, read through the
+     injected `expected_namespaces` callable at that moment. A pid of 0 (peer not
+     visible from the host), a stat failure or a callable failure refuses.
+  2. The host boot must still be the session's boot.
+  3. One active session per computer: a second connection gets ERROR busy. A refused
+     peer never takes the slot; the slot is freed when its session ends.
+
+Framing: `[u8 type][u32be length][payload]`, payload at most MAX_FRAME bytes.
+  guest -> host: OPEN (JSON {"argv": [...]}, exactly once, first), STDIN, STDIN_EOF;
+  host -> guest: STDOUT, STDERR, EXIT (i32be exit code), ERROR (a fixed ASCII code).
+Every frame is written whole under one lock, so each stream keeps its order. EXIT follows
+the child's last stdout and stderr bytes. STDIN_EOF closes only the child's stdin; the
+peer closing the socket (EOF) kills the child. A bad frame, an unknown or host-direction
+type, a second OPEN, STDIN after STDIN_EOF or more than max_session_bytes from the guest
+sends ERROR, kills the child and closes.
+
+The server is bound to one PanelSession {computerId, generation, bootId, models, ...}.
+OPEN carries only argv: the guest cannot name a computer, generation, model set or env,
+and every OPEN is run against the server's own session.
+"""
+import json
+import os
+import socket
+import stat
+import struct
+import threading
+
+from .fsops import Refused
+from . import panel_launch
+
+OPEN, STDIN, STDIN_EOF, STDOUT, STDERR, EXIT, ERROR = 1, 2, 3, 4, 5, 6, 7
+GUEST_TYPES = frozenset((OPEN, STDIN, STDIN_EOF))
+HEADER = struct.Struct(">BI")
+MAX_FRAME = 1 << 20
+MAX_OPEN = 64 * 1024
+DEFAULT_MAX_SESSION_BYTES = 256 << 20
+READ_CHUNK = 64 * 1024
+OPEN_TIMEOUT = 10.0
+# Fixed codes the relay maps to fixed messages; nothing else is ever sent in ERROR.
+ERROR_CODES = frozenset(("namespace", "stale", "busy", "protocol", "too_large", "refused", "launch_failed"))
+
+# Where the guest sees the socket directory (the wrapper's panel_socket=).
+CONTAINER_DIR = "/run/ezil/claude-panel"
+SOCKET_NAME = "panel.sock"
+BIND_OPTIONS = ["ro", "nosuid", "nodev", "noexec"]
+PEERCRED = struct.Struct("3i")
+
+
+class ProtocolError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def encode(ftype, payload=b""):
+    if len(payload) > MAX_FRAME:
+        raise ValueError("frame too large")
+    return HEADER.pack(ftype, len(payload)) + payload
+
+
+def socket_dir(run_dir, session):
+    """Host-owned per-computer, per-generation, per-boot directory holding the socket."""
+    return os.path.join(run_dir, "panel", session.computerId, f"g{session.generation}", session.bootId)
+
+
+def bind_spec(run_dir, session):
+    """The extra read-only bind of the socket directory for this computer's desktop."""
+    return (socket_dir(run_dir, session), CONTAINER_DIR, list(BIND_OPTIONS))
+
+
+def namespaces_of(pid, proc="/proc"):
+    """{'pid': (st_dev, st_ino), 'mnt': (st_dev, st_ino)} of a process's namespaces."""
+    out = {}
+    for kind in ("pid", "mnt"):
+        st = os.stat(f"{proc}/{int(pid)}/ns/{kind}")
+        out[kind] = (st.st_dev, st.st_ino)
+    return out
+
+
+def current_boot_id():
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        return f.read().strip()
+
+
+def _pairs(value):
+    return tuple(value) if isinstance(value, (tuple, list)) and len(value) == 2 and all(type(v) is int for v in value) else None
+
+
+def peer_in_namespaces(conn, expected_namespaces, proc="/proc"):
+    """True only when the connecting process's pid and mnt namespaces are the expected ones."""
+    try:
+        pid, _uid, _gid = PEERCRED.unpack(conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEERCRED.size))
+        if pid <= 0:
+            return False
+        got = namespaces_of(pid, proc)
+        want = expected_namespaces()
+        if not isinstance(want, dict):
+            return False
+        for kind in ("pid", "mnt"):
+            w = _pairs(want.get(kind))
+            if w is None or got[kind] != w:
+                return False
+        return True
+    except Exception:  # noqa: BLE001 - any failure refuses
+        return False
+
+
+def _recv_exact(conn, n, at_boundary):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(min(n - len(buf), READ_CHUNK))
+        if not chunk:
+            if at_boundary and not buf:
+                return None
+            raise ProtocolError("protocol")
+        buf += chunk
+    return bytes(buf)
+
+
+def read_frame(conn):
+    """(type, payload) or None on a clean EOF between frames."""
+    head = _recv_exact(conn, HEADER.size, True)
+    if head is None:
+        return None
+    ftype, length = HEADER.unpack(head)
+    if length > MAX_FRAME:
+        raise ProtocolError("too_large")
+    if ftype not in GUEST_TYPES:
+        raise ProtocolError("protocol")
+    return ftype, (_recv_exact(conn, length, False) if length else b"")
+
+
+def _no_duplicates(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ProtocolError("protocol")
+    return dict(pairs)
+
+
+def parse_open(payload):
+    """The argv list of an OPEN payload: exactly {"argv": [str, ...]}."""
+    if len(payload) > MAX_OPEN:
+        raise ProtocolError("too_large")
+    try:
+        body = json.loads(payload.decode("utf-8", "strict"), object_pairs_hook=_no_duplicates)
+    except (UnicodeDecodeError, ValueError):
+        raise ProtocolError("protocol") from None
+    if not (isinstance(body, dict) and set(body) == {"argv"} and isinstance(body["argv"], list)
+            and all(isinstance(a, str) for a in body["argv"])):
+        raise ProtocolError("protocol")
+    return body["argv"]
+
+
+def exit_code(returncode):
+    if returncode is None:
+        return 255
+    if returncode < 0:
+        return 128 + (-returncode & 0x7F)
+    return returncode & 0xFF
+
+
+class _Conn:
+    """One accepted peer: frames out under one lock."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.lock = threading.Lock()
+        self.closed = False
+
+    def send(self, ftype, payload=b""):
+        data = encode(ftype, payload)
+        with self.lock:
+            self.sock.sendall(data)
+
+    def error(self, code):
+        assert code in ERROR_CODES
+        if self.lock.acquire(timeout=1.0):
+            try:
+                self.sock.sendall(encode(ERROR, code.encode("ascii")))
+            except OSError:
+                pass
+            finally:
+                self.lock.release()
+        self.shutdown()
+
+    def shutdown(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self):
+        self.shutdown()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class PanelServer:
+    """The per-computer panel socket. `launcher(argv, env, session)` returns a Popen-like
+    object with binary stdin/stdout/stderr pipes, wait() and kill()."""
+
+    def __init__(self, path, session, expected_namespaces, launcher, *, boot_id=current_boot_id,
+                 max_session_bytes=DEFAULT_MAX_SESSION_BYTES, open_timeout=OPEN_TIMEOUT, proc="/proc"):
+        if not isinstance(session, panel_launch.PanelSession):
+            raise Refused("panel_bad_session")
+        if not callable(expected_namespaces) or not callable(launcher) or not callable(boot_id):
+            raise Refused("panel_bad_server")
+        self.path = path
+        self.session = session
+        self.expected_namespaces = expected_namespaces
+        self.launcher = launcher
+        self.boot_id = boot_id
+        self.max_session_bytes = int(max_session_bytes)
+        self.open_timeout = open_timeout
+        self.proc = proc
+        self._lock = threading.Lock()
+        self._active = None
+        self._listener = None
+        self._thread = None
+        self._stopping = False
+        self.refusals = []  # (code) per refused connection, for the host log and tests
+
+    # ── lifecycle ──────────────────────────────────────────────────────────────
+    def start(self):
+        d = os.path.dirname(self.path)
+        os.makedirs(d, mode=0o711, exist_ok=True)
+        try:
+            st = os.lstat(self.path)
+            if not stat.S_ISSOCK(st.st_mode):
+                raise Refused("panel_socket_path_taken")
+            os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        s.bind(self.path)
+        os.chmod(self.path, 0o666)
+        s.listen(8)
+        self._listener = s
+        self._thread = threading.Thread(target=self._accept_loop, name="panel-accept", daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self):
+        self._stopping = True
+        if self._listener is not None:
+            try:
+                self._listener.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            self._listener.close()
+        with self._lock:
+            active = self._active
+        if active is not None:
+            active.abort()
+        try:
+            if stat.S_ISSOCK(os.lstat(self.path).st_mode):
+                os.unlink(self.path)
+        except FileNotFoundError:
+            pass
+        if self._thread is not None:
+            self._thread.join(5)
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.close()
+
+    @property
+    def active(self):
+        with self._lock:
+            return self._active is not None
+
+    # ── admission ──────────────────────────────────────────────────────────────
+    def _admit(self, sock):
+        """None if this peer may start a session (and the slot is now taken), else a code."""
+        if not peer_in_namespaces(sock, self.expected_namespaces, self.proc):
+            return "namespace"
+        try:
+            if self.boot_id() != self.session.bootId:
+                return "stale"
+        except Exception:  # noqa: BLE001
+            return "stale"
+        return None
+
+    def _accept_loop(self):
+        while not self._stopping:
+            try:
+                sock, _ = self._listener.accept()
+            except OSError:
+                return
+            conn = _Conn(sock)
+            code = self._admit(sock)
+            session = None
+            if code is None:
+                with self._lock:
+                    if self._active is not None:
+                        code = "busy"
+                    else:
+                        session = self._active = _Session(self, conn)
+            if code is not None:
+                self.refusals.append(code)
+                conn.error(code)
+                conn.close()
+                continue
+            threading.Thread(target=self._run, args=(session,), name="panel-session", daemon=True).start()
+
+    def _run(self, session):
+        try:
+            session.run()
+        finally:
+            session.conn.close()
+            with self._lock:
+                if self._active is session:
+                    self._active = None
+
+
+class _Session:
+    def __init__(self, server, conn):
+        self.server = server
+        self.conn = conn
+        self.child = None
+        self.received = 0
+        self.done = threading.Event()
+        self._killed = False
+
+    def abort(self):
+        self.kill()
+        self.conn.shutdown()
+
+    def kill(self):
+        child = self.child
+        if child is not None and not self._killed:
+            self._killed = True
+            try:
+                child.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _count(self, n):
+        self.received += n + HEADER.size
+        if self.received > self.server.max_session_bytes:
+            raise ProtocolError("too_large")
+
+    def run(self):
+        conn, server = self.conn, self.server
+        try:
+            conn.sock.settimeout(server.open_timeout)
+            first = read_frame(conn.sock)
+            conn.sock.settimeout(None)
+            if first is None:
+                return
+            ftype, payload = first
+            self._count(len(payload))
+            if ftype != OPEN:
+                raise ProtocolError("protocol")
+            argv = parse_open(payload)
+        except ProtocolError as e:
+            conn.error(e.code)
+            return
+        except (OSError, socket.timeout):
+            conn.error("protocol")
+            return
+        try:
+            cmd, env = panel_launch.build_command(argv, server.session)
+        except Refused:
+            conn.error("refused")
+            return
+        try:
+            self.child = server.launcher(cmd, env, server.session)
+        except Exception:  # noqa: BLE001
+            conn.error("launch_failed")
+            return
+        pumps = [threading.Thread(target=self._pump, args=(self.child.stdout, STDOUT), daemon=True),
+                 threading.Thread(target=self._pump, args=(self.child.stderr, STDERR), daemon=True)]
+        for p in pumps:
+            p.start()
+        waiter = threading.Thread(target=self._wait, args=(pumps,), daemon=True)
+        waiter.start()
+        try:
+            self._read_guest()
+        except ProtocolError as e:
+            self.kill()
+            conn.error(e.code)
+        except OSError:
+            self.kill()
+            conn.shutdown()
+        waiter.join()
+
+    def _read_guest(self):
+        stdin_open = True
+        while True:
+            frame = read_frame(self.conn.sock)
+            if frame is None:
+                # Peer gone. After EXIT this is the normal end; before it, kill the child.
+                if not self.done.is_set():
+                    self.kill()
+                return
+            ftype, payload = frame
+            self._count(len(payload))
+            if ftype == STDIN and stdin_open:
+                try:
+                    self.child.stdin.write(payload)
+                    self.child.stdin.flush()
+                except (BrokenPipeError, ValueError, OSError):
+                    pass
+            elif ftype == STDIN_EOF and stdin_open:
+                stdin_open = False
+                try:
+                    self.child.stdin.close()
+                except (BrokenPipeError, OSError):
+                    pass
+            else:
+                raise ProtocolError("protocol")
+
+    def _pump(self, stream, ftype):
+        try:
+            fd = stream.fileno()
+            while True:
+                chunk = os.read(fd, READ_CHUNK)
+                if not chunk:
+                    return
+                self.conn.send(ftype, chunk)
+        except (OSError, ValueError):
+            # The peer is gone: stop forwarding, and make sure the child does not linger.
+            self.kill()
+            while True:
+                try:
+                    if not os.read(stream.fileno(), READ_CHUNK):
+                        return
+                except (OSError, ValueError):
+                    return
+
+    def _wait(self, pumps):
+        for p in pumps:
+            p.join()
+        code = exit_code(self.child.wait())
+        for s in (self.child.stdin, self.child.stdout, self.child.stderr):
+            try:
+                s.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if not self._killed:
+            try:
+                self.conn.send(EXIT, struct.pack(">i", code))
+            except OSError:
+                pass
+        self.done.set()
+        # The session is over: unblock the guest reader so the slot is released.
+        self.conn.shutdown()

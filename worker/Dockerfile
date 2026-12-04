@@ -330,6 +330,9 @@ RUN node -e "const fs=require('fs'),raw=fs.readFileSync('/etc/ezil/models.json',
 # Keep the version here, in the wrapper and in vendor_cli.py together.
 ARG CLAUDE_CODE_VERSION=2.1.334
 COPY claude-code/claude-process-wrapper.sh /usr/local/lib/ezil/claude-process-wrapper
+# The managed panel relay the wrapper runs when the host binds the panel socket
+# (infra/host-agent/lib/ezil_host/panel_channel.py); it carries argv and stdio only.
+COPY claude-code/panel-relay.mjs /usr/local/lib/ezil/panel-relay.mjs
 RUN chown root:root /usr/local/lib/ezil/claude-process-wrapper \
   && chmod 0755 /usr/local/lib/ezil/claude-process-wrapper \
   && grep -qx "version=${CLAUDE_CODE_VERSION}" /usr/local/lib/ezil/claude-process-wrapper \
