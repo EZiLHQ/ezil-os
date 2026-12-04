@@ -1,15 +1,19 @@
-import test from 'node:test';
+// CI runs this through the worker's `bun test`, whose node:test shim breaks a file loaded after another node:test file
+// ("test() inside another test()"), and installs no sidecar dependencies; the sidecar itself ships on node.
+const NODE = typeof Bun === 'undefined';
+const { test } = NODE ? await import('node:test') : await import('bun:test');
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { chromium } from 'playwright-core';
 import { createMcpObservation } from './mcp-observation.mjs';
 import { browserTabPolicy } from './mcp-tab-actions.mjs';
 
 const BINDING = 'a'.repeat(64);
-const CHROME = process.env.EZIL_TEST_CHROMIUM;
+/** Real Chromium on node only, as the image runs the sidecar; `playwright-core` is loaded inside that case. */
+const CHROME = NODE && process.env.EZIL_TEST_CHROMIUM;
+const chromeTest = (name, options, fn) => CHROME ? test(name, options, fn) : test.skip(name, fn);
 const QA_PATH = '/browser-mcp-fixture.html';
 
 test('the existing owned Browser allows only reviewed public and exact fixture destinations', () => {
@@ -55,7 +59,8 @@ test('stock Browser home is neutral and every other local file remains outside t
     assert.equal(browserTabPolicy()('file:///tmp/other.html'), null);
 });
 
-test('real Chromium keeps control, receipts and viewer pixels on the one approved tab', { skip: !CHROME }, async () => {
+chromeTest('real Chromium keeps control, receipts and viewer pixels on the one approved tab', {}, async () => {
+    const { chromium } = await import('playwright-core');
     const fixture = await readFile(new URL('../../app/public/browser-mcp-fixture.html', import.meta.url), 'utf8');
     const document = fixture.replace('</main>', '<label>Test credential<input type="password" value="secret-only"></label>'
         + '<form><input type="text" aria-label="Do not submit"><button type="submit">Submit</button></form></main>');

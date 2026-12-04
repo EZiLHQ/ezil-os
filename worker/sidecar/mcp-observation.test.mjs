@@ -1,4 +1,7 @@
-import test from 'node:test';
+// CI runs this through the worker's `bun test`, whose node:test shim breaks a file loaded after another node:test file
+// ("test() inside another test()"), and installs no sidecar dependencies; the sidecar itself ships on node.
+const NODE = typeof Bun === 'undefined';
+const { test } = NODE ? await import('node:test') : await import('bun:test');
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -16,8 +19,10 @@ async function listen(server) {
     return 'http://127.0.0.1:' + server.address().port;
 }
 
-const CHROME = process.env.EZIL_TEST_CHROMIUM;
-test('real CDP observes one owned fixture page without exposing form values or acting on it', { skip: !CHROME }, async () => {
+/** Real Chromium on node only: the image runs the sidecar with node, and Playwright's connectOverCDP never completes under Bun. */
+const CHROME = NODE && process.env.EZIL_TEST_CHROMIUM;
+const chromeTest = (name, options, fn) => CHROME ? test(name, options, fn) : test.skip(name, fn);
+chromeTest('real CDP observes one owned fixture page without exposing form values or acting on it', {}, async () => {
     const { BrowserSurface } = await import('./browser.mjs');
     const profile = await mkdtemp(join(tmpdir(), 'ezil-browser-observe-'));
     const chrome = spawn(CHROME, [
@@ -97,7 +102,7 @@ test('real CDP observes one owned fixture page without exposing form values or a
     }
 });
 
-test('a worker-authorized fixed opener delivers and retains only its own visible Profile Builder or sign-in tab', { skip: !CHROME }, async () => {
+chromeTest('a worker-authorized fixed opener delivers and retains only its own visible Profile Builder or sign-in tab', {}, async () => {
     const { chromium } = await import('playwright-core');
     const profile = await mkdtemp(join(tmpdir(), 'ezil-profile-tab-'));
     const context = await chromium.launchPersistentContext(profile, {

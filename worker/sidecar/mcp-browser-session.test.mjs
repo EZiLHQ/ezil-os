@@ -1,3 +1,7 @@
+// CI runs this through the worker's `bun test`, whose node:test shim breaks a file loaded after another node:test file
+// ("test() inside another test()"), and installs no sidecar dependencies; the sidecar itself ships on node.
+const NODE = typeof Bun === 'undefined';
+const { test } = NODE ? await import('node:test') : await import('bun:test');
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -6,7 +10,6 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { browserSessionInput, CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
 import { createSidecarServer } from './server.mjs';
@@ -103,7 +106,9 @@ test('the sidecar gates every session operation on the Code capability, loopback
     }
 });
 
-const CHROME = process.env.EZIL_TEST_CHROMIUM;
+/** Real Chromium on node only: the image runs the sidecar with node, and Playwright's connectOverCDP never completes under Bun. */
+const CHROME = NODE && process.env.EZIL_TEST_CHROMIUM;
+const chromeTest = (name, options, fn) => CHROME ? test(name, options, fn) : test.skip(name, fn);
 async function openChrome () {
     const { BrowserSurface } = await import('./browser.mjs');
     const profile = await mkdtemp(join(tmpdir(), 'ezil-code-session-'));
@@ -133,7 +138,7 @@ async function listen (handler) {
     return { server, origin: 'http://127.0.0.1:' + server.address().port };
 }
 
-test('real Chromium: launch an isolated session, snapshot, click, refuse redirects and other owners, close with cleanup', { skip: !CHROME, timeout: 60_000 }, async () => {
+chromeTest('real Chromium: launch an isolated session, snapshot, click, refuse redirects and other owners, close with cleanup', { timeout: 60_000 }, async () => {
     const elsewhere = { hits: 0 };
     const other = await listen((req, res) => { elsewhere.hits += 1; res.end('<title>Other</title>'); });
     const fixture = await listen((req, res) => {
@@ -226,8 +231,8 @@ test('real Chromium: launch an isolated session, snapshot, click, refuse redirec
     }
 });
 
-test('real Chromium: a stuck operation is bounded, Close never waits, the record cap never blocks Close, launches reserve capacity',
-    { skip: !CHROME, timeout: 90_000 }, async () => {
+chromeTest('real Chromium: a stuck operation is bounded, Close never waits, the record cap never blocks Close, launches reserve capacity',
+    { timeout: 90_000 }, async () => {
         const fixture = await listen((req, res) => {
             res.writeHead(200, { 'content-type': 'text/html' });
             // A page whose script never yields: anything evaluated in it waits forever.
