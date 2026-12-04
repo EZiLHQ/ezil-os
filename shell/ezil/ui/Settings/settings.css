@@ -856,7 +856,8 @@
 .ezil-computer-chip[data-state="running"] { background: color-mix(in srgb, var(--accent) 18%, var(--surface)); color: var(--text); }
 .ezil-computer-chip[data-state="switching"],
 .ezil-computer-chip[data-state="starting"],
-.ezil-computer-chip[data-state="stopping"] { background: color-mix(in srgb, var(--warn) 18%, var(--surface)); color: var(--text); }
+.ezil-computer-chip[data-state="stopping"],
+.ezil-computer-chip[data-state="updating"] { background: color-mix(in srgb, var(--warn) 18%, var(--surface)); color: var(--text); }
 .ezil-computer-chip[data-state="attention"] { background: color-mix(in srgb, var(--danger) 20%, var(--surface)); color: var(--text); }
 .ezil-computer-summary { margin: 0; font-size: 15px; color: var(--text); }
 .ezil-computer-section { border-top: 1px solid var(--border); padding-top: 12px; }
