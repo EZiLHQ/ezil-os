@@ -345,8 +345,23 @@ Repeat the proof with the real 2.1.334 binary in the kernel fixture.
 
 ## 8. Not verified from source
 
-- Whether the 2.1.334 extension shows its own sign-in gate regardless of the CLI env. No suppression
-  setting was found. If it does, both A and B fail. Capture this first.
+- **Resolved in a local lab on 2026-12-04: the sign-in gate follows the CLI.** Setup:
+  - official 2.1.334, gallery layout, noexec extensions tmpfs, wrapper set only in the Machine layer;
+  - the wrapper exported `ANTHROPIC_BASE_URL` (a 127.0.0.1 mock) and `ANTHROPIC_AUTH_TOKEN` (lab-only)
+    before exec;
+  - no stored login.
+
+  Results:
+  - `auth status --json` reported `loggedIn: true` (`apiProvider: firstParty`).
+  - The panel showed the composer, not "How do you want to sign in?".
+  - The model chip read "Opus 5.5 Medium".
+  - "say ok" sent `POST /v1/messages?beta=true` (Bearer, `stream:true`, `claude-opus-5-5`) and
+    rendered "ok".
+
+  The extension passes the CLI's auth status to the panel unchanged, so whatever channel supplies the
+  CLI's auth environment (option A's relay or option B's host-launched CLI) decides the gate. Evidence:
+  `EZiL-OS.worktrees/claude-launch-gm-8c47ee/.lab-panel/shots/env2-*.png` and
+  `run/20261204T115607Z-env-wrapper-machine-gallery/`.
 - The extension's spawn argv and env, `--resume` behaviour, and its IDE lockfile and history.
 - The env names for the model, small model and max output on 2.1.334, and whether all small-model
   calls go through `ANTHROPIC_BASE_URL`.
