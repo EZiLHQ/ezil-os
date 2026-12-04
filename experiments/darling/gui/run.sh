@@ -51,8 +51,16 @@ for _ in $(seq 1 90); do
     sleep 1
 done
 
-import -display :99 -window root "$out/root.png" >"$out/import.log" 2>&1
-identify -format 'colors=%k stddev=%[standard-deviation] size=%wx%h\n' "$out/root.png" >"$out/screen.txt" 2>&1
+# A window that exists is not a window that has painted: the first frame arrives a
+# moment after makeKeyAndOrderFront:, so capture until the image stops being blank
+# rather than racing the first draw.
+for _ in $(seq 1 20); do
+    import -display :99 -window root "$out/root.png" >"$out/import.log" 2>&1
+    identify -format 'colors=%k stddev=%[standard-deviation] size=%wx%h\n' "$out/root.png" \
+        >"$out/screen.txt" 2>&1
+    grep -qE 'colors=([2-9]|[1-9][0-9]+)' "$out/screen.txt" && break
+    sleep 1
+done
 
 kill "$shell_pid" 2>/dev/null
 pkill -f "darling shell" 2>/dev/null
