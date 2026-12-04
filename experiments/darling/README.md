@@ -1,0 +1,110 @@
+# Darling: macOS binaries in the desktop EZiL already streams
+
+[Darling](https://github.com/darlinghq/darling) runs macOS programs on Linux by
+loading Mach-O binaries and reimplementing the system libraries underneath them —
+libSystem, CoreFoundation, Foundation, and AppKit by way of Cocotron. There is no
+virtual machine and **no kernel module**: a userspace daemon, `darlingserver`, plays
+the part `wineserver` plays for Wine. That is the whole reason this experiment
+exists next to [xnulinux](../xnulinux/README.md), which needed its own kernel inside
+an ARM64 host.
+
+This directory is a proof of concept, not a feature. It answers one question with
+evidence: can an EZiL worker run a macOS binary in the desktop it already streams?
+
+Tracked in [#470](https://github.com/EZiLHQ/ezil-os/issues/470).
+
+## What it proves today
+
+Run on Ubuntu 24.04 (kernel `7.0.0-44-generic`), x86-64, 32 vCPU. Image built from
+Darling's release `v0.1.20260608`; nothing Apple's is downloaded.
+
+| Stage | Command | Result | Evidence |
+|---|---|---|---|
+| Image builds | `./poc build` | 1.6 GiB, ~50 s | 21 upstream debs, sha256-pinned |
+| Prefix assembles | (any run) | ~6 s | 402 MiB system image copied |
+| Mach-O binaries run | `./poc smoke` | pass, 5.9 s | `uname -s` → `Darwin`, `sw_vers` → `macOS 11.7.4`, `BuildVersion: Darling` |
+| A Cocoa window draws | `./poc gui` | pass | X window `"EZiL Darling PoC" 480x342`, capture `1280x800`, 3 colours |
+
+`./poc smoke` also shows the boundary: inside the prefix `/usr/bin/uname` is
+Darling's Darwin `uname`, while `/Volumes/SystemRoot/bin/uname` is the Linux one
+underneath. That escape hatch is how a GUI process reaches host files here.
+
+The GUI stage cross-builds [`gui/hello.m`](gui/hello.m) on the host and runs it under
+`darlingserver`. It is a real `NSApplication` + `NSWindow` through AppKit, so the
+window in `root.png` is drawn by Darling's AppKit, not by a stub. AppKit talks X11,
+which is exactly the surface `worker/` already streams through Xvfb → x11vnc →
+Guacamole (see [`worker/README.md`](../../worker/README.md)).
+
+## Why the container looks over-provisioned
+
+Each of these was needed; each was found by the stage failing without it.
+
+| Requirement | Why |
+|---|---|
+| `--cap-add=SYS_ADMIN` | `darlingserver` unshares UTS/IPC/mount namespaces and mounts its own `/dev/shm`. Without it: `Cannot unshare UTS and IPC namespaces to create darling-init`. |
+| `--security-opt seccomp=unconfined` | Docker's default profile blocks `unshare`, so `SYS_ADMIN` alone is not enough. |
+| `--security-opt apparmor=unconfined` | The default profile blocks the `/dev/shm` mount: `Cannot mount new /dev/shm: Permission denied`. |
+| `--cap-add=SYS_PTRACE` | `darlingserver` `ptrace()`s the processes it loads. |
+| `DARLING_NOOVERLAYFS=1` | Darling assembles its prefix with overlayfs, and the upper directory lands on the container's own overlayfs root — the kernel refuses that with `EINVAL` (`Cannot mount overlay: Invalid argument`). The variable makes it copy the system image instead, which is where the ~6 s prefix assembly comes from. |
+| `-extension MIT-SHM` on Xvfb | Darling's processes live in their own IPC namespace, so Xvfb's SysV shared-memory segments are invisible to them. With MIT-SHM on, the client fails to attach and the window comes up empty (`MESA: error: Failed to attach to x11 shm`). |
+
+This is a wider container privilege than the worker's current sandbox, and it is the
+main thing to solve before this could be a product. It belongs to the evaluation, not
+to a deployment.
+
+## Commands
+
+```bash
+./poc doctor   # docker, x86-64, disk, a host clang and ld64.lld for the GUI stage
+./poc build    # the image
+./poc smoke    # a Mach-O program reports Darwin
+./poc gui      # cross-build the Cocoa sample, draw it, capture the screen
+./poc shell    # an interactive Darwin shell
+./poc clean    # image and .poc/ removed
+```
+
+Evidence lands in `.poc/runs/<stage>-<utc>/`: `shell.log`, `windows.txt`,
+`screen.txt`, `root.png`. A stage prints one `EZIL-RESULT` line and exits non-zero
+when it proved nothing — a blank capture or a Linux `uname` is a failure, not a pass.
+
+`bash tests/run.sh` checks the harness itself with a stub Docker
+([`tests/fake-docker.sh`](tests/fake-docker.sh)): every script parses, usage works,
+the smoke stage fails on Linux output and on silence, the GUI stage fails on a
+single-colour capture and without a toolchain. No daemon, image, or Mac needed.
+
+## What still stands in the way
+
+- **No macOS applications ship with Darling.** `/Applications` in the prefix is
+  empty: there is no Finder, no TextEdit, no Safari. The GUI stage runs a program
+  this repository builds; running a real `.app` needs one from an operator's own Mac.
+- **Compiling Cocoa inside Darling needs Apple's Command Line Tools.** The image's
+  `clang` is an `xcrun` shim pointing at `/Library/Developer/DarlingCLT`, which is
+  not shipped. That is why [`gui/hello.m`](gui/hello.m) declares the few AppKit entry
+  points it uses by hand and is linked on the host with `ld64.lld` against the
+  frameworks in the image. Loading Xcode's dmg (`hdiutil` works) is the documented
+  route for a full toolchain, and is out of scope for anything EZiL distributes.
+- **A reused prefix hangs.** A second `darling shell` against a prefix that already
+  exists blocks until killed. Every stage therefore runs in a fresh container, which
+  is also how a per-workspace worker would use it, but a long-lived container needs
+  the upstream fix.
+- **AppKit is upstream's "basic, experimental" path.** The sample window renders as
+  a title bar and an empty content view; text and controls were not exercised here.
+  Nothing in this PoC tests how a real app's UI behaves.
+- **Metal is not on this path.** Darling's Metal backend targets Vulkan; nothing in
+  this PoC tests it, and the CPU-rendered window is the only rendering measured.
+
+## If this went further
+
+The shape that fits EZiL is a second desktop mode in `worker/`: instead of
+`start-desktop.sh` starting Xvfb → fluxbox → Chrome, a `darling` mode would start
+Xvfb → `darlingserver` → the user's application, and keep the existing
+x11vnc/Guacamole stream and workspace persistence untouched. What it needs first is
+the privilege reduction above, a decision about where an operator's `.app` comes
+from, and a real application rendering correctly for longer than a screenshot.
+
+## Licensing
+
+Darling is **GPL-3.0** (its XNU and libSystem parts carry Apple's APSL-2.0); this
+repository is AGPL-3.0, which GPLv3 permits combining. Nothing Apple's is downloaded,
+stored or redistributed here: the image fetches Darling's own release debs at build
+time from a pinned URL with a pinned sha256. See [`ATTRIBUTIONS.md`](../../ATTRIBUTIONS.md).

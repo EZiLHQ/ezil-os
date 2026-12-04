@@ -244,6 +244,21 @@ lineage is real and we'd rather over-credit than under-credit.
   erasing that history would be dishonest even though it isn't legally
   required.
 
+### Darling (`darlinghq/darling`)
+- **URL:** https://github.com/darlinghq/darling
+- **License:** GPL-3.0 for the project; its XNU and libSystem portions carry
+  Apple's APSL-2.0. GPLv3 and AGPL-3.0 may be combined, so no conflict with
+  this repository's licence.
+- **Relationship:** [`experiments/darling/`](./experiments/darling) is a proof
+  of concept that runs macOS binaries in a container. **No Darling source is
+  carried in this repository.** Its `Dockerfile` downloads Darling's own
+  release archive (pinned URL, pinned sha256) at build time and installs the
+  debs inside the image; nothing of Apple's — no kernel cache, installer, disk
+  image or Command Line Tools — is downloaded or redistributed.
+- **If that image is ever published:** GPL-3.0 obligations travel with the
+  binaries it contains, so the corresponding source for Darling (and for any
+  modifications) has to be offered alongside it.
+
 > **Puter used to be listed here.** It no longer belongs in a "no code
 > carried" section: EZiL-OS now forks it, so the credit is a licence
 > obligation rather than a courtesy. See **§1** above.
