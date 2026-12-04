@@ -78,6 +78,34 @@ when it proved nothing — a blank capture or a Linux `uname` is a failure, not 
 the smoke stage fails on Linux output and on silence, the GUI stage fails on a
 single-colour capture and without a toolchain. No daemon, image, or Mac needed.
 
+## Measured app attempts
+
+| App | What happened |
+|---|---|
+| `gui/hello.m` (this repo) | Window, coloured content view, `NSTextField` text. Works. |
+| Ghostty `tip` (universal, 33 MiB) | Does not run. Two separate walls, below. |
+
+Ghostty is a useful negative result because it is a modern, Swift-first GUI app:
+
+- **Its DMG cannot even be mounted.** `hdiutil attach Ghostty.dmg` logs
+  `Skipping partition of type Apple_APFS` and attaches an empty volume — Darling's
+  `hdiutil` reads HFS+ images, and Apple has shipped APFS for years. The app was taken
+  from the release's `ghostty-macos-universal.zip` instead.
+- **dyld stops it before any code runs.** The binary links 46 dylibs; 10 of them are
+  not in Darling's image: `SwiftUI`, `Combine`, `AppIntents`, `CoreTransferable`, and
+  six Swift runtime libraries (`_Concurrency`, `_StringProcessing`, `System`, `Spatial`,
+  `OSLog`, `UniformTypeIdentifiers`). The first one it asks for is fatal:
+
+  ```
+  dyld: Library not loaded: /System/Library/Frameworks/AppIntents.framework/Versions/A/AppIntents
+    Referenced from: /Applications/Ghostty.app/Contents/MacOS/ghostty
+    Reason: image not found
+  ```
+
+That is the shape of the gap, not a bug in the harness: Darling reimplements roughly
+the macOS 11.7 framework set, and an app built against SwiftUI-era macOS asks for
+frameworks that simply are not there.
+
 ## What still stands in the way
 
 - **No macOS applications ship with Darling.** `/Applications` in the prefix is
