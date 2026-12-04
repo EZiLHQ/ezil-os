@@ -29,6 +29,43 @@ describe('readFilesBody', () => {
         expect(await (result as Response).json()).toEqual({ error: { code: 'PAYLOAD_TOO_LARGE', message: 'That file chunk is too large.' } });
     });
 
+    it('🔴 stops reading a streamed body at the cap instead of buffering it whole', async () => {
+        const encoder = new TextEncoder();
+        let produced = 0;
+        // No content-length and one 8 KiB piece per pull: the reader must stop
+        // pulling once the running total passes the cap, not read to the end.
+        const request = new Request('https://os.example/api/shell/files/put', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: new ReadableStream<Uint8Array>({
+                pull(controller) {
+                    if (produced === 64) { controller.close(); return; }
+                    produced += 1;
+                    controller.enqueue(encoder.encode('x'.repeat(8 * 1024)));
+                },
+            }),
+            duplex: 'half',
+        } as RequestInit);
+        const result = await readFilesBody(request);
+        expect((result as Response).status).toBe(413);
+        expect(produced).toBeLessThan(64);
+    });
+
+    it('refuses a declared content-length above the cap without reading the body', async () => {
+        // A body that THROWS if it is read: reaching it would be a 400, so a 413
+        // proves the declared length was answered before a single chunk was pulled.
+        const request = new Request('https://os.example/api/shell/files/put', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'content-length': String(FILES_MAX_BODY_BYTES + 1) },
+            body: new ReadableStream<Uint8Array>({
+                pull() { throw new Error('body was read'); },
+            }),
+            duplex: 'half',
+        } as RequestInit);
+        const result = await readFilesBody(request);
+        expect((result as Response).status).toBe(413);
+    });
+
     it('refuses an empty, malformed, or non-object body with 400', async () => {
         for (const body of ['', '   ', '{', '[]', 'null', '"text"', '42']) {
             const result = await readFilesBody(post(body));

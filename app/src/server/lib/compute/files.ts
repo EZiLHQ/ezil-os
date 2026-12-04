@@ -63,12 +63,31 @@ export type FilesErrorCode = (typeof FILES_ERROR_CODES)[number];
 
 /** Mirrors the Worker's signed-body cap: one 64 KiB chunk plus its keys. */
 export const FILES_MAX_BODY_BYTES = 128 * 1024;
-/** A listing page is the largest answer there is; anything bigger is refused, not read. */
-export const FILES_RESPONSE_MAX_BYTES = 256 * 1024;
-/** The Worker bounds each op at 20 s (60 s for a mutation); this is the transport margin. */
-export const FILES_TRANSPORT_MARGIN_MS = 15_000;
+/**
+ * A listing page is the largest answer there is; anything bigger is refused,
+ * not read. The Worker's page is at most 500 entries (`FILES_LIST_MAX_LIMIT`),
+ * each a name of at most 255 bytes whose worst-case JSON escaping is six bytes
+ * per byte plus ~100 bytes of fields — under 900 KB for a whole page, so 2 MiB
+ * is generous and still bounded. 256 KiB was not enough for a real directory of
+ * long non-ASCII names, which turned a valid page into `files_failed`.
+ */
+export const FILES_RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
+/**
+ * The route's own budget: every `/api/shell/files/*` route sets `maxDuration`
+ * from one of these, and the platform terminates the handler at it.
+ */
 export const FILES_READ_TIMEOUT_MS = 35_000;
 export const FILES_MUTATE_TIMEOUT_MS = 75_000;
+/**
+ * The Worker bounds each op in the container at 20 s (60 s for a mutation:
+ * `FILES_EXEC_TIMEOUT_MS` / `FILES_MUTATE_TIMEOUT_MS` in `worker/src/files.ts`).
+ * The transport budget adds this margin for opening a session and for the
+ * answer, and `FILES_ROUTE_HEADROOM_MS` keeps it INSIDE the route's own budget:
+ * a hung Worker must come back as `files_timeout` (504), not be killed by the
+ * platform before the handler can answer at all.
+ */
+export const FILES_TRANSPORT_MARGIN_MS = 10_000;
+export const FILES_ROUTE_HEADROOM_MS = 5_000;
 
 const ERROR_SET = new Set<string>(FILES_ERROR_CODES);
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -151,7 +170,7 @@ export async function requestFiles(
     } catch {
         return filesRefusal('files_failed', 502);
     }
-    const budget = (op === 'move' || op === 'delete' || op === 'mkdir' ? FILES_MUTATE_TIMEOUT_MS : FILES_READ_TIMEOUT_MS) + FILES_TRANSPORT_MARGIN_MS;
+    const budget = (op === 'move' || op === 'delete' || op === 'mkdir' ? FILES_MUTATE_TIMEOUT_MS : FILES_READ_TIMEOUT_MS) - FILES_ROUTE_HEADROOM_MS;
     const own = AbortSignal.timeout(budget);
     const active = deps.signal ? AbortSignal.any([deps.signal, own]) : own;
     let response: Response;

@@ -14,8 +14,12 @@ import type { ControlTarget } from '@/server/lib/compute/aws-control-auth';
 import {
     FILES_ERROR_CODES,
     FILES_MAX_BODY_BYTES,
+    FILES_MUTATE_TIMEOUT_MS,
     FILES_OPS,
+    FILES_READ_TIMEOUT_MS,
     FILES_RESPONSE_MAX_BYTES,
+    FILES_ROUTE_HEADROOM_MS,
+    FILES_TRANSPORT_MARGIN_MS,
     filesBodyWithinBounds,
     requestFiles,
 } from '@/server/lib/compute/files';
@@ -129,6 +133,21 @@ describe('requestFiles: the worker\'s answer is untrusted', () => {
         expect(result).toEqual({ status: 502, answer: { ok: false, error: 'files_failed' } });
     });
 
+    it('🔴 passes a full 500-entry page of escaped long names: a valid listing is never "too big"', async () => {
+        // Exactly what the Worker's `json.dumps` emits for a 255-byte name of
+        // astral characters: twelve ASCII bytes per character. 500 of those is a
+        // legal page and larger than the old 256 KiB cap.
+        const name = '\\ud83d\\ude00'.repeat(63);
+        const entries = Array.from({ length: 500 }, (_, i) => `{"kind":"file","mtime":1,"name":"${i}-${name}","size":1}`).join(',');
+        const raw = `{"entries":[${entries}],"ok":true,"offset":0,"path":"","scanTruncated":false,"roots":{"home":"/root","workspace":"/workspace"},"total":500}`;
+        expect(Buffer.byteLength(raw, 'utf8')).toBeGreaterThan(256 * 1024);
+        const fetchMock = vi.fn(async () => new Response(raw, { status: 200 }));
+        const result = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never });
+        expect(result.status).toBe(200);
+        expect((result.answer as { total: number }).total).toBe(500);
+        expect((result.answer as { entries: unknown[] }).entries).toHaveLength(500);
+    });
+
     it('a 200 that says ok:false is not a refusal to trust', async () => {
         const fetchMock = okFetch({ ok: false, error: 'files_not_found' }, 200);
         expect(await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'stat', { root: 'workspace', path: 'a' }, { fetch: fetchMock as never }))
@@ -163,5 +182,33 @@ describe('the app\'s closed sets match the Worker\'s', () => {
         // …and nothing the Worker answers with is missing here.
         const workerCodes = [...errors.matchAll(/'([a-z_]+)'/g)].map(match => match[1]!);
         expect([...workerCodes].sort()).toEqual([...FILES_ERROR_CODES].sort());
+    });
+});
+
+describe('the transport budget fits inside the route budget', () => {
+    const workerSource = () => readFileSync(new URL('../../../../../worker/src/files.ts', import.meta.url), 'utf8');
+    const workerMs = (name: string) => Number(new RegExp(`export const ${name} = ([\\d_]+)`).exec(workerSource())![1]!.replace(/_/g, ''));
+    const transportMs = (route: number) => route - FILES_ROUTE_HEADROOM_MS;
+
+    it('🔴 a hung Worker answers files_timeout before the platform kills the handler', () => {
+        // The old shape added the margin to the route's own budget (35 + 15 = 50 s
+        // on a 35 s route), so the platform could end the request first.
+        expect(transportMs(FILES_READ_TIMEOUT_MS)).toBeGreaterThanOrEqual(workerMs('FILES_EXEC_TIMEOUT_MS') + FILES_TRANSPORT_MARGIN_MS);
+        expect(transportMs(FILES_MUTATE_TIMEOUT_MS)).toBeGreaterThanOrEqual(workerMs('FILES_MUTATE_TIMEOUT_MS') + FILES_TRANSPORT_MARGIN_MS);
+        expect(transportMs(FILES_READ_TIMEOUT_MS)).toBeLessThan(FILES_READ_TIMEOUT_MS);
+        expect(transportMs(FILES_MUTATE_TIMEOUT_MS)).toBeLessThan(FILES_MUTATE_TIMEOUT_MS);
+    });
+
+    it('every /api/shell/files route\'s maxDuration is the budget this module signs against', () => {
+        const budgets: Record<string, number> = {
+            list: FILES_READ_TIMEOUT_MS, stat: FILES_READ_TIMEOUT_MS, get: FILES_READ_TIMEOUT_MS, put: FILES_READ_TIMEOUT_MS,
+            mkdir: FILES_MUTATE_TIMEOUT_MS, move: FILES_MUTATE_TIMEOUT_MS, delete: FILES_MUTATE_TIMEOUT_MS,
+        };
+        for (const [op, budget] of Object.entries(budgets)) {
+            const file = `../../../app/api/shell/files/${op}/route.ts`;
+            const source = readFileSync(new URL(file, import.meta.url), 'utf8');
+            const seconds = Number(/export const maxDuration = (\d+);/.exec(source)![1]);
+            expect({ op, ms: seconds * 1000 }).toEqual({ op, ms: budget });
+        }
     });
 });
