@@ -111,6 +111,21 @@ Ghostty is a useful negative result because it is a modern, Swift-first GUI app:
     Reason: image not found
   ```
 
+### What APFS support would take
+
+It is a maintainable piece of work, if someone wants it. `darling-dmg` is 6.2k lines
+of C++ across 64 files and builds in under a minute here; an APFS reader would sit
+where the HFS layer sits (`HFSHighLevelVolume` and the btrees behind it) and be selected
+in `DMGExtractor`'s partition matcher. The existing read-only Linux APFS readers are
+licence-compatible with this repository: `apfs-fuse` is GPL-2.0-**or-later**, and
+`libfsapfs` is LGPL-3.0-or-later, so either can be combined with Darling's GPL-3.0.
+
+The estimate that matters is not the glue (a few hundred to a couple of thousand lines
+behind the existing volume interface) but that APFS moves — snapshots, case
+insensitivity, `decmpfs` compression — and this repository would own that forever.
+It also buys app *installation*, not app *execution*: Ghostty would still stop at
+`AppIntents` on the next line.
+
 That is the shape of the gap, not a bug in the harness: Darling reimplements roughly
 the macOS 11.7 framework set, and an app built against SwiftUI-era macOS asks for
 frameworks that simply are not there.
