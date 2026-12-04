@@ -253,6 +253,7 @@ jobs:
                    shell/ezil/apps/code-auth-recovery-test.mjs \
                    shell/ezil/apps/code-return-check-test.mjs \
                    shell/ezil/apps/code-folder-test.mjs \
+                   shell/ezil/apps/files-test.mjs \
                    shell/ezil/apps/preview-focus-test.mjs \
                    shell/ezil/apps/frame-confirmation-test.mjs \
                    shell/ezil/apps/registry-trace-test.mjs \
@@ -323,6 +324,7 @@ jobs:
                    shell/ezil/apps/code-auth-recovery-browser-test.mjs \
                    shell/ezil/launcher-toggle-browser-test.mjs \
                    shell/ezil/apps/app-store-browser-test.mjs \
+                   shell/ezil/apps/files-browser-test.mjs \
                    shell/ezil/apps/os-chrome-browser-test.mjs \
                    shell/ezil/apps/mobile-browser-test.mjs \
                    shell/ezil/ui/Settings/stacking-browser-test.mjs \
