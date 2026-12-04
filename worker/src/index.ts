@@ -702,7 +702,7 @@ import {
   type StoredAiCreditsPending,
 } from './ai-proxy';
 import { deriveEditorBridgeToken, editorBridgeTargetAllowed, handleEditorBridgeRequest, privateEditorNonce, type PrivateEditorGrant, isEditorBridgePath, resolveOsBridgeUrl, type EditorBridgeProvider } from './editor-bridge';
-import { codeBrowserSessionsAllowed } from './code-browser-sessions';
+import { browserBootEnv } from './code-browser-sessions';
 
 import {
   PROFILE_EDITOR_GRANT_KEY, PROFILE_EDITOR_PATH, PROFILE_EDITOR_TTL_MS, PROFILE_EDITOR_WORKER, profileEditorBinding,
@@ -8107,23 +8107,10 @@ async function workerBrowserOpenCapability(env: Env, sandboxId: string): Promise
   return btoa(String.fromCharCode(...raw)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-export async function browserOpenBootEnv(env: Env, sandboxId: string): Promise<Record<string, string>> {
-  const allowedOrigins = env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS?.trim();
-  // Code's Browser session tools: this staging Worker's one named Browser fixture sandbox only (./code-browser-sessions.ts).
-  const sessions = codeBrowserSessionsAllowed(env, sandboxId);
-  const code = env.EZIL_CODE_BROWSER_MCP === 'on' || sessions;
-  const worker = env.SANDBOX_MCP_BROWSER_OPEN === 'on';
-  const control = env.SANDBOX_MCP_BROWSER_CONTROL === 'on';
-  if ((!allowedOrigins && !control) || (!code && !worker && !control)) return {};
-  const capability = worker || control ? await workerBrowserOpenCapability(env, sandboxId) : null;
-  if (!code && !capability) return {};
-  return {
-    ...(allowedOrigins && { EZIL_BROWSER_TEST_ALLOWED_ORIGINS: allowedOrigins }),
-    ...(control && capability ? { EZIL_WORKER_BROWSER_CONTROL: 'on' } : {}),
-    ...(code ? { EZIL_CODE_BROWSER_MCP: 'on' } : {}),
-    ...(sessions ? { EZIL_CODE_BROWSER_SESSIONS: 'on' } : {}),
-    ...(capability ? { EZIL_WORKER_BROWSER_MCP_TOKEN: capability } : {}),
-  };
+// The composition, Code's staging-only Browser session gate included, is ./code-browser-sessions.ts: the entry module
+// may export only its handler and bound classes (./entry-exports.test.ts).
+function browserOpenBootEnv(env: Env, sandboxId: string): Promise<Record<string, string>> {
+  return browserBootEnv(env, sandboxId, () => workerBrowserOpenCapability(env, sandboxId));
 }
 
 async function handleAiAccountRead(request: Request, env: Env, sandboxId: string): Promise<Response> {
