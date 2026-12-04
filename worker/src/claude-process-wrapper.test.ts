@@ -70,7 +70,7 @@ describe('claude-process-wrapper', () => {
             const result = f.run([bundledUnder(f.extensions, '2.1.340'), '--version']);
             expect(result.status).toBe(126);
             expect(result.stderr).toContain('the installed extension is anthropic.claude-code-2.1.340-linux-x64');
-            expect(result.stderr).toContain(`Install Claude Code extension version ${VERSION}`);
+            expect(result.stderr).toContain(`choose Install Specific Version, pick ${VERSION}, and turn off Auto Update for it`);
             expect(f.recorded()).toBeNull();
             expect(f.profileRan()).toBe(false);
         } finally { rmSync(f.root, { recursive: true }); }

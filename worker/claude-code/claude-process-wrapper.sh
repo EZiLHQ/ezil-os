@@ -22,7 +22,7 @@ fi
 case "${1-}" in
   */anthropic.claude-code-*/resources/native-binary/claude)
     installed="${1%/resources/native-binary/claude}"
-    echo "EZiL: Claude Code cannot start here: this computer provides Claude Code $version, but the installed extension is ${installed##*/}. Install Claude Code extension version $version." >&2
+    echo "EZiL: Claude Code cannot start here: this computer provides Claude Code $version, but the installed extension is ${installed##*/}. In Extensions, open Claude Code, choose Install Specific Version, pick $version, and turn off Auto Update for it." >&2
     ;;
   *)
     echo "EZiL: Claude Code cannot start here: the launch request is not the Claude Code $version extension's." >&2
