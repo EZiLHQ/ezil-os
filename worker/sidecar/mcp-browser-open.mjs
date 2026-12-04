@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { STATUS_CODES } from 'node:http';
 import { isIP } from 'node:net';
 import { createBrowserOpenProxy } from './mcp-browser-open-proxy.mjs';
 
@@ -124,13 +125,14 @@ export function createMcpBrowserOpen (surface, { allowHttpOrigin, allowedOrigins
                     if (url?.origin === target.origin && !abort.signal.aborted) {
                         // A document can run its normal app scripts yet cannot
                         // create an unmanaged window, including a same-origin one.
+                        // HTTP/2 (any real https origin) has no reason phrase, and Chrome refuses an empty one.
                         const continued = event.responseStatusCode === undefined
                             ? cdp.send('Fetch.continueRequest', {
                                 requestId: event.requestId, interceptResponse: event.resourceType === 'Document',
                             })
                             : cdp.send('Fetch.continueResponse', {
                                 requestId: event.requestId, responseCode: event.responseStatusCode,
-                                responsePhrase: event.responseStatusText ?? '',
+                                responsePhrase: event.responseStatusText || STATUS_CODES[event.responseStatusCode] || 'Unknown Status',
                                 responseHeaders: [...(event.responseHeaders ?? []), DOCUMENT_POLICY],
                             });
                         void continued.catch(() => stop('connection_lost'));

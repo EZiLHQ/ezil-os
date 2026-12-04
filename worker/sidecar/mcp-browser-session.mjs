@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { STATUS_CODES } from 'node:http';
 import { createBrowserOpenProxy } from './mcp-browser-open-proxy.mjs';
 import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-browser-open.mjs';
 import { applyPublicAction, discardRefs, readPublicTab } from './mcp-tab-actions.mjs';
@@ -127,15 +128,18 @@ export function createMcpBrowserSession (surface, {
             cdp.on('Fetch.requestPaused', event => {
                 const url = destination(event.request.url);
                 if (url?.origin === session.origin && !denied) {
+                    // HTTP/2 (any real https origin) has no reason phrase, and Chrome refuses an empty one. A request
+                    // Chrome won't continue is failed, so its navigation ends as connection_lost instead of waiting out its timeout.
                     void (event.responseStatusCode === undefined
                         ? cdp.send('Fetch.continueRequest', {
                             requestId: event.requestId, interceptResponse: event.resourceType === 'Document',
                         })
                         : cdp.send('Fetch.continueResponse', {
                             requestId: event.requestId, responseCode: event.responseStatusCode,
-                            responsePhrase: event.responseStatusText ?? '',
+                            responsePhrase: event.responseStatusText || STATUS_CODES[event.responseStatusCode] || 'Unknown Status',
                             responseHeaders: [...(event.responseHeaders ?? []), DOCUMENT_POLICY],
-                        })).catch(() => undefined);
+                        })).catch(() => cdp.send('Fetch.failRequest', { requestId: event.requestId, errorReason: 'Failed' })
+                        .catch(() => undefined));
                 } else {
                     // Every HTTP hop, a redirect included, pauses here before it is requested.
                     if (event.resourceType === 'Document' && event.frameId === frameId) denied = true;
