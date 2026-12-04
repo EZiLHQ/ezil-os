@@ -543,6 +543,7 @@ jobs:
         run: |
           if ! bun test --reporter=junit --reporter-outfile=/tmp/container-junit.xml \
               worker/src/browser-sidecar.container.test.ts \
+              worker/src/files.container.test.ts \
               worker/src/neko-browser-window.container.test.ts \
               worker/scripts/mobile-keyboard.container.test.ts \
               2>&1 | tee /tmp/container-test.log; then
