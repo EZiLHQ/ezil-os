@@ -765,18 +765,25 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
     # Staging 1.0.63 99f37bca to the composed private-workbench editor token and app-origin-gated browser sidecar route (27e328f9),
     # plus c0bd8a1e: the browser relay's response cap 16 KiB -> 96 KiB for one masked public tab capture (edge.py, its test),
     # plus 0796da43 + c3a46bb2: the host-verified, digest-pinned, computer/generation-keyed read-only bind of the
-    # user-installed Claude Code CLI (vendor_cli.py, its desktop.py hook and test).
-    ('2133b294aad918806c29bcf750a726d5dfc4d0f4','0e297c739a1fb1c2a141dd9beb12168e7d2549b7',{
+    # user-installed Claude Code CLI (vendor_cli.py, its desktop.py hook and test),
+    # plus 985398f8: the same host-verified, read-only exec bind of the user-installed official Codex extension's
+    # native tree (vendor_codex.py, its pinned manifest, desktop.py hook and test),
+    # plus the 1.0.66 Noble apt pin bumps Ubuntu superseded (build-host-ami.sh: util-linux 6.6 -> 6.7, jq .2 -> .3).
+    ('2133b294aad918806c29bcf750a726d5dfc4d0f4','cfe605848a4deca39dfa8c23044360c4bd78e760',{
+        'ami/build-host-ami.sh':('100755 d4ddd6b0a9ae36372e8a082c2da4f888194eadf7','100755 622d6aed163e4540b91b89dc171d7255c81fecca'),
         'lib/ezil_host/agent.py':('100644 64d6d21edeca13abe8a41e8b9b95c706bf6b0489','100644 92a9d6173414b085aeb75719ffdef55c9d9ccd1b'),
-        'lib/ezil_host/desktop.py':('100644 9ab8796b6a1418d1fe5de624d341f8616168fe78','100644 fae391745ee18c7f96ce572f6339a0d75b5d0f70'),
+        'lib/ezil_host/desktop.py':('100644 9ab8796b6a1418d1fe5de624d341f8616168fe78','100644 8e0684c04cdd89a0ad669e1a4f84279e728979e7'),
         'lib/ezil_host/edge.py':('100644 bca17d8ca5af8c84f01ad766d9140f066b7bf0d9','100644 f0ca3251af86859f1f67b868baa25bb33a4f2f82'),
         'lib/ezil_host/pool.py':('100644 67140987cff0e97da366995efd2a1de9eef41237','100644 f7291417cc4621749c38874592f648cdef3ee9c2'),
         'lib/ezil_host/vendor_cli.py':(None,'100644 7970415f7f1b6bb1f67e45b1c41faf274ff14d3b'),
+        'lib/ezil_host/vendor_codex.py':(None,'100644 c1f5f6a50ab136bb8dad3806c79f54ea2c8d3f17'),
+        'lib/ezil_host/vendor_codex_manifest.json':(None,'100644 529c8cbb9228cde838ec769bcd65c5eac0325f2c'),
         'test/run-offline.py':('100644 0b33c046c1784ba3251db91a246ad333dfa2107b','100644 a9afd464539a252cc7d45a52e2669bc38e768e91'),
         'test/test-edge.sh':('100755 7c4eed2c53741574515e0a46e0ac5c97d12dfd06','100755 c962d3474fd0d5edd25620c5febe7e9ced9586d3'),
         'test/test_edge_browser.py':(None,'100644 2d82ce6d6cc1dc26a2345f2e731c885d880f4c1a'),
         'test/test_ice.py':('100644 a88ac32df6ecf04f5324261a16fb9d3fdde688c3','100644 513e11f997a8e1e7933a5d784bf9db2019b1cce7'),
         'test/test_vendor_cli.py':(None,'100644 f8e533bba4cf8441ed283d6a941c7fb370064a0d'),
+        'test/test_vendor_codex.py':(None,'100644 44f08ad81b4c25cafeef71757594e0c1a679dd0c'),
     }),
 )
 
