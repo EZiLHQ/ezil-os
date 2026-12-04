@@ -96,7 +96,10 @@ Ghostty is a useful negative result because it is a modern, Swift-first GUI app:
   pins (`88764e6`), and `VibeDarling/darling-dmg` is that pin plus five commits —
   FUSE-free HFS extraction, `hdiutil` verify/fsck flags, gcc-15 fixes — with no APFS
   code at all (zero matches in 72 files; partitions are matched as `Apple_HFS`/
-  `Apple_HFSX` only).
+  `Apple_HFSX` only). Built that fork here and pointed it at `Ghostty.dmg`: the same
+  `Skipping partition of type Apple_APFS` and `Error: No suitable partition found in
+  file`, because its own usage line says it "automatically selects the first
+  HFS+/HFSX partition".
 - **dyld stops it before any code runs.** The binary links 46 dylibs; 10 of them are
   not in Darling's image: `SwiftUI`, `Combine`, `AppIntents`, `CoreTransferable`, and
   six Swift runtime libraries (`_Concurrency`, `_StringProcessing`, `System`, `Spatial`,
