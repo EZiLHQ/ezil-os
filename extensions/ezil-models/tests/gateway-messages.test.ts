@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import { browserOpenTool, browserSessionTools } from '../src/browser-mcp-stdio';
 import { GatewayError } from '../src/gateway-error';
 import { gatewayChat } from '../src/gateway';
 import { buildGatewayBody, gatewayInputTokens, gatewayMessage, gatewayOutputTokens, gatewayTokenCount, gatewayTools, geminiRoute, geminiToolSchema, KIMI, LocalRequestError, replaysThinking } from '../src/gateway-messages';
@@ -108,6 +109,43 @@ describe('gateway sanitizer', () => {
         const kept = gatewayTools(tools, s => logs.push(s));
         expect(kept).toHaveLength(64); expect(kept.map(t => t.name)).toEqual(tools.slice(0, 64).map(t => t.name));
         expect(logs).toHaveLength(1); expect(logs[0]).toContain('tool_69');
+    });
+    test('the ezil-browser tools survive the 64-tool cut as Code offers them, and what the cut drops past 64', () => {
+        // The cut keeps the first 64 valid, unique tools in the order offered; it has no priority. Agent mode on the
+        // 48a9298a652a desktop offered 44 tools with all six Browser tools (browser-mcp-qual-20261204 cold/restart).
+        const browser: Tool[] = [browserOpenTool, ...browserSessionTools.map(entry => entry.tool)]
+            .map(entry => ({ name: `mcp_ezil-browser_${entry.name}`, description: entry.description, inputSchema: entry.inputSchema }));
+        const others = (count: number): Tool[] => Array.from({ length: count }, (_, i) => ({ ...tool, name: `copilot_tool_${i}` }));
+        const names = (kept: { name: string }[]) => kept.map(t => t.name).filter(name => name.startsWith('mcp_ezil-browser_'));
+        const all = browser.map(t => t.name);
+        for (const gemini of [false, true]) {
+            const logs: string[] = [];
+            // MCP tools come after Copilot's own; at the observed 44 and up to exactly 64 all six are sent with their schemas.
+            for (const count of [38, 58]) {
+                const kept = gatewayTools([...others(count), ...browser], s => logs.push(s), gemini);
+                expect(kept).toHaveLength(count + 6);
+                expect(names(kept)).toEqual(all);
+            }
+            expect(logs.some(line => line.includes('dropped'))).toBe(false);
+            const kept = gatewayTools([...others(38), ...browser], () => {}, gemini);
+            for (const entry of browser) {
+                const sent = kept.find(t => t.name === entry.name)!;
+                expect(sent.description).toStartWith(entry.description!);
+                expect(Object.keys(sent.input_schema.properties as object).sort()).toEqual(Object.keys((entry.inputSchema as { properties: object }).properties).sort());
+                expect(sent.input_schema.additionalProperties).toBe(false);
+                expect(sent.input_schema.required).toEqual((entry.inputSchema as { required: string[] }).required);
+                // Gemini refuses `pattern`/`maxLength`: they are restated in the description, never silently dropped.
+                if (gemini) expect(JSON.stringify(sent.input_schema)).not.toMatch(/"(pattern|maxLength)"/);
+                else expect(sent.input_schema).toEqual(entry.inputSchema as never);
+            }
+        }
+        // Past 64 the tail is dropped and logged: one more tool ahead of them costs the last Browser tool...
+        const logs: string[] = [];
+        expect(names(gatewayTools([...others(59), ...browser], s => logs.push(s)))).toEqual(all.slice(0, 5));
+        expect(logs).toEqual([`[gateway] dropped tools: ${JSON.stringify([all[5]])}`]);
+        // ...and 64 tools ahead of them cost all six. Offered first, they survive any count.
+        expect(names(gatewayTools([...others(64), ...browser]))).toEqual([]);
+        expect(names(gatewayTools([...browser, ...others(100)]))).toEqual(all);
     });
     test('tool names filter invalid and duplicate; schema object required; empty descriptions omitted', () => {
         const logs: string[] = [];
