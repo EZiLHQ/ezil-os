@@ -50,6 +50,20 @@ jobs:
         working-directory: worker
         # Container coverage runs separately against a published image.
         run: bun test --reporter=junit --reporter-outfile=worker-junit.xml
+      # The sidecar ships on node. Under the bun run above its node:test files skip the cases bun cannot run, among them
+      # the private-DNS egress refusal guard (a raw absolute-form proxy request), so node runs them here with the
+      # sidecar's own pinned dependency installed as worker/Dockerfile installs it. Runs even when the bun step fails,
+      # so the guard is reported on every push. server/redaction/wire.test.mjs are bun:test files and stay in the bun run.
+      - uses: actions/setup-node@v7
+        if: ${{ !cancelled() }}
+        with: { node-version: '22.16.0' }
+      - name: Sidecar node tests (egress guard)
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: worker/sidecar
+        run: |
+          npm install --omit=dev --no-audit --no-fund
+          node --test mcp-browser-open.test.mjs mcp-browser-session.test.mjs mcp-observation.test.mjs mcp-tab-session.test.mjs public-web-tab.test.mjs
       - name: Show the bash -n file list (verify_cmd evidence)
         shell: bash
         working-directory: worker
