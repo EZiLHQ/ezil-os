@@ -13,8 +13,10 @@ inside the runtime netns) and:
     before reading; a request Transfer-Encoding is 400), JSON that does not parse (400), an
     anthropic-version other than 2023-06-01 (400), a model that is not exactly one of the
     session's two (403), a max_tokens that is missing, not an int, or over the session cap
-    (400), a missing grant or one expiring within 5 s (503 panel_grant_unavailable), and a
-    second concurrent request (429 panel_busy);
+    (400), a session whose owner intent is no longer valid (403 panel_not_authorized, asked
+    of `authorized()` on every request), a missing grant or one expiring within 5 s (503
+    panel_grant_unavailable), and a second concurrent request of the same call class (429
+    panel_busy);
   * forwards the body bytes exactly as received, never rewritten, with a FRESH header set:
     content-type, anthropic-version, anthropic-beta filtered to the Worker's allow-list
     (dropped when empty), `Authorization: Bearer <grant>` and a generated
@@ -32,11 +34,12 @@ Decisions:
     than 5 s left. The Gateway authenticates the request at its start, so a stream already
     in flight when the grant expires is allowed to finish; only new requests are refused.
     Cutting a live stream would lose the user's turn with no security gain.
-  * Concurrency: one Forwarder serves one session and holds at most ONE upstream request at
-    a time. A second request is refused at once with 429 panel_busy and `retry-after: 1`
-    (no queue, so a stuck stream cannot pile up waiting work); the CLI's client retries 429
-    with backoff. A small-model title call overlapping a foreground turn is refused that way
-    too. The slot is released when the stream ends, on error or client disconnect included;
+  * Concurrency: one Forwarder serves one session (one owner operation) and holds at most
+    ONE upstream request per call class at a time, so a small-model title call may overlap
+    a foreground turn. A second request of the same class is refused at once with 429
+    panel_busy and `retry-after: 1` (no queue, so a stuck stream cannot pile up waiting
+    work); the CLI's client retries 429 with backoff. A slot is released when its stream
+    ends, on error or client disconnect included;
     a client abort is noticed on the next relayed write, so an idle upstream holds the slot
     for at most read_timeout.
   * Echo guard: if the grant ever appears in upstream response bytes, the stream is aborted
@@ -105,6 +108,7 @@ def _check_session(session):
     fg, small = models.get("foreground"), models.get("small")
     cap = session.get("maxTokens")
     if not (isinstance(session.get("computerId"), str) and type(session.get("generation")) is int
+            and isinstance(session.get("operationId"), str) and session["operationId"]
             and isinstance(session.get("bootId"), str) and isinstance(fg, str) and fg
             and isinstance(small, str) and small and fg != small
             and type(cap) is int and cap > 0):
@@ -142,16 +146,26 @@ class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 class Forwarder:
-    def __init__(self, upstream, grant_provider, session, meter, clock=_now_ms,
+    def __init__(self, upstream, grant_provider, session, meter, *, authorized, clock=_now_ms,
                  connect_timeout=10.0, read_timeout=300.0):
-        """clock returns epoch milliseconds, the unit of the grant's expires_at_ms."""
+        """clock returns epoch milliseconds, the unit of the grant's expires_at_ms. `authorized()`
+        is True only while the owner intent this session was built from (panel_intent) is still
+        valid for its operation; it is asked before every upstream call."""
         self.scheme, self.host, self.port = _check_upstream(upstream)
         self.call_class, self.max_tokens = _check_session(session)
         self.session = session
         self.grant_provider, self.meter, self.clock = grant_provider, meter, clock
+        self.authorized = authorized
         self.connect_timeout, self.read_timeout = connect_timeout, read_timeout
-        self.slot = threading.Lock()
+        # One upstream request in flight per call class: a title call may overlap a turn.
+        self.slots = {"foreground": threading.Lock(), "small": threading.Lock()}
         self.server = None
+
+    def is_authorized(self):
+        try:
+            return self.authorized() is True
+        except Exception:
+            return False
 
     def serve_forever(self, sock):
         """Serve on the caller's listening socket: AF_UNIX, or TCP bound to 127.0.0.1."""
@@ -224,7 +238,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         fw = self.server.forwarder
         self.close_connection = True
         self.rec = {
-            "requestId": str(uuid.uuid4()),
+            "requestId": str(uuid.uuid4()), "operationId": fw.session["operationId"],
             "computerId": fw.session["computerId"], "generation": fw.session["generation"],
             "bootId": fw.session["bootId"], "model": None, "callClass": None, "status": None,
             "requestBytes": 0, "responseBytes": 0, "upstreamRequestId": None,
@@ -301,10 +315,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         fw = self.server.forwarder
         try:
             body, path = self._gate()
+            if not fw.is_authorized():
+                raise _Refused(403, "panel_not_authorized")
             token = fw.grant()
             if token is None:
                 raise _Refused(503, "panel_grant_unavailable")
-            if not fw.slot.acquire(blocking=False):
+            slot = fw.slots[self.rec["callClass"]]
+            if not slot.acquire(blocking=False):
                 raise _Refused(429, "panel_busy")
         except _Refused as err:
             self._finish(*self._refuse(err))
@@ -312,7 +329,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             self._finish(*self._forward(fw, token, body, path))
         finally:
-            fw.slot.release()
+            slot.release()
 
     def _forward(self, fw, token, body, path):
         headers = {"content-type": "application/json", "anthropic-version": ANTHROPIC_VERSION}

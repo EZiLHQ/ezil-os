@@ -36,6 +36,7 @@ SENTINEL = "ezg_SENTINEL_DO_NOT_LEAK_6c1e0b5a9f"
 NOW = 1_800_000_000_000
 FG, SMALL = "claude-opus-5-5", "claude-haiku-4-5"
 SESSION = {"computerId": "0b7d6e2a-1c3f-4a5b-8c9d-0e1f2a3b4c5d", "generation": 3,
+           "operationId": "11111111-2222-4333-8444-555555555555",
            "bootId": "boot-1", "models": {"foreground": FG, "small": SMALL}, "maxTokens": 128000}
 CLI_BETA = "claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24"
 
@@ -149,8 +150,10 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="pf-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.sock_path = os.path.join(self.tmp, "fwd.sock")
+        self.authorized = True
         self.fw = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.grant, SESSION,
-                               self._meter, clock=lambda: NOW, connect_timeout=2, read_timeout=5)
+                               self._meter, authorized=lambda: self.authorized, clock=lambda: NOW,
+                               connect_timeout=2, read_timeout=5)
         self.start(pf.listen_unix(self.sock_path))
 
     def start(self, sock):
@@ -242,7 +245,7 @@ class HappyPath(Base):
         s.bind(("127.0.0.1", 0))
         s.listen(4)
         fw = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.grant, SESSION,
-                          self._meter, clock=lambda: NOW)
+                          self._meter, authorized=lambda: True, clock=lambda: NOW)
         threading.Thread(target=fw.serve_forever, args=(s,), daemon=True).start()
         while fw.server is None:
             time.sleep(0.01)
@@ -263,14 +266,20 @@ class HappyPath(Base):
                 return ("0.0.0.0", 9)
 
         s = Wildcard()
-        fw = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.grant, SESSION, self._meter)
+        yes = lambda: True  # noqa: E731
+        fw = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.grant, SESSION, self._meter, authorized=yes)
         with self.assertRaises(ValueError):
             fw.serve_forever(s)
         for bad in ("http://example.com", "https://gw.example/v1", "https://u:p@gw.example",
                     "https://gw.example?x=1", "ftp://127.0.0.1"):
             with self.assertRaises(ValueError, msg=bad):
-                pf.Forwarder(bad, lambda: self.grant, SESSION, self._meter)
-        pf.Forwarder("https://gateway.example", lambda: self.grant, SESSION, self._meter)
+                pf.Forwarder(bad, lambda: self.grant, SESSION, self._meter, authorized=yes)
+        no_op = {k: v for k, v in SESSION.items() if k != "operationId"}
+        with self.assertRaises(ValueError):
+            pf.Forwarder("https://gateway.example", lambda: self.grant, no_op, self._meter, authorized=yes)
+        with self.assertRaises(TypeError):
+            pf.Forwarder("https://gateway.example", lambda: self.grant, SESSION, self._meter)
+        pf.Forwarder("https://gateway.example", lambda: self.grant, SESSION, self._meter, authorized=yes)
         self.assertEqual(os.stat(self.sock_path).st_mode & 0o777, 0o600)
 
 
@@ -417,9 +426,10 @@ class Metering(Base):
         self.assertNotEqual(a["requestId"], b["requestId"])
         for rec, model, cls, req, sent, got in ((a, FG, "foreground", fg_body, fg_body, o1),
                                                 (b, SMALL, "small", small_body, small_body, o2)):
-            self.assertEqual(set(rec), {"requestId", "computerId", "generation", "bootId", "model",
+            self.assertEqual(set(rec), {"requestId", "operationId", "computerId", "generation", "bootId", "model",
                                         "callClass", "status", "requestBytes", "responseBytes",
                                         "upstreamRequestId", "startedAt", "endedAt", "outcome"})
+            self.assertEqual(rec["operationId"], SESSION["operationId"])
             self.assertEqual((rec["model"], rec["callClass"], rec["upstreamRequestId"]),
                              (model, cls, f"req_{model}"))
             self.assertEqual((rec["status"], rec["outcome"]), (200, "ok"))
@@ -471,14 +481,44 @@ class Leak(Base):
         self.assertEqual(self.wait_records(1)[0]["outcome"], "grant_echo_refused")
 
 
+class Authorization(Base):
+    def test_no_valid_owner_intent_is_403_with_zero_upstream_calls(self):
+        self.authorized = False
+        got, _, out = self.call()
+        self.assertEqual((got, json.loads(out)["error"]["type"]), (403, "panel_not_authorized"))
+
+        def boom():
+            raise RuntimeError("intent store unreadable")
+        self.fw.authorized = boom
+        self.assertEqual(self.call()[0], 403)
+        self.fw.authorized = lambda: "yes"     # only exactly True authorizes
+        self.assertEqual(self.call()[0], 403)
+        self.assertEqual(self.upstream_messages(), [])
+        recs = self.wait_records(3)
+        self.assertEqual([r["outcome"] for r in recs], ["panel_not_authorized"] * 3)
+        self.assertTrue(all(r["operationId"] == SESSION["operationId"] for r in recs))
+
+
 class Concurrency(Base):
-    def test_second_request_while_one_in_flight_is_429(self):
+    def test_small_title_call_may_overlap_a_foreground_turn(self):
         self.gw.mode = "hold"
         first = {}
         t = threading.Thread(target=lambda: first.update(r=self.call()))
         t.start()
         self.assertTrue(self.gw.entered.wait(5))
-        got, hdrs, out = self.call(data=body(SMALL, 64))
+        self.gw.mode = "ok"
+        self.assertEqual(self.call(data=body(SMALL, 64))[0], 200)
+        self.gw.release.set()
+        t.join(10)
+        self.assertEqual(first["r"][0], 200)
+
+    def test_second_request_of_the_same_class_while_one_in_flight_is_429(self):
+        self.gw.mode = "hold"
+        first = {}
+        t = threading.Thread(target=lambda: first.update(r=self.call()))
+        t.start()
+        self.assertTrue(self.gw.entered.wait(5))
+        got, hdrs, out = self.call(data=body(FG, 64))
         self.assertEqual((got, json.loads(out)["error"]["type"]), (429, "panel_busy"))
         self.assertEqual(hdrs["retry-after"], "1")
         self.assertEqual(len(self.gw.calls), 1)
