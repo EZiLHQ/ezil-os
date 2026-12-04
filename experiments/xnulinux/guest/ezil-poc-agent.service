@@ -1,0 +1,18 @@
+[Unit]
+Description=EZiL xnulinux PoC agent
+Wants=network.target
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/ezil-poc/agent.sh
+StandardOutput=journal+console
+StandardError=journal+console
+# The XNU build happens inside the agent; a slow emulated boot must not be
+# mistaken for a failed unit.
+TimeoutStartSec=infinity
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

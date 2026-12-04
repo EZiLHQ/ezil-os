@@ -61,6 +61,10 @@ worker/worker-junit.xml
 .wrangler/state/
 .wrangler/tmp/
 
+# The xnulinux PoC's work directory: images, disks and run logs. Written by
+# containers as root, removed by `./poc clean`, never committed.
+experiments/xnulinux/.poc/
+
 # OS / editor cruft
 .DS_Store
 *.log
