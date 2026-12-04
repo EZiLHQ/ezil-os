@@ -656,7 +656,7 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, 
     # A computer's own desktop only (never a pool host's warm desktop): the host-verified
     # official Claude Code CLI, read-only, outside the noexec profiles bind (vendor_cli.py).
     if mode == "desktop" and "computerId" in lease:
-        mounts += [bind(s, d, o) for s, d, o in vendor_cli.provision(cfg)]
+        mounts += [bind(s, d, o) for s, d, o in vendor_cli.provision(cfg, lease)]
     spec = {
         "ociVersion": "1.2.0",
         "process": {
