@@ -856,27 +856,31 @@ export async function openFilesWindow (ctx = {}) {
      * put back if the publish fails, so a failed upload can neither leave a
      * half-written file looking finished nor destroy what was already there.
      */
-    async function publishUpload (staged, path, replacing) {
+    async function publishUpload (root, staged, path, replacing) {
         if (!replacing) {
-            const moved = await api('move', { root: state.root, from: staged, to: path, toRoot: state.root });
+            const moved = await api('move', { root, from: staged, to: path, toRoot: root });
             return moved.ok ? null : moved.code;
         }
         const kept = `${stagedName(baseName(path))}.old`;
-        const aside = await api('move', { root: state.root, from: path, to: kept, toRoot: state.root });
+        const aside = await api('move', { root, from: path, to: kept, toRoot: root });
         if (!aside.ok) return aside.code;
-        const moved = await api('move', { root: state.root, from: staged, to: path, toRoot: state.root });
+        const moved = await api('move', { root, from: staged, to: path, toRoot: root });
         if (!moved.ok) {
-            await api('move', { root: state.root, from: kept, to: path, toRoot: state.root });
+            await api('move', { root, from: kept, to: path, toRoot: root });
             return moved.code;
         }
-        await api('delete', { root: state.root, path: kept });
+        await api('delete', { root, path: kept });
         return null;
     }
 
     async function uploadFiles (fileList) {
         const files = [...fileList].filter(file => file && isPlainName(file.name));
         if (!files.length) { setNotice('No upload: a file name with a slash or a control character is not allowed.'); return; }
-        if (state.root === 'home') {
+        // The bytes belong to the folder the drop landed in: a navigate or a
+        // root switch mid-upload must not redirect them into another one.
+        const root = state.root;
+        const folder = state.path;
+        if (root === 'home') {
             const large = files.filter(file => file.size > HOME_WARN_BYTES);
             if (large.length) {
                 const proceed = await confirmDialog({
@@ -893,7 +897,7 @@ export async function openFilesWindow (ctx = {}) {
         const uploadable = [];
         const replaceList = [];
         for (const file of files) {
-            const probe = await api('stat', { root: state.root, path: joinPath(state.path, file.name) });
+            const probe = await api('stat', { root, path: joinPath(folder, file.name) });
             if (disposed) return;
             if (probe.ok && probe.answer.kind === 'dir') {
                 setNotice(`“${file.name}” is a folder here, so nothing was written to it.`, { sticky: true });
@@ -917,15 +921,15 @@ export async function openFilesWindow (ctx = {}) {
                 setNotice(`“${file.name}” is ${formatSize(file.size)} — Files handles up to ${formatSize(MAX_FILE_BYTES)}. Nothing was written.`, { sticky: true });
                 continue;
             }
-            const path = joinPath(state.path, file.name);
+            const path = joinPath(folder, file.name);
             // Every chunk lands in the staged copy; the destination is only
             // touched by `publishUpload` once the whole file has been written.
-            const staged = joinPath(state.path, stagedName(file.name));
+            const staged = joinPath(folder, stagedName(file.name));
             let offset = 0;
             let first = true;
             let failed = null;
             if (file.size === 0) {
-                const answer = await api('put', { root: state.root, path: staged, mode: 'create', content: '', sha256: EMPTY_SHA256 });
+                const answer = await api('put', { root, path: staged, mode: 'create', content: '', sha256: EMPTY_SHA256 });
                 if (!answer.ok) failed = answer.code;
             }
             while (!failed && offset < file.size) {
@@ -934,7 +938,7 @@ export async function openFilesWindow (ctx = {}) {
                 const digest = await sha256Hex(bytes);
                 setNotice(`Uploading ${file.name} — ${Math.round((offset / file.size) * 100)}%`, { sticky: true });
                 const answer = await api('put', {
-                    root: state.root,
+                    root,
                     path: staged,
                     mode: first ? 'create' : 'append',
                     content: toBase64(bytes),
@@ -944,11 +948,11 @@ export async function openFilesWindow (ctx = {}) {
                 offset += bytes.length;
                 first = false;
             }
-            if (!failed) failed = await publishUpload(staged, path, replaceList.includes(file));
+            if (!failed) failed = await publishUpload(root, staged, path, replaceList.includes(file));
             if (failed) {
                 // Best effort: a staged file that never got published must not
                 // stay behind as a half-finished file the person did not ask for.
-                await api('delete', { root: state.root, path: staged });
+                await api('delete', { root, path: staged });
                 setNotice(`${REFUSALS[failed]?.title ?? REFUSALS.files_failed.title} (${file.name})`, { sticky: true });
             } else {
                 uploaded += 1;
