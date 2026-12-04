@@ -105,6 +105,7 @@ t_check "the guest image carries topwin" grep -q 'COPY topwin/ /opt/ezil-poc/top
 # read a /dev/ttyAMA1 that cannot exist on this machine.
 t_check "the operator channel is a virtio port in the guest" grep -q 'CONTROL=/dev/virtio-ports/ezil.operator' "$root/guest/agent.sh"
 t_check "the operator channel is a virtio port on the wire" grep -q 'virtserialport,chardev=op,name=ezil.operator' "$root/lib/qemu.sh"
+t_check "the operator port is opened once, both directions" grep -q 'exec 3<>"\$CONTROL"' "$root/guest/agent.sh"
 topwin_order() {
     awk '/insmod .*fki-ko\/fki\.ko/{fki=NR}
          /insmod \/opt\/ezil-poc\/topwin\/topwin\.ko/{topwin=NR}

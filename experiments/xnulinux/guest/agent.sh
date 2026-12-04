@@ -378,13 +378,19 @@ stage_shell() {
     }
     boot_hosted
     probe_console "$CONSOLE_TIMEOUT" "$start" || true
-    # The operator's channel: what is typed on ttyAMA1 goes to the hosted
-    # console, and what the hosted console prints comes back.
+    # The operator's channel: what is typed on the port goes to the hosted
+    # console, and what the hosted console prints comes back. A virtio-serial
+    # port is exclusive-open -- the second open, even read-only after a
+    # write-only one, comes back EBUSY, which is exactly how the first live
+    # session ended -- so it is opened once, both directions on fd 3.
+    exec 3<>"$CONTROL" || {
+        emit_failure "the operator channel could not be opened: $CONTROL"
+        finish 1
+    }
     (
         journalctl -k -f -n 0 -q -o cat 2>/dev/null |
-            sed -un 's/^fki: darwin console: //p' >"$CONTROL"
+            sed -un 's/^fki: darwin console: //p' >&3
     ) &
-    exec 3<"$CONTROL"
     while IFS= read -r line <&3; do
         printf '%s\n' "$line" >/dev/xnu-chan0 || break
     done
