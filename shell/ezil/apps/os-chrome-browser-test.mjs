@@ -817,7 +817,9 @@ async function scenarioChrome () {
     });
 
     const appTiles = dock.filter((d) => d.app !== '(start)');
-    const expectedApps = ['desktop', 'app-store', 'settings', 'code', 'preview'];
+    // Every app the web build resolves: `secure-browser` is native-only, and
+    // `files` joined the dock with issue #455.
+    const expectedApps = ['desktop', 'app-store', 'settings', 'code', 'preview', 'files'];
     push(`${L} G6 the dock carries a tile for every resolved app`,
         appTiles.length === expectedApps.length && expectedApps
             .every((a) => appTiles.some((t) => t.app === a)),
