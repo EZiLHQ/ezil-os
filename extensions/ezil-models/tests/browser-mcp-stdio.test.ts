@@ -1,16 +1,17 @@
 import { describe, expect, test } from 'bun:test';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
-import { hasBrowserCapability, serveBrowserMcp, type BrowserRequest } from '../src/browser-mcp-stdio';
+import { browserDefinitionVersion, hasBrowserCapability, serveBrowserMcp, statusTiming, type BrowserRequest, type StatusTiming } from '../src/browser-mcp-stdio';
 
 const cap = 'a'.repeat(43);
+const allSix = ['browser_open_url', 'browser_launch', 'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_close'];
 
-function session(request: BrowserRequest) {
+function session(request: BrowserRequest, timing?: StatusTiming) {
     const input = new PassThrough();
     const output = new PassThrough();
     const lines = createInterface({ input: output });
     const responses = lines[Symbol.asyncIterator]();
-    serveBrowserMcp(input, output, cap, request);
+    serveBrowserMcp(input, output, cap, request, timing);
     const send = (message: object) => input.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
     return {
         send,
@@ -21,11 +22,39 @@ function session(request: BrowserRequest) {
 
 async function initialize(mcp: ReturnType<typeof session>) {
     mcp.send({ id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } });
-    expect((await mcp.receive()).result).toMatchObject({
-        protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'ezil-browser' },
-    });
+    const { result } = await mcp.receive();
+    expect(result).toMatchObject({ protocolVersion: '2025-06-18', serverInfo: { name: 'ezil-browser' } });
+    // The client must know the list can change, so a late sidecar's session tools are fetched without a restart.
+    expect(result.capabilities).toEqual({ tools: { listChanged: true } });
     mcp.send({ method: 'notifications/initialized' });
 }
+
+async function listNames(mcp: ReturnType<typeof session>, id: number): Promise<string[]> {
+    mcp.send({ id, method: 'tools/list' });
+    const reply = await mcp.receive();
+    expect(reply.id).toBe(id);
+    return reply.result.tools.map((tool: { name: string }) => tool.name);
+}
+
+/** Proves nothing else (e.g. a list_changed) was written before this point: the very next line is the ping's reply. */
+async function nothingPending(mcp: ReturnType<typeof session>, id: number) {
+    mcp.send({ id, method: 'ping' });
+    expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id, result: {} });
+}
+
+/** A sidecar that refuses connections until `upAt`, then answers `status` with `answer`. */
+function lateSidecar(upAt: number, answer: () => Response) {
+    const seen = { asked: 0 };
+    const request: BrowserRequest = async url => {
+        expect(String(url)).toBe('http://127.0.0.1:9223/internal/code/browser/session/status');
+        seen.asked++;
+        if (Date.now() < upAt) throw new TypeError('connection refused');
+        return answer();
+    };
+    return { seen, request };
+}
+
+const fast: StatusTiming = { replyWaitMs: 300, retryMs: 20, backgroundMs: 3000 };
 
 function open(mcp: ReturnType<typeof session>, args: object, id = 3) {
     mcp.send({ id, method: 'tools/call', params: { name: 'browser_open_url', arguments: args } });
@@ -139,28 +168,155 @@ describe('Code Browser MCP', () => {
         } finally { mcp.close(); }
     });
 
-    test('lists the session tools only when the sidecar says they are on; an unreachable sidecar is asked again', async () => {
-        let answer: 'down' | 'on' = 'down';
-        let asked = 0;
+    test('the definition version is a per-boot hash of the capability, never the capability', () => {
+        const other = 'b'.repeat(43);
+        const version = browserDefinitionVersion(cap);
+        expect(version).toMatch(/^[A-Za-z0-9_-]{16}$/);
+        expect(browserDefinitionVersion(cap)).toBe(version); // stable within a boot: VS Code restarts a server whose definition changes
+        expect(browserDefinitionVersion(other)).not.toBe(version);
+        for (const token of [cap, other]) {
+            const derived = browserDefinitionVersion(token);
+            expect(token).not.toContain(derived);
+            expect(derived).not.toContain(token.slice(0, 8));
+        }
+        // Domain-separated: not a prefix of the bare hash of the capability.
+        expect(new Bun.CryptoHasher('sha256').update(cap).digest('base64url')).not.toStartWith(version);
+    });
+
+    test('the production status wait stays a few seconds; the background window outlasts a late sidecar', () => {
+        // The workbench holds the first Agent request on this reply with no timeout, showing Skip after 2.5 s.
+        expect(statusTiming.replyWaitMs).toBeGreaterThanOrEqual(2500);
+        expect(statusTiming.replyWaitMs).toBeLessThanOrEqual(10_000);
+        expect(statusTiming.backgroundMs).toBeGreaterThanOrEqual(60_000);
+    });
+
+    test('lists the session tools only when the sidecar says they are on, with the boot capability', async () => {
+        const seen: { auth?: string | null } = {};
         const mcp = session((async (url, init) => {
             expect(String(url)).toBe('http://127.0.0.1:9223/internal/code/browser/session/status');
-            expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + cap);
-            asked++;
-            if (answer === 'down') throw new TypeError('connection refused');
+            seen.auth = new Headers(init?.headers).get('authorization');
             return Response.json({ ok: true, enabled: true });
         }));
         try {
             await initialize(mcp);
-            const names = async (id: number) => {
-                mcp.send({ id, method: 'tools/list' });
-                return (await mcp.receive()).result.tools.map((tool: { name: string }) => tool.name);
-            };
-            expect(await names(2)).toEqual(['browser_open_url']);
-            answer = 'on';
-            expect(await names(3)).toEqual(['browser_open_url', 'browser_launch', 'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_close']);
-            expect(await names(4)).toHaveLength(6);
-            expect(asked).toBe(2);
+            expect(await listNames(mcp, 2)).toEqual(allSix);
+            expect(seen.auth).toBe('Bearer ' + cap);
+            await nothingPending(mcp, 3);
         } finally { mcp.close(); }
+    });
+
+    test('a slow sidecar inside the bound: the first tools/list already has all six tools and no list_changed follows', async () => {
+        // Refused for 150 ms, then each status answer itself takes 100 ms; the bound is 1 s.
+        let asked = 0;
+        const upAt = Date.now() + 150;
+        const mcp = session((async () => {
+            asked++;
+            if (Date.now() < upAt) throw new TypeError('connection refused');
+            await Bun.sleep(100);
+            return Response.json({ ok: true, enabled: true });
+        }), { ...fast, replyWaitMs: 1000 });
+        try {
+            await initialize(mcp);
+            const started = Date.now();
+            mcp.send({ id: 2, method: 'tools/list' });
+            mcp.send({ id: 3, method: 'tools/list' }); // a concurrent list shares the one status loop
+            const replies = [await mcp.receive(), await mcp.receive()];
+            expect(replies.map(r => r.id).sort()).toEqual([2, 3]);
+            for (const reply of replies) expect(reply.result.tools.map((t: { name: string }) => t.name)).toEqual(allSix);
+            expect(Date.now() - started).toBeLessThan(1000);
+            expect(asked).toBeGreaterThan(1);
+            const before = asked;
+            await Bun.sleep(100);
+            await nothingPending(mcp, 4);
+            expect(await listNames(mcp, 5)).toEqual(allSix);
+            expect(asked).toBe(before); // a definite answer is kept; nobody asks again
+        } finally { mcp.close(); }
+    });
+
+    test('a sidecar up after the bound: one tool now, then exactly one list_changed, then all six', async () => {
+        const { seen, request } = lateSidecar(Date.now() + 600, () => Response.json({ ok: true, enabled: true }));
+        const mcp = session(request, fast);
+        try {
+            await initialize(mcp);
+            const started = Date.now();
+            expect(await listNames(mcp, 2)).toEqual(['browser_open_url']);
+            expect(Date.now() - started).toBeGreaterThanOrEqual(fast.replyWaitMs - 20);
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+            expect(Date.now() - started).toBeGreaterThanOrEqual(550);
+            expect(await listNames(mcp, 3)).toEqual(allSix);
+            const asked = seen.asked;
+            await Bun.sleep(200);
+            await nothingPending(mcp, 4);
+            expect(seen.asked).toBe(asked);
+        } finally { mcp.close(); }
+    });
+
+    test('a sidecar without session tools (404, or enabled false) never lists them and never notifies', async () => {
+        for (const answer of [() => new Response(null, { status: 404 }), () => Response.json({ ok: true, enabled: false })]) {
+            // Late as well, so the reply goes out before the definite "no": still no notification afterwards.
+            const { seen, request } = lateSidecar(Date.now() + 400, answer);
+            const mcp = session(request, fast);
+            try {
+                await initialize(mcp);
+                expect(await listNames(mcp, 2)).toEqual(['browser_open_url']);
+                await Bun.sleep(800); // past the sidecar's start (400 ms) plus one background retry gap (160 ms)
+                await nothingPending(mcp, 3);
+                const asked = seen.asked;
+                expect(await listNames(mcp, 4)).toEqual(['browser_open_url']);
+                await Bun.sleep(100);
+                await nothingPending(mcp, 5);
+                expect(seen.asked).toBe(asked); // the definite "no" is kept
+            } finally { mcp.close(); }
+        }
+        const immediate = lateSidecar(0, () => new Response(null, { status: 404 }));
+        const mcp = session(immediate.request, fast);
+        try {
+            await initialize(mcp);
+            const started = Date.now();
+            expect(await listNames(mcp, 2)).toEqual(['browser_open_url']);
+            expect(Date.now() - started).toBeLessThan(fast.replyWaitMs); // a definite answer is not held for the bound
+            await Bun.sleep(150);
+            await nothingPending(mcp, 3);
+            expect(immediate.seen.asked).toBe(1);
+        } finally { mcp.close(); }
+    });
+
+    test('a sidecar that never answers: asking stops after the background window, and a later list asks again', async () => {
+        const { seen, request } = lateSidecar(Number.POSITIVE_INFINITY, () => Response.json({ ok: true, enabled: true }));
+        const mcp = session(request, { replyWaitMs: 100, retryMs: 10, backgroundMs: 300 });
+        try {
+            await initialize(mcp);
+            expect(await listNames(mcp, 2)).toEqual(['browser_open_url']);
+            await Bun.sleep(400);
+            const stopped = seen.asked;
+            await Bun.sleep(150);
+            expect(seen.asked).toBe(stopped);
+            await nothingPending(mcp, 3);
+            expect(await listNames(mcp, 4)).toEqual(['browser_open_url']);
+            expect(seen.asked).toBeGreaterThan(stopped);
+        } finally { mcp.close(); }
+    });
+
+    test('closing the connection stops the background status loop and any in-flight status request', async () => {
+        let asked = 0;
+        const aborted = Promise.withResolvers<void>();
+        const mcp = session((async (_url, init) => {
+            asked++;
+            if (asked < 3) throw new TypeError('connection refused');
+            return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () => { aborted.resolve(); reject(new Error('aborted')); }, { once: true });
+            });
+        }), { replyWaitMs: 50, retryMs: 10, backgroundMs: 60_000 });
+        await initialize(mcp);
+        expect(await listNames(mcp, 2)).toEqual(['browser_open_url']);
+        for (let count = 0; count < 100 && asked < 3; count++) await Bun.sleep(10);
+        expect(asked).toBe(3);
+        const closedAt = Date.now();
+        mcp.close();
+        await aborted.promise;
+        expect(Date.now() - closedAt).toBeLessThan(1000); // aborted by the close, not by its own 3 s timeout
+        await Bun.sleep(150);
+        expect(asked).toBe(3);
     });
 
     test('drives a disposable session through fixed localhost operations and returns only closed receipt fields', async () => {
