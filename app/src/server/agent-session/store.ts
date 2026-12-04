@@ -637,7 +637,8 @@ export async function syncEditor(db: SessionDb, computer: { id: string; userId: 
         await finalize(tx, expired, 'expired');
 
         // Controls first (protocol 2 bodies only): a create or configure is judged against the same owner and epoch as a send.
-        const controlDeliveries = proto2 && body.protocol === 2 ? await handOutControls(tx, computer, epoch, now, body.closeSession === true) : [];
+        const controlDeliveries = proto2 && body.protocol === 2
+            ? await handOutControls(tx, computer, epoch, now, body.closeSession === true, !isUnattendedOwner(body.ownerId)) : [];
 
         // Fair handout: at most one operation per session per sync (a cancel first), only work of the
         // computer's current owner in a session that is theirs and present, ready (not backed off) and

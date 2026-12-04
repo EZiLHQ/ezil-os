@@ -113,6 +113,17 @@ describe('Universe profile operations', () => {
         }
     });
 
+    it('a create refused because only the private workbench is connected says how to open the person\'s own Code window', async () => {
+        const { value } = deps({ 'agentSession.create': { sessionId: null, status: 'disconnected', reason: 'person_window_required', expiresAt: null } });
+        expect(await runOperation('editor.chat.open', { computerId: COMPUTER }, KEY, value)).toEqual({ status: 200, body: {
+            sessionId: null, status: 'disconnected', reason: 'person_window_required', expiresAt: null, model: NO_MODEL,
+            nextAction: { kind: 'open_code', guidance: expect.stringContaining('Chat panel'), url: `https://os-staging.ezil.work/app/code?computer=${COMPUTER}` },
+        } });
+        // Any other disconnected answer (no editor at all) is unchanged: no next action from this path.
+        const { value: none } = deps({ 'agentSession.create': { sessionId: null, status: 'disconnected', reason: 'no_connected_editor', expiresAt: null } });
+        expect((await runOperation('editor.chat.open', { computerId: COMPUTER }, KEY, none)).body).not.toHaveProperty('nextAction');
+    });
+
     it('reports editor readiness only from the editor\'s own report, with the normal next click otherwise', async () => {
         const ready = deps({ 'agentSession.models': { catalog: 'available', observedAt: '2026-11-29T15:00:00.000Z', models: [] } });
         expect((await runOperation('editor.status', { computerId: COMPUTER }, null, ready.value)).body)
