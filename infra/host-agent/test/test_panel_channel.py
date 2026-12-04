@@ -5,8 +5,11 @@ with a real unix socket and a real child process behind an injected launcher:
   * stdout and stderr each keep their order, and EXIT follows their last bytes;
   * OPEN is exactly {"argv": [...]}, validated by panel_launch before any launch;
   * the per-frame and per-session caps send ERROR and kill the child;
-  * one active session per computer: a second connection is busy, a refused peer never
-    takes the slot, and the slot is free again after EXIT;
+  * at most MAX_ACTIVE sessions per computer: one more connection is busy, a refused peer
+    never takes a slot, and a slot is free again after EXIT;
+  * a peer inside the container but without a valid control-plane owner intent (none,
+    forged, other computer, exhausted, model not covered) is not_authorized and nothing is
+    launched (real panel_intent.IntentGate with real MACs);
   * every OPEN runs against the server's own session, never one the guest names;
   * the peer's pid and mnt namespaces must equal the injected expected ones;
   * the child is killed when the peer goes away.
@@ -26,8 +29,10 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 from ezil_host import panel_channel as pc  # noqa: E402
-from ezil_host import panel_launch  # noqa: E402
+from ezil_host import panel_intent, panel_launch  # noqa: E402
 from ezil_host.fsops import Refused  # noqa: E402
+
+NOW_MS = int(time.time() * 1000)
 
 A = "0b7d6e2a-1c3f-4a5b-8c9d-0e1f2a3b4c5d"
 B = "9f8e7d6c-5b4a-4321-9876-543210fedcba"
@@ -73,15 +78,31 @@ def own_namespaces():
     return pc.namespaces_of(os.getpid())
 
 
+OP = "11111111-2222-4333-8444-555555555555"
+
+
+class AllowGate:
+    """A gate whose (already verified) intent covers the session; the real gate is tested in Intent."""
+
+    def __init__(self, sess):
+        self.intent = {"operationId": OP, "computerId": sess.computerId, "generation": sess.generation,
+                       "bootId": sess.bootId, "models": {"foreground": sess.models[0], "small": sess.models[-1]}}
+
+    def authorize(self, model):
+        return dict(self.intent)
+
+
 class Harness:
-    def __init__(self, test, mode="echo", expected=own_namespaces, boot=lambda: BOOT, sess=None, **kw):
+    def __init__(self, test, mode="echo", expected=own_namespaces, boot=lambda: BOOT, sess=None, gate=None, **kw):
         self.dir = tempfile.mkdtemp(prefix="ezil-panel-")
         test.addCleanup(shutil.rmtree, self.dir, True)
         self.mode = mode
         self.calls = []
         self.children = []
         self.path = os.path.join(self.dir, "boot", pc.SOCKET_NAME)
-        self.server = pc.PanelServer(self.path, sess or session(), expected, self.launcher, boot_id=boot, **kw).start()
+        sess = sess or session()
+        self.server = pc.PanelServer(self.path, sess, expected, self.launcher, intent_gate=gate or AllowGate(sess),
+                                     operation_id=OP, boot_id=boot, **kw).start()
         test.addCleanup(self.cleanup)
 
     def launcher(self, argv, env, sess):
@@ -310,15 +331,19 @@ class Caps(unittest.TestCase):
 
 
 class Busy(unittest.TestCase):
-    def test_one_session_at_a_time_and_the_slot_frees_after_exit(self):
+    def test_max_active_sessions_and_a_slot_frees_after_exit(self):
         h = Harness(self, mode="hang")
-        first = h.connect()
-        send(first, pc.OPEN, open_frame(SESSION_ARGV))
-        self.assertEqual(first.recv(5 + 6)[5:], b"ready\n")
-        with h.connect() as second:
-            self.assertEqual(frames(second), [(pc.ERROR, b"busy")])
-        self.assertEqual(len(h.calls), 1)
-        first.close()
+        held = []
+        for _ in range(pc.MAX_ACTIVE):
+            s = h.connect()
+            send(s, pc.OPEN, open_frame(SESSION_ARGV))
+            self.assertEqual(s.recv(5 + 6)[5:], b"ready\n")
+            held.append(s)
+        with h.connect() as extra:
+            self.assertEqual(frames(extra), [(pc.ERROR, b"busy")])
+        self.assertEqual(len(h.calls), pc.MAX_ACTIVE)
+        for s in held:
+            s.close()
         self.assertTrue(wait_for(lambda: not h.server.active))
         h.mode = "echo"
         with h.connect() as third:
@@ -377,10 +402,17 @@ class Binding(unittest.TestCase):
         self.assertEqual(h.calls + h2.calls, [])
 
     def test_the_server_takes_only_a_host_session_and_callables(self):
+        gate = AllowGate(session())
         with self.assertRaises(Refused):
-            pc.PanelServer("/nonexistent/x.sock", {"computerId": A}, own_namespaces, lambda *a: None)
+            pc.PanelServer("/nonexistent/x.sock", {"computerId": A}, own_namespaces, lambda *a: None, intent_gate=gate, operation_id=OP)
         with self.assertRaises(Refused):
-            pc.PanelServer("/nonexistent/x.sock", session(), None, lambda *a: None)
+            pc.PanelServer("/nonexistent/x.sock", session(), None, lambda *a: None, intent_gate=gate, operation_id=OP)
+        with self.assertRaises(Refused):
+            pc.PanelServer("/nonexistent/x.sock", session(), own_namespaces, lambda *a: None, intent_gate=None, operation_id=OP)
+        with self.assertRaises(Refused):
+            pc.PanelServer("/nonexistent/x.sock", session(), own_namespaces, lambda *a: None, intent_gate=gate, operation_id="")
+        with self.assertRaises(TypeError):
+            pc.PanelServer("/nonexistent/x.sock", session(), own_namespaces, lambda *a: None)
 
     def test_socket_dir_and_bind_are_per_computer_generation_and_boot(self):
         self.assertEqual(pc.socket_dir("/run/ezil", session()), f"/run/ezil/panel/{A}/g2/{BOOT}")
@@ -461,9 +493,68 @@ class PeerGone(unittest.TestCase):
         with open(taken, "w") as f:
             f.write("keep")
         with self.assertRaises(Refused):
-            pc.PanelServer(taken, session(), own_namespaces, h.launcher).start()
+            pc.PanelServer(taken, session(), own_namespaces, h.launcher, intent_gate=AllowGate(session()),
+                           operation_id=OP).start()
         with open(taken) as f:
             self.assertEqual(f.read(), "keep")
+
+
+class Intent(unittest.TestCase):
+    """A container-local peer is not enough: every launch needs a valid owner intent for this
+    server's operation, computer, generation and boot with exactly its models (real gate, real MACs)."""
+
+    KEY = b"k" * 32
+
+    def setUp(self):
+        self.state = tempfile.mkdtemp(prefix="ezil-panel-intent-")
+        self.addCleanup(shutil.rmtree, self.state, True)
+        self.delivered = []
+        self.sess = panel_launch.PanelSession(computerId=A, generation=2, bootId=BOOT,
+                                              models=("claude-opus-5-5", "claude-haiku-5-5"),
+                                              forwarder="http://127.0.0.1:41000")
+        binding = {"computerId": A, "generation": 2, "leaseEpoch": 9, "bootId": BOOT}
+        self.gate = panel_intent.IntentGate(lambda: self.delivered[-1] if self.delivered else None, lambda: self.KEY,
+                                            binding, lambda: NOW_MS, self.state)
+
+    def deliver(self, **over):
+        i = {"v": 1, "operationId": OP, "ownerUserId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "computerId": A,
+             "generation": 2, "leaseEpoch": 9, "bootId": BOOT,
+             "models": {"foreground": "claude-opus-5-5", "small": "claude-haiku-5-5"},
+             "maxLaunches": 3, "notBefore": NOW_MS - 1000, "notAfter": NOW_MS + 600_000}
+        i.update(over)
+        self.delivered.append((i, panel_intent.sign(self.KEY, i)))
+
+    def launch(self, h):
+        with h.connect() as s:
+            send(s, pc.OPEN, open_frame(AUTH))
+            send(s, pc.STDIN_EOF)
+            return frames(s)
+
+    def test_container_peer_without_any_intent_is_not_authorized_and_nothing_runs(self):
+        h = Harness(self, sess=self.sess, gate=self.gate)
+        self.assertEqual(self.launch(h), [(pc.ERROR, b"not_authorized")])
+        self.assertEqual(h.calls, [])
+
+    def test_a_valid_intent_authorizes_exactly_max_launches(self):
+        self.deliver()
+        h = Harness(self, sess=self.sess, gate=self.gate)
+        for _ in range(3):
+            self.assertEqual(exit_of(self.launch(h)), 3)
+        self.assertEqual(self.launch(h), [(pc.ERROR, b"not_authorized")])
+        self.assertEqual(len(h.calls), 3)
+
+    def test_forged_other_operation_other_computer_or_other_models_never_launch(self):
+        h = Harness(self, sess=self.sess, gate=self.gate)
+        i = {"v": 1}
+        self.delivered.append((i, "0" * 64))                                         # forged
+        self.assertEqual(self.launch(h), [(pc.ERROR, b"not_authorized")])
+        self.deliver(operationId="44444444-2222-4333-8444-555555555555")             # other operation
+        self.assertEqual(self.launch(h), [(pc.ERROR, b"not_authorized")])
+        self.deliver(computerId=B)                                                   # other computer
+        self.assertEqual(self.launch(h), [(pc.ERROR, b"not_authorized")])
+        self.deliver(models={"foreground": "claude-opus-5-5", "small": "claude-sonnet-5-5"})   # other models
+        self.assertEqual(self.launch(h), [(pc.ERROR, b"not_authorized")])
+        self.assertEqual(h.calls, [])
 
 
 if __name__ == "__main__":

@@ -14,8 +14,16 @@ Per connection, in this order and before reading a byte from the peer:
      injected `expected_namespaces` callable at that moment. A pid of 0 (peer not
      visible from the host), a stat failure or a callable failure refuses.
   2. The host boot must still be the session's boot.
-  3. One active session per computer: a second connection gets ERROR busy. A refused
-     peer never takes the slot; the slot is freed when its session ends.
+  3. At most MAX_ACTIVE sessions per computer (the extension starts its status checks and
+     its session within milliseconds of each other); one more gets ERROR busy. A refused
+     peer never takes a slot; a slot is freed when its session ends.
+Then, per OPEN, before anything runs:
+  4. The peer check proves only WHERE a caller is: guest root, repo code and Claude's own
+     tools all pass it. Every launch also consumes one launch of a valid owner intent
+     (panel_intent: MAC'd by the control plane under this epoch's control key, for one
+     owner-attested operation) through the injected `intent_gate`, and that intent must be
+     for this session's computer, generation and boot and cover its models. No valid
+     intent is ERROR not_authorized, and nothing is launched.
 
 Framing: `[u8 type][u32be length][payload]`, payload at most MAX_FRAME bytes.
   guest -> host: OPEN (JSON {"argv": [...]}, exactly once, first), STDIN, STDIN_EOF;
@@ -50,7 +58,9 @@ DEFAULT_MAX_SESSION_BYTES = 256 << 20
 READ_CHUNK = 64 * 1024
 OPEN_TIMEOUT = 10.0
 # Fixed codes the relay maps to fixed messages; nothing else is ever sent in ERROR.
-ERROR_CODES = frozenset(("namespace", "stale", "busy", "protocol", "too_large", "refused", "launch_failed"))
+ERROR_CODES = frozenset(("namespace", "stale", "busy", "protocol", "too_large", "refused", "launch_failed",
+                         "not_authorized"))
+MAX_ACTIVE = 4
 
 # Where the guest sees the socket directory (the wrapper's panel_socket=).
 CONTAINER_DIR = "/run/ezil/claude-panel"
@@ -214,22 +224,26 @@ class PanelServer:
     """The per-computer panel socket. `launcher(argv, env, session)` returns a Popen-like
     object with binary stdin/stdout/stderr pipes, wait() and kill()."""
 
-    def __init__(self, path, session, expected_namespaces, launcher, *, boot_id=current_boot_id,
+    def __init__(self, path, session, expected_namespaces, launcher, *, intent_gate, operation_id, boot_id=current_boot_id,
                  max_session_bytes=DEFAULT_MAX_SESSION_BYTES, open_timeout=OPEN_TIMEOUT, proc="/proc"):
         if not isinstance(session, panel_launch.PanelSession):
             raise Refused("panel_bad_session")
         if not callable(expected_namespaces) or not callable(launcher) or not callable(boot_id):
             raise Refused("panel_bad_server")
+        if not callable(getattr(intent_gate, "authorize", None)) or not (isinstance(operation_id, str) and operation_id):
+            raise Refused("panel_bad_server")
+        self.operation_id = operation_id
         self.path = path
         self.session = session
         self.expected_namespaces = expected_namespaces
         self.launcher = launcher
+        self.intent_gate = intent_gate
         self.boot_id = boot_id
         self.max_session_bytes = int(max_session_bytes)
         self.open_timeout = open_timeout
         self.proc = proc
         self._lock = threading.Lock()
-        self._active = None
+        self._active = set()
         self._listener = None
         self._thread = None
         self._stopping = False
@@ -265,9 +279,9 @@ class PanelServer:
                 pass
             self._listener.close()
         with self._lock:
-            active = self._active
-        if active is not None:
-            active.abort()
+            active = list(self._active)
+        for session in active:
+            session.abort()
         try:
             if stat.S_ISSOCK(os.lstat(self.path).st_mode):
                 os.unlink(self.path)
@@ -285,7 +299,7 @@ class PanelServer:
     @property
     def active(self):
         with self._lock:
-            return self._active is not None
+            return len(self._active)
 
     # ── admission ──────────────────────────────────────────────────────────────
     def _admit(self, sock):
@@ -310,10 +324,11 @@ class PanelServer:
             session = None
             if code is None:
                 with self._lock:
-                    if self._active is not None:
+                    if len(self._active) >= MAX_ACTIVE:
                         code = "busy"
                     else:
-                        session = self._active = _Session(self, conn)
+                        session = _Session(self, conn)
+                        self._active.add(session)
             if code is not None:
                 self.refusals.append(code)
                 conn.error(code)
@@ -323,8 +338,23 @@ class PanelServer:
 
     def _release(self, session):
         with self._lock:
-            if self._active is session:
-                self._active = None
+            self._active.discard(session)
+
+    def authorize_launch(self):
+        """Consume one launch of the current owner intent for the model this launch runs; True
+        only if that intent is this server's operation, computer, generation and boot, with
+        exactly this session's models. False otherwise (nothing is launched)."""
+        s = self.session
+        try:
+            intent = self.intent_gate.authorize(s.model or s.models[0])
+        except Exception:  # noqa: BLE001 - Refused or anything else: not authorized
+            return False
+        try:
+            return ((intent["operationId"], intent["computerId"], intent["generation"], intent["bootId"])
+                    == (self.operation_id, s.computerId, s.generation, s.bootId)
+                    and set(intent["models"].values()) == set(s.models))
+        except (KeyError, TypeError, AttributeError):
+            return False
 
     def _run(self, session):
         try:
@@ -395,6 +425,9 @@ class _Session:
             cmd, env = panel_launch.build_command(argv, server.session)
         except Refused:
             self.fail("refused")
+            return
+        if not server.authorize_launch():
+            self.fail("not_authorized")
             return
         try:
             self.child = server.launcher(cmd, env, server.session)

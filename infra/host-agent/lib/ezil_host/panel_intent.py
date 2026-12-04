@@ -20,10 +20,11 @@ to its operationId and models.
 import hashlib
 import hmac
 import json
+import os
 import re
 import threading
 
-from .fsops import Refused
+from .fsops import Refused, read_regular_at, write_file_durable_at
 from .lease import UUID_RE
 
 DOMAIN = b"pi1|"
@@ -85,38 +86,89 @@ def verify(intent, mac, key, binding, now_ms):
     return intent
 
 
+COUNTER_FILE = "panel-launches.json"
+MAX_COUNTERS = 256
+
+
 class IntentGate:
     """Holds the host's current verified intent and counts launches against it.
 
     `source()` returns (intent, mac) as delivered by the authenticated control path, or None;
     `key()` returns this epoch's control key; `binding` is the trusted lease + host boot.
     A new operationId starts a new launch count; an operation never gets more launches by
-    being delivered again."""
+    being delivered again. The counts live in `state_dir` (host root volume, never the data
+    volume) and are written durably BEFORE a launch is allowed, so an agent restart on the
+    same boot does not reset them; an unreadable or unwritable count refuses."""
 
-    def __init__(self, source, key, binding, clock):
+    def __init__(self, source, key, binding, clock, state_dir):
         self._source, self._key, self._binding, self._clock = source, key, binding, clock
-        self._used = {}
+        self._state_dir = state_dir
         self._lock = threading.Lock()
 
-    def authorize(self, model=None):
-        """Consume one launch of the current intent; return it. Refused without a valid intent,
-        when its launches are used up, or for a model outside it."""
+    def _load(self):
+        try:
+            dfd = os.open(self._state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return {}
+        try:
+            raw = read_regular_at(dfd, COUNTER_FILE, limit=1 << 20)
+        finally:
+            os.close(dfd)
+        if raw is None:
+            try:
+                os.stat(os.path.join(self._state_dir, COUNTER_FILE), follow_symlinks=False)
+            except FileNotFoundError:
+                return {}
+            raise Refused("panel_intent_counter_unreadable")
+        try:
+            counts = json.loads(raw)
+        except ValueError:
+            raise Refused("panel_intent_counter_unreadable")
+        if not (isinstance(counts, dict) and all(
+                isinstance(k, str) and isinstance(v, dict) and _int(v.get("used")) and _int(v.get("notAfter"))
+                for k, v in counts.items())):
+            raise Refused("panel_intent_counter_unreadable")
+        return counts
+
+    def _store(self, counts):
+        os.makedirs(self._state_dir, mode=0o700, exist_ok=True)
+        dfd = os.open(self._state_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            write_file_durable_at(dfd, COUNTER_FILE, json.dumps(counts, sort_keys=True).encode())
+        finally:
+            os.close(dfd)
+
+    def authorize(self, model):
+        """Consume one launch of the current intent for `model` (one of the intent's two);
+        return the intent. Refused without a valid intent, for any other model, when its
+        launches are used up, or when the count cannot be read or durably written."""
         delivered = self._source()
         if delivered is None:
             raise Refused("panel_not_authorized")
         intent, mac = delivered
-        intent = verify(intent, mac, self._key(), self._binding, self._clock())
-        if model is not None and model not in intent["models"].values():
+        now = self._clock()
+        intent = verify(intent, mac, self._key(), self._binding, now)
+        if not (isinstance(model, str) and model in intent["models"].values()):
             raise Refused("panel_intent_model")
+        op = intent["operationId"]
         with self._lock:
-            used = self._used.get(intent["operationId"], 0)
-            if used >= intent["maxLaunches"]:
-                raise Refused("panel_intent_exhausted")
-            self._used[intent["operationId"]] = used + 1
+            try:
+                counts = self._load()
+                used = counts.get(op, {}).get("used", 0)
+                if used >= intent["maxLaunches"]:
+                    raise Refused("panel_intent_exhausted")
+                counts = {k: v for k, v in counts.items() if v["notAfter"] > now or k == op}
+                counts[op] = {"used": used + 1, "notAfter": intent["notAfter"]}
+                if len(counts) > MAX_COUNTERS:
+                    raise Refused("panel_intent_counter_full")
+                self._store(counts)
+            except OSError:
+                raise Refused("panel_intent_counter_unwritable")
         return intent
 
     def current(self):
-        """The current verified intent without consuming a launch (for the forwarder), or None."""
+        """The current verified intent without consuming a launch, or None. Never authorization
+        on its own: use forwarder_authorization(), which also matches the operation."""
         delivered = self._source()
         if delivered is None:
             return None
@@ -124,3 +176,21 @@ class IntentGate:
             return verify(delivered[0], delivered[1], self._key(), self._binding, self._clock())
         except Refused:
             return None
+
+
+BOUND = ("operationId", "computerId", "generation", "bootId")
+
+
+def forwarder_session(intent, max_tokens):
+    """The panel_forwarder session for one verified intent: its operation, binding and models."""
+    return {**{k: intent[k] for k in BOUND}, "models": dict(intent["models"]), "maxTokens": max_tokens}
+
+
+def forwarder_authorization(gate, session):
+    """The forwarder's `authorized()`: True only while the gate's CURRENT verified intent is the
+    same operation, computer, generation and boot as the session, with exactly its two models."""
+    def authorized():
+        intent = gate.current()
+        return bool(intent is not None and all(intent[k] == session[k] for k in BOUND)
+                    and intent["models"] == session["models"])
+    return authorized

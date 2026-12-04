@@ -25,6 +25,7 @@ const MESSAGES = {
     too_large: 'Claude Code stopped: the managed panel refused an oversized request.',
     protocol: 'Claude Code stopped: the managed panel refused an invalid request.',
     launch_failed: 'Claude Code could not start on this computer. Try again later.',
+    not_authorized: 'Claude Code is not enabled for this session. Open Claude Code from EZiL OS to start it.',
 };
 const UNREACHABLE = 'Claude Code cannot start here: the managed panel is not reachable on this computer. Restart the computer and try again.';
 const CLOSED = 'Claude Code stopped: the managed panel closed the connection.';
