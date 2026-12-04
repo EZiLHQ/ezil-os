@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# The Darling proof of concept: one entry point, five commands.
+#
+#   ./poc doctor   is this host able to run the PoC at all?
+#   ./poc build    build the container image (Darling's own release debs)
+#   ./poc smoke    prove a Mach-O program runs and reports Darwin, not Linux
+#   ./poc gui      cross-build a Cocoa window and photograph it on the X display
+#   ./poc shell    an interactive Darwin shell inside the container
+#   ./poc clean    remove the image and everything under .poc/
+#
+# ═══════════════════════════════════════════════════════════════════════════
+# WHAT THIS FILE IS FOR
+# ═══════════════════════════════════════════════════════════════════════════
+# The question is narrow: can an EZiL worker run a macOS binary in the desktop it
+# already streams? Darling is a userspace Mach-O loader, so the answer is a property
+# of a container, not of the worker's kernel. Each stage below answers one part and
+# writes its evidence under .poc/runs/<stage>-<utc>/, and a stage that proves
+# nothing FAILS with the reason in the output — there is no "nothing to report, so
+# nothing failed" path.
+#
+# Container requirements, both discovered by running it (see README.md):
+#   * the four --cap-add / --security-opt flags: darlingserver unshares UTS/IPC/mount
+#     namespaces, mounts a private /dev/shm and ptrace()s the programs it loads, and
+#     Docker's default seccomp and AppArmor profiles refuse all three;
+#   * DARLING_NOOVERLAYFS=1: the prefix is assembled with overlayfs, whose upper
+#     directory would land on the container's own overlayfs root, which the kernel
+#     refuses with EINVAL. The variable makes Darling copy the system image instead.
+
+set -uo pipefail
+
+POC_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+IMAGE=${EZIL_DARLING_IMAGE:-ezil-darling-poc:local}
+STATE=${EZIL_DARLING_STATE:-$POC_ROOT/.poc}
+RUNS=$STATE/runs
+SYSROOT=$STATE/sysroot
+CLANG=${EZIL_DARLING_CLANG:-clang}
+LD64=${EZIL_DARLING_LD64:-}
+
+# Mounted by every run that needs a display or a binary to reach the container.
+CAPS=(--cap-add=SYS_ADMIN --cap-add=SYS_PTRACE
+      --security-opt seccomp=unconfined --security-opt apparmor=unconfined)
+
+usage() {
+    sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# The docker command, overridable so the tests can drive the harness with a stub.
+# Unprivileged docker sockets are common: fall back to `sudo -n` if that is what
+# works rather than making every caller export the same variable.
+DOCKER=()
+resolve_docker() {
+    if [ -n "${EZIL_DARLING_DOCKER:-}" ]; then
+        read -r -a DOCKER <<<"$EZIL_DARLING_DOCKER"
+    elif docker version >/dev/null 2>&1; then
+        DOCKER=(docker)
+    elif sudo -n docker version >/dev/null 2>&1; then
+        DOCKER=(sudo -n docker)
+    else
+        DOCKER=(docker)
+    fi
+}
+dk() { "${DOCKER[@]}" "$@"; }
+
+new_run() {
+    local dir
+    dir=$RUNS/$1-$(date -u +%Y%m%dT%H%M%SZ)
+    mkdir -p "$dir"
+    printf '%s\n' "$dir"
+}
+
+fail() {
+    echo "FAILED: $*" >&2
+    exit 1
+}
+
+ld64_path() {
+    if [ -n "$LD64" ]; then
+        printf '%s\n' "$LD64"
+    elif command -v ld64.lld >/dev/null 2>&1; then
+        command -v ld64.lld
+    else
+        ls /usr/lib/llvm-*/bin/ld64.lld 2>/dev/null | tail -1
+    fi
+}
+
+cmd_doctor() {
+    local status=0
+    say() { printf '%-28s %s\n' "$1" "$2"; }
+
+    resolve_docker
+    if dk version --format '{{.Server.Version}}' >/dev/null 2>&1; then
+        say docker "ok (${DOCKER[*]})"
+    else
+        say docker "missing - ${DOCKER[*]} cannot reach a daemon"
+        status=1
+    fi
+
+    # Darling's release debs are amd64 only; an arm64 host needs emulation and the
+    # PoC does not pretend that would be representative.
+    if [ "$(uname -m)" = x86_64 ]; then
+        say architecture "ok (x86_64)"
+    else
+        say architecture "unsupported ($(uname -m); Darling publishes amd64 only)"
+        status=1
+    fi
+
+    local avail
+    avail=$(df -Pk "$POC_ROOT" | awk 'NR==2 {print int($4/1048576)}')
+    if [ "$avail" -ge 4 ]; then
+        say "free disk" "ok (${avail} GiB)"
+    else
+        say "free disk" "low (${avail} GiB; image and sysroot need about 4)"
+        status=1
+    fi
+
+    # The GUI stage builds a Mach-O binary on the host, because compiling inside
+    # Darling needs Apple's Command Line Tools, which this PoC will not download.
+    if command -v "$CLANG" >/dev/null 2>&1 && "$CLANG" --version 2>/dev/null | grep -q clang; then
+        say "host clang" "ok ($("$CLANG" --version | head -1))"
+    else
+        say "host clang" "missing - GUI stage needs a clang that can target Darwin"
+        status=1
+    fi
+    local ld
+    ld=$(ld64_path)
+    if [ -n "$ld" ] && [ -x "$ld" ]; then
+        say "ld64.lld" "ok ($ld)"
+    else
+        say "ld64.lld" "missing - install lld, or set EZIL_DARLING_LD64"
+        status=1
+    fi
+
+    if dk image inspect "$IMAGE" >/dev/null 2>&1; then
+        say image "ok ($IMAGE)"
+    else
+        say image "not built yet (./poc build)"
+    fi
+
+    [ "$status" -eq 0 ] && echo "doctor: this host can run every stage" 
+    return "$status"
+}
+
+cmd_build() {
+    resolve_docker
+    dk build -t "$IMAGE" "$POC_ROOT" || fail "docker build"
+    echo "built $IMAGE"
+}
+
+cmd_smoke() {
+    local run log
+    resolve_docker
+    run=$(new_run smoke)
+    log=$run/shell.log
+
+    # A fresh container each run: a prefix that is reused makes `darling shell`
+    # hang on its second invocation (README records it), so the stage never reuses one.
+    dk run --rm "${CAPS[@]}" -e DARLING_NOOVERLAYFS=1 --entrypoint bash "$IMAGE" -lc \
+        'printf "uname -s\nuname -m\nsw_vers\nexit\n" | timeout -k 5 120 darling shell' \
+        >"$log" 2>&1
+
+    local ok=yes
+    grep -qx 'Darwin' "$log" || ok=no
+    grep -q 'ProductName:.*macOS' "$log" || ok=no
+    grep -q 'BuildVersion:.*Darling' "$log" || ok=no
+
+    if [ "$ok" = yes ]; then
+        echo "EZIL-RESULT smoke=pass darwin=yes darwin_binaries=yes log=$log"
+        grep -E '^(Darwin|x86_64|ProductVersion)' "$log" | sed 's/^/  /'
+    else
+        echo "EZIL-RESULT smoke=fail log=$log"
+        tail -5 "$log" | sed 's/^/  /'
+        return 1
+    fi
+}
+
+cmd_gui() {
+    local run ld
+    resolve_docker
+    command -v "$CLANG" >/dev/null 2>&1 || fail "GUI stage needs a host clang (set EZIL_DARLING_CLANG)"
+    ld=$(ld64_path)
+    [ -n "$ld" ] && [ -x "$ld" ] || fail "GUI stage needs ld64.lld (set EZIL_DARLING_LD64)"
+
+    # The frameworks and libSystem to link against come from the image itself, so
+    # the binary this builds is the one the image can run.
+    if [ ! -d "$SYSROOT/System/Library/Frameworks" ]; then
+        echo "extracting the Darwin sysroot from the image (about 400 MiB)"
+        mkdir -p "$SYSROOT"
+        dk run --rm --entrypoint tar "$IMAGE" -cf - -C /usr/libexec/darling \
+            usr System/Library/Frameworks | tar -xf - -C "$SYSROOT" \
+            || fail "extracting the sysroot"
+    fi
+
+    run=$(new_run gui)
+    "$CLANG" -target x86_64-apple-macos11 -O1 -c "$POC_ROOT/gui/hello.m" -o "$run/hello.o" \
+        || fail "compiling hello.m for Darwin"
+    "$ld" -arch x86_64 -platform_version macos 11.0 11.0 -o "$run/hello" "$run/hello.o" \
+        -syslibroot "$SYSROOT" -lSystem -lobjc -framework AppKit -framework Foundation \
+        || fail "linking hello against the image's frameworks"
+    cp "$POC_ROOT/gui/run.sh" "$run/run.sh"
+
+    dk run --rm "${CAPS[@]}" --shm-size=1g -v "$run:/out" -e DARLING_NOOVERLAYFS=1 \
+        -e DISPLAY=:99 -e LIBGL_ALWAYS_SOFTWARE=1 --entrypoint bash "$IMAGE" /out/run.sh /out \
+        >"$run/console.log" 2>&1
+
+    local ok=yes
+    grep -q 'EZiL Darling PoC' "$run/windows.txt" 2>/dev/null || ok=no
+    grep -qE 'colors=([2-9]|[1-9][0-9]+)' "$run/screen.txt" 2>/dev/null || ok=no
+    [ -s "$run/root.png" ] || ok=no
+
+    if [ "$ok" = yes ]; then
+        echo "EZIL-RESULT gui=pass $(cat "$run/screen.txt")"
+        grep -E '0x[0-9a-f]+ "EZiL' "$run/windows.txt" | sed 's/^/  /'
+        echo "  window capture: $run/root.png"
+    else
+        echo "EZIL-RESULT gui=fail run=$run"
+        tail -6 "$run/shell.log" "$run/gui.log" 2>/dev/null | sed 's/^/  /'
+        return 1
+    fi
+}
+
+cmd_shell() {
+    resolve_docker
+    shift
+    dk run --rm -it "${CAPS[@]}" -e DARLING_NOOVERLAYFS=1 -e DISPLAY=:99 --entrypoint darling \
+        "$IMAGE" shell "$@"
+}
+
+cmd_clean() {
+    resolve_docker
+    dk image rm -f "$IMAGE" >/dev/null 2>&1 || true
+    rm -rf "$STATE"
+    echo "removed $IMAGE and $STATE"
+}
+
+[ $# -ge 1 ] || { usage; exit 1; }
+command=$1
+shift
+case "$command" in
+    doctor) cmd_doctor "$@" ;;
+    build) cmd_build "$@" ;;
+    smoke) cmd_smoke "$@" ;;
+    gui) cmd_gui "$@" ;;
+    shell) cmd_shell "$@" ;;
+    clean) cmd_clean "$@" ;;
+    -h | --help | help) usage ;;
+    *) usage; exit 1 ;;
+esac
