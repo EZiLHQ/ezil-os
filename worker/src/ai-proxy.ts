@@ -62,6 +62,31 @@ export const AI_MODEL_ACCESS_STORAGE_KEY = 'ezil:aiModelAccess';
  */
 export const AI_INCLUDED_MODELS_HEADER = 'x-ezil-os-included-models';
 
+/**
+ * The `anthropic-beta` tokens the Gateway accepts on `POST /v1/messages`, pinned from EZiL AI Gateway
+ * 7ba0919fe803ad99cc5f3caa9cee823a31c8f74c src/protocols/anthropic/validate.ts: `ALLOWED_ANTHROPIC_BETAS` (line 536)
+ * plus `ACCEPTED_CLIENT_MARKERS` (line 544, the official Claude Code client marker). Matched exactly after trimming,
+ * as the Gateway's `anthropicBetas` (lines 547-558) does. Any other token is dropped here, never forwarded.
+ */
+export const AI_FORWARDED_ANTHROPIC_BETAS: ReadonlySet<string> = new Set([
+  'interleaved-thinking-2025-05-14',
+  'fine-grained-tool-streaming-2025-05-14',
+  'token-efficient-tools-2025-02-19',
+  'effort-2025-11-24',
+  'claude-code-20250219',
+]);
+
+/** The allow-listed `anthropic-beta` tokens in caller order, deduplicated and comma-joined; `null` when none survive. */
+export function forwardedAnthropicBetas(value: string | null): string | null {
+  if (value === null) return null;
+  const kept = new Set<string>();
+  for (const token of value.split(',')) {
+    const trimmed = token.trim();
+    if (AI_FORWARDED_ANTHROPIC_BETAS.has(trimmed)) kept.add(trimmed);
+  }
+  return kept.size === 0 ? null : [...kept].join(',');
+}
+
 // ── Routes ───────────────────────────────────────────────────────────────────
 
 export interface AiRoute {
@@ -836,6 +861,10 @@ export async function handleAiProxyRequest(request: Request, deps: AiProxyDeps):
   for (const name of ['content-type', 'idempotency-key', 'anthropic-version']) {
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
+  }
+  if (route.method === 'POST' && route.upstreamPath === '/v1/messages') {
+    const betas = forwardedAnthropicBetas(request.headers.get('anthropic-beta'));
+    if (betas !== null) headers.set('anthropic-beta', betas);
   }
   // Set here only: a client's own x-ezil-cache* headers are never forwarded (the allow-list above).
   const exactCache = route.method === 'POST' && exactCacheEligible(deps.gatewayUrl, route.upstreamPath, body);

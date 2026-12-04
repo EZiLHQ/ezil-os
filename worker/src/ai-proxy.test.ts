@@ -393,6 +393,63 @@ describe('forwarding', () => {
     expect(new TextDecoder().decode(call.body)).toBe(raw);
   });
 
+  describe('anthropic-beta allow-list', () => {
+    const send = async (path: string, init: RequestInit, gatewayUrl = 'https://ai.ezil.work') => {
+      const gw = mockGateway(() => Response.json({ id: 'm' }));
+      const d = await deps({ fetch: gw.fetch, gatewayUrl });
+      const res = await handleAiProxyRequest(new Request(`${HOST}${path}`, {
+        ...init, headers: { authorization: await proxyAuth(), ...(init.headers as Record<string, string>) } }), d);
+      await res.text();
+      expect(gw.calls).toHaveLength(1);
+      return gw.calls[0]!.headers;
+    };
+    const messages = (beta: string, extra: Record<string, string> = {}) => send('/ai/v1/messages',
+      { method: 'POST', body: '{"model":"claude-opus-5-5","max_tokens":16}', headers: { 'anthropic-beta': beta, ...extra } });
+
+    it('forwards an allowed beta on Messages, including the official Claude Code marker', async () => {
+      expect((await messages('claude-code-20250219'))['anthropic-beta']).toBe('claude-code-20250219');
+      expect((await messages('interleaved-thinking-2025-05-14'))['anthropic-beta']).toBe('interleaved-thinking-2025-05-14');
+      for (const token of ['fine-grained-tool-streaming-2025-05-14', 'token-efficient-tools-2025-02-19', 'effort-2025-11-24']) {
+        expect((await messages(token))['anthropic-beta']).toBe(token);
+      }
+    });
+
+    it('filters a mixed header to the allowed tokens, in caller order, trimmed and deduplicated', async () => {
+      const headers = await messages(' claude-code-20250219 ,context-1m-2025-08-07, interleaved-thinking-2025-05-14,,'
+        + 'oauth-2025-04-20 , claude-code-20250219, Interleaved-Thinking-2025-05-14,web-search-2025-03-05,effort-2025-11-24');
+      expect(headers['anthropic-beta']).toBe('claude-code-20250219,interleaved-thinking-2025-05-14,effort-2025-11-24');
+    });
+
+    it('drops the header when no token is allowed', async () => {
+      for (const beta of ['context-1m-2025-08-07', 'oauth-2025-04-20, extended-cache-ttl-2025-04-11', '', ' , ', 'claude-code-20250220', 'CLAUDE-CODE-20250219']) {
+        expect(await messages(beta)).not.toHaveProperty('anthropic-beta');
+      }
+    });
+
+    it('never forwards anthropic-beta on any other route', async () => {
+      const beta = { 'anthropic-beta': 'claude-code-20250219,interleaved-thinking-2025-05-14' };
+      expect(await send('/ai/v1/responses', { method: 'POST', body: '{"model":"m","input":"x"}', headers: beta })).not.toHaveProperty('anthropic-beta');
+      for (const path of ['/ai/v1/models', '/ai/v1/me/balance', '/ai/v1/me/limits', '/ai/v1/me/usage?limit=5',
+        '/ai/v1/requests/01234567-89ab-cdef-0123-456789abcdef']) {
+        expect(await send(path, { headers: beta })).not.toHaveProperty('anthropic-beta');
+      }
+    });
+
+    it('still never forwards a client x-ezil-* header next to an allowed beta', async () => {
+      const ezil = { 'x-ezil-cache': 'exact', 'x-ezil-cache-scope': 'client-chosen', 'x-ezil-user-id': 'other', 'x-ezil-os-included-models': 'all' };
+      const prod = await messages('claude-code-20250219', ezil);
+      expect(prod['anthropic-beta']).toBe('claude-code-20250219');
+      expect(Object.keys(prod).filter((k) => k.startsWith('x-ezil'))).toEqual([]);
+      // Exact-cache eligible (staging Gateway, stream false, no tools): only the Worker's own values go up.
+      const staging = await send('/ai/v1/messages', { method: 'POST', body: '{"model":"m","max_tokens":16,"stream":false}',
+        headers: { 'anthropic-beta': 'claude-code-20250219', ...ezil } }, 'https://ai-staging.ezil.work');
+      expect(staging['anthropic-beta']).toBe('claude-code-20250219');
+      expect(Object.keys(staging).filter((k) => k.startsWith('x-ezil')).sort()).toEqual(['x-ezil-cache', 'x-ezil-cache-scope']);
+      expect(staging['x-ezil-cache']).toBe('exact');
+      expect(staging['x-ezil-cache-scope']).toBe(await exactCacheScope(SECRET, SANDBOX));
+    });
+  });
+
   it('forwards a malformed or missing Idempotency-Key as is (the gateway answers 400) and never mints one', async () => {
     const gw = mockGateway(() => new Response('{"error":{"code":"idempotency_key_required","message":"x","request_id":"r"}}', { status: 400, headers: { 'content-type': 'application/json', 'x-ezil-request-id': 'r' } }));
     const d = await deps({ fetch: gw.fetch });
