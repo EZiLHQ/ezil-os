@@ -46,3 +46,35 @@ export function codeBrowserSessionsAllowed(env: CodeBrowserSessionsEnv, sandboxI
     && typeof sandbox === 'string' && SANDBOX.test(sandbox) && sandbox === sandboxId
     && approvedTestOrigins(env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS) !== null;
 }
+
+export interface BrowserBootEnv extends CodeBrowserSessionsEnv {
+  EZIL_CODE_BROWSER_MCP?: string;
+  SANDBOX_MCP_BROWSER_OPEN?: string;
+  SANDBOX_MCP_BROWSER_CONTROL?: string;
+}
+
+/**
+ * The private sidecar's Browser boot env for one sandbox. It lives here rather than in ./index.ts because the Worker
+ * entry module may export only its handler and bound classes (./entry-exports.test.ts). `mintWorkerCapability` is
+ * the Worker's own per-sandbox open/control capability (index.ts), asked for only when that surface is switched on.
+ */
+export async function browserBootEnv(
+  env: BrowserBootEnv, sandboxId: string, mintWorkerCapability: () => Promise<string | null>,
+): Promise<Record<string, string>> {
+  const allowedOrigins = env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS?.trim();
+  // Code's Browser session tools: this staging Worker's one named Browser fixture sandbox only.
+  const sessions = codeBrowserSessionsAllowed(env, sandboxId);
+  const code = env.EZIL_CODE_BROWSER_MCP === 'on' || sessions;
+  const worker = env.SANDBOX_MCP_BROWSER_OPEN === 'on';
+  const control = env.SANDBOX_MCP_BROWSER_CONTROL === 'on';
+  if ((!allowedOrigins && !control) || (!code && !worker && !control)) return {};
+  const capability = worker || control ? await mintWorkerCapability() : null;
+  if (!code && !capability) return {};
+  return {
+    ...(allowedOrigins && { EZIL_BROWSER_TEST_ALLOWED_ORIGINS: allowedOrigins }),
+    ...(control && capability ? { EZIL_WORKER_BROWSER_CONTROL: 'on' } : {}),
+    ...(code ? { EZIL_CODE_BROWSER_MCP: 'on' } : {}),
+    ...(sessions ? { EZIL_CODE_BROWSER_SESSIONS: 'on' } : {}),
+    ...(capability ? { EZIL_WORKER_BROWSER_MCP_TOKEN: capability } : {}),
+  };
+}

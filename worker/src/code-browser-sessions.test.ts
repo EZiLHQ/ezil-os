@@ -1,9 +1,5 @@
-import { describe, expect, it, mock } from 'bun:test';
-import { approvedTestOrigins, codeBrowserSessionsAllowed } from './code-browser-sessions';
-
-// `./index.ts` loads only with this specifier mocked first (route-auth.test.ts explains why).
-mock.module('cloudflare:workers', () => ({ DurableObject: class {}, WorkerEntrypoint: class {}, RpcTarget: class {}, RpcStub: class {}, env: {} }));
-const { browserOpenBootEnv } = await import('./index');
+import { describe, expect, it } from 'bun:test';
+import { approvedTestOrigins, browserBootEnv, codeBrowserSessionsAllowed } from './code-browser-sessions';
 
 const SID = 'guac-0123abcd-4567ef89';
 const OTHER = 'guac-0123abcd-00000000';
@@ -13,8 +9,9 @@ const STAGING = { EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'staging', SANDBOX_PREVIEW_ZON
 const eligible = { ...STAGING, EZIL_CODE_BROWSER_FIXTURE_SANDBOX: SID, EZIL_BROWSER_TEST_ALLOWED_ORIGINS: ORIGINS };
 // A fully valid acceptance configuration for the same sandbox: a separate authorization that never enables Browser.
 const ACCEPTANCE = { EZIL_ACCEPTANCE_ENV: 'staging', EZIL_ACCEPTANCE_SANDBOX: SID };
-type BootEnv = Parameters<typeof browserOpenBootEnv>[0];
-const boot = (env: Record<string, string>, sandbox = SID) => browserOpenBootEnv(env as unknown as BootEnv, sandbox);
+// Stands in for index.ts's per-sandbox Worker capability, which needs the Worker's derivation secret.
+const mint = (env: Record<string, string>, sandbox: string) => async () => env.SANDBOX_HMAC_SECRET ? 'worker-capability:' + sandbox : null;
+const boot = (env: Record<string, string>, sandbox = SID) => browserBootEnv(env, sandbox, mint(env, sandbox));
 
 describe('Code Browser sessions: one explicitly named staging Browser fixture only', () => {
   it('the eligible sandbox boots with the Code capability, the session switch and its approved origins', async () => {
