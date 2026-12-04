@@ -56,6 +56,7 @@
 .ezil-store-details:hover { color: #e4f7ee; }
 .ezil-store-open { min-width: 63px; padding: 7px 15px; border: 1px solid #7ce0d333; border-radius: 16px; background: #4cbbb920; color: #8ee3d8; font-size: 11px !important; font-weight: 600 !important; }
 .ezil-store-open:hover { border-color: #7ce0d377; background: #4cbbb937; }
+.ezil-store-open:disabled, .ezil-store-open:disabled:hover { border-color: #ffffff1a; background: #ffffff0a; color: #8b9691; cursor: not-allowed; }
 .ezil-store-status { flex-shrink: 0; padding: 10px 28px; color: #e4bf90; background: #332a20; font-size: 12px; line-height: 1.5; }
 .ezil-store-status[hidden] { display: none; }
 .ezil-store-empty { padding: 30px 15px; text-align: center; }
@@ -71,6 +72,14 @@
 .ezil-store-detail-action > span { color: #a8b3ac; font-size: 11px; }
 .ezil-store-detail-action .ezil-store-open { min-width: 100px; }
 .ezil-store-notice { padding: 13px 15px; border: 1px solid #d7bb8624; border-radius: 7px; color: #d7c6a2; background: #cfae650a; font-size: 12px; line-height: 1.6; }
+/* A computer that cannot install is a permanent state, not a wait. */
+.ezil-store-incompatible p { margin: 0 0 10px; }
+.ezil-store-incompatible .ezil-store-details { padding: 0; color: #8ee3d8; text-decoration: underline; }
+.ezil-store-chooser { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.ezil-store-chooser li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 9px 11px; border: 1px solid #ffffff12; border-radius: 7px; }
+.ezil-store-chooser-name { font-weight: 600; color: #dbe4dd; overflow-wrap: anywhere; }
+.ezil-store-chooser-note { margin-left: auto; color: #a8b3ac; font-size: 11px; }
+.ezil-store-chooser .ezil-store-open { min-width: 0; }
 .ezil-store-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; padding: 20px 0; margin: 0 0 24px; border-top: 1px solid #ffffff12; border-bottom: 1px solid #ffffff12; }
 .ezil-store-facts dt { margin-bottom: 7px; color: #98a49c; font-size: 11px; }
 .ezil-store-facts dd { margin: 0; color: #dbe4dd; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }

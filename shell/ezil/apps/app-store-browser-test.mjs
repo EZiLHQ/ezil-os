@@ -30,7 +30,7 @@ async function check (name, run) {
     catch (error) { failed++; console.error(`FAIL ${name}: ${error.message}`); }
 }
 
-async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width = 1280, mobile = false, configured = true, checkpointWarning = false, installed = false, statusUnavailable = false, location = '/os' } = {}) {
+async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width = 1280, mobile = false, configured = true, checkpointWarning = false, installed = false, statusUnavailable = false, location = '/os', provider = 'cloudflare', computers = [], providers = {}, manifestName = 'Sketch' } = {}) {
     const page = await browser.newPage({
         viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile,
         ...(mobile ? { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1' } : {}),
@@ -38,8 +38,13 @@ async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width
     page.setDefaultTimeout(8000);
     page.on('pageerror', error => errors.push(error.message));
     const requests = [];
+    const computerId = 'store-test-computer';
+    // `computer.systemInfo` is the store's source of truth for install
+    // compatibility: the server refuses an install on an AWS computer, so the
+    // fixture answers with a provider per computer rather than leaving it blank.
+    const providerOf = id => (id === computerId ? provider : providers[id]) ?? null;
     const manifest = {
-        id: 'sketch', name: 'Sketch', version: '1.0.0', publisher: 'Sketch authors',
+        id: 'sketch', name: manifestName, version: '1.0.0', publisher: 'Sketch authors',
         license: 'MIT', kind: 'tarball', open: { mode: 'preview', port: 3002 },
         sourceRepository: 'https://github.com/example/sketch', access: 'Reads and writes drawings.',
         installedSize: 512 * 1024,
@@ -60,6 +65,11 @@ async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width
             case '/api/trpc/apps.status':
                 if (server.statusUnavailable) return route.fulfill({ status: 503, json: { error: { json: { message: 'unavailable' } } } });
                 return ok(route, server.records);
+            case '/api/shell/system': {
+                const provider = providerOf(url.searchParams.get('computerId'));
+                if (!provider) return route.fulfill({ status: 404, json: { ok: false, code: 'NOT_FOUND' } });
+                return route.fulfill({ json: { ok: true, info: { provider } } });
+            }
             case '/api/shell/desktop':
                 if (!['runtime_not_running', 'apps_workspace_not_ready'].includes(server.error)) break;
                 server.error = null;
@@ -83,7 +93,7 @@ async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width
                 return ok(route, { ok: true });
         }
         if (url.pathname.startsWith('/api/trpc/computer.list')) {
-            return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ result: { data: { json: [] } } }) });
+            return route.fulfill({ contentType: 'application/json', body: JSON.stringify({ result: { data: { json: computers } } }) });
         }
         if (url.pathname.startsWith('/api/telemetry')) return route.fulfill({ contentType: 'application/json', body: '{"ok":true}' });
         // Unexpected provider calls fail instead of fabricating a ready app.
@@ -92,8 +102,8 @@ async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width
     await page.goto(`${origin}${location}`);
     await page.evaluate(payload => { window.__EZIL_BOOT__ = payload; }, {
         user: { id: 'store-test-user', email: 'test@ezil.test' },
-        computer: { id: 'store-test-computer', name, slot: 1, createdAt: '2026-09-23T00:00:00.000Z', isNew: false },
-        apps, appsEnabled: true, desktopState: { provider: 'cloudflare-guacamole', configured, hasHmacSecret: configured, status: 'idle', endpoints: {} },
+        computer: { id: computerId, name, slot: 1, createdAt: '2026-09-23T00:00:00.000Z', isNew: false },
+        apps, appsEnabled: true, desktopState: { provider: 'cloudflare-guacamole', configured, hasHmacSecret: configured, status: 'idle', endpoints: { system: '/api/shell/system' } },
     });
     await page.addScriptTag({ content: assets['icons.js'] });
     await page.addScriptTag({ content: assets['bundle.min.js'] });
@@ -153,7 +163,7 @@ try {
     });
     await check('browsing the store does not start a computer or install anything', async () => {
         assert.deepEqual(requests.filter(request => request.path.startsWith('/api/') && !request.path.startsWith('/api/telemetry')
-            && !(request.method === 'GET' && ['/api/trpc/apps.catalog', '/api/trpc/apps.status', '/api/trpc/apps.persistenceWarning'].includes(request.path))), []);
+            && !(request.method === 'GET' && ['/api/trpc/apps.catalog', '/api/trpc/apps.status', '/api/trpc/apps.persistenceWarning', '/api/shell/system'].includes(request.path))), []);
         assert.deepEqual(await page.locator('.window').evaluateAll(items => items.map(item => item.dataset.app)), ['app-store']);
     });
     await check('Open launches the actual Settings window', async () => {
@@ -259,6 +269,28 @@ try {
             assert.equal(requests.some(request => request.path === '/api/trpc/apps.open'), false);
         } finally { await page.close(); }
     });
+    await check('an installed app’s publisher-supplied name reaches Start as text, never as markup', async () => {
+        // The name comes from a manifest a publisher controls, and `label` in
+        // `sdk/src/ezil-app.schema.json` only rejects control characters — so
+        // this string is reachable through `?app=app-store&manifest=…`. Start
+        // used to pass it to `UIContextMenu`'s raw `html`, which would run it
+        // in the SIGNED-IN shell origin on every later open.
+        const name = '<img src=x onerror="window.storeStartXss=1">';
+        const { page } = await boot({ installed: true, manifestName: name });
+        try {
+            await page.locator('.taskbar-item[data-app="installed-sketch"]').waitFor();
+            await page.locator('[title="Start"]').click();
+            await page.locator('.context-menu .contextmenu-label').first().waitFor();
+            // Asserted on the MENU, not on a text locator: on the pre-fix
+            // bundle the payload stops being text at all, so a locator looking
+            // for the literal string times out instead of reporting the defect.
+            const menu = await page.evaluate(() => [...document.querySelectorAll('.context-menu .contextmenu-label')]
+                .map(el => ({ text: el.textContent, elements: el.querySelectorAll('img,script,iframe').length })));
+            assert.ok(menu.some(entry => entry.text === name), `the name should be visible as text: ${JSON.stringify(menu)}`);
+            assert.deepEqual(menu.filter(entry => entry.elements > 0), []);
+            assert.equal(await page.evaluate(() => window.storeStartXss), undefined);
+        } finally { await page.close(); }
+    });
     for (const reason of ['runtime_not_running', 'apps_workspace_not_ready']) {
         await check(`Install resumes after desktop admission for ${reason}`, async () => {
             const { page, store, server, requests } = await boot();
@@ -272,15 +304,61 @@ try {
             } finally { await page.close(); }
         });
     }
-    await check('an unsupported provider returns its named refusal in the store', async () => {
-        const { page, store, server } = await boot();
+    await check('a computer the server cannot install on says so before Install, and disables it', async () => {
+        const { page, store, requests } = await boot({ provider: 'aws-ec2' });
         try {
+            await page.locator('.taskbar-item[data-app="app-store"]').click();
+            await store.getByRole('button', { name: 'Details for Sketch' }).click();
+            const install = store.getByRole('button', { name: 'Installation unavailable for Sketch', exact: true });
+            await install.waitFor();
+            assert.equal(await install.isDisabled(), true);
+            assert.equal(await store.getByRole('button', { name: 'Install Sketch', exact: true }).count(), 0);
+            assert.match(await store.innerText(), /App installations aren’t available on Test computer/);
+            assert.match(await store.innerText(), /Not available on this computer/);
+            // "Before install" means before ANY install attempt: the refusal is
+            // answered from the computer's own record, not from a failed click.
+            assert.equal(requests.some(request => request.path === '/api/trpc/apps.install'), false);
+            // The same computer's public apps are unaffected.
+            await store.getByRole('button', { name: 'Back to Discover' }).click();
+            assert.equal(await store.getByRole('button', { name: 'Open Settings', exact: true }).isDisabled(), false);
+        } finally { await page.close(); }
+    });
+    await check('an unsupported provider still refuses server-side, and the store then offers a compatible computer', async () => {
+        const other = { id: 'other-computer', name: 'Work computer', slot: 2 };
+        const { page, store, server, requests } = await boot({ computers: [other], providers: { 'other-computer': 'cloudflare' } });
+        try {
+            // The shell believes this computer can install (its record says
+            // `cloudflare`), so the FIRST refusal has to come from the server.
             server.error = 'apps_unsupported_provider';
             await page.locator('.taskbar-item[data-app="app-store"]').click();
+            await store.getByRole('button', { name: 'Details for Sketch' }).click();
             await store.getByRole('button', { name: 'Install Sketch', exact: true }).click();
             await store.locator('.ezil-store-status').filter({ hasText: 'apps_unsupported_provider' }).waitFor();
-            await store.getByRole('button', { name: 'Install Sketch', exact: true }).waitFor();
+            // 🔴 THE REPORTED BUG: the page behind the banner kept saying
+            // "Available to install" and left Install enabled.
+            const install = store.getByRole('button', { name: 'Installation unavailable for Sketch', exact: true });
+            await install.waitFor();
+            assert.equal(await install.isDisabled(), true);
+            assert.equal(await store.getByRole('button', { name: 'Install Sketch', exact: true }).count(), 0);
+            assert.equal((await store.innerText()).includes('Available to install'), false);
             assert.equal(await page.locator('.taskbar-item[data-app="installed-sketch"]').count(), 0);
+            assert.equal(requests.filter(request => request.path === '/api/trpc/apps.install').length, 1);
+            // A way out: pick a computer that can install, from here.
+            await store.getByRole('button', { name: 'Choose a computer' }).click();
+            const choose = store.getByRole('button', { name: 'Use Work computer', exact: true });
+            await choose.waitFor();
+            assert.match(await store.innerText(), /Can install apps/);
+            await choose.click();
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).waitFor();
+            assert.equal(await store.getByRole('button', { name: 'Install Sketch', exact: true }).isDisabled(), false);
+            assert.match(await store.locator('.ezil-store-computer').innerText(), /Work computer/);
+            // The switch is the store's, not a second Settings-only path: the
+            // next install names the computer the user picked.
+            server.error = null;
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).click();
+            await store.getByRole('button', { name: 'Open Sketch', exact: true }).waitFor();
+            assert.deepEqual(requests.filter(request => request.path === '/api/trpc/apps.install').map(request => request.body.computerId),
+                ['store-test-computer', 'other-computer']);
         } finally { await page.close(); }
     });
     await check('a publisher link prefills the Unreviewed form and waits for Install', async () => {

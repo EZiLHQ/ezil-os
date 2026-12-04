@@ -116,6 +116,28 @@ def unpack(image, dest, m):
             header = f.read(64)
             checked(header[:6] == b'\x7fELF\x02\x01' and header[8:11] == b'AI\x02')
             checked(struct.unpack_from('<H', header, 18)[0] == 62)
+            # 🔴 THE PAYLOAD OFFSET IS the end of the SECTION-header table:
+            # `e_shoff` (ELF64 offset 40) plus `e_shentsize * e_shnum`
+            # (offsets 58/60). A Type 2 image is runtime + SquashFS
+            # concatenated at the runtime's byte length, and for the runtimes
+            # AppImageKit ships the table is the last thing in the file, so
+            # this IS that length. MEASURED, not assumed, on the pinned
+            # artifact (`sdk/src/catalog.json`, Xournal++ 1.2.7):
+            # `e_shoff = 942712`, `e_shentsize = 64`, `e_shnum = 30`, so
+            # 944632 — and offset 944632 holds a valid SquashFS 4.0 superblock
+            # (`hsqs`, 976 inodes, 128 KiB blocks).
+            #
+            # 🔴 DO NOT replace this with a scan for the `hsqs` magic. That
+            # artifact also contains the bytes `hsqs` at offset 194134, inside
+            # the runtime's own data — a magic scan finds THAT first and
+            # extracts garbage. Reading the header is the only form that picks
+            # the real payload.
+            #
+            # The read below is the check that this reasoning still holds: a
+            # runtime that ever moves the payload (`e_shnum == 0`, a stripped
+            # table, or padding after the table) lands on bytes that are not
+            # `hsqs` and is refused as `apps_invalid_artifact` rather than
+            # half-extracted.
             stride, count = struct.unpack_from('<HH', header, 58)
             offset = struct.unpack_from('<Q', header, 40)[0] + stride * count
             f.seek(offset)

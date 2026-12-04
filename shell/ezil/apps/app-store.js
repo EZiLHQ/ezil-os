@@ -1,6 +1,24 @@
 // EZiL-authored. Install records and launch authority belong to the server.
 import { appErrorMessage, appRecords, hasAppRecords, appRequest, refreshAppRecords, storeAppKey } from './installed.js';
 import UIWindow from '../../src/UI/UIWindow.js';
+import session from '../session.js';
+import trpc from '../ui/Settings/trpc.js';
+
+const UNSUPPORTED_PROVIDER = 'apps_unsupported_provider';
+
+/**
+ * 🔴 THE PROVIDERS THE SERVER ITSELF REFUSES. `apps.install` answers
+ * `apps_unsupported_provider` for an AWS computer (`app/src/server/apps/worker.ts`,
+ * `app/src/server/apps/installations.ts`) while `apps.status` still answers
+ * normally — so the store used to draw a detail view saying "Available to
+ * install" over a button whose only possible outcome was that refusal, and kept
+ * offering it afterwards. Reported on this PR's review.
+ *
+ * Kept as a DENY list, not an allow list, because it mirrors the server: only a
+ * provider the server names is blocked. An unreported provider is NOT a
+ * refusal, and guessing one would hide an install that works.
+ */
+const REFUSED_PROVIDERS = new Set(['aws-ec2']);
 
 const INFORMATION = {
     desktop: {
@@ -69,19 +87,23 @@ function badge (app) {
     return `<span class="ezil-store-badge ${label === 'Unreviewed' ? 'ezil-store-badge-unreviewed' : ''}">${label}</span>`;
 }
 
-function primaryAction (app) {
+function primaryAction (app, blocked = false) {
     const busy = app.state === 'installing' || app.state === 'removing';
+    // `blocked` only ever changes the INSTALL branch: an app that is already
+    // openable still opens, and one mid-install keeps showing its progress.
     const label = app.included || app.state === 'installed' ? 'Open'
-        : app.state === 'installing' ? 'Installing…' : app.state === 'removing' ? 'Removing…' : 'Install';
+        : app.state === 'installing' ? 'Installing…' : app.state === 'removing' ? 'Removing…'
+            : blocked ? 'Unavailable' : 'Install';
+    const name = html_encode(app.name);
     return `<button type="button" class="ezil-store-open" data-action="${label === 'Open' ? 'open' : 'install'}" data-id="${html_encode(app.id)}"
-        ${busy ? 'disabled' : ''} aria-label="${label} ${html_encode(app.name)}">${label}</button>`;
+        ${busy || label === 'Unavailable' ? 'disabled' : ''} aria-label="${label === 'Unavailable' ? `Installation unavailable for ${name}` : `${label} ${name}`}">${label}</button>`;
 }
 
-function card (app) {
+function card (app, blocked = false) {
     return `<article class="ezil-store-card" data-catalog-app="${html_encode(app.id)}">
         <div class="ezil-store-card-heading">${icon(app)}<div><h3>${html_encode(app.name)}</h3><span class="ezil-store-category">${app.category}</span></div>${badge(app)}</div>
-        <p>${html_encode(app.summary)}${app.state === 'failed' ? `<br>Failed · ${html_encode(appErrorMessage(app.error || 'Installation failed.'))}` : ''}</p>
-        <div class="ezil-store-card-actions"><button type="button" class="ezil-store-details" data-action="details" data-id="${html_encode(app.id)}" aria-label="Details for ${html_encode(app.name)}">Details ${ARROW}</button>${primaryAction(app)}</div>
+        <p>${html_encode(app.summary)}${app.state === 'failed' ? `<br>Failed · ${html_encode(appErrorMessage(app.error || 'Installation failed.'))}` : ''}${blocked ? '<br>Can’t be installed on this computer.' : ''}</p>
+        <div class="ezil-store-card-actions"><button type="button" class="ezil-store-details" data-action="details" data-id="${html_encode(app.id)}" aria-label="Details for ${html_encode(app.name)}">Details ${ARROW}</button>${primaryAction(app, blocked)}</div>
     </article>`;
 }
 
@@ -101,7 +123,10 @@ export async function openAppStoreWindow (ctx = {}) {
         for (const record of records) entries.set(record.appId, linuxApp(record.manifest, record));
         return [...included, ...entries.values()];
     };
-    const state = { view: 'discover', category: 'All apps', query: '', detail: null };
+    const state = { view: 'discover', category: 'All apps', query: '', detail: null, chooser: false, chooserLoaded: false, chooserError: '', computers: [] };
+    // computerId -> 'checking' | 'supported' | 'refused' | 'unknown'. Absent
+    // means this computer's provider has not been asked yet.
+    const support = new Map();
     const events = new AbortController();
     let closed = false;
     let poll;
@@ -149,6 +174,82 @@ export async function openAppStoreWindow (ctx = {}) {
         showStatus();
     }
 
+    // ── Install compatibility, per computer ─────────────────────────────────
+    // Only a KNOWN refusal changes anything. Not asked, in flight, or a
+    // provider this shell has never seen all leave Install live, so the
+    // server's own answer — never this file's guess — is what refuses.
+    const refusedHere = () => support.get(computer()?.id) === 'refused';
+    // Withdrawn is the offer to INSTALL, nothing else: an app already on this
+    // computer still opens, and one mid-operation still reports progress. A
+    // computer can move providers (`session.js`'s migration path), so records
+    // outlive the provider that could have written them.
+    const blocked = app => !app.included && refusedHere()
+        && !['installed', 'installing', 'removing'].includes(app.state);
+
+    async function probeSupport () {
+        const id = computer()?.id;
+        if (!enabled || !id || support.has(id) || typeof session.getSystemInfo !== 'function') return;
+        support.set(id, 'checking');
+        let provider = null;
+        try {
+            const res = await session.getSystemInfo(id);
+            if (res?.ok === true && typeof res.info?.provider === 'string') provider = res.info.provider;
+        } catch { /* an unreadable record is not a refusal */ }
+        if (closed) return;
+        support.set(id, provider === null ? 'unknown' : REFUSED_PROVIDERS.has(provider) ? 'refused' : 'supported');
+        render();
+    }
+
+    /**
+     * The user's other computers, each with its own verdict, read only when the
+     * chooser is opened — the store does not probe every computer on every open.
+     */
+    async function openChooser () {
+        state.chooser = true;
+        state.chooserError = '';
+        render();
+        if (state.chooserLoaded) return;
+        try {
+            const res = await trpc.query('computer.list');
+            if (!res.ok) throw new Error(res.code || 'computer_list');
+            const others = (Array.isArray(res.data) ? res.data : []).filter(c => c?.id && c.id !== computer()?.id);
+            state.computers = await Promise.all(others.map(async (entry) => {
+                try {
+                    const info = await session.getSystemInfo(entry.id);
+                    const provider = info.ok === true ? info.info?.provider : null;
+                    return { computer: entry, support: typeof provider === 'string'
+                        ? (REFUSED_PROVIDERS.has(provider) ? 'refused' : 'supported') : 'unknown' };
+                } catch {
+                    return { computer: entry, support: 'unknown' };
+                }
+            }));
+            state.chooserLoaded = true;
+        } catch (err) {
+            if (closed) return;
+            state.chooserError = 'Could not read your computers. ' + appErrorMessage(err);
+        }
+        if (!closed) render();
+    }
+
+    const COMPUTER_VERDICT = {
+        supported: 'Can install apps',
+        refused: 'Can’t install apps',
+        unknown: 'Compatibility unknown',
+    };
+
+    function renderChooser () {
+        if (state.chooserError) return `<p class="ezil-store-notice">${html_encode(state.chooserError)}</p>`;
+        if (!state.chooserLoaded) return '<p class="ezil-store-chooser-note">Reading your computers…</p>';
+        if (!state.computers.length) {
+            return '<p class="ezil-store-chooser-note">You have no other computer yet. You can add one in Settings, then come back to install this app.</p>';
+        }
+        return `<ul class="ezil-store-chooser">${state.computers.map(({ computer: entry, support: verdict }) => `<li>
+            <span class="ezil-store-chooser-name">${html_encode(entry.name)}</span>
+            <span class="ezil-store-chooser-note">${COMPUTER_VERDICT[verdict]}</span>
+            <button type="button" class="ezil-store-open" data-action="use-computer" data-computer="${html_encode(entry.id)}"
+                ${verdict === 'refused' ? 'disabled' : ''} aria-label="Use ${html_encode(entry.name)}">Use this computer</button></li>`).join('')}</ul>`;
+    }
+
     async function refresh () {
         if (!enabled || closed) return;
         const id = computer()?.id;
@@ -186,11 +287,14 @@ export async function openAppStoreWindow (ctx = {}) {
         const app = items.find(item => item.id === state.detail);
         if (app) {
             const needsSetup = app.computer && ctx.desktopState?.configured !== true && ctx.desktopState?.provider !== 'native-macos';
+            const unavailable = blocked(app);
             content.innerHTML = `<button type="button" class="ezil-store-back" data-action="back">← Back to ${state.view === 'yours' ? 'your apps' : 'Discover'}</button>
                 <div class="ezil-store-detail-heading">${icon(app)}<div>${badge(app)}<h1 tabindex="-1">${html_encode(app.name)}</h1><p>${html_encode(app.summary)}</p></div></div>
-                <div class="ezil-store-detail-action">${primaryAction(app)}
+                <div class="ezil-store-detail-action">${primaryAction(app, unavailable)}
                     ${['installed', 'failed'].includes(app.state) ? `<button class="ezil-store-details" type="button" data-id="${html_encode(app.id)}" data-action="uninstall" aria-label="Uninstall ${html_encode(app.name)}">Uninstall</button>` : ''}
-                    <span>${app.included ? 'Included with EZiL-OS' : html_encode(app.state || 'Available to install')}</span></div>
+                    <span>${app.included ? 'Included with EZiL-OS' : unavailable ? 'Not available on this computer' : html_encode(app.state || 'Available to install')}</span></div>
+                ${unavailable ? `<div class="ezil-store-notice ezil-store-incompatible"><p>App installations aren’t available on ${html_encode(name)}. Choose a computer that can install ${html_encode(app.name)}.</p>
+                    ${state.chooser ? renderChooser() : '<button type="button" class="ezil-store-details" data-action="choose-computer">Choose a computer</button>'}</div>` : ''}
                 ${app.error ? `<p class="ezil-store-notice">Failed · ${html_encode(appErrorMessage(app.error))}</p>` : ''}
                 ${needsSetup ? '<p class="ezil-store-notice">This computer needs to be connected before this app can run. Opening it will show the current setup status.</p>' : ''}
                 <dl class="ezil-store-facts"><div><dt>Category</dt><dd>${app.category}</dd></div><div><dt>Publisher</dt><dd>${html_encode(app.publisher || 'EZiL-OS')}</dd></div><div><dt>${app.included ? 'Availability' : 'License'}</dt><dd>${html_encode(app.license || 'Built-in tool')}</dd></div></dl>
@@ -207,10 +311,10 @@ export async function openAppStoreWindow (ctx = {}) {
                 ${enabled && state.view === 'discover' ? `<details class="ezil-store-install-form" ${showUrl ? 'open' : ''}><summary>Install from URL</summary>
                     <form><p>Unreviewed apps run on this computer and can access its files. Install only from a publisher you trust.</p>
                     <label for="ezil-manifest-url">Manifest URL</label><input id="ezil-manifest-url" type="url" required placeholder="https://publisher.example/ezil-app.json" maxlength="2048" value="${html_encode(manifestUrl)}">
-                    <button type="submit" class="ezil-store-open" ${pending.has('url') || !canChangeApps ? 'disabled' : ''}>${pending.has('url') ? 'Installing…' : 'Install from URL'}</button></form></details>` : ''}
+                    <button type="submit" class="ezil-store-open" ${pending.has('url') || !canChangeApps || refusedHere() ? 'disabled' : ''}>${pending.has('url') ? 'Installing…' : 'Install from URL'}</button>${refusedHere() ? `<p>App installations aren’t available on ${html_encode(name)}. Choose a computer that can install apps first.</p>` : ''}</form></details>` : ''}
                 <div class="ezil-store-categories" role="group" aria-label="App categories">${categories.map(category => `<button type="button" data-category="${category}" aria-pressed="${category === state.category}">${category}</button>`).join('')}</div>
                 <div class="ezil-store-section-heading"><h2>${query ? 'Search results' : state.view === 'yours' ? 'Your library' : 'Explore apps'}</h2><span role="status">${apps.length} ${apps.length === 1 ? 'app' : 'apps'}</span></div>
-                ${apps.length ? `<div class="ezil-store-grid">${apps.map(card).join('')}</div>` : `<div class="ezil-store-empty">${SEARCH}<h2>No apps found</h2><p>Try a different search or category.</p><button type="button" class="ezil-store-open" data-action="reset">Clear filters</button></div>`}`;
+                ${apps.length ? `<div class="ezil-store-grid">${apps.map(app => card(app, blocked(app))).join('')}</div>` : `<div class="ezil-store-empty">${SEARCH}<h2>No apps found</h2><p>Try a different search or category.</p><button type="button" class="ezil-store-open" data-action="reset">Clear filters</button></div>`}`;
         }
         content.querySelectorAll('[data-action="open"],[data-action="install"],[data-action="uninstall"]').forEach(button => {
             if (!canChangeApps && button.dataset.id.startsWith('installed-')) button.disabled = true;
@@ -224,12 +328,13 @@ export async function openAppStoreWindow (ctx = {}) {
     function goBack () {
         const id = state.detail;
         state.detail = null;
+        state.chooser = false;
         render();
         content.querySelector(`[data-action="details"][data-id="${id}"]`)?.focus();
     }
 
     function changeView (view) {
-        Object.assign(state, { view, category: 'All apps', query: '', detail: null });
+        Object.assign(state, { view, category: 'All apps', query: '', detail: null, chooser: false });
         search.value = '';
         render();
         content.scrollTop = 0;
@@ -239,6 +344,7 @@ export async function openAppStoreWindow (ctx = {}) {
     search.addEventListener('input', () => {
         state.query = search.value;
         state.detail = null;
+        state.chooser = false;
         render();
         content.scrollTop = 0;
     }, { signal: events.signal });
@@ -269,11 +375,22 @@ export async function openAppStoreWindow (ctx = {}) {
             case 'back': return goBack();
             case 'clear':
             case 'reset':
-                state.query = ''; state.category = 'All apps'; state.detail = null; search.value = '';
+                state.query = ''; state.category = 'All apps'; state.detail = null; state.chooser = false; search.value = '';
                 render(); search.focus(); return;
             case 'details':
                 state.detail = button.dataset.id;
+                state.chooser = false;
                 render(); content.scrollTop = 0; content.querySelector('h1')?.focus(); return;
+            case 'choose-computer':
+                void openChooser(); return;
+            case 'use-computer': {
+                // `session.setCurrentComputer` is the SAME mechanism Settings'
+                // own switch uses: it dispatches `ezil:current-computer`, which
+                // the dock, Code, Preview and this window all follow.
+                const target = state.computers.find(entry => entry.computer.id === button.dataset.computer)?.computer;
+                if (target) session.setCurrentComputer(target);
+                return;
+            }
             case 'install':
             case 'uninstall':
             case 'open': {
@@ -305,7 +422,13 @@ export async function openAppStoreWindow (ctx = {}) {
                 await appRequest('uninstall', { computerId: id, appId: app.appId });
             }
         } catch (err) {
-            if (computer()?.id === id) message(appErrorMessage(err));
+            if (computer()?.id === id) {
+                // The server's own verdict outranks a probe that could not read
+                // the provider: once THIS computer refuses, the button stops
+                // offering it and the detail view says why.
+                if (err?.message === UNSUPPORTED_PROVIDER) support.set(id, 'refused');
+                message(appErrorMessage(err));
+            }
         } finally {
             if (action !== 'open') {
                 try { await refreshAppRecords(id); }
@@ -347,8 +470,16 @@ export async function openAppStoreWindow (ctx = {}) {
     window.addEventListener('ezil:current-computer', () => {
         statusError = '';
         message('');
-        changeView('discover');
+        // A chooser pick is a switch, not a departure: keep the page the user
+        // was reading so installing continues on the computer they picked.
+        if (state.detail) {
+            state.chooser = false;
+            render();
+        } else {
+            changeView('discover');
+        }
         void refresh();
+        void probeSupport();
     }, { signal: events.signal });
     async function load () {
         if (!enabled) return;
@@ -362,6 +493,7 @@ export async function openAppStoreWindow (ctx = {}) {
     }
     void load();
     void refresh();
+    void probeSupport();
     render();
     return el;
 }

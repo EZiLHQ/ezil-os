@@ -80,6 +80,16 @@ The staging install check uses a dedicated account and computer. Set
 `node e2e/prod-app-store.mjs`. The check installs Xournal++, signs in again,
 opens it and verifies removal. A preexisting Xournal++ installation is preserved.
 
+**Installs are Cloudflare-only.** `apps.install` refuses an AWS computer with
+`apps_unsupported_provider` (`app/src/server/apps/worker.ts`), while
+`apps.status` still answers — so a reader that only tries the install learns the
+refusal too late. The store therefore asks `computer.systemInfo` first
+(`shell/ezil/apps/app-store.js`), disables Install on a computer whose recorded
+provider is refused, and offers the user their other computers instead. The
+server-side check stays the authority; the client never substitutes its own
+guess for it. If a new provider joins, add it to that file's
+`REFUSED_PROVIDERS` only if the server refuses it too.
+
 ## What is live (as of 2026-10-01)
 
 > **2026-10-18:** production moved to `https://os.ezil.work`, which is the

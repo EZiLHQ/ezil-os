@@ -736,7 +736,17 @@ function close_start_menu () {
  */
 function open_start_menu (apps, ctx, el_anchor) {
     const items = apps.map(app => ({
-        html: app.name,
+        // 🔴 `UIContextMenu` writes `html` into the DOM as MARKUP
+        // (`shell/src/UI/UIContextMenu.js`, `contextmenu-label`), and this is
+        // the one label on this path that is not ours: an installed app's
+        // `name` comes from a publisher's manifest. `label` in
+        // `sdk/src/ezil-app.schema.json` only rejects control characters, so a
+        // self-hosted manifest can carry `<img src=x onerror=…>`, and the menu
+        // would run it in the SIGNED-IN shell origin on every later open — not
+        // merely inside the app's own container. Encoded at the sink, which is
+        // the fix that holds for every future caller; narrowing the manifest
+        // contract would not (`&` is legitimate in a publisher's name).
+        html: html_encode(app.name),
         // 🔴 `UIContextMenu`'s `icon` is interpolated as RAW HTML, not used as
         // an `<img src>` — upstream passes emoji ("📋", "📂"). OBSERVED in
         // Chromium: handing it the descriptor's data URI printed the entire
