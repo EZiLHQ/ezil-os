@@ -93,6 +93,19 @@ describe('claude-process-wrapper', () => {
         });
     }
 
+    it('explains a recognized launch before the host has bound the verified CLI, running nothing', () => {
+        const f = wrapperFixture();
+        try {
+            rmSync(join(f.root, 'image', 'claude'));
+            for (const layout of LAYOUTS) {
+                const result = f.run([bundledUnder(f.extensions, VERSION, layout), '--version']);
+                expect(result.status).toBe(126);
+                expect(result.stderr).toContain(`Claude Code ${VERSION} is installed but this computer has not enabled it yet. Restart the computer`);
+            }
+            expect(f.profileRan()).toBe(false);
+        } finally { rmSync(f.root, { recursive: true }); }
+    });
+
     it('refuses the pinned version built for another platform', () => {
         const f = wrapperFixture();
         try {
@@ -179,31 +192,29 @@ const instructions = readFileSync(join(worker, 'Dockerfile'), 'utf8')
     .map((line) => line.trim())
     .filter(Boolean);
 
-describe('worker/Dockerfile pins the CLI the wrapper runs', () => {
+describe('worker/Dockerfile ships the wrapper, never the vendor program', () => {
     const arg = (name: string) => instructions.find((line) => line.startsWith(`ARG ${name}=`))?.slice(`ARG ${name}=`.length);
-    const bake = instructions.filter((line) => /^RUN\s/.test(line) && line.includes('claude-code.vsix'));
+    const install = instructions.filter((line) => /^RUN\s/.test(line) && line.includes('/usr/local/lib/ezil/claude-process-wrapper'));
+    const hostCli = readFileSync(join(worker, '..', 'infra', 'host-agent', 'lib', 'ezil_host', 'vendor_cli.py'), 'utf8');
 
-    it('pins the wrapper version, the official VSIX digest and the CLI digest', () => {
+    it('keeps the version the same in the image, the wrapper and the host provisioner', () => {
         expect(arg('CLAUDE_CODE_VERSION')).toBe(VERSION);
         expect(wrapperSource).toContain(`\nversion=${VERSION}\n`);
-        expect(arg('CLAUDE_CODE_VSIX_SHA256')).toBe('6fbe5ea84d00eedaf6d64c3500c93f28e8cc4760df25437d3bf0ca0adbcb67ef');
-        expect(arg('CLAUDE_CODE_CLI_SHA256')).toBe('38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05');
+        expect(hostCli).toContain(`\nVERSION = "${VERSION}"\n`);
+        expect(hostCli).toContain(`\nCONTAINER_DIR = f"/usr/local/lib/ezil/claude-code/{VERSION}"\n`);
+        expect(hostCli).toContain('\nSHA256 = "38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05"\n');
     });
 
-    it('checks both digests before installing the CLI root-owned where the wrapper looks, then checks its version', () => {
-        expect(bake).toHaveLength(1);
-        const run = bake[0]!;
-        const at = (s: string) => { const i = run.indexOf(s); expect(i).toBeGreaterThanOrEqual(0); return i; };
-        const vsixCheck = at('echo "${CLAUDE_CODE_VSIX_SHA256}  /tmp/claude-code.vsix" | sha256sum --check --strict');
-        const cliCheck = at('echo "${CLAUDE_CODE_CLI_SHA256}  /tmp/claude-code/extension/resources/native-binary/claude" | sha256sum --check --strict');
-        const install = at('install -D -o root -g root -m 0755 /tmp/claude-code/extension/resources/native-binary/claude "/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude"');
-        const version = at('--version | grep -qx "${CLAUDE_CODE_VERSION} (Claude Code)"');
-        expect(vsixCheck).toBeLessThan(cliCheck);
-        expect(cliCheck).toBeLessThan(install);
-        expect(install).toBeLessThan(version);
-        expect(run).toContain('https://open-vsx.org/api/Anthropic/claude-code/linux-x64/${CLAUDE_CODE_VERSION}/file/Anthropic.claude-code-${CLAUDE_CODE_VERSION}@linux-x64.vsix');
-        expect(run).toContain('rm -rf /tmp/claude-code /tmp/claude-code.vsix');
+    it('neither downloads nor installs the vendor program, and checks the pinned path is left for the host bind', () => {
+        const all = instructions.join('\n');
+        expect(all).not.toContain('claude-code.vsix');
+        expect(all).not.toContain('open-vsx.org/api/Anthropic');
+        expect(all).not.toContain('native-binary/claude');
+        expect(install).toHaveLength(1);
+        const run = install[0]!;
+        expect(run).toContain('chmod 0755 /usr/local/lib/ezil/claude-process-wrapper');
         expect(run).toContain('grep -qx "pinned=/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude" /usr/local/lib/ezil/claude-process-wrapper');
+        expect(run).toContain('test ! -e "/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude"');
         expect(run).toContain('command -v findmnt');
     });
 
@@ -214,7 +225,7 @@ describe('worker/Dockerfile pins the CLI the wrapper runs', () => {
         const finalStage = instructions.findLastIndex((line) => /^FROM\s/.test(line));
         const manifest = instructions.findIndex((line) => /^RUN python3 .*\/ezil-image-manifest\.py\b/.test(line));
         expect(copy).toBeGreaterThan(finalStage);
-        expect(instructions.indexOf(bake[0]!)).toBeGreaterThan(copy);
-        expect(manifest).toBeGreaterThan(instructions.indexOf(bake[0]!));
+        expect(instructions.indexOf(install[0]!)).toBeGreaterThan(copy);
+        expect(manifest).toBeGreaterThan(instructions.indexOf(install[0]!));
     });
 });

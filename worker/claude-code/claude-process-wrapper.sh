@@ -3,8 +3,9 @@
 #
 # With a wrapper set, the extension starts `<wrapper> <its bundled claude> <CLI args...>`.
 # On AWS desktops that bundled program sits on the noexec profile mount
-# (/var/lib/ezil-profiles), so starting it directly fails with EACCES. The image
-# carries the same version's CLI on root-owned image storage (worker/Dockerfile).
+# (/var/lib/ezil-profiles), so starting it directly fails with EACCES. At desktop
+# start the host copies the installed program, verifies its pinned digest and binds
+# it read-only at $pinned (infra/host-agent/lib/ezil_host/vendor_cli.py).
 # This wrapper accepts exactly that version's bundled path as its first argument,
 # drops it, and runs the image's copy with the remaining arguments and environment.
 # Two layouts name the same version: a gallery (Open VSX) install keeps the target
@@ -19,6 +20,10 @@ gallery="$extensions/anthropic.claude-code-$version-linux-x64/resources/native-b
 direct="$extensions/anthropic.claude-code-$version/resources/native-binary/claude"
 
 if [ "$#" -ge 1 ] && { [ "$1" = "$gallery" ] || [ "$1" = "$direct" ]; }; then
+  if [ ! -x "$pinned" ]; then
+    echo "EZiL: Claude Code $version is installed but this computer has not enabled it yet. Restart the computer to finish setting it up." >&2
+    exit 126
+  fi
   shift
   exec "$pinned" "$@"
 fi
