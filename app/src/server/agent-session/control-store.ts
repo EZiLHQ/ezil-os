@@ -25,10 +25,11 @@ import { createHash } from 'node:crypto';
 
 import { sql } from 'drizzle-orm';
 
+import { PRESENTER_ISSUER as PROFILE_PRESENTER_CLIENT } from '../universe-profile/presenter';
 import {
     CONFIGURE_REPORT_GRACE_MS, CONFIGURE_WAIT_MS, CONTROL_REPORT_TIMEOUT_MS, CREATE_TTL_MS, expireControls, overdueConfigures,
 } from './control-sync';
-import { getSession, SessionStoreError, type SessionDb, type SqlExecutor } from './store';
+import { getSession, isUnattendedOwner, SessionStoreError, type SessionDb, type SqlExecutor } from './store';
 
 export const CONTROL_RETENTION_DAYS = 7;
 const PRUNE_EVERY_MS = 10 * 60_000;
@@ -79,6 +80,12 @@ export interface ControlRow {
 }
 
 export const NO_EDITOR_REASON = 'no_connected_editor';
+/**
+ * A Profile Builder create while the only live editor is the private unattended workbench: nothing is queued, so no chat
+ * opens where the person cannot see it. The person opens Code (and its Chat panel), whose window then takes the lease from
+ * the idle workbench (store.ts attendedPreempts), and asks again under a new key.
+ */
+export const PERSON_WINDOW_REQUIRED_REASON = 'person_window_required';
 export const CATALOG_UNAVAILABLE_REASON = 'catalog_unavailable';
 /** A catalog or a session's model is read only within this long of OS receiving it (the MCP's freshness window is 60 s). */
 export const CATALOG_FRESH_MS = 45_000;
@@ -254,6 +261,8 @@ async function readControl(db: SqlExecutor, id: string): Promise<{ row: ControlR
 
 interface BridgeInfo {
     live: boolean;
+    /** The live owner is the private unattended workbench (store.ts isUnattendedOwner), not a person's own Code window. */
+    ownerUnattended: boolean;
     protocol: number | null;
     catalog: { status: 'available'; models: CatalogEntry[] } | { status: 'unavailable'; reason: string } | null;
     catalogAt: string | null;
@@ -264,17 +273,18 @@ interface CatalogEntry { id: string; label: string; engine: string; configuredEf
 
 async function bridgeInfo(db: SqlExecutor, userId: string, computerId: string): Promise<BridgeInfo> {
     const rows = await db.execute(sql`/* control:bridge */
-        SELECT (w.lease_until > clock_timestamp() AND w.user_id = ${userId}::uuid) IS TRUE AS live, w.protocol, w.catalog, w.catalog_at,
+        SELECT (w.lease_until > clock_timestamp() AND w.user_id = ${userId}::uuid) IS TRUE AS live, w.owner_id, w.protocol, w.catalog, w.catalog_at,
             extract(epoch FROM (clock_timestamp() - w.catalog_at)) * 1000 AS catalog_age_ms, clock_timestamp() AS now
         FROM public.ezil_editor_bridge_owner w WHERE w.computer_id = ${computerId}::uuid`);
     if (rows.length !== 1) {
         const clock = await db.execute(sql`/* control:clock */ SELECT clock_timestamp() AS t`);
-        return { live: false, protocol: null, catalog: null, catalogAt: null, catalogAgeMs: null, now: iso(clock[0]!.t) };
+        return { live: false, ownerUnattended: false, protocol: null, catalog: null, catalogAt: null, catalogAgeMs: null, now: iso(clock[0]!.t) };
     }
     const row = rows[0]!;
     const catalog = typeof row.catalog === 'string' ? JSON.parse(row.catalog) : row.catalog;
     return {
-        live: row.live === true, protocol: row.protocol === null || row.protocol === undefined ? null : Number(row.protocol),
+        live: row.live === true, ownerUnattended: typeof row.owner_id === 'string' && isUnattendedOwner(row.owner_id),
+        protocol: row.protocol === null || row.protocol === undefined ? null : Number(row.protocol),
         catalog: catalog && typeof catalog === 'object' ? catalog as BridgeInfo['catalog'] : null,
         catalogAt: row.catalog_at ? iso(row.catalog_at) : null, catalogAgeMs: row.catalog_age_ms === null ? null : Number(row.catalog_age_ms),
         now: iso(row.now),
@@ -453,7 +463,11 @@ export async function createSession(db: SessionDb, caller: ControlCaller, input:
         const info = await bridgeInfo(tx, caller.userId, input.computerId);
         let verdict: Verdict;
         if (!info.live) verdict = { queue: false, status: 'disconnected', reason: NO_EDITOR_REASON };
-        else if (info.protocol !== 2) verdict = { queue: false, status: 'rejected', reason: 'editor_controls_unsupported' };
+        // Profile Builder's chat must open in the person's own Code window, where they will see it; never in the private
+        // workbench, which no one sees and from which no supported route moves a chat (handOutControls holds the same line).
+        else if (caller.clientId === PROFILE_PRESENTER_CLIENT && info.ownerUnattended) {
+            verdict = { queue: false, status: 'disconnected', reason: PERSON_WINDOW_REQUIRED_REASON };
+        } else if (info.protocol !== 2) verdict = { queue: false, status: 'rejected', reason: 'editor_controls_unsupported' };
         else verdict = modelVerdict(info, requested.model) ?? { queue: true };
         return String((await insertControl(tx, caller, {
             proc: PROCEDURE_OF.create, key: input.idempotencyKey, inputDigest, kind: 'create', computerId: input.computerId, sessionId: null,

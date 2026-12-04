@@ -16,6 +16,7 @@
  */
 import { sql, type SQL } from 'drizzle-orm';
 
+import { PRESENTER_ISSUER as PROFILE_PRESENTER_CLIENT } from '../universe-profile/presenter';
 import type { EditorReport, SqlExecutor } from './store';
 
 /** A queued create waits at most this long for an editor to take it (the MCP then reads `accepted`, then `expired`). */
@@ -125,7 +126,11 @@ export async function controlLifecycle(tx: SqlExecutor, computer: { id: string }
  * session is open and idle in the editor's last report and has no send queued or with the editor (the editor re-checks and
  * answers `busy`; a configure is never held for it). Reveal comes from the database only: `created_by_os`.
  */
-export async function handOutControls(tx: SqlExecutor, computer: { id: string; userId: string }, epoch: number, now: SQL, closeSession: boolean): Promise<ControlDelivery[]> {
+export async function handOutControls(tx: SqlExecutor, computer: { id: string; userId: string }, epoch: number, now: SQL, closeSession: boolean,
+    ownerAttended = true): Promise<ControlDelivery[]> {
+    // A Profile Builder create goes only to the person's own Code window, never the private workbench, so its chat opens
+    // where they see it; queued while a person's window held the lease, it waits for one again or expires (createSession).
+    const createAllowed = ownerAttended ? sql`TRUE` : sql`c.client_id <> ${PROFILE_PRESENTER_CLIENT}`;
     // Earlier extensions treat unknown delivery kinds as cancel. Never hand them a close.
     const refuseUnsupported = closeSession ? sql`` : sql`unsupported AS (
         UPDATE public.ezil_control_operations SET status = 'rejected', reason = 'editor_close_unsupported', updated_at = ${now}
@@ -136,7 +141,7 @@ export async function handOutControls(tx: SqlExecutor, computer: { id: string; u
             SELECT c.id FROM public.ezil_control_operations c
             WHERE c.computer_id = ${computer.id}::uuid AND c.user_id = ${computer.userId}::uuid AND c.status IN ('queued', 'close_queued')
               AND c.not_before <= ${now} AND c.expires_at > ${now}
-              AND (c.kind = 'create' OR ((c.kind = 'configure' OR (c.kind = 'close' AND ${closeSession})) AND
+              AND ((c.kind = 'create' AND ${createAllowed}) OR ((c.kind = 'configure' OR (c.kind = 'close' AND ${closeSession})) AND
                     EXISTS (SELECT 1 FROM public.ezil_agent_sessions s WHERE s.id = c.session_id AND s.computer_id = ${computer.id}::uuid
                         AND s.user_id = ${computer.userId}::uuid AND s.present
                         AND ((s.open AND s.status = 'idle')
