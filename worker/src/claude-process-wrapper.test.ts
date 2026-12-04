@@ -15,8 +15,11 @@ const wrapperSource = readFileSync(join(worker, 'claude-code', 'claude-process-w
 const VERSION = '2.1.334';
 const PINNED = `/usr/local/lib/ezil/claude-code/${VERSION}/claude`;
 const AWS_EXTENSIONS = '/var/lib/ezil-profiles/code-server-extensions';
-const bundledUnder = (dir: string, version = VERSION) =>
-    `${dir}/anthropic.claude-code-${version}-linux-x64/resources/native-binary/claude`;
+// An Open VSX gallery install keeps the platform in the folder name; `--install-extension <file.vsix>` does not.
+type Layout = 'gallery' | 'direct';
+const LAYOUTS: Layout[] = ['gallery', 'direct'];
+const bundledUnder = (dir: string, version = VERSION, layout: Layout = 'gallery') =>
+    `${dir}/anthropic.claude-code-${version}${layout === 'gallery' ? '-linux-x64' : ''}/resources/native-binary/claude`;
 
 function executable(path: string, body: string) {
     mkdirSync(join(path, '..'), { recursive: true });
@@ -36,8 +39,10 @@ function wrapperFixture() {
     executable(wrapper, wrapperSource.replace(`pinned=${PINNED}\n`, `pinned=${pinned}\n`));
     const extensions = join(root, 'extensions');
     const profileProgram = `#!/bin/sh\ntouch '${profileRan}'\n`;
-    executable(bundledUnder(extensions), profileProgram);
-    executable(bundledUnder(extensions, '2.1.340'), profileProgram);
+    for (const layout of LAYOUTS) {
+        executable(bundledUnder(extensions, VERSION, layout), profileProgram);
+        executable(bundledUnder(extensions, '2.1.340', layout), profileProgram);
+    }
     const run = (args: string[], env: Record<string, string | undefined> = { CODE_SERVER_EXTENSIONS_DIR: extensions }) =>
         spawnSync(wrapper, args, { encoding: 'utf8', env: { PATH: process.env.PATH, EZIL_AI_BASE_URL: 'https://gateway.example', ...env } });
     const recorded = () => existsSync(record) ? readFileSync(record, 'utf8').trimEnd().split('\n') : null;
@@ -45,42 +50,64 @@ function wrapperFixture() {
 }
 
 describe('claude-process-wrapper', () => {
-    it('drops the recognized bundled path and execs the pinned CLI with the remaining args and env', () => {
-        const f = wrapperFixture();
-        try {
-            const result = f.run([bundledUnder(f.extensions), '--output-format', 'stream-json', '--model', 'a b']);
-            expect(result.status).toBe(7);
-            expect(f.recorded()).toEqual(['--output-format', 'stream-json', '--model', 'a b', 'https://gateway.example']);
-            expect(f.profileRan()).toBe(false);
-        } finally { rmSync(f.root, { recursive: true }); }
-    });
+    for (const layout of LAYOUTS) {
+        it(`drops the recognized ${layout} bundled path and execs the pinned CLI with the remaining args and env`, () => {
+            const f = wrapperFixture();
+            try {
+                const result = f.run([bundledUnder(f.extensions, VERSION, layout), '--output-format', 'stream-json', '--model', 'a b']);
+                expect(result.status).toBe(7);
+                expect(f.recorded()).toEqual(['--output-format', 'stream-json', '--model', 'a b', 'https://gateway.example']);
+                expect(f.profileRan()).toBe(false);
+            } finally { rmSync(f.root, { recursive: true }); }
+        });
 
-    it('recognizes the AWS profile path when the extensions dir is not in the environment', () => {
-        const f = wrapperFixture();
-        try {
-            const result = f.run([bundledUnder(AWS_EXTENSIONS), '--version'], {});
-            expect(result.status).toBe(7);
-            expect(f.recorded()).toEqual(['--version', 'https://gateway.example']);
-        } finally { rmSync(f.root, { recursive: true }); }
-    });
+        it(`recognizes the ${layout} AWS profile path when the extensions dir is not in the environment`, () => {
+            const f = wrapperFixture();
+            try {
+                const result = f.run([bundledUnder(AWS_EXTENSIONS, VERSION, layout), '--version'], {});
+                expect(result.status).toBe(7);
+                expect(f.recorded()).toEqual(['--version', 'https://gateway.example']);
+            } finally { rmSync(f.root, { recursive: true }); }
+        });
 
-    it('refuses another extension version without running either program', () => {
+        it(`refuses another ${layout} extension version without running either program`, () => {
+            const f = wrapperFixture();
+            try {
+                const result = f.run([bundledUnder(f.extensions, '2.1.340', layout), '--version']);
+                expect(result.status).toBe(126);
+                expect(result.stderr).toContain(`the installed extension is anthropic.claude-code-2.1.340${layout === 'gallery' ? '-linux-x64' : ''}.`);
+                expect(result.stderr).toContain(`choose Install Specific Version, pick ${VERSION}, and turn off Auto Update for it`);
+                expect(f.recorded()).toBeNull();
+                expect(f.profileRan()).toBe(false);
+            } finally { rmSync(f.root, { recursive: true }); }
+        });
+
+        it(`refuses the ${layout} path of the pinned version under another extensions root`, () => {
+            const f = wrapperFixture();
+            try {
+                const result = f.run([bundledUnder(join(f.root, 'elsewhere'), VERSION, layout)]);
+                expect(result.status).toBe(126);
+                expect(f.recorded()).toBeNull();
+                expect(f.profileRan()).toBe(false);
+            } finally { rmSync(f.root, { recursive: true }); }
+        });
+    }
+
+    it('refuses the pinned version built for another platform', () => {
         const f = wrapperFixture();
         try {
-            const result = f.run([bundledUnder(f.extensions, '2.1.340'), '--version']);
+            const result = f.run([`${f.extensions}/anthropic.claude-code-${VERSION}-darwin-arm64/resources/native-binary/claude`]);
             expect(result.status).toBe(126);
-            expect(result.stderr).toContain('the installed extension is anthropic.claude-code-2.1.340-linux-x64');
-            expect(result.stderr).toContain(`choose Install Specific Version, pick ${VERSION}, and turn off Auto Update for it`);
+            expect(result.stderr).toContain(`the installed extension is anthropic.claude-code-${VERSION}-darwin-arm64.`);
             expect(f.recorded()).toBeNull();
-            expect(f.profileRan()).toBe(false);
         } finally { rmSync(f.root, { recursive: true }); }
     });
 
     it('refuses a look-alike path, a bare flag and no arguments', () => {
         const f = wrapperFixture();
         try {
-            const lookAlike = bundledUnder(`${f.extensions}/../extensions`);
-            for (const args of [[lookAlike], ['--version'], []]) {
+            const lookAlikes = LAYOUTS.map((layout) => bundledUnder(`${f.extensions}/../extensions`, VERSION, layout));
+            for (const args of [...lookAlikes.map((path) => [path]), ['--version'], []]) {
                 const result = f.run(args);
                 expect(result.status).toBe(126);
                 expect(result.stderr).toContain('EZiL: Claude Code cannot start here');
