@@ -18,6 +18,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as schema from '@/server/db/schema';
 import type { BootOutcome, StartPort } from '@/server/computer-start/start';
 
+import { PRESENTER_ISSUER } from '../universe-profile/presenter';
 import { ensureTestSchema } from './pg-test-schema';
 
 const MCP = 'https://connect-staging.ezil.work';
@@ -942,6 +943,57 @@ describe.skipIf(!URL_)('EZiL MCP session controls on Postgres', () => {
             await p2(owner, epoch, { reports: [created(delivery, resourceOf())] });
             expect((await controlRow(op.id)).status).toBe('applied');
             expect((await p2('ext.person', 0)).owner).toBe('self');
+        });
+
+        describe('Profile Builder creates open only in the person\'s own Code window', () => {
+            const profile = { userId: alice, clientId: PRESENTER_ISSUER };
+
+            it('is refused while only the private workbench is connected, and queues nothing; an MCP create still goes there', async () => {
+                const { owner, epoch } = await connect('idle', 'unattended.private-only', 2);
+                const refused = await control.createSession(h.db as never, profile, { computerId: ids.a1, idempotencyKey: randomUUID() }, fast);
+                expect(refused).toMatchObject({ kind: 'create', status: 'disconnected', reason: 'person_window_required', sessionId: null, expiresAt: null });
+                expect((await controlRow(refused.id)).status).toBe('disconnected');
+                expect((await p2(owner, epoch, {})).deliver).toEqual([]);
+                const mcp = await control.createSession(h.db as never, caller, { computerId: ids.a1, idempotencyKey: randomUUID() }, fast);
+                expect((await untilDelivered(owner, epoch, 'create')).delivery.operationId).toBe(mcp.id);
+            });
+
+            it('is handed to the person\'s own window once it holds the lease, and the chat it opens is OS-created there', async () => {
+                await connect('idle', 'unattended.idle', 2);
+                // An idle private workbench gives way to the person's window at once (store.ts attendedPreempts).
+                const person = await p2('ext.person-a', 0);
+                expect(person.owner).toBe('self');
+                const op = await control.createSession(h.db as never, profile, { computerId: ids.a1, idempotencyKey: randomUUID() }, fast);
+                const { delivery } = await untilDelivered('ext.person-a', person.epoch, 'create');
+                expect(delivery.operationId).toBe(op.id);
+                const resource = resourceOf();
+                await p2('ext.person-a', person.epoch, { reports: [created(delivery, resource)] });
+                const row = await controlRow(op.id);
+                expect(row).toMatchObject({ status: 'applied', client_id: PRESENTER_ISSUER });
+                expect(Number(row.delivered_epoch)).toBe(person.epoch);
+                expect(await sessionRow(String(row.session_id))).toMatchObject({ resource, created_by_os: true, request_count: 0 });
+            });
+
+            it('queued for the person\'s window, it is never handed to a private workbench that takes the lease later', async () => {
+                await expireLease();
+                const person = await p2('ext.person-b', 0);
+                expect(person.owner).toBe('self');
+                // Not delivered yet: the person's window has not synced since the create was written.
+                const op = await control.createSession(h.db as never, profile, { computerId: ids.a1, idempotencyKey: randomUUID() }, fast);
+                expect(op.status).toBe('accepted');
+                await expireLease();
+                const late = await p2('unattended.late', 0);
+                expect(late.owner).toBe('self');
+                expect(late.deliver).toEqual([]);
+                expect((await p2('unattended.late', late.epoch, {})).deliver).toEqual([]);
+                expect((await controlRow(op.id)).status).toBe('queued');
+                // The person's window comes back, takes the idle lease and gets exactly that create.
+                // The person's window comes back, takes the idle lease and gets exactly that create in the same sync.
+                const back = await p2('ext.person-b', 0);
+                expect(back.owner).toBe('self');
+                expect(back.deliver.map((d) => [d.kind, d.operationId])).toEqual([['create', op.id]]);
+                expect(Number((await controlRow(op.id)).delivered_epoch)).toBe(back.epoch);
+            });
         });
 
         it('the longest a control request can hold its caller stays under the MCP\'s 10 s call timeout, so it never reports uncertain for a change OS then stores', async () => {

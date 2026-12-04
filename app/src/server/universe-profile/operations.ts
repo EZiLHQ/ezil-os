@@ -7,7 +7,7 @@
  * Free of `@/server/db` and `@/env`: the procedure caller and the browser receivers are injected (./dispatch.ts).
  */
 import { z } from 'zod';
-import { CLOUDFLARE_WAKE_DISPATCHED } from '../agent-session/control-store';
+import { CLOUDFLARE_WAKE_DISPATCHED, PERSON_WINDOW_REQUIRED_REASON } from '../agent-session/control-store';
 import { BROWSER_STAGING_OS, PROFILE_BROWSER_ORIGIN, PROFILE_BROWSER_URL, profilePublicUrl, publicControlText, publicElementRef, sessionId,
     type ProfileBrowserRequest } from '../browser-observe/contract';
 import { parseBrowserTestUrl } from '../browser-open/contract';
@@ -302,7 +302,15 @@ export async function runOperation(op: OperationName, input: Record<string, unkn
                 try { deps.aiCredential?.afterChatOpen(computerId); } catch { /* never in the op's way */ }
             }
             return ok({ sessionId: text(row.sessionId), status, reason, expiresAt: text(row.expiresAt),
-                model: await modelOf(deps, async () => computerId, requested, actual) });
+                model: await modelOf(deps, async () => computerId, requested, actual),
+                // Only the private workbench is connected: nothing was created. The chat opens in the person's own Code
+                // window, so they open it (with its Chat panel) and ask again; additive, so older callers read `disconnected`.
+                ...(status === 'disconnected' && reason === PERSON_WINDOW_REQUIRED_REASON ? { nextAction: {
+                    kind: 'open_code',
+                    guidance: 'Open Code on your computer and its Chat panel, then ask again: Profile Builder opens the chat in that window.',
+                    url: `${deps.osOrigin}/app/code?computer=${encodeURIComponent(computerId)}`,
+                } } : {}),
+            });
         }
         case 'editor.chat.send': {
             const sessionId = String(input.sessionId);
