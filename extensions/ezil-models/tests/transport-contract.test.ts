@@ -57,7 +57,8 @@ test('Responses endpoint cap and its escaped-schema/item/tool bound remain indep
     const request = ask([msg('user', txt('字'.repeat(55000)))]);
     expect(buildGatewayResponsesBody(m, request).bytes.byteLength).toBeGreaterThan(131072);
     expect(() => buildGatewayResponsesBody({ ...m, maxInputTokens: 131072 }, request)).toThrow(LocalRequestError);
-    expect(() => buildGatewayResponsesBody(m, ask([msg('user', txt('字'.repeat(90000)))]))).toThrow(LocalRequestError);
+    const huge = { ...m, maxInputTokens: 5_000_000 }; // model bound above the endpoint cap: the raised 4 MiB /v1/responses cap still binds
+    expect(() => buildGatewayResponsesBody(huge, ask([msg('user', txt('字'.repeat(1_400_000)))]))).toThrow(LocalRequestError); // ~4.2 MB > 4 MiB
     const schemaRequest = { ...ask([msg('user', txt('hi'))]), tools: [{ ...tool, inputSchema: { type: 'object', description: '字'.repeat(1000) } }] };
     const built = buildGatewayResponsesBody(m, schemaRequest);
     expect(() => buildGatewayResponsesBody({ ...m, maxInputTokens: built.bytes.byteLength + 2000 }, schemaRequest)).toThrow(LocalRequestError);

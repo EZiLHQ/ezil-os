@@ -10,7 +10,7 @@ import { appFailure, failureId, type AppFailure, type AppFailureStage } from './
 import { redact, type GatewayProtocol, type ResolvedModel, type ResolvedProvider } from './config';
 import { sseEvents } from './sse';
 import { compactRequest, COMPACT_TARGET, type CompactionInfo } from './compact';
-import { buildGatewayBody, DEFAULT_TOOL_RESERVE, gatewayRequestBytes, gatewayRequestOutputTokens, parseGatewayTransport, type GatewayTransport, INPUT_FRAMING, KIMI, LocalRequestError, type LocalRequestCounts } from './gateway-messages';
+import { buildGatewayBody, DEFAULT_TOOL_RESERVE, gatewayRequestBytes, gatewayRequestOutputTokens, modelInputByteBound, parseGatewayTransport, type GatewayTransport, INPUT_FRAMING, KIMI, LocalRequestError, type LocalRequestCounts } from './gateway-messages';
 import { gatewayJson, gatewayStream, GatewayResponseError } from './gateway-response';
 import { buildGatewayResponsesBody, gatewayResponsesJson, gatewayResponsesStream } from './gateway-responses';
 import type { Usage } from './types';
@@ -82,6 +82,9 @@ export type GatewayAvailability = { state: typeof AVAILABILITY_STATES[number]; r
 export type GatewayCapabilities = { tool_calling?: boolean; image_input?: boolean; streaming?: boolean; prompt_cache?: boolean };
 export type GatewayModel = { id: string; enabled: boolean; max_input_tokens: number; max_output_tokens: number; protocols?: readonly GatewayProtocol[];
     availability?: GatewayAvailability; name?: string; capabilities?: GatewayCapabilities;
+    /** v1 optional: the model's total context window in tokens (`context_window_tokens`), and the Gateway's real input
+     *  admission bound in UTF-8 JSON bytes + framing (`max_input_bytes`). A malformed value is ignored for that row. */
+    context_window_tokens?: number; max_input_bytes?: number;
     /** Derived only from the complete raw reason list; unknown restriction reasons must not be lost. */
     globalPauseOnly?: true };
 export type GatewayModels = { transport?: GatewayTransport; killswitch: boolean; pause: 'operations' | 'reconciliation' | null; data: GatewayModel[];
@@ -227,6 +230,10 @@ export function parseGatewayModels(json: unknown): GatewayModels | undefined {
         const protocols = entry.protocols as GatewayProtocol[] | undefined;
         if (protocols !== undefined) row.protocols = protocols.filter(protocol => KNOWN_PROTOCOLS.includes(protocol));
         if (!v1) return row;
+        // New optional caps (contract §freshness): an unknown or malformed value is ignored for that row, never a
+        // reason to distrust the whole catalog, so a legacy or malformed field leaves today's behaviour unchanged.
+        if (Number.isSafeInteger(entry.context_window_tokens) && (entry.context_window_tokens as number) > 0) row.context_window_tokens = entry.context_window_tokens as number;
+        if (Number.isSafeInteger(entry.max_input_bytes) && (entry.max_input_bytes as number) > 0) row.max_input_bytes = entry.max_input_bytes as number;
         const availability = availabilityOf(entry.availability);
         if (availability) row.availability = availability;
         if (record(entry.availability) && entry.availability.state === 'unavailable' && Array.isArray(entry.availability.reasons)
@@ -267,9 +274,15 @@ export function gatewayModelAvailable(model: ResolvedModel, catalog: GatewayMode
     return entry?.protocols === undefined || entry.protocols.includes(protocol);
 }
 
+/** The smaller of two optional caps; a configured value and a catalog value, min so the catalog can only tighten.
+ *  Undefined only when both are. */
+const minDefined = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined ? b : b === undefined ? a : Math.min(a, b);
+
 /**
  * Apply validated catalog caps and capabilities without mutating config; callers still apply wire clamps/reserves.
  * The catalog can only take a capability away: a row saying `streaming: false` sends JSON from the first request.
+ * `context_window_tokens` and `max_input_bytes` are read here too (min with any configured value).
  */
 export function withGatewayModelLimits(model: ResolvedModel, catalog: GatewayModels | undefined): ResolvedModel {
     const entry = catalog?.data.find(entry => entry.id === model.model);
@@ -280,6 +293,8 @@ export function withGatewayModelLimits(model: ResolvedModel, catalog: GatewayMod
     const cache = gatewayPromptCache && capabilities?.prompt_cache !== true ? { cache: { ...model.cache, enabled: false } } : {};
     const keep = gatewayPromptCache && capabilities?.prompt_cache === true ? { gatewayPromptCache } : {};
     return { ...rest, ...keep, ...cache, maxInputTokens: Math.min(model.maxInputTokens, entry.max_input_tokens),
+        contextWindowTokens: minDefined(model.contextWindowTokens, entry.context_window_tokens),
+        maxInputBytes: minDefined(model.maxInputBytes, entry.max_input_bytes),
         maxOutputTokens: Math.min(model.maxOutputTokens, entry.max_output_tokens),
         gatewayMaxRequestBytes: catalog?.transport?.max_request_bytes[model.gatewayProtocol === 'openai-responses' ? '/v1/responses' : '/v1/messages'],
         capabilities: { toolCalling: capabilities?.tool_calling === false ? false : model.capabilities.toolCalling,
@@ -334,6 +349,8 @@ export function gatewayCatalogModels(provider: ResolvedProvider, catalog: Gatewa
             family: entry.id, version: '1',
             gatewayMaxRequestBytes: catalog.transport?.max_request_bytes[protocol === 'openai-responses' ? '/v1/responses' : '/v1/messages'],
             maxInputTokens: entry.max_input_tokens, maxOutputTokens: Math.max(16, Math.min(16_384, entry.max_output_tokens)),
+            ...(entry.context_window_tokens !== undefined ? { contextWindowTokens: entry.context_window_tokens } : {}),
+            ...(entry.max_input_bytes !== undefined ? { maxInputBytes: entry.max_input_bytes } : {}),
             capabilities: { toolCalling: entry.capabilities?.tool_calling === true, imageInput: false },
             // Cache markers only where the Gateway says its serving route carries them (native Anthropic, Bedrock InvokeModel
             // Claude); its validator accepts ttl 5m only.
@@ -903,6 +920,7 @@ export async function* gatewayChat(model: ResolvedModel, request: ChatRequest, o
         // The protocol's own builder, with the input limit scaled for compaction's target.
         const builder = (limits: ResolvedModel) => (candidate: ChatRequest, scale: number) => {
             const scaled = scale === 1 ? limits : { ...limits, maxInputTokens: Math.max(1, Math.floor(limits.maxInputTokens * scale)),
+                ...(limits.maxInputBytes !== undefined ? { maxInputBytes: Math.max(1, Math.floor(limits.maxInputBytes * scale)) } : {}),
                 gatewayMaxRequestBytes: Math.max(1, Math.floor(gatewayRequestBytes(limits) * scale)) };
             return responses ? buildGatewayResponsesBody(scaled, candidate, log) : buildGatewayBody(scaled, candidate, log);
         };
@@ -1055,11 +1073,12 @@ export async function* gatewayChat(model: ResolvedModel, request: ChatRequest, o
                         throw resent && refusal.code === 'idempotency_replay' && refusal.origin === 'gateway' ? replayAfterResend(refusal) : refusal;
                     }
                     compactRetried = true;
-                    const limit = Math.min(gatewayRequestBytes(model), model.maxInputTokens);
+                    const limit = Math.min(gatewayRequestBytes(model), modelInputByteBound(model));
                     // The Gateway names its bound in tokens, but it is body bytes plus framing (messagesBounds), the bound
                     // the builders check against maxInputTokens: so it applies as is.
                     const reported = Number.isSafeInteger(body.max_input_tokens) && body.max_input_tokens! > 0 && body.max_input_tokens! < limit ? body.max_input_tokens! : undefined;
-                    const tighter = { ...model, maxInputTokens: reported ?? Math.floor(limit * COMPACT_TARGET) };
+                    const tightened = reported ?? Math.floor(limit * COMPACT_TARGET);
+                    const tighter = { ...model, maxInputTokens: tightened, ...(model.maxInputBytes !== undefined ? { maxInputBytes: tightened } : {}) };
                     const refused = built.bytes;
                     let retry: ReturnType<typeof compactRequest<typeof built>>;
                     try {

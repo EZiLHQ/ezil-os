@@ -41,7 +41,7 @@ export function samplingRefused(alias: string): boolean { return SAMPLING_REFUSE
 export const GATEWAY_INPUT_BYTES = 131_072;
 export const INPUT_FRAMING = 1056;
 export const TRANSPORT_CONTRACT = 'ezil.gateway.transport.v1';
-export const ENDPOINT_MAX_BYTES = { '/v1/messages': 4_194_304, '/v1/responses': 262_144 } as const;
+export const ENDPOINT_MAX_BYTES = { '/v1/messages': 4_194_304, '/v1/responses': 4_194_304 } as const;
 export type GatewayTransport = { contract: typeof TRANSPORT_CONTRACT; max_request_bytes: Record<keyof typeof ENDPOINT_MAX_BYTES, number>;
     input_bound_method: 'utf8_json_plus_framing'; token_limits_unit: 'tokens' };
 /** Unknown/malformed contracts never relax the fallback; advertised limits can only lower verified hard caps. */
@@ -60,6 +60,12 @@ export function gatewayRequestBytes(model: Pick<ResolvedModel, 'gatewayProtocol'
     const hard = ENDPOINT_MAX_BYTES[model.gatewayProtocol === 'openai-responses' ? '/v1/responses' : '/v1/messages'];
     const cap = model.gatewayMaxRequestBytes;
     return Number.isSafeInteger(cap) && cap! > 0 ? Math.min(hard, cap!) : GATEWAY_INPUT_BYTES;
+}
+
+/** The LOCAL input byte bound: the Gateway's advertised `max_input_bytes` when present (its real admission bound in
+ *  UTF-8 JSON bytes + framing), else the token limit used as a byte proxy, exactly as before. */
+export function modelInputByteBound(model: Pick<ResolvedModel, 'maxInputTokens' | 'maxInputBytes'>): number {
+    return model.maxInputBytes ?? model.maxInputTokens;
 }
 // Margin in model tokens for uncounted tool framing/schema, after counting the actual definitions.
 export const DEFAULT_TOOL_RESERVE = 8_000;
@@ -443,13 +449,13 @@ export function buildGatewayBody(model: ResolvedModel, request: ChatRequest, log
     const bytes = new TextEncoder().encode(JSON.stringify(body));
     // The Gateway's limits: 1024 messages, 1024 blocks in one message, body + framing within the input allowance.
     const counts = (): LocalRequestCounts => ({
-        bodyBytes: bytes.byteLength, limitBytes: Math.min(gatewayRequestBytes(model) - (model.gatewayMaxRequestBytes === undefined ? INPUT_FRAMING : 0), model.maxInputTokens - INPUT_FRAMING),
+        bodyBytes: bytes.byteLength, limitBytes: Math.min(gatewayRequestBytes(model) - (model.gatewayMaxRequestBytes === undefined ? INPUT_FRAMING : 0), modelInputByteBound(model) - INPUT_FRAMING),
         messages: body.messages.length, maxBlocks: body.messages.reduce((most, message) => Math.max(most, message.content.length), 0),
         tools: tools.length, toolBytes: tools.length ? Buffer.byteLength(JSON.stringify(tools), 'utf8') : 0,
     });
     if (body.messages.length > 1024) throw new LocalRequestError('local_too_many_messages', counts());
     if (body.messages.some(message => message.content.length > 1024)) throw new LocalRequestError('local_too_many_blocks', counts());
-    if (bytes.byteLength > gatewayRequestBytes(model) || bytes.byteLength + INPUT_FRAMING > model.maxInputTokens
+    if (bytes.byteLength > gatewayRequestBytes(model) || bytes.byteLength + INPUT_FRAMING > modelInputByteBound(model)
         || (model.gatewayMaxRequestBytes === undefined && bytes.byteLength + INPUT_FRAMING > GATEWAY_INPUT_BYTES)) throw new LocalRequestError('local_input_too_large', counts());
     return { body, bytes };
 }

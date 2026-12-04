@@ -38,12 +38,13 @@ test('Messages JSON permits missing cache counters but never creates cache hits 
     expect(copilotUsage(event.usage)).toMatchObject({ prompt_tokens: 53, completion_tokens: 12, total_tokens: 65, prompt_tokens_details: {}, ezil_usage: { source: 'estimated' } });
 });
 
-test('explicit local capacity cannot exceed input allowance; unverified catalog capacity is ignored', () => {
+test('local capacity cannot exceed input allowance; a v1 catalog context window is read (min with config), malformed/legacy ignored', () => {
     const model = { ...gw(), toolReserve: 8000, stream: false };
     const row = { id: model.model, enabled: true, max_input_tokens: 131072, max_output_tokens: 8192, context_window_tokens: 262144 };
     const catalog = (contract: string, value: unknown = row.context_window_tokens) => parseGatewayModels({ contract, data: [{ ...row, context_window_tokens: value }] });
     const explicit = withGatewayModelLimits({ ...model, contextWindowTokens: 262144 }, catalog('ezil.gateway.models.v1'));
-    expect(withGatewayModelLimits(model, catalog('ezil.gateway.models.v1')).contextWindowTokens).toBeUndefined();
+    // A v1 row's context_window_tokens is now read into contextWindowTokens even without a configured value.
+    expect(withGatewayModelLimits(model, catalog('ezil.gateway.models.v1')).contextWindowTokens).toBe(262144);
     expect(explicit.contextWindowTokens).toBe(262144);
     expect(gatewayInputTokens(explicit)).toBe(112832); // min(131072, 262144 - 8192) - 8192 summary - 2048 system - 8000 tools
     expect(gatewayInputTokens({ ...explicit, maxOutputTokens: 4096 })).toBe(112832);
