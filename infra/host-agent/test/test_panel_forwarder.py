@@ -256,9 +256,13 @@ class HappyPath(Base):
         self.assertEqual(self.gw.calls[0]["path"], "/v1/messages")
 
     def test_refuses_wildcard_listener_and_non_origin_upstream(self):
-        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.addCleanup(s.close)
-        s.bind(("0.0.0.0", 0))
+        class Wildcard:  # a stand-in: the test never binds a non-loopback address
+            family = socket.AF_INET
+
+            def getsockname(self):
+                return ("0.0.0.0", 9)
+
+        s = Wildcard()
         fw = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.grant, SESSION, self._meter)
         with self.assertRaises(ValueError):
             fw.serve_forever(s)

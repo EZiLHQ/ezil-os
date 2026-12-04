@@ -36,7 +36,9 @@ Decisions:
     a time. A second request is refused at once with 429 panel_busy and `retry-after: 1`
     (no queue, so a stuck stream cannot pile up waiting work); the CLI's client retries 429
     with backoff. A small-model title call overlapping a foreground turn is refused that way
-    too. The slot is released when the stream ends, on error or client disconnect included.
+    too. The slot is released when the stream ends, on error or client disconnect included;
+    a client abort is noticed on the next relayed write, so an idle upstream holds the slot
+    for at most read_timeout.
   * Echo guard: if the grant ever appears in upstream response bytes, the stream is aborted
     before that read is relayed (outcome grant_echo_refused).
 """
@@ -111,13 +113,10 @@ def _check_session(session):
 
 
 def listen_unix(path, backlog=16):
-    """A listening unix socket at path, mode 0600 before it accepts anything."""
-    s =socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    old = os.umask(0o177)
-    try:
-        s.bind(path)
-    finally:
-        os.umask(old)
+    """A listening unix socket at path, mode 0600 before it accepts anything (a connect to
+    a bound socket that is not yet listening is refused). No umask change: it is process-wide."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(path)
     os.chmod(path, 0o600)
     s.listen(backlog)
     return s
