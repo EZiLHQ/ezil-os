@@ -73,16 +73,15 @@ COPY topwin/ /opt/ezil-poc/topwin/
 
 # Enabling units by symlink rather than `systemctl enable`: there is no running
 # systemd in the build. ttyAMA0 is masked so nothing competes with the agent for
-# the console, and ttyAMA1 is the agent's operator channel for `./poc boot`:
-# a getty there would read the same bytes the agent is reading.
+# the console. The operator channel for `./poc boot` is a virtio-serial port
+# (the `virt` machine has no second UART), so no getty is involved there.
 RUN chmod 0755 /opt/ezil-poc/agent.sh \
     && mkdir -p /etc/systemd/system/multi-user.target.wants /etc/systemd/system/getty.target.wants \
     && ln -sf /lib/systemd/system/systemd-networkd.service \
         /etc/systemd/system/multi-user.target.wants/systemd-networkd.service \
     && ln -sf /etc/systemd/system/ezil-poc-agent.service \
         /etc/systemd/system/multi-user.target.wants/ezil-poc-agent.service \
-    && ln -sf /dev/null /etc/systemd/system/serial-getty@ttyAMA0.service \
-    && ln -sf /dev/null /etc/systemd/system/serial-getty@ttyAMA1.service
+    && ln -sf /dev/null /etc/systemd/system/serial-getty@ttyAMA0.service
 
 # The upstream tree at the pinned commit, shallow: the guest builds modules
 # against it and runs its boot scripts. Nothing from it is copied into this

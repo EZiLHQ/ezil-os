@@ -45,9 +45,15 @@ qemu_args() { # boot_dir stage challenge token serial_spec
         -display none \
         -monitor none \
         -no-reboot
-    # `poc boot` adds a second serial port for the interactive session: the
-    # first one keeps the Linux console in a file, the second is the operator's.
-    [ -z "${POC_SECOND_SERIAL:-}" ] || printf '%s\n' -serial "$POC_SECOND_SERIAL"
+    # `poc boot` attaches the operator's channel as a second virtio-serial
+    # port, not a second -serial: the `virt` machine has one PL011 UART only,
+    # so a second serial has no guest-side device to land on. POC_SECOND_SERIAL
+    # carries the unix socket QEMU serves; the bridge in runner/ talks to it.
+    if [ -n "${POC_SECOND_SERIAL:-}" ]; then
+        printf '%s\n' \
+            -chardev "socket,id=op,path=$POC_SECOND_SERIAL,server=on,wait=off" \
+            -device "virtserialport,chardev=op,name=ezil.operator"
+    fi
 }
 
 # boot_guest RUN_DIR STAGE CHALLENGE TOKEN SECONDS

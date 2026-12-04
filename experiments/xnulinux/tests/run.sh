@@ -98,6 +98,13 @@ t_check "topwin lifts the write protection for the write" grep -q 'topwin_pte_wr
 t_check "topwin puts the write protection back" grep -q 'topwin_pte_write(l0, (unsigned long)l0, false)' "$root/guest/topwin/topwin.c"
 t_check "topwin drops a contiguous hint rather than corrupt one" grep -q 'PTE_CONT' "$root/guest/topwin/topwin.c"
 t_check "the guest image carries topwin" grep -q 'COPY topwin/ /opt/ezil-poc/topwin/' "$root/guest/Dockerfile"
+
+# The operator channel contract for ./poc boot: the `virt` machine has one
+# PL011 UART (pl011@9000000, nothing else in its device tree), so the agent's
+# channel is a named virtio-serial port on both ends. The first live attempt
+# read a /dev/ttyAMA1 that cannot exist on this machine.
+t_check "the operator channel is a virtio port in the guest" grep -q 'CONTROL=/dev/virtio-ports/ezil.operator' "$root/guest/agent.sh"
+t_check "the operator channel is a virtio port on the wire" grep -q 'virtserialport,chardev=op,name=ezil.operator' "$root/lib/qemu.sh"
 topwin_order() {
     awk '/insmod .*fki-ko\/fki\.ko/{fki=NR}
          /insmod \/opt\/ezil-poc\/topwin\/topwin\.ko/{topwin=NR}

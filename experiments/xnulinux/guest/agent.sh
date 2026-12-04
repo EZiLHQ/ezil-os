@@ -20,7 +20,12 @@
 set -uo pipefail
 
 CONSOLE=/dev/ttyAMA0
-CONTROL=/dev/ttyAMA1
+# The operator channel for `./poc boot` is a virtio-serial port, not a second
+# UART: the QEMU `virt` machine has exactly one PL011 (its device tree, dumped
+# with dumpdtb, carries pl011@9000000 and no other), so a second -serial goes
+# nowhere and /dev/ttyAMA1 never exists. The result channel is the precedent:
+# a named virtserialport on the same bus.
+CONTROL=/dev/virtio-ports/ezil.operator
 RESULT_PORT=/dev/virtio-ports/ezil.result
 REPO=/opt/xnulinux
 INPUTS=/opt/ezil-poc/inputs
