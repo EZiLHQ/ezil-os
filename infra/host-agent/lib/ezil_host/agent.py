@@ -386,6 +386,8 @@ class Agent:
                 return {"ok": False, "error": "desktop_restart_exhausted"}
             self.restart_request = True
             return {"ok": True, "state": "restart_scheduled"}
+        # `codeBrowser` never restarts a running desktop: the user's active session keeps going, and the
+        # tool (or its session verbs) takes effect at the desktop's next start.
         if desktop.read_ice_state(self.cfg) == "applied" and (not relay_config.get("ai") or desktop.ai_configured(self.cfg)):
             return {"ok": True, "state": "already_running"}
         self.restart_request = True
@@ -401,6 +403,13 @@ class Agent:
                 # profileEditor: this agent accepts ai.profileEditorToken (older agents refuse it);
                 # profileEditorConfigured: the current desktop spec carries that boot token.
                 "profileEditor": True, "profileEditorConfigured": desktop.ai_configured(self.cfg, "profileEditor"),
+                # codeBrowser: this agent accepts the optional `codeBrowser` key (older agents refuse it);
+                # codeBrowserConfigured: the current desktop spec turned Code's Browser tool on.
+                "codeBrowser": True, "codeBrowserConfigured": desktop.ai_configured(self.cfg, "codeBrowser"),
+                # codeBrowserSessions: it also accepts `codeBrowser.sessions` (an agent without this refuses it);
+                # codeBrowserSessionsConfigured: the current spec turned the session verbs on.
+                "codeBrowserSessions": True,
+                "codeBrowserSessionsConfigured": desktop.ai_configured(self.cfg, "codeBrowserSessions"),
                 "desktop": self._desktop_state(), "ice": desktop.read_ice_state(self.cfg),
                 "unit": self._desktop_unit(), "restartsExhausted": self._restarts_exhausted(now)}
         from . import pool

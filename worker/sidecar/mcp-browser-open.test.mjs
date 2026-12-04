@@ -1,6 +1,8 @@
+// CI runs this through the worker's `bun test`, whose node:test shim breaks a file loaded after another node:test file
+// ("test() inside another test()"); the sidecar itself ships on node, where `node --test` runs the same cases.
+const { test } = typeof Bun === 'undefined' ? await import('node:test') : await import('bun:test');
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import test from 'node:test';
 import { createSidecarServer } from './server.mjs';
 import {
     BROWSER_OPEN_PATH, CODE_BROWSER_OPEN_PATH, browserOpenOrigins, createMcpBrowserOpen,

@@ -125,9 +125,10 @@ def validate_desktop_config(c, now_ms):
     Worker's buildAwsDesktopConfig and neko's /api/relay rules: authenticated TURN in both
     sets, a TURN-only backend, an expiry more than 60 s and at most 30 min ahead, and two
     distinct 32-hex derived neko values (never the image's built-in neko/admin)."""
-    if not isinstance(c, dict) or set(c) not in ({"v", "expiresAt", "frontend", "backend", "neko"},
-                                               {"v", "expiresAt", "frontend", "backend", "neko", "ai"}) or c.get("v") != 1:
+    base = {"v", "expiresAt", "frontend", "backend", "neko"}
+    if not isinstance(c, dict) or not base <= set(c) <= base | {"ai", "codeBrowser"} or c.get("v") != 1:
         raise ValueError("ice_config_invalid")
+    code_browser = code_browser_config(c["codeBrowser"]) if "codeBrowser" in c else None
     exp = c["expiresAt"]
     if (not isinstance(exp, int) or isinstance(exp, bool) or exp <= now_ms + RELAY_MIN_AHEAD_MS
             or exp > now_ms + RELAY_MAX_AHEAD_MS + CLOCK_SKEW_MS):
@@ -148,8 +149,62 @@ def validate_desktop_config(c, now_ms):
             or not isinstance(ai["baseUrl"], str)
             or not re.fullmatch(r"https://aws-8443-guac-[a-z0-9]{1,16}-[a-z0-9]{1,16}-aws\.[a-z0-9.-]+/ai/v1", ai["baseUrl"])):
         raise ValueError("ice_config_invalid")
-    return {**({"ai": dict(ai)} if ai else {}), "v": 1, "expiresAt": exp, "frontend": _ice_set(c["frontend"], False),
+    return {**({"ai": dict(ai)} if ai else {}), **({"codeBrowser": code_browser} if code_browser else {}),
+            "v": 1, "expiresAt": exp, "frontend": _ice_set(c["frontend"], False),
             "backend": _ice_set(c["backend"], True), "neko": {"user": neko["user"], "admin": neko["admin"]}}
+
+
+# Code's in-desktop Browser tool (extensions/ezil-models code-mcp.ts -> the sidecar's loopback-only
+# /internal/code/browser/open-url, worker/sidecar/server.mjs). Cloudflare turns it on through the
+# Worker's container boot env (worker/src/index.ts browserOpenBootEnv); on AWS the only trusted
+# source is this pushed config, and only a host that advertises `codeBrowser` is ever sent the key.
+# It carries the finite origin list alone: the boot capability is minted inside the desktop
+# (start-neko.sh) and never leaves it. Stricter than the sidecar's browserOpenOrigins, which drops
+# the whole set on any bad entry: https on a DNS name with no port, or this desktop's own
+# http://127.0.0.1:<port> above 1023 that is not a reserved desktop port (mcp-browser-open.mjs).
+CODE_BROWSER_MAX_ORIGINS = 20
+# The joined list's bound: the sidecar's own 2,048-character URL limit, and room in the 16 KiB push (MAX_ICE_BODY).
+CODE_BROWSER_MAX_ORIGINS_CHARS = 2048
+CODE_BROWSER_RESERVED_PORTS = frozenset({3000, 3002, 4243, 8080, 8181, 8443, 9090, 9222, 9223})
+CODE_BROWSER_HTTPS_RE = re.compile(r"https://([a-z0-9-]+(?:\.[a-z0-9-]+)+)")
+CODE_BROWSER_LOOPBACK_RE = re.compile(r"http://127\.0\.0\.1:([1-9][0-9]{3,4})")
+# A last label the URL parser reads as a number (decimal or 0x hex): an IPv4 form it rewrites or refuses.
+CODE_BROWSER_NUMERIC_LABEL_RE = re.compile(r"[0-9]+|0x[0-9a-f]*")
+
+
+def code_browser_origin(value):
+    """True for one origin the sidecar would admit exactly as written (its own URL.origin)."""
+    if not isinstance(value, str):
+        return False
+    m = CODE_BROWSER_HTTPS_RE.fullmatch(value)
+    if m:
+        labels = m.group(1).split(".")
+        # Never a numeric last label or an `xn--` label (punycode the parser may refuse): either way the
+        # sidecar would drop the whole set.
+        return (len(m.group(1)) <= 253 and labels[-1] != "localhost"
+                and not CODE_BROWSER_NUMERIC_LABEL_RE.fullmatch(labels[-1]) and all(
+                    len(label) <= 63 and not label.startswith("-") and not label.endswith("-")
+                    and not label.startswith("xn--") for label in labels))
+    m = CODE_BROWSER_LOOPBACK_RE.fullmatch(value)
+    return bool(m) and 1024 <= int(m.group(1)) <= 65535 and int(m.group(1)) not in CODE_BROWSER_RESERVED_PORTS
+
+
+def code_browser_config(value):
+    """{"origins": [...]} normalized with the staging origin first, plus `"sessions": True` when the
+    Worker admitted this computer to the Browser session tools (launch, navigate, snapshot, click,
+    close: the sidecar's EZIL_CODE_BROWSER_SESSIONS); without it the tool is open-url only.
+    Anything else is ValueError('ice_config_invalid'). The Profile Builder's origin is always kept:
+    the sidecar reads both from the same env."""
+    if (not isinstance(value, dict) or set(value) not in ({"origins"}, {"origins", "sessions"})
+            or value.get("sessions", True) is not True or not isinstance(value["origins"], list)
+            or not 1 <= len(value["origins"]) <= CODE_BROWSER_MAX_ORIGINS
+            or not all(code_browser_origin(o) for o in value["origins"])
+            or len(set(value["origins"])) != len(value["origins"])):
+        raise ValueError("ice_config_invalid")
+    origins = [BROWSER_STAGE_ORIGIN] + [o for o in value["origins"] if o != BROWSER_STAGE_ORIGIN]
+    if len(origins) > CODE_BROWSER_MAX_ORIGINS or len(",".join(origins)) > CODE_BROWSER_MAX_ORIGINS_CHARS:
+        raise ValueError("ice_config_invalid")
+    return {"origins": origins, **({"sessions": True} if "sessions" in value else {})}
 
 
 def _run_file(cfg, name):
@@ -184,7 +239,7 @@ BROWSER_STAGE_APP_HOST = "os-staging.ezil.work"
 BROWSER_STAGE_ORIGIN = "https://universe-staging.ezil.work"
 BROWSER_CAPABILITY_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 BROWSER_ENV_OFF = {"EZIL_WORKER_BROWSER_MCP_TOKEN": "", "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": "",
-                   "EZIL_WORKER_BROWSER_CONTROL": ""}
+                   "EZIL_WORKER_BROWSER_CONTROL": "", "EZIL_CODE_BROWSER_MCP": "", "EZIL_CODE_BROWSER_SESSIONS": ""}
 
 
 def browser_stage_app(url):
@@ -197,8 +252,10 @@ def browser_stage_app(url):
         return False
 
 
-def browser_env(cfg, app_origin=None, staged=True):
-    """The sidecar env for this boot. Writes (or, off staging, removes) the edge's runDir copy."""
+def browser_env(cfg, app_origin=None, staged=True, code_browser=None):
+    """The sidecar env for this boot. Writes (or, off staging, removes) the edge's runDir copy.
+    code_browser: the validated pushed `codeBrowser` ({"origins": [...]}, staging origin first), or
+    None. Only a staged desktop on the staging app turns Code's in-desktop Browser tool on with it."""
     path = _run_file(cfg, BROWSER_CAPABILITY)
     if not staged or not browser_stage_app(app_origin or cfg.get("enrollUrl")):
         try:
@@ -209,7 +266,12 @@ def browser_env(cfg, app_origin=None, staged=True):
     token = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
     _write_private_atomic(path, token.encode())
     # No EZIL_WORKER_BROWSER_CONTROL: the generic read/navigate/click/type surface stays closed on AWS.
-    return {**BROWSER_ENV_OFF, "EZIL_WORKER_BROWSER_MCP_TOKEN": token, "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": BROWSER_STAGE_ORIGIN}
+    env = {**BROWSER_ENV_OFF, "EZIL_WORKER_BROWSER_MCP_TOKEN": token, "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": BROWSER_STAGE_ORIGIN}
+    if code_browser is not None:
+        env.update(EZIL_CODE_BROWSER_MCP="on", EZIL_BROWSER_TEST_ALLOWED_ORIGINS=",".join(code_browser["origins"]))
+        if code_browser.get("sessions") is True:
+            env["EZIL_CODE_BROWSER_SESSIONS"] = "on"
+    return env
 
 
 def read_browser_capability(cfg):
@@ -625,7 +687,10 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, 
                         "EZIL_EDITOR_BRIDGE_TOKEN": ai.get("editorToken", "") if ai else "",
                         "EZIL_PROFILE_EDITOR_BOOT_TOKEN": ai.get("profileEditorToken", "") if ai else ""})
     # Only a computer's own desktop: never a pool host's disposable warm desktop (no computerId).
-    env = set_env(env, browser_env(cfg, app_origin, staged=mode == "desktop" and "computerId" in lease))
+    code_browser = desktop_config.get("codeBrowser") if desktop_config is not None else None
+    env = set_env(env, browser_env(cfg, app_origin, staged=mode == "desktop" and "computerId" in lease,
+                                   code_browser=code_browser))
+    code_browser_on = "EZIL_CODE_BROWSER_MCP=on" in env     # set_env keeps exactly one entry per key
     args = (["/bin/bash", "-c", "DESKTOP_MODE=neko bash /usr/local/bin/start-desktop.sh"] if mode == "desktop"
             else ["/bin/sleep", "infinity"])
     dm = cfg.dataMount
@@ -689,7 +754,8 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, 
     os.makedirs(bundle, mode=0o700, exist_ok=True)
     _write_private_atomic(os.path.join(bundle, "config.json"), json.dumps(spec, indent=1).encode())
     _write_private_atomic(_run_file(cfg, AI_STATE), json.dumps(
-        {"configured": bool(ai), "profileEditor": bool(ai and ai.get("profileEditorToken"))}).encode())
+        {"configured": bool(ai), "profileEditor": bool(ai and ai.get("profileEditorToken")),
+         "codeBrowser": code_browser_on, "codeBrowserSessions": "EZIL_CODE_BROWSER_SESSIONS=on" in env}).encode())
     return bundle
 
 
