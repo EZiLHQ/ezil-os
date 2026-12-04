@@ -1,4 +1,7 @@
-import test from 'node:test';
+// CI runs this through the worker's `bun test`, whose node:test shim breaks a file loaded after another node:test file
+// ("test() inside another test()"); the sidecar itself ships on node, and CI also runs this file under `node --test`.
+const NODE = typeof Bun === 'undefined';
+const { test } = NODE ? await import('node:test') : await import('bun:test');
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
@@ -29,7 +32,9 @@ test('all DNS answers must be public and the actual selected peer is the checked
     assert.equal(publicWebUrl('https://www.example.org/docs#links').protocol, 'https:');
 });
 
-test('a private DNS destination is refused by the actual browser egress listener', async () => {
+// Node only: the raw absolute-form proxy request below is what Chrome sends, and Bun's http client rejects that form
+// before it leaves ("fetch() URL is invalid"). CI's worker job runs it under `node --test`.
+(NODE ? test : test.skip)('a private DNS destination is refused by the actual browser egress listener', async () => {
     const proxy = await createPublicWebProxy(host => publicWebPeer(host, async () => [{ address: '127.0.0.1', family: 4 }]));
     try {
         const { request } = await import('node:http');
@@ -372,7 +377,9 @@ test('refs belong to one handle; a click or GET submit navigates through the sam
     assert.deepEqual(await read(results.browserSessionId), { ok: false, error: 'browser_session_stale' });
 });
 
-const CHROME = process.env.EZIL_TEST_CHROMIUM;
+/** Real Chromium on node only: the image runs the sidecar with node, and Playwright's connectOverCDP never completes under Bun. */
+const CHROME = NODE && process.env.EZIL_TEST_CHROMIUM;
+const chromeTest = (name, options, fn) => CHROME ? test(name, options, fn) : test.skip(name, fn);
 async function openChrome (testFlags = []) {
     const { BrowserSurface } = await import('./browser.mjs');
     const profile = await mkdtemp(join(tmpdir(), 'ezil-public-web-'));
@@ -395,7 +402,7 @@ async function openChrome (testFlags = []) {
     } catch (error) { await close(); throw error; }
 }
 
-test('real Chromium retains an isolated public tab, follows redirects and reads only that tab across URLs', { skip: !CHROME }, async () => {
+chromeTest('real Chromium retains an isolated public tab, follows redirects and reads only that tab across URLs', {}, async () => {
     // Chrome's HTTPS-first mode blocks cleartext navigations to these synthetic origins. Only
     // this test's local HTTP responder serves them. The live public egress test uses stock Chrome.
     const { browser, surface, close } = await openChrome([
@@ -485,7 +492,7 @@ const FIXTURE_HOME = `<title>Home</title><h1>Visible Home</h1>
 <form action="/lookup"><input type="hidden" name="action" value="spoof"><input type="hidden" name="method" value="post">
   <input name="term" aria-label="Lookup term"></form>`;
 
-test('real Chromium lists only same-origin links and GET fields, then clicks, submits and captures in the isolated tab', { skip: !CHROME }, async () => {
+chromeTest('real Chromium lists only same-origin links and GET fields, then clicks, submits and captures in the isolated tab', {}, async () => {
     const { browser, surface, close } = await openChrome([
         '--unsafely-treat-insecure-origin-as-secure=http://first.example.org,http://second.example.org',
     ]);
@@ -600,8 +607,8 @@ test('real Chromium lists only same-origin links and GET fields, then clicks, su
     } finally { await close(); proxy.closeAllConnections(); proxy.close(); }
 });
 
-test('live public websites open in Chromium through pinned public egress and share the requested owner tab', {
-    skip: !CHROME || process.env.EZIL_TEST_PUBLIC_WEB !== '1',
+chromeTest('live public websites open in Chromium through pinned public egress and share the requested owner tab', {
+    skip: process.env.EZIL_TEST_PUBLIC_WEB !== '1',
 }, async () => {
     const { browser, surface, close } = await openChrome();
     try {
