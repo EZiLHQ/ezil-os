@@ -346,9 +346,10 @@ class Busy(unittest.TestCase):
     def test_a_refused_peer_never_takes_the_slot(self):
         state = {"ok": False}
         h = Harness(self, expected=lambda: own_namespaces() if state["ok"] else {"pid": (0, 0), "mnt": (0, 0)})
-        for _ in range(3):
+        for _ in range(300):
             with h.connect() as s:
                 self.assertEqual(frames(s), [(pc.ERROR, b"namespace")])
+        self.assertEqual(len(h.server.refusals), 256)
         state["ok"] = True
         with h.connect() as s:
             send(s, pc.OPEN, open_frame(AUTH))

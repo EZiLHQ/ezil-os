@@ -30,6 +30,7 @@ The server is bound to one PanelSession {computerId, generation, bootId, models,
 OPEN carries only argv: the guest cannot name a computer, generation, model set or env,
 and every OPEN is run against the server's own session.
 """
+import collections
 import json
 import os
 import socket
@@ -232,7 +233,8 @@ class PanelServer:
         self._listener = None
         self._thread = None
         self._stopping = False
-        self.refusals = []  # (code) per refused connection, for the host log and tests
+        # Recent refusal codes for the host log and tests; bounded, as the guest can loop connect().
+        self.refusals = collections.deque(maxlen=256)
 
     # ── lifecycle ──────────────────────────────────────────────────────────────
     def start(self):
