@@ -280,6 +280,14 @@ interface Env extends SandboxEnv {
   SANDBOX_RESTART?: string;
 
   /**
+   * The managed Claude Code panel's owner-intent route (`POST /sandbox/:name/panel-intent`,
+   * `./aws-panel-intent.ts`): comma-separated `claude-*` models the panel may run as its
+   * foreground and small model. Off (404) unless both lists are set and valid.
+   */
+  PANEL_INTENT_FOREGROUND_MODELS?: string;
+  PANEL_INTENT_SMALL_MODELS?: string;
+
+  /**
    * Non-secret kill-switch for the browser-sidecar control route
    * (`POST /sandbox/:name/browser/:verb`, see `handleBrowserSidecar` /
    * `./browser-sidecar.ts`). Enabled by default (HMAC-gated, closed verb
@@ -8801,6 +8809,20 @@ const worker = {
       const computerId = claims?.provider === 'cloudflare' && deriveSandboxId(claims.userId, claims.computerId) === sandboxName
         ? claims.computerId : undefined;
       return handleRestart(env, url, sandboxName, url.searchParams.get('desktopMode') ?? undefined, computerId, profileEditorBinding(claims, sandboxName));
+    }
+
+    const panelIntentMatch = path.match(/^\/sandbox\/([^/]+)\/panel-intent$/);
+    if (method === 'POST' && panelIntentMatch) {
+      // The managed Claude Code panel's owner intent, AWS computers only (./aws-panel-intent.ts).
+      const { handleAwsPanelIntent, panelIntentPolicyFromEnv } = await import('./aws-panel-intent');
+      const policy = panelIntentPolicyFromEnv(env);
+      if (!policy) return json({ ok: false, error: 'panel_intent_disabled' }, 404);
+      const unauthorized = await authorizeSignedControlRequest(request, env, url);
+      if (unauthorized) return unauthorized;
+      const aws = await awsControlTarget(env, request, decodeURIComponent(panelIntentMatch[1]), 'panel_intent');
+      if (aws instanceof Response) return aws;
+      if (!aws) return json({ ok: false, error: 'panel_intent_unsupported' }, 404);
+      return handleAwsPanelIntent(request, aws, resolvePreviewSecrets(env), (input, init) => fetch(input, init), policy);
     }
 
     if (method === 'POST' && path.startsWith('/project-files/')) {

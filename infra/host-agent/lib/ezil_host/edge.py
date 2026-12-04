@@ -20,6 +20,8 @@ Routing is by the signed path only:
                                        (export.py's state and staged chunks), never the agent.
   POST /__ezil/control/profile-browser/<sha256(body)> -> the desktop sidecar's one fixed private
                                        route, with this boot's capability (staging hosts only).
+  POST /__ezil/control/panel-intent/<sha256(body)> -> the managed panel's owner intent, verified
+                                       for this host and stored in runDir (panel_intent_store.py).
 Anything else is 404.
 
 One request per connection (the upstream gets `Connection: close`), so a second request on
@@ -51,6 +53,7 @@ from . import agent as agentmod
 from . import desktop
 from . import export
 from . import fsops
+from . import panel_intent_store
 from . import standalone_git
 from .fsops import Refused
 
@@ -99,6 +102,10 @@ BROWSER_SIDECAR_PATH = "/internal/mcp-browser-observe"
 MAX_BROWSER_BODY = 4096
 # A public page projection stays under 16 KiB; only a public tab capture (one masked JPEG) needs up to 96 KiB.
 MAX_BROWSER_RESPONSE = 98304
+# The managed panel's owner intent (worker/src/aws-panel-intent.ts): the body {"v":1,"intent":…,"mac":…} is not
+# covered by the path-only gw1 signature, so its sha256 is in the signed path and the body must hash to it.
+PANEL_INTENT_RE = re.compile(r"^/__ezil/control/panel-intent/([0-9a-f]{64})$")
+PANEL_INTENT_CL_RE = re.compile(r"[1-9][0-9]{0,3}")
 BROWSER_TIMEOUT = 9
 
 STREAM_BLOCK = 65536
@@ -393,8 +400,10 @@ def _pipe(a, b, stop):
 
 
 class Edge:
-    def __init__(self, cfg, lease, key, sequencer=None, clock=time.time, log=lambda m: print(m, flush=True)):
+    def __init__(self, cfg, lease, key, sequencer=None, clock=time.time, log=lambda m: print(m, flush=True),
+                 boot_id=panel_intent_store.current_boot_id):
         self.cfg, self.lease, self.key, self.clock, self.log = cfg, lease, key, clock, log
+        self.boot_id = boot_id
         self.seq = sequencer or Sequencer(cfg, lease, key, clock, log)
         self.upstream_host = cfg.get("edgeUpstreamHost") or desktop.CT_IP
         self.ports = tuple(int(p) for p in (cfg.get("edgePorts") or PORTS))
@@ -467,6 +476,10 @@ class Edge:
         m = ICE_RE.match(path)
         if m:
             self._ice(client, head, m.group(1), query)
+            return
+        m = PANEL_INTENT_RE.fullmatch(path)
+        if m:
+            self._panel_intent(client, head, m.group(1), query)
             return
         if path == DESKTOP_STATUS_PATH:
             self._desktop_status(client, head, query)
@@ -546,6 +559,39 @@ class Edge:
             _reply(client, 400, {"ok": False, "error": "ice_config_invalid"})
             return
         self._agent(client, "ice", config=config)
+
+    def _panel_intent(self, client, head, digest, query):
+        """POST /__ezil/control/panel-intent/<sha256>: exactly Content-Length bytes (1..4096, no
+        chunking), hashed BEFORE parsing and compared with the signed digest, then verified as a
+        `pi1` owner intent for THIS host's computer, generation, lease epoch and boot under this
+        epoch's control key, and stored atomically in runDir (panel_intent_store.deliver).
+        Answers 200 {"ok": true, "state": stored|unchanged, "operationId", "notAfter"}; a refused
+        intent is 409 with the verifier's code. The MAC is never logged or echoed."""
+        cl, te = head.get("content-length"), head.get("transfer-encoding")
+        if head.method != "POST" or query:
+            _reply(client, 404, {"ok": False, "error": "not_found"})
+            return
+        if te or len(cl) != 1 or not PANEL_INTENT_CL_RE.fullmatch(cl[0]) or int(cl[0]) > panel_intent_store.MAX_BODY:
+            _reply(client, 400, {"ok": False, "error": "panel_intent_body_invalid"})
+            return
+        try:
+            body, _ = _recv_exact(client, int(cl[0]), head.rest)
+        except (ValueError, OSError):
+            _reply(client, 400, {"ok": False, "error": "panel_intent_body_invalid"})
+            return
+        if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
+            _reply(client, 400, {"ok": False, "error": "panel_intent_digest_mismatch"})
+            return
+        try:
+            binding = {**self.binding, "bootId": self.boot_id()}
+            stored = panel_intent_store.deliver(self.cfg.runDir, self.key, binding, body, int(self.clock() * 1000))
+        except Refused as e:
+            _reply(client, 409, {"ok": False, "error": e.code})
+            return
+        except (OSError, ValueError):
+            _reply(client, 503, {"ok": False, "error": "panel_intent_unavailable"})
+            return
+        _reply(client, 200, {"ok": True, **stored})
 
     # ------------------------------------------------------------ per-tab Code folder continuity
     def _folder(self, client, head, digest, query):
