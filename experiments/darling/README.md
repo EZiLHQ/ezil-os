@@ -23,15 +23,21 @@ Darling's release `v0.1.20260608`; nothing Apple's is downloaded.
 | Image builds | `./poc build` | 1.6 GiB, ~50 s | 21 upstream debs, sha256-pinned |
 | Prefix assembles | (any run) | ~6 s | 402 MiB system image copied |
 | Mach-O binaries run | `./poc smoke` | pass, 5.9 s | `uname -s` → `Darwin`, `sw_vers` → `macOS 11.7.4`, `BuildVersion: Darling` |
-| A Cocoa window draws | `./poc gui` | pass | X window `"EZiL Darling PoC" 480x342`, capture `1280x800`, 3 colours |
+| A Cocoa window draws | `./poc gui` | pass | X window `"EZiL Darling PoC" 480x342` with a coloured content view and an `NSTextField` rendering its string; capture `1280x800`, 156 colours |
 
 `./poc smoke` also shows the boundary: inside the prefix `/usr/bin/uname` is
 Darling's Darwin `uname`, while `/Volumes/SystemRoot/bin/uname` is the Linux one
 underneath. That escape hatch is how a GUI process reaches host files here.
 
 The GUI stage cross-builds [`gui/hello.m`](gui/hello.m) on the host and runs it under
-`darlingserver`. It is a real `NSApplication` + `NSWindow` through AppKit, so the
-window in `root.png` is drawn by Darling's AppKit, not by a stub. AppKit talks X11,
+`darlingserver`. It is a real `NSApplication` + `NSWindow` + `NSTextField` through
+AppKit, so the window is drawn by Darling's AppKit, not by a stub — including the
+text, which means CoreText and the control drawing path work:
+
+![the captured window](gui/window.png)
+
+*`gui/window.png`, captured by `./poc gui` on the host above. The title bar is blank
+because there is no window manager on the bare Xvfb display to draw its text.* AppKit talks X11,
 which is exactly the surface `worker/` already streams through Xvfb → x11vnc →
 Guacamole (see [`worker/README.md`](../../worker/README.md)).
 
@@ -87,9 +93,9 @@ single-colour capture and without a toolchain. No daemon, image, or Mac needed.
   exists blocks until killed. Every stage therefore runs in a fresh container, which
   is also how a per-workspace worker would use it, but a long-lived container needs
   the upstream fix.
-- **AppKit is upstream's "basic, experimental" path.** The sample window renders as
-  a title bar and an empty content view; text and controls were not exercised here.
-  Nothing in this PoC tests how a real app's UI behaves.
+- **AppKit is upstream's "basic, experimental" path.** A window, a coloured content
+  view and a text field do render; nothing here tests menus, tables, scrolling or a
+  real app's UI, and upstream says most GUI applications will not run yet.
 - **Metal is not on this path.** Darling's Metal backend targets Vulkan; nothing in
   this PoC tests it, and the CPU-rendered window is the only rendering measured.
 
