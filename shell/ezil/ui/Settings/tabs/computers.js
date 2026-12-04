@@ -354,6 +354,14 @@ let moveNotice = null;
 let moveBusy = false;
 let moveSummaryReads = 0;
 const MOVE_SUMMARY_READS = 6;
+// The computer update (GET/POST /api/shell/computer-update): the server's last answer for the main computer and the
+// activation it was read in (`updateGen`, like `progressGen`), the one update flow in flight (`{confirmed}`, set on the
+// click so a double click does nothing), and the 5 s watch while the server says `updating` (one at a time).
+let update = null;
+let updateGen = -1;
+let updateSeq = 0;
+let updateBusy = null;
+let updateWatch = null;
 const seenInFlight = new Set(); // transition ids this page saw in flight, so "Done" is never a stale record
 const dismissed = new Set();
 const barFloor = new Map();     // transition id → the highest ratio shown, so the bar never moves back
@@ -452,7 +460,8 @@ export function monthLeft (period) {
  * pending click). Pure, so the states are unit-tested without a DOM.
  * `usage` is `billing.usage` (read only under the hold, for the hours left); `now` dates the deadline.
  */
-export function computerModel ({ computer, data = null, prog = null, pending = null, refusedSizes = new Set(), streaming = false, stopping = false, usage = null, now = Date.now(), deadlineStale = false }) {
+export function computerModel ({ computer, data = null, prog = null, pending = null, refusedSizes = new Set(), streaming = false, stopping = false, usage = null, now = Date.now(), deadlineStale = false,
+    update = null, updateFlow = null }) {
     // Round 4 (STANDING-CONTRACT): the standing decides what opens; an unknown or missing one keeps the
     // plan-only model. The plan block may still describe a past_due paid subscription after grace.
     const standing = standingOf(data);
@@ -485,6 +494,9 @@ export function computerModel ({ computer, data = null, prog = null, pending = n
     const blocked = progOutcome ? (progOutcome === 'failed_needs_operator' && progMove.openBlocked === true)
         : (reverse?.stage === 'failed_needs_operator' && reverse.openBlocked === true);
     const moving = ! blocked && ! progOutcome && (prog?.operation === 'moving' || (reverse !== null && MOVE_IN_FLIGHT.has(reverse.stage)));
+    // The update: the server's answer for this computer only. Another tab's update is as busy as this tab's own flow.
+    const upd = update?.computerId === computer?.id ? update : null;
+    const updating = upd?.state === 'updating';
     let chip = null;
     // §6.4: the move's chip wins over every chip but the user's own Stop in progress.
     if ( (moving || blocked) && stopping ) chip = { state: 'stopping', text: 'Stopping…' };
@@ -494,6 +506,8 @@ export function computerModel ({ computer, data = null, prog = null, pending = n
     else if ( flying ) chip = { state: 'switching', text: 'Restarting…' };
     // D6: the chip says Stopping… the moment the user confirms, not when the server first reports it.
     else if ( stopping ) chip = { state: 'stopping', text: 'Stopping…' };
+    // From the confirm on (after its stop, for a running computer) until the server stops saying `updating`.
+    else if ( updating || updateFlow?.confirmed ) chip = { state: 'updating', text: 'Updating…' };
     else if ( prog?.needsOperator || t?.phase === 'failed' ) chip = { state: 'attention', text: 'Needs attention' };
     else if ( running ) chip = { state: 'running', text: 'Running' };
     else if ( prog?.operation === 'opening' ) chip = { state: 'starting', text: 'Starting…' };
@@ -536,8 +550,8 @@ export function computerModel ({ computer, data = null, prog = null, pending = n
         moveOnOpen: data?.computer?.moveOnOpen === true && ! heldClosed,
         // Round 6 (R1-11): one provider string everywhere, "AWS (India)" (never a city or a region code).
         provider: data ? free && ! held ? 'Cloudflare' : 'AWS (India)' : null, chip, current, nextStart, switching,
-        running, stopped, cards, done, failed, disk, sessionEnds, holdLine,
-        busy: !! (switching || flying || stopping || prog?.operation === 'opening' || prog?.operation === 'stopping' || moving || blocked) };
+        running, stopped, cards, done, failed, disk, sessionEnds, holdLine, update: upd, updating, updateFlow,
+        busy: !! (switching || flying || stopping || prog?.operation === 'opening' || prog?.operation === 'stopping' || moving || blocked || updating || updateFlow) };
 }
 
 // ── Phase B: the reverse move (AWS → Cloudflare), contract §6.1-§6.4 ─────────
@@ -795,6 +809,74 @@ function sessionEndsHtml (model) {
     return `<p class="ezil-settings-muted" data-role="session-ends">This session ends at <time datetime="${html_encode(model.sessionEnds)}">${html_encode(at)}</time>. Your files are kept; open it again to start a new session.</p>`;
 }
 
+// ── The computer update (GET/POST /api/shell/computer-update) ────────────────
+// The server owns whether an update exists and how far it is; this tab offers it, confirms it (stopping a running
+// computer first, as Stop does), and shows the server's stage. An answer that is not a 200 with the contract's shape is
+// unknown: nothing new is shown, and the tab works as before.
+const UPDATE_STATES = new Set(['up_to_date', 'available', 'updating', 'unavailable', 'failed']);
+const UPDATE_PROVIDERS = new Set(['aws-ec2', 'cloudflare']);
+/** The server's stages in plain words, with the percent each reports (used when an answer carries no percent). */
+const UPDATE_STAGES = {
+    saving_files: { text: 'Saving your files', percent: 20 },
+    starting_computer: { text: 'Starting the updated computer', percent: 40 },
+    checking_computer: { text: 'Checking the computer', percent: 60 },
+    opening_code: { text: 'Almost ready', percent: 80 },
+};
+/** Why an update can't run here, by the server's reason; an unknown reason shows nothing. */
+export const UPDATE_UNAVAILABLE_COPY = {
+    cloudflare_current_on_start: 'Your computer gets the latest version each time it starts.',
+    update_not_offered: "An update isn't available for this computer yet. It keeps working on its current version.",
+    plan_not_eligible: 'Updating needs an active Standard or Premium plan.',
+    computer_busy: 'Your computer is busy. Try updating again in a moment.',
+    operator_required: 'This update needs help from EZiL. Send feedback from Settings.',
+    update_unsupported: "This computer can't be updated automatically yet. It keeps working on its current version.",
+};
+/** A pre-stop check answering up_to_date: the click gets an answer, never silence. */
+const UPDATE_CURRENT_COPY = 'Your computer is already on the latest version.';
+export const UPDATE_DONE_COPY = 'Updated. Your computer is on the latest version.';
+const UPDATE_FAILED_COPY = "We couldn't finish updating your computer. Your files stay on your disk.";
+const UPDATE_ASK_FAILED_COPY = "We couldn't start the update. Try again in a moment.";
+/** The update watch: one read every 5 s while the server says `updating`, at most this many (15 minutes). */
+const UPDATE_WATCH_POLLS = 180;
+
+/** The update answer for `computerId` (the contract's shape, checked field by field), or null when it is anything else. */
+export function updateOf (data, computerId) {
+    if ( ! data || typeof data !== 'object' || data.ok !== true || ! computerId || data.computerId !== computerId ) return null;
+    if ( ! UPDATE_PROVIDERS.has(data.provider) || ! UPDATE_STATES.has(data.state) || typeof data.restartRequired !== 'boolean' ) return null;
+    const reason = data.reason ?? null, percent = data.percent ?? null, stage = data.stage ?? null;
+    if ( reason !== null && typeof reason !== 'string' ) return null;
+    if ( percent !== null && ! (Number.isFinite(percent) && percent >= 0 && percent <= 100) ) return null;
+    if ( stage !== null && ! Object.hasOwn(UPDATE_STAGES, stage) ) return null;
+    return { computerId, provider: data.provider, state: data.state, restartRequired: data.restartRequired, reason, percent, stage };
+}
+
+/** An update in progress: its step in words and its percent (null: no position on the bar). */
+export function updateView (upd) {
+    const stage = Object.hasOwn(UPDATE_STAGES, upd?.stage ?? '') ? UPDATE_STAGES[upd.stage] : null;
+    const percent = Number.isFinite(upd?.percent) ? Math.round(upd.percent) : stage?.percent ?? null;
+    return { text: stage?.text ?? 'Starting the update', percent };
+}
+
+/** The update's card: progress while it runs, Try again when it failed, one quiet line when it can't run here. */
+function updateHtml (model) {
+    const upd = model.update;
+    if ( upd?.state === 'updating' ) {
+        const view = updateView(upd);
+        return `<div class="ezil-computer-switch" data-role="update-progress" role="status" aria-live="polite">
+            <p><strong>Updating your computer</strong></p>
+            <p data-role="update-step">${html_encode(view.text)}</p>
+            <div class="ezil-computer-bar" role="progressbar" aria-label="Update progress" aria-valuemin="0" aria-valuemax="100"${view.percent === null ? '' : ` aria-valuenow="${view.percent}"`}><span style="width:${view.percent ?? 0}%"></span></div>
+            <p class="ezil-settings-muted">This usually takes a few minutes. Your files stay on your disk.</p></div>`;
+    }
+    if ( upd?.state === 'failed' ) {
+        return `<div class="ezil-computer-switch is-failed" data-role="update-failed" role="alert"><p>${html_encode(UPDATE_FAILED_COPY)}</p>
+            <div class="ezil-settings-row-actions"><button type="button" class="ezil-settings-btn" data-action="update-retry"${model.busy || stopBusy || busyId ? ' disabled' : ''}>Try again</button>
+            ${feedback_enabled() ? `<button type="button" class="ezil-settings-btn" data-action="update-feedback" data-code="${html_encode(upd.reason ?? 'update_failed')}">Send feedback</button>` : ''}</div></div>`;
+    }
+    const why = upd?.state === 'unavailable' && Object.hasOwn(UPDATE_UNAVAILABLE_COPY, upd.reason ?? '') ? UPDATE_UNAVAILABLE_COPY[upd.reason] : '';
+    return why ? `<p class="ezil-settings-muted" data-role="update-unavailable">${html_encode(why)}</p>` : '';
+}
+
 /**
  * The switch's steps from server milestones only. Step 2 says whether a ready
  * machine was found: a switch's expected time is the 60 s stop plus the warm
@@ -966,6 +1048,8 @@ export function computerHtml (model, prog = progress, older = []) {
     // Phase B (§6.4): while a move is in flight, or its row blocks opens, the move card is the body: no Open desktop,
     // Stop or Start now, no transition, files-held, hold or session line; Delete is refused, so it is disabled.
     const moveOnly = model.moving || model.blocked;
+    // The update: offered only when the server says one is available (secondary: D6 keeps Open desktop the one primary).
+    const updatable = model.update?.state === 'available' && ! model.heldClosed && ! moveOnly;
     return `<section class="ezil-computer" data-role="your-computer" data-id="${html_encode(computer.id)}">
         <header class="ezil-computer-header" data-role="computer-header">
             <div class="ezil-computer-identity"><h3>Your computer</h3>
@@ -975,9 +1059,11 @@ export function computerHtml (model, prog = progress, older = []) {
                 ${summaryLine ? `<p class="ezil-computer-summary" data-role="computer-summary">${html_encode(summaryLine)}</p>` : ''}</div>
             <div class="ezil-settings-row-actions" data-role="computer-actions">
                 ${model.heldClosed || moveOnly ? '' : `<button type="button" class="ezil-settings-btn ezil-settings-btn-primary" data-action="open"${model.busy || busyId ? ' disabled' : ''}>Open desktop</button>`}
+                ${updatable ? `<button type="button" class="ezil-settings-btn" data-action="update"${model.busy || stopBusy || busyId || moveBusy ? ' disabled' : ''}>${model.updateFlow?.confirmed ? 'Updating…' : 'Update'}</button>` : ''}
                 ${stoppable || stopBusy ? `<button type="button" class="ezil-settings-btn" data-action="stop"${stopBusy ? ' disabled' : ''}>${stopBusy ? 'Stopping…' : 'Stop'}</button>` : ''}</div>
         </header>
         ${moveOnly ? '' : statusHtml(model, prog)}
+        ${moveOnly ? '' : updateHtml(model)}
         ${model.switching && ! moveOnly ? '' : moveHtml(model)}
         ${moveOnly ? '' : standingHtml(model)}
         ${moveOnly ? '' : offerHtml(model)}
@@ -1016,7 +1102,9 @@ function webModel () {
     return computerModel({ computer, data: summary, prog,
         pending: pendingSwitch?.computerId === computer.id ? pendingSwitch : null,
         refusedSizes: unavailable, streaming: desktopStreams(computer.id) === true, stopping: stopBusy, deadlineStale,
-        usage: usage?.session?.computerId == null || usage.session.computerId === computer.id ? usage : null });
+        usage: usage?.session?.computerId == null || usage.session.computerId === computer.id ? usage : null,
+        // Like `progress`: only an answer read during this activation is painted.
+        update: updateGen === generation ? update : null, updateFlow: updateBusy });
 }
 
 function renderWeb ($list) {
@@ -1089,6 +1177,35 @@ async function readUsage () {
     usage = res?.ok && res.data?.enabled === true && res.data.period?.unit === 'standard_seconds' ? res.data : null;
 }
 
+/**
+ * One `GET /api/shell/computer-update` (read only) or `POST` (start, or join the server's running job: idempotent).
+ * Resolves the checked answer (`updateOf`), or null for anything else (not a 200, a network error, another shape).
+ */
+async function updateRequest (computerId, method = 'GET') {
+    try {
+        const res = method === 'POST'
+            ? await fetch('/api/shell/computer-update', { method: 'POST', credentials: 'same-origin',
+                headers: { 'content-type': 'application/json' }, body: JSON.stringify({ computerId }) })
+            : await fetch(`/api/shell/computer-update?computerId=${encodeURIComponent(computerId)}`, { credentials: 'same-origin' });
+        if ( res?.status !== 200 ) return null;
+        return updateOf(await res.json(), computerId);
+    } catch { return null; }
+}
+
+/**
+ * The main computer's update status, for this activation. `keep`: a failed read keeps the last answer (the watch and
+ * the lifecycle re-read), so a dropped poll never takes the progress card away.
+ */
+async function readUpdate ({ keep = false } = {}) {
+    const seq = ++updateSeq;
+    const mine = generation;
+    const computer = mainComputer();
+    if ( ! computer || isNative() ) { if ( ! keep ) update = null; return; }
+    const answer = await updateRequest(computer.id);
+    if ( seq !== updateSeq || mine !== generation ) return; // a newer read (or a POST's answer) wins
+    if ( answer || ! keep ) { update = answer; updateGen = mine; }
+}
+
 async function refreshProgress ($win) {
     // A closed window (a Stop that answered after Settings closed) neither reads into nor
     // repaints the window open now; that window reads on its own activation and poll.
@@ -1126,6 +1243,9 @@ async function refreshProgress ($win) {
         if ( (step.summary || step.usage) && ! editingId ) render($win);
         if ( step.summary ) await readSummary();
         if ( step.usage ) await readUsage();
+        // The update's `restartRequired` follows the lifecycle: a computer that started or stopped since the last poll
+        // re-reads it (an update flow in flight reads its own answers).
+        if ( sawRunning !== null && sawRunning !== runningNow && ! updateBusy ) await readUpdate({ keep: true });
         if ( mine !== generation ) return;
         sawRunning = runningNow;
         // Phase B (§6.4): a move started from an open in another window (or one that just ended) is in
@@ -1186,6 +1306,21 @@ export function confirmCopy (kind, { target = null, current = null, data = summa
             ...(to !== from && ! paidComputeUnmetered(data) ? [`At this size, an hour of use counts as ${to} hour${to === 1 ? '' : 's'} of your monthly time.`] : []),
         ] };
     }
+    // The update: a running computer stops first (one confirmation for both), a stopped one just starts updated.
+    if ( kind === 'update' ) {
+        return { title: 'Restart and update?', confirmLabel: 'Restart and update', busyLabel: 'Updating…', lines: [
+            'Your computer stops, installs the latest version, and starts again. Open apps close; save your work first.',
+            'Your files stay on your disk.',
+            'This usually takes a few minutes.',
+        ] };
+    }
+    if ( kind === 'update-stopped' ) {
+        return { title: 'Update your computer?', confirmLabel: 'Update', busyLabel: 'Updating…', lines: [
+            'Your computer installs the latest version, then starts.',
+            'Your files stay on your disk.',
+            'This usually takes a few minutes.',
+        ] };
+    }
     return { title: 'Stop your computer?', confirmLabel: 'Stop', busyLabel: 'Stopping…', lines: [
         'Open apps close; save your work first.',
         'Your files stay on your disk.',
@@ -1220,13 +1355,13 @@ async function confirmAction ($win, kind, args, onConfirm) {
  */
 export async function requestSwitch ($win, target, { confirm = true } = {}) {
     const computer = mainComputer();
-    if ( ! computer || pendingSwitch || inFlight(progress) || stopBusy ) return;
+    if ( ! computer || pendingSwitch || inFlight(progress) || stopBusy || updateBusy ) return;
     const model = webModel();
     // Back to <previous> after a failure targets the current size on purpose: it reverts the choice.
     if ( ! model || target === model.current && ! model.nextStart && ! model.failed ) return;
     const restarts = model.running || progress?.lifecycleState === 'RUNNING';
     const run = async () => {
-        if ( pendingSwitch || inFlight(progress) || stopBusy ) return;
+        if ( pendingSwitch || inFlight(progress) || stopBusy || updateBusy ) return;
         pendingSwitch = { computerId: computer.id, current: model.current, target };
         notice = null;
         unavailable.delete(target);
@@ -1267,17 +1402,25 @@ export async function requestSwitch ($win, target, { confirm = true } = {}) {
  */
 async function handleStop ($win) {
     const computer = mainComputer();
-    if ( ! computer || stopBusy || pendingSwitch || inFlight(progress) ) return 'declined';
+    if ( ! computer || stopBusy || pendingSwitch || inFlight(progress) || updateBusy ) return 'declined';
     // The chip flips to Stopping… as the user confirms; the stop itself (≈ 40 s) runs after the sheet closes.
     let confirmed = false;
     await confirmAction($win, 'stop', { data: summary }, () => {
-        if ( stopBusy || pendingSwitch || inFlight(progress) ) return;
+        if ( stopBusy || pendingSwitch || inFlight(progress) || updateBusy ) return;
         confirmed = true;
         stopBusy = true;
         notice = null;
         render($win);
     });
     if ( ! confirmed ) return 'declined';
+    return await stopNow($win, computer) === 'moving' ? 'moving' : 'asked';
+}
+
+/**
+ * The stop itself, once a confirmation (Stop's, or Update's "Restart and update") has set `stopBusy`. Resolves
+ * 'moving' (as `handleStop`), 'unconfirmed' (the stop's answer was not a success; its notice says so) or 'asked'.
+ */
+async function stopNow ($win, computer) {
     let met = 'asked';
     // Hotfix r5 review: from the confirm on, no hover over the Browser dock icon may warm (= start)
     // it again — set BEFORE the windows close, so a warm begun meanwhile cannot slip past the cancel.
@@ -1296,7 +1439,10 @@ async function handleStop ($win) {
         if ( data?.outcome === 'computer_moving' || data?.outcome === 'computer_move_needs_attention' ) {
             met = 'moving';
             await readSummary();
-        } else if ( ! res?.ok || data?.ok === false ) notice = { text: "We couldn't confirm the stop. Try again in a moment.", tone: 'error' };
+        } else if ( ! res?.ok || data?.ok === false ) {
+            met = 'unconfirmed';
+            notice = { text: "We couldn't confirm the stop. Try again in a moment.", tone: 'error' };
+        }
     } finally {
         stopBusy = false;
     }
@@ -1318,7 +1464,7 @@ async function postMove (computerId, kind) {
  */
 export async function requestMove ($win, kind = 'start') {
     const computer = mainComputer();
-    if ( ! computer || moveBusy ) return null;
+    if ( ! computer || moveBusy || updateBusy ) return null;
     moveBusy = true;
     moveNotice = null;
     render($win);
@@ -1359,6 +1505,124 @@ async function stopAndMove ($win) {
     }
     if ( ! $win.get(0)?.isConnected || mine !== generation ) return;
     await requestMove($win, 'start');
+}
+
+/**
+ * [Update] (`confirm`) and the failed card's Try again (no confirmation). One flow at a time: `updateBusy` is set on
+ * the click, before the sheet, so a double click does nothing.
+ *   1. a running computer (`restartRequired`): one confirmation ("Restart and update"), then a fresh POST, the
+ *      server's pre-stop check (no side effect while it runs; a rendered GET is not authority to stop). Only
+ *      `available` + `restartRequired` stops it — the tab's own stop without a second confirmation — then watch until
+ *      it is `stopped` (the stop budget), then POST again (the server revalidates and starts). Any other answer, a
+ *      network error or another shape stops nothing and is shown instead;
+ *   2. a stopped computer: its confirmation asks, the primary disabled until the server answers;
+ *   3. a closed window, or the tab going away, asks nothing more (as `stopAndMove`).
+ */
+export async function requestUpdate ($win, { confirm = true } = {}) {
+    const computer = mainComputer();
+    const model = webModel();
+    if ( ! computer || ! model || updateBusy || stopBusy || pendingSwitch || inFlight(progress) || moveBusy || busyId ) return;
+    const flow = { confirmed: ! confirm };
+    updateBusy = flow;
+    const mine = generation;
+    const live = () => $win.get(0)?.isConnected && mine === generation && updateBusy === flow;
+    // A computer this activation sees stopped needs no restart, whatever an older read said.
+    const restart = model.update?.restartRequired === true && ! model.stopped;
+    if ( ! confirm ) notice = null;
+    render($win);
+    try {
+        if ( ! confirm ) await postUpdate($win, computer);
+        else if ( restart ) {
+            await confirmAction($win, 'update', { data: summary }, async () => {
+                if ( stopBusy || pendingSwitch || inFlight(progress) || ! live() ) return;
+                notice = null;
+                // The pre-stop check, with the sheet's primary disabled until it answers.
+                const fresh = await askUpdate($win, computer);
+                if ( ! live() ) return;
+                if ( fresh?.state !== 'available' || fresh.restartRequired !== true ) {
+                    if ( fresh?.state === 'updating' ) void watchUpdate($win);
+                    if ( fresh?.state === 'up_to_date' ) notice = { text: UPDATE_CURRENT_COPY, tone: 'status' };
+                    return;
+                }
+                flow.confirmed = true;
+                stopBusy = true;
+                render($win);
+            });
+            if ( ! flow.confirmed ) return;
+            // A stop that met a move (the move's card shows) or was not confirmed (its notice shows) asks nothing.
+            if ( await stopNow($win, computer) !== 'asked' ) return;
+            for ( let polls = 0; polls < STOP_WATCH_POLLS; polls++ ) {
+                if ( ! live() ) return;
+                if ( progress?.stage === 'stopped' ) break;
+                await new Promise(resolve => setTimeout(resolve, 5000));
+                if ( ! live() ) return;
+                await refreshProgress($win);
+            }
+            if ( ! live() ) return;
+            await postUpdate($win, computer);
+        } else {
+            await confirmAction($win, 'update-stopped', { data: summary }, async () => {
+                if ( stopBusy || pendingSwitch || inFlight(progress) || ! live() ) return;
+                flow.confirmed = true;
+                notice = null;
+                render($win);
+                await postUpdate($win, computer);
+            });
+        }
+    } finally {
+        if ( updateBusy === flow ) updateBusy = null;
+        if ( $win.get(0)?.isConnected && mine === generation ) render($win);
+    }
+}
+
+/**
+ * `POST /api/shell/computer-update` once, kept as the tab's answer (no answer: the "couldn't start" notice). Resolves
+ * the checked answer, null for none, or undefined when the window closed or the tab went away meanwhile.
+ */
+async function askUpdate ($win, computer) {
+    const mine = generation;
+    const answer = await updateRequest(computer.id, 'POST');
+    if ( ! $win.get(0)?.isConnected || mine !== generation ) return undefined;
+    updateSeq++; // a read that left before this answer never overwrites it
+    if ( answer ) { update = answer; updateGen = mine; } else notice = { text: UPDATE_ASK_FAILED_COPY, tone: 'error' };
+    return answer;
+}
+
+/** The update's own POST, shown at once: `updating` starts the watch. */
+async function postUpdate ($win, computer) {
+    const answer = await askUpdate($win, computer);
+    if ( answer === undefined ) return;
+    render($win);
+    if ( answer?.state === 'updating' ) void watchUpdate($win);
+}
+
+/**
+ * While the server says `updating`: read it every 5 s (at most UPDATE_WATCH_POLLS), for this activation only. The
+ * watch saw the update finish, so "Updated." is never a stale record; a failure shows its card with Try again.
+ */
+async function watchUpdate ($win) {
+    if ( updateWatch?.gen === generation ) return; // one watch per activation
+    const watch = { gen: generation };
+    updateWatch = watch;
+    const live = () => $win.get(0)?.isConnected && watch.gen === generation && updateWatch === watch;
+    try {
+        for ( let polls = 0; polls < UPDATE_WATCH_POLLS; polls++ ) {
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            if ( ! live() ) return;
+            await readUpdate({ keep: true });
+            if ( ! live() ) return;
+            if ( update?.state === 'updating' ) { if ( ! editingId ) render($win); continue; }
+            if ( update?.state === 'up_to_date' ) {
+                notice = { text: UPDATE_DONE_COPY, tone: 'status' };
+                await refreshProgress($win);
+                return;
+            }
+            if ( ! editingId ) render($win);
+            return;
+        }
+    } finally {
+        if ( updateWatch === watch ) updateWatch = null;
+    }
 }
 
 function nativeRowHtml (slot, computer) {
@@ -1493,9 +1757,11 @@ async function load ($win) {
     // Phase B: a refusal card answers one click; a fresh activation shows the move's state from the server again.
     sawRunning = null; deadlineRetries = DEADLINE_RETRIES; moveSummaryReads = 0; moveNotice = null;
     // Round 6: the hold's hours left (billing.usage) once the summary says the files are held.
-    await Promise.all([readSummary().then(readUsage), refreshProgress($win)]);
+    // The update status is read with them (read only); an update already running is watched from here.
+    await Promise.all([readSummary().then(readUsage), refreshProgress($win), readUpdate()]);
     if ( mine !== generation ) return;
     if ( ! editingId ) render($win); // the summary may have answered after progress painted
+    if ( update?.state === 'updating' && updateGen === mine ) void watchUpdate($win);
     if ( ! queuedSwitch ) return;
     const size = queuedSwitch;
     queuedSwitch = null;
@@ -1655,6 +1921,7 @@ function bind ($win, ctx) {
 
     // One computer (web): open, stop and the configuration switch.
     $list.on('click', '[data-action="open"]', () => {
+        if ( updateBusy ) return; // an update flow owns the computer until the server answers
         const computer = mainComputer();
         const t = transitionOf(progress);
         if ( t?.phase === 'done' ) dismissed.add(t.transitionId);
@@ -1676,6 +1943,12 @@ function bind ($win, ctx) {
     $list.on('click', '[data-action="move-retry"]', function () { if ( ! this.disabled ) void requestMove($win, 'retry'); });
     $list.on('click', '[data-action="move-stop-start"]', function () { if ( ! this.disabled ) void stopAndMove($win); });
     $list.on('click', '[data-action="move-feedback"]', function () {
+        if ( feedback_enabled() ) open_feedback_dialog({ source: 'settings-computer', errorCode: this.dataset.code });
+    });
+    // The update: [Update] confirms; a failed update's Try again asks again (the server joins or revalidates).
+    $list.on('click', '[data-action="update"]', function () { if ( ! this.disabled ) void requestUpdate($win); });
+    $list.on('click', '[data-action="update-retry"]', function () { if ( ! this.disabled ) void requestUpdate($win, { confirm: false }); });
+    $list.on('click', '[data-action="update-feedback"]', function () {
         if ( feedback_enabled() ) open_feedback_dialog({ source: 'settings-computer', errorCode: this.dataset.code });
     });
 
@@ -1753,6 +2026,7 @@ export default {
         moveNotice = null;
         moveBusy = false;
         moveSummaryReads = 0;
+        update = null; updateBusy = null; updateWatch = null;
         progress = null; // never paint lifecycle from a previous window's life
         unavailable = new Set();
         // The fallback hint only — `openDesktopComputerId()` prefers the
@@ -1787,6 +2061,8 @@ export default {
         paneActive = false;
         generation++;
         progress = null; // the lifecycle may change while the tab is away; read it again on return
+        // An update flow ends with the tab (its next step sees it is no longer live); the server's state is read on return.
+        updateBusy = null;
         clearTimeout(pollTimer);
         pollTimer = null;
     },

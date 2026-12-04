@@ -1162,7 +1162,7 @@ to{opacity:0;-webkit-transform:translate3d(100%,0,0);transform:translate3d(100%,
 .ezil-computer-header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .ezil-computer-header h3{margin:0;font-size:18px}
 .ezil-computer-chip[data-state=running]{background:color-mix(in srgb,var(--accent) 18%,var(--surface));color:var(--text)}
-.ezil-computer-chip[data-state=starting],.ezil-computer-chip[data-state=stopping],.ezil-computer-chip[data-state=switching]{background:color-mix(in srgb,var(--warn) 18%,var(--surface));color:var(--text)}
+.ezil-computer-chip[data-state=starting],.ezil-computer-chip[data-state=stopping],.ezil-computer-chip[data-state=switching],.ezil-computer-chip[data-state=updating]{background:color-mix(in srgb,var(--warn) 18%,var(--surface));color:var(--text)}
 .ezil-computer-chip[data-state=attention]{background:color-mix(in srgb,var(--danger) 20%,var(--surface));color:var(--text)}
 .ezil-computer-summary{margin:0;font-size:15px;color:var(--text)}
 .ezil-computer-section{border-top:1px solid var(--border);padding-top:12px}
