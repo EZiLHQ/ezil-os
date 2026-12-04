@@ -142,12 +142,18 @@ describe('parseFilesRequest — strict, per-op, and never coerced', () => {
     expect(parseFilesRequest('get', { ...ok, path: '' })).toEqual({ ok: false, error: 'files_invalid_request' });
   });
 
+  it('accepts a zero-byte CREATE (an empty file) and refuses a zero-byte append', () => {
+    const empty = { root: 'workspace', path: 'empty.txt', mode: 'create', content: '', sha256: 'a'.repeat(64) };
+    expect(parseFilesRequest('put', empty)).toMatchObject({ ok: true, request: { op: 'put', mode: 'create', content: '' } });
+    expect(parseFilesRequest('put', { ...empty, mode: 'append' })).toEqual({ ok: false, error: 'files_invalid_request' });
+  });
+
   it('bounds put: base64 that decodes to the bytes it claims, at most one chunk, with a real SHA-256', () => {
     const body = { root: 'workspace', path: 'a.txt', mode: 'create', content: CHUNK, sha256: SHA };
     expect(parseFilesRequest('put', body).ok).toBe(true);
     for (const [name, patch] of [
       ['short mode', { mode: 'truncate' }],
-      ['empty content', { content: '' }],
+      ['empty append', { content: '', mode: 'append' }],
       ['not base64', { content: '!!!!' }],
       ['padding lie', { content: 'AAAA====' }],
       ['content too long', { content: b64('x'.repeat(FILES_CHUNK_BYTES + 1)) }],
@@ -233,10 +239,12 @@ describe('parseFilesAnswer — the container\'s stdout is untrusted', () => {
     const line = 'ezil-files:' + JSON.stringify({
       ok: true, path: '', offset: 0, total: 2, scanTruncated: false,
       entries: [{ name: 'a.txt', kind: 'file', size: 3, mtime: 1 }, { name: 'etc', kind: 'symlink', size: 0, mtime: 2, outside: true }],
+      roots: { workspace: '/workspace', home: '/root' },
     });
     expect(parseFilesAnswer('list', line)).toEqual({
       ok: true, op: 'list', path: '', offset: 0, total: 2, scanTruncated: false,
       entries: [{ name: 'a.txt', kind: 'file', size: 3, mtime: 1 }, { name: 'etc', kind: 'symlink', size: 0, mtime: 2, outside: true }],
+      roots: { workspace: '/workspace', home: '/root' },
     });
   });
 

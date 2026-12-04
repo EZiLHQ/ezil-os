@@ -33,6 +33,7 @@ const claims = (patch: Partial<PreviewTokenV2Claims> = {}): PreviewTokenV2Claims
 const LIST_ANSWER: FilesAnswer = {
   ok: true, op: 'list', path: '', offset: 0, total: 1, scanTruncated: false,
   entries: [{ name: 'hello.txt', kind: 'file', size: 11, mtime: 1 }],
+  roots: { workspace: '/workspace', home: '/root' },
 };
 
 function fakeNamespace(answer: FilesAnswer | (() => never) = LIST_ANSWER) {

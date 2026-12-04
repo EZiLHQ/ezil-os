@@ -88,6 +88,8 @@ describe('list: a real directory, paged, sorted, filtered', () => {
     if (!answer.ok) throw new Error(JSON.stringify(answer));
     expect(answer.total).toBe(6);
     expect(answer.entries.map(entry => entry.name)).toEqual(['big.txt', 'docs', 'escape.txt', 'etc', 'hello.txt', 'inside.txt']);
+    // The absolute roots ride along, so the caller can hand Code an exact folder.
+    expect(answer.roots).toEqual({ workspace: roots.workspace, home: roots.home });
     expect(answer.entries.find(entry => entry.name === 'docs')).toMatchObject({ kind: 'dir' });
     expect(answer.entries.find(entry => entry.name === 'escape.txt')).toMatchObject({ kind: 'symlink', outside: true });
     expect(answer.entries.find(entry => entry.name === 'inside.txt')).toMatchObject({ kind: 'symlink' });
@@ -166,6 +168,16 @@ describe('put: create then append, each chunk proven by its digest', () => {
     const answer = await run({ op: 'put', root: 'workspace', path: 'hello.txt', mode: 'create', content: b64(utf8('tampered')), sha256: sha(utf8('different')) });
     expect(answer).toEqual({ ok: false, error: 'files_checksum_mismatch' });
     expect(readFileSync(join(roots.workspace, 'hello.txt'), 'utf8')).toBe(before);
+  });
+
+  it('creates a zero-byte file, which is what an empty upload is', async () => {
+    const empty = new Uint8Array(0);
+    // sha256 of the empty string: the digest a real client sends for zero bytes.
+    expect(sha(empty)).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    expect(await run({ op: 'put', root: 'workspace', path: 'empty.txt', mode: 'create', content: b64(empty), sha256: sha(empty) }))
+      .toMatchObject({ ok: true, size: 0 });
+    const answer = await run({ op: 'stat', root: 'workspace', path: 'empty.txt', sha256: true });
+    expect(answer).toMatchObject({ ok: true, kind: 'file', size: 0, sha256: sha(empty) });
   });
 
   it('refuses to append to something that is not a regular file, and to grow past the cap', async () => {

@@ -300,8 +300,13 @@ def op_list(request):
         items.sort(key=lambda item: (item['size'], item['name']), reverse=(direction == 'desc'))
     else:
         items.sort(key=lambda item: (item['mtime'], item['name']), reverse=(direction == 'desc'))
+    roots = {}
+    for name in ('workspace', 'home'):
+        value = os.environ.get('EZIL_FILES_ROOT_' + name.upper()) or ''
+        if value.startswith('/'):
+            roots[name] = value
     emit({'ok': True, 'path': rel, 'entries': items[offset:offset + limit], 'total': len(items),
-          'offset': offset, 'scanTruncated': truncated})
+          'offset': offset, 'scanTruncated': truncated, 'roots': roots})
 
 def op_stat(request):
     rel, real, _base = resolve(needed(request, 'root'), needed(request, 'path'))
@@ -359,6 +364,8 @@ def op_put(request, content):
     expected = request.get('sha256')
     if not isinstance(expected, str) or hashlib.sha256(data).hexdigest() != expected:
         fail('files_checksum_mismatch')
+    if len(data) == 0 and mode == 'append':
+        fail('files_invalid_request')
     limited = integer(request, 'maxFile', 0)
     start = size if mode == 'append' else 0
     if start + len(data) > limited:
@@ -510,6 +517,13 @@ export type FilesRequest =
 
 export interface FilesListAnswer {
   ok: true; op: 'list'; path: string; entries: FilesEntry[]; total: number; offset: number; scanTruncated: boolean;
+  /**
+   * The absolute roots this Worker resolved, for a caller that must hand Code
+   * an exact folder (`code-folder`). A NAME->path map, never a path from the
+   * request: `workspace` is what repo-open mounts and `home` the computer's own
+   * home. Omitted per root when it is not configured.
+   */
+  roots: { workspace?: string; home?: string };
 }
 export interface FilesStatAnswer {
   ok: true; op: 'stat'; path: string; kind: 'file' | 'dir' | 'other'; size: number; mtime: number; mode: number; symlink: boolean; sha256?: string;
@@ -657,7 +671,8 @@ export function parseFilesRequest(op: string, raw: unknown): ParsedFilesRequest 
       if (path === null) return refused;
       if (raw.mode !== 'create' && raw.mode !== 'append') return refused;
       const bytes = filesDecodedChunkBytes(raw.content);
-      if (bytes < 1 || bytes > FILES_CHUNK_BYTES) return refused;
+      // A zero-byte CREATE is how an empty file is made; an empty APPEND writes nothing.
+      if (bytes < 0 || bytes > FILES_CHUNK_BYTES || (bytes === 0 && raw.mode === 'append')) return refused;
       if (!filesBase64Bytes(raw.content, bytes)) return refused;
       if (typeof raw.sha256 !== 'string' || !SHA256_HEX.test(raw.sha256)) return refused;
       return { ok: true, request: { op: 'put', root: raw.root, path, mode: raw.mode, content: raw.content, sha256: raw.sha256 } };
@@ -794,7 +809,17 @@ export function parseFilesAnswer(op: FilesOp, stdout: string): FilesAnswer {
           ...(entry.outside === true ? { outside: true as const } : {}),
         });
       }
-      return { ok: true, op: 'list', path, entries, total: raw.total, offset: raw.offset, scanTruncated: raw.scanTruncated };
+      const roots: { workspace?: string; home?: string } = {};
+      if (raw.roots !== undefined) {
+        if (!isRecord(raw.roots)) return failed;
+        for (const [key, value] of Object.entries(raw.roots)) {
+          if (key !== 'workspace' && key !== 'home') return failed;
+          if (typeof value !== 'string' || !value.startsWith('/') || value.length > FILES_MAX_PATH_BYTES
+            || value.includes('\u0000') || value.startsWith('//')) return failed;
+          roots[key] = value;
+        }
+      }
+      return { ok: true, op: 'list', path, entries, total: raw.total, offset: raw.offset, scanTruncated: raw.scanTruncated, roots };
     }
     case 'stat': {
       if (path === null || (raw.kind !== 'file' && raw.kind !== 'dir' && raw.kind !== 'other')
