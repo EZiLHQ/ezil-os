@@ -178,6 +178,22 @@ class Provision(unittest.TestCase):
         uninstall(self.cfg, GALLERY)
         self.assertEqual(vendor_codex.provision(self.cfg, LEASE_A), [])
 
+    def test_stored_copy_with_a_wrong_mode_or_owner_is_never_reused(self):
+        install(self.cfg, GALLERY)
+        self.assert_bound(vendor_codex.provision(self.cfg, LEASE_A))
+        dst = store(self.cfg)
+        self.assertTrue(vendor_codex._published(dst))
+        # A mode drift on one stored file: not reused, rebuilt with the manifest modes.
+        os.chmod(os.path.join(dst, "codex-path", "rg"), 0o777)
+        self.assertFalse(vendor_codex._published(dst))
+        with mock.patch.object(vendor_codex, "_copy_tree", wraps=vendor_codex._copy_tree) as copy:
+            self.assert_bound(vendor_codex.provision(self.cfg, LEASE_A))
+        copy.assert_called_once()
+        # A tree the host's uid does not own: never published, never bound.
+        with mock.patch.object(vendor_codex.os, "geteuid", return_value=os.geteuid() + 1):
+            self.assertFalse(vendor_codex._published(dst))
+            self.assertEqual(vendor_codex.provision(self.cfg, LEASE_A), [])
+
     def test_another_computer_never_gets_the_first_owners_copy(self):
         install(self.cfg, GALLERY)
         vendor_codex.provision(self.cfg, LEASE_A)
