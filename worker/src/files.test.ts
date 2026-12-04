@@ -283,6 +283,17 @@ describe('parseFilesAnswer — the container\'s stdout is untrusted', () => {
     expect(parseFilesAnswer('get', lying)).toEqual({ ok: false, error: 'files_failed' });
   });
 
+  it('accepts a zero-length get ONLY at the end of the file — the empty-file read', () => {
+    const empty = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 0, mtime: 1, offset: 0, length: 0, sha256: SHA, content: '' });
+    expect(parseFilesAnswer('get', empty)).toEqual({ ok: true, op: 'get', path: 'a', size: 0, mtime: 1, offset: 0, length: 0, sha256: SHA, content: '' });
+    // Before EOF a zero length would mean bytes went missing, not that the file ended.
+    const dropped = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 3, mtime: 1, offset: 1, length: 0, sha256: SHA, content: '' });
+    expect(parseFilesAnswer('get', dropped)).toEqual({ ok: false, error: 'files_failed' });
+    // Zero length with content is a contradiction, whatever the offset says.
+    const padded = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 0, mtime: 1, offset: 0, length: 0, sha256: SHA, content: btoa('x') });
+    expect(parseFilesAnswer('get', padded)).toEqual({ ok: false, error: 'files_failed' });
+  });
+
   it('keeps a modified-time and a sha256 on stat, and never invents one', () => {
     const withDigest = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', kind: 'file', size: 3, mtime: 7, mode: 420, symlink: false, sha256: SHA });
     expect(parseFilesAnswer('stat', withDigest)).toEqual({ ok: true, op: 'stat', path: 'a', kind: 'file', size: 3, mtime: 7, mode: 420, symlink: false, sha256: SHA });

@@ -5717,9 +5717,17 @@ async function handleRepoGrant(request: Request, env: Env, sandboxName: string):
  * request: `workspace` is what repo-open itself mounts (else the image's
  * unmounted root), and `home` is the computer's own home directory. A path that
  * is not one of these two is not addressable at all.
+ *
+ * A workspace store that does not resolve is `null` — a refusal, never the
+ * unmounted fallback. `repoOpenRoot` answers null for exactly that case, and
+ * reading or writing `/home/neko/project` because the store is misconfigured
+ * would show an empty folder and accept writes that the person's real workspace
+ * never sees.
  */
 function filesRoots(env: Env): FilesRoots | null {
-  const workspace = repoOpenRoot(env)?.path ?? REPO_OPEN_UNMOUNTED_ROOT;
+  const root = repoOpenRoot(env);
+  if (!root) return null;
+  const workspace = root.path;
   const home = env.EZIL_FILES_HOME_ROOT?.trim() || FILES_HOME_ROOT;
   if (!workspace.startsWith('/') || !home.startsWith('/')) return null;
   return { workspace, home };

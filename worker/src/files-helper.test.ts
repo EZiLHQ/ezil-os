@@ -15,12 +15,15 @@
  */
 import { afterAll, beforeEach, describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
   FILES_CHUNK_BYTES,
+  FILES_LIST_SCAN_MAX,
   FILES_MAX_FILE_BYTES,
   filesCommand,
   runFiles,
@@ -119,6 +122,16 @@ describe('list: a real directory, paged, sorted, filtered', () => {
     expect(answer).toMatchObject({ ok: true, entries: [], offset: 999 });
   });
 
+  it('🔴 counts hidden entries toward the scan bound, so a folder of dotfiles stops too', async () => {
+    const dir = join(roots.workspace, 'dots');
+    mkdirSync(dir);
+    // One more entry than a listing may scan, and every one of them hidden.
+    for (let i = 0; i <= FILES_LIST_SCAN_MAX; i += 1) writeFileSync(join(dir, `.f${i}`), '');
+    const answer = await run({ op: 'list', root: 'workspace', path: 'dots', offset: 0, limit: 10, sort: 'name', direction: 'asc', showHidden: false, filter: '' });
+    // Nothing to show, but the scan stopped and said so — it did not walk them all.
+    expect(answer).toMatchObject({ ok: true, entries: [], total: 0, scanTruncated: true });
+  });
+
   it('refuses to list a file, and a path that is not there', async () => {
     expect(await run({ op: 'list', root: 'workspace', path: 'hello.txt', offset: 0, limit: 10, sort: 'name', direction: 'asc', showHidden: false, filter: '' }))
       .toEqual({ ok: false, error: 'files_not_a_directory' });
@@ -138,6 +151,12 @@ describe('get: a bounded range with its own digest', () => {
   it('a range that runs past the end is clamped and says so by `length`', async () => {
     const answer = await run({ op: 'get', root: 'workspace', path: 'hello.txt', offset: 6, length: FILES_CHUNK_BYTES });
     expect(answer).toMatchObject({ ok: true, length: 5, content: btoa('world') });
+  });
+
+  it('reads an empty file as a zero-length chunk at offset 0', async () => {
+    writeFileSync(join(roots.workspace, 'empty.txt'), '');
+    expect(await run({ op: 'get', root: 'workspace', path: 'empty.txt', offset: 0, length: 1 }))
+      .toMatchObject({ ok: true, path: 'empty.txt', size: 0, offset: 0, length: 0, content: '', sha256: sha(new Uint8Array(0)) });
   });
 
   it('refuses a directory, an offset past the end, and a file above the cap', async () => {
@@ -196,6 +215,16 @@ describe('put: create then append, each chunk proven by its digest', () => {
     expect(await run({ op: 'put', root: 'workspace', path: '', mode: 'create', content: b64(utf8('x')), sha256: sha(utf8('x')) }))
       .toEqual({ ok: false, error: 'files_invalid_request' });
   });
+
+  it('🔴 refuses to digest a file above the cap, while stat without a digest still describes it', async () => {
+    writeFileSync(join(roots.workspace, 'huge.bin'), '');
+    truncateSync(join(roots.workspace, 'huge.bin'), FILES_MAX_FILE_BYTES + 1);
+    expect(await run({ op: 'stat', root: 'workspace', path: 'huge.bin', sha256: true }))
+      .toEqual({ ok: false, error: 'files_too_large' });
+    expect(await run({ op: 'stat', root: 'workspace', path: 'huge.bin', sha256: false }))
+      .toMatchObject({ ok: true, kind: 'file', size: FILES_MAX_FILE_BYTES + 1 });
+    rmSync(join(roots.workspace, 'huge.bin'));
+  });
 });
 
 describe('mkdir, move, delete', () => {
@@ -228,6 +257,31 @@ describe('mkdir, move, delete', () => {
     expect(await run({ op: 'delete', root: 'workspace', path: 'new' })).toEqual({ ok: true, op: 'delete', path: 'new' });
     expect(await run({ op: 'delete', root: 'workspace', path: 'new' })).toEqual({ ok: false, error: 'files_not_found' });
     expect(await run({ op: 'delete', root: 'workspace', path: '' })).toEqual({ ok: false, error: 'files_invalid_request' });
+  });
+
+  it('🔴 deletes and moves an in-root symlink as a LINK — the target survives untouched', async () => {
+    // inside.txt -> hello.txt, both inside the root: the link is what goes.
+    expect(await run({ op: 'delete', root: 'workspace', path: 'inside.txt' })).toEqual({ ok: true, op: 'delete', path: 'inside.txt' });
+    expect(existsSync(join(roots.workspace, 'inside.txt'))).toBe(false);
+    expect(readFileSync(join(roots.workspace, 'hello.txt'), 'utf8')).toBe('hello world');
+
+    // A link to a DIRECTORY: unlinking it must not recursively remove the folder.
+    symlinkSync('docs', join(roots.workspace, 'dirlink'));
+    expect(await run({ op: 'delete', root: 'workspace', path: 'dirlink' })).toEqual({ ok: true, op: 'delete', path: 'dirlink' });
+    expect(readFileSync(join(roots.workspace, 'docs', 'q1.md'), 'utf8')).toBe('# q1');
+
+    // A dangling link is still an entry that can be deleted.
+    symlinkSync('gone.txt', join(roots.workspace, 'dangling'));
+    expect(await run({ op: 'delete', root: 'workspace', path: 'dangling' })).toEqual({ ok: true, op: 'delete', path: 'dangling' });
+
+    // A move renames the link itself; the file it points at keeps its bytes and
+    // its name.
+    symlinkSync('hello.txt', join(roots.workspace, 'moved-link'));
+    expect(await run({ op: 'move', root: 'workspace', from: 'moved-link', to: 'renamed-link', toRoot: 'workspace' }))
+      .toEqual({ ok: true, op: 'move', from: 'moved-link', to: 'renamed-link' });
+    expect(lstatSync(join(roots.workspace, 'renamed-link')).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(join(roots.workspace, 'renamed-link'))).toBe('hello.txt');
+    expect(readFileSync(join(roots.workspace, 'hello.txt'), 'utf8')).toBe('hello world');
   });
 });
 

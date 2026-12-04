@@ -46,7 +46,12 @@
  * Failures are `{ok:false, error:<one of FILES_ERRORS>}` with the HTTP status
  * `filesStatus` maps. 413 is `files_too_large`, never a truncated body: the
  * helper measures the file before it reads or writes a byte, and a `get` whose
- * requested range crosses `FILES_MAX_FILE_BYTES` is refused the same way.
+ * requested range crosses `FILES_MAX_FILE_BYTES` is refused the same way — a
+ * `stat` that asks for a digest included, because hashing reads the whole file.
+ *
+ * A `get` that starts at the end of the file (`offset === size`) answers
+ * `length: 0` with empty `content`: that is how an empty file is read, and the
+ * only answer where a zero length is legal.
  *
  * ## The helper
  *
@@ -58,7 +63,9 @@
  *      `realpath` (or, for a path that does not exist yet, its parent) and
  *      refuses anything that is not under that root — so `..`, a symlinked
  *      directory and a symlink pointing at `/etc` are all refused, whatever
- *      spelling they arrived in;
+ *      spelling they arrived in. `delete` and `move` then act on the spelling
+ *      the caller used, not on the resolved target, so an in-root symlink is
+ *      the entry removed or renamed and never the file it points at;
  *   2. refuses a root that is not a directory (`files_root_unavailable`);
  *   3. bounds what it does: `FILES_MAX_FILE_BYTES` for a whole read/upload,
  *      `FILES_CHUNK_BYTES` per `get`/`put` call, `FILES_LIST_SCAN_MAX` entries
@@ -216,6 +223,15 @@ def root_of(name):
 def inside(base, path):
     return path == base or path.startswith(base + os.sep)
 
+def lexical(base, rel):
+    """The path the caller NAMED under base, before realpath follows anything.
+
+    resolve() proves the target of that spelling is inside the root; delete and
+    move then act on THIS spelling, so an in-root symlink is the entry removed
+    or renamed and never what it points at.
+    """
+    return base if rel == '' else os.path.join(base, rel)
+
 def resolve(name, rel):
     clean = safe_rel(rel)
     if clean is None:
@@ -279,14 +295,18 @@ def op_list(request):
     hidden = bool(request.get('showHidden', False))
     found = []
     truncated = False
+    scanned = 0
     try:
         with os.scandir(real) as scan:
             for entry in scan:
-                if not hidden and entry.name.startswith('.'):
-                    continue
-                if len(found) >= scan_max:
+                # EVERY entry counts toward scan_max, hidden or not: a directory
+                # full of dotfiles must stop at the same bound as any other.
+                if scanned >= scan_max:
                     truncated = True
                     break
+                scanned += 1
+                if not hidden and entry.name.startswith('.'):
+                    continue
                 found.append(entry)
     except OSError as exc:
         fail_errno(exc)
@@ -315,6 +335,11 @@ def op_stat(request):
               'mtime': int(info.st_mtime), 'mode': int(stat.S_IMODE(info.st_mode)),
               'symlink': os.path.islink(real)}
     if bool(request.get('sha256', False)) and stat.S_ISREG(info.st_mode):
+        # The cap covers EVERY read of a file, a digest included: hashing a
+        # multi-gigabyte file would otherwise hold the exec session to its
+        # timeout and read far more than any other operation may.
+        if int(info.st_size) > integer(request, 'maxFile', 0):
+            fail('files_too_large')
         digest = hashlib.sha256()
         with open(real, 'rb') as handle:
             for block in iter(lambda: handle.read(262144), b''):
@@ -404,16 +429,20 @@ def op_mkdir(request):
     emit({'ok': True, 'path': rel})
 
 def op_move(request):
-    from_rel, source, _from_base = resolve(needed(request, 'root'), needed(request, 'from'))
+    from_rel, _from_real, from_base = resolve(needed(request, 'root'), needed(request, 'from'))
     to_root = request.get('toRoot') or request.get('root')
-    to_rel, target, _to_base = resolve(to_root, needed(request, 'to'))
+    to_rel, target_real, to_base = resolve(to_root, needed(request, 'to'))
     if from_rel == '' or to_rel == '':
         fail('files_invalid_request')
+    # Rename the entry the caller named, never what a symlink points at:
+    # resolve() already proved both spellings land inside their roots.
+    source = lexical(from_base, from_rel)
+    target = lexical(to_base, to_rel)
     if not os.path.lexists(source):
         fail('files_not_found')
     if os.path.lexists(target):
         fail('files_exists')
-    if os.path.isdir(source) and inside(source, target):
+    if not os.path.islink(source) and os.path.isdir(source) and inside(os.path.realpath(source), target_real):
         fail('files_invalid_request')
     if not os.path.isdir(os.path.dirname(target)):
         fail('files_parent_missing')
@@ -430,15 +459,20 @@ def op_move(request):
     emit({'ok': True, 'from': from_rel, 'to': to_rel})
 
 def op_delete(request):
-    rel, real, _base = resolve(needed(request, 'root'), needed(request, 'path'))
+    rel, _real, base = resolve(needed(request, 'root'), needed(request, 'path'))
     if rel == '':
         fail('files_invalid_request')
-    info = os.lstat(real)
+    # Remove the entry the caller named. Deleting an in-root symlink unlinks
+    # the LINK; removing what it points at would destroy a file the person never
+    # asked to delete. A link whose target is outside the root is still refused,
+    # above, by resolve().
+    target = lexical(base, rel)
+    info = os.lstat(target)
     try:
-        if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
-            shutil.rmtree(real)
+        if stat.S_ISDIR(info.st_mode):
+            shutil.rmtree(target)
         else:
-            os.unlink(real)
+            os.unlink(target)
     except OSError as exc:
         fail_errno(exc)
     emit({'ok': True, 'path': rel})
@@ -832,7 +866,10 @@ export function parseFilesAnswer(op: FilesOp, stdout: string): FilesAnswer {
     }
     case 'get': {
       if (path === null || !isCount(raw.size) || !isCount(raw.mtime) || !isCount(raw.offset) || !isCount(raw.length)) return failed;
-      if (raw.length < 1 || typeof raw.sha256 !== 'string' || !SHA256_HEX.test(raw.sha256)
+      // A zero length is the answer to a read that begins at the end of the file
+      // — the only case it is legal in, and how an empty file is read.
+      if (raw.length === 0 && raw.offset !== raw.size) return failed;
+      if (typeof raw.sha256 !== 'string' || !SHA256_HEX.test(raw.sha256)
         || typeof raw.content !== 'string' || !filesBase64Bytes(raw.content, raw.length)) return failed;
       return { ok: true, op: 'get', path, size: raw.size, mtime: raw.mtime, offset: raw.offset, length: raw.length, sha256: raw.sha256, content: raw.content };
     }

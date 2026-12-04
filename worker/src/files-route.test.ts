@@ -156,6 +156,16 @@ describe('POST /sandbox/:name/files/:op on the real route table', () => {
     expect(await response.json()).toEqual({ ok: false, error: 'files_runtime_not_running' });
   });
 
+  it('🔴 a misconfigured workspace store is files_root_unavailable, never the unmounted fallback', async () => {
+    const worker = await loadWorker();
+    const { binding, calls } = fakeNamespace();
+    // 's3' with no credentials: `repoOpenRoot` refuses rather than guess a root.
+    const response = await worker.fetch(await signed(), env(binding, { EZIL_WORKSPACE_STORE: 's3' }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ ok: false, error: 'files_root_unavailable' });
+    expect(calls).toHaveLength(0);
+  });
+
   it('maps the helper\'s refusals to their statuses without leaking anything else', async () => {
     const worker = await loadWorker();
     for (const [answer, status] of [
