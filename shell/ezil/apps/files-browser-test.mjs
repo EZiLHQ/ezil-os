@@ -89,6 +89,9 @@ async function openFiles(page) {
     page.on('pageerror', error => console.log(`  pageerror: ${error}`));
     await page.route('**/*', async route => {
         const url = route.request().url();
+        // Compare the ORIGIN, never a prefix: a prefix test would also accept
+        // `https://ezil-files-test.invalid.example/…` as this test's own host.
+        const origin = new URL(url).origin;
         if (url === `${HOST}/os`) {
             await route.fulfill({ status: 200, contentType: 'text/html', body: DOC });
             return;
@@ -107,7 +110,7 @@ async function openFiles(page) {
             await route.fulfill({ status: 200, contentType: 'application/json', body: '{"ok":true}' });
             return;
         }
-        if (url.startsWith(HOST)) {
+        if (origin === HOST) {
             await route.fulfill({ status: 404, body: '' });
             return;
         }

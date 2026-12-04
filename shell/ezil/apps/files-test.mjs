@@ -18,9 +18,13 @@
 //   5. a text file previews inline; the bytes come from chunked `get`s
 //   6. a non-previewable file offers Open in Code and Download
 //   7. New folder, Rename, Move and Delete each call their route and reload
-//   8. an upload is chunked `create`/`append` with a per-chunk SHA-256, and the
-//      fake reassembles exactly the bytes the File held
-//   9. a file above 8 MiB is refused before any `put`
+//   8. an upload is STAGED: chunked `create`/`append` with a per-chunk SHA-256
+//      into a hidden `.…part` name, published with one move once it is whole;
+//      replacing an existing file asks first, and the old file is moved aside
+//      and restored on failure
+//   9. a file above 8 MiB is refused before any `put`, a download of a file
+//      that grew since the listing is refused, Delete on a focused row opens
+//      the confirmation, and a stale Load more page is discarded
 //  10. a stopped computer, an AWS refusal and a hard failure each paint a real
 //      state, and the boot trace says `ok` for the first two and `error` for the
 //      last — exactly one `boot_summary` per open, either way
@@ -339,16 +343,23 @@ push('New folder issues mkdir under the current folder', calls.some(call => call
 push('the new folder is painted', rows().includes('new-folder'), JSON.stringify(rows()));
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 8. An upload: create then append, each chunk proven by its own digest.
+// 8. An upload: staged, chunked create then append, each chunk proven by its
+//    own digest, and published with one move only once it is whole.
 // ═══════════════════════════════════════════════════════════════════════════
+const dropFile = file => {
+    const drop = new window.Event('drop', { bubbles: true, cancelable: true });
+    drop.dataTransfer = { files: [file], types: ['Files'] };
+    win.querySelector('.files').dispatchEvent(drop);
+};
 const big = new Uint8Array(150_000);
 for (let i = 0; i < big.length; i += 1) big[i] = (i * 7) % 256;
-const upload = new window.File([big], 'upload.bin', { type: 'application/octet-stream' });
-const drop = new window.Event('drop', { bubbles: true, cancelable: true });
-drop.dataTransfer = { files: [upload], types: ['Files'] };
-win.querySelector('.files').dispatchEvent(drop);
-await settle(200);
-const puts = calls.filter(call => call.op === 'put' && call.body.path === 'docs/upload.bin');
+dropFile(new window.File([big], 'upload.bin', { type: 'application/octet-stream' }));
+await settle(250);
+const puts = calls.filter(call => call.op === 'put');
+const staged = puts[0]?.body.path ?? '';
+push('an upload is written to a hidden staged name, never straight to the destination',
+    puts.length === 3 && staged !== 'docs/upload.bin' && staged.startsWith('docs/.') && staged.endsWith('.part')
+    && puts.every(call => call.body.path === staged), staged);
 push('a 150 000-byte upload is three chunks: one create then two appends', puts.length === 3 && puts[0].body.mode === 'create'
     && puts.slice(1).every(call => call.body.mode === 'append'), JSON.stringify(puts.map(call => call.body.mode)));
 push('every chunk fits the 64 KiB contract', puts.every(call => decode(call.body.content).length <= 64 * 1024),
@@ -358,11 +369,84 @@ for (let offset = 0; offset < big.length; offset += 64 * 1024) expected.push(awa
 push('🔴 each chunk carries the SHA-256 of exactly the bytes it carries',
     puts.length === expected.length && puts.every((call, index) => call.body.sha256 === expected[index]),
     JSON.stringify(puts.map(call => call.body.sha256.slice(0, 8))));
+push('🔴 the staged file is published with a single move, after the last chunk',
+    calls.some(call => call.op === 'move' && call.body.from === staged && call.body.to === 'docs/upload.bin'));
 const assembled = blobs.get(key('workspace', 'docs/upload.bin'));
 let same = assembled?.length === big.length;
 if (same) for (let i = 0; i < big.length; i += 1) if (assembled[i] !== big[i]) { same = false; break; }
 push('🔴 the fake reassembled exactly the bytes the File held', same === true, `${assembled?.length} bytes`);
 push('the uploaded file is painted after the reload', rows().includes('upload.bin'), JSON.stringify(rows()));
+push('and no staged file is left in the folder', !rows().some(name => name.includes('.part')), JSON.stringify(rows()));
+
+// 8b. Replacing an existing file asks first. Declining writes nothing; saying
+//     yes moves the old file aside, publishes, and only then deletes the copy.
+const notesBefore = [...blobs.get(key('workspace', 'docs/notes.bin'))];
+const putsBefore = calls.filter(call => call.op === 'put').length;
+dropFile(new window.File([utf8('new')], 'notes.bin', { type: 'application/octet-stream' }));
+await settle(30);
+push('🔴 uploading over an existing file asks before it writes anything',
+    !!win.querySelector('.files-dialog') && !win.querySelector('.files-dialog')?.hidden
+    && calls.filter(call => call.op === 'put').length === putsBefore, win.querySelector('.files-dialog')?.textContent?.slice(0, 40));
+win.querySelectorAll('.files-dialog .files-actions button')[0].click();
+await settle(40);
+push('declining the replacement writes nothing at all',
+    calls.filter(call => call.op === 'put').length === putsBefore
+    && JSON.stringify([...blobs.get(key('workspace', 'docs/notes.bin'))]) === JSON.stringify(notesBefore));
+push('and says so', /nothing was replaced/i.test(win.querySelector('.files-status').textContent), win.querySelector('.files-status').textContent);
+dropFile(new window.File([utf8('new')], 'notes.bin', { type: 'application/octet-stream' }));
+await settle(30);
+win.querySelector('.files-dialog .is-primary').click();
+await settle(150);
+const replaceCalls = calls.filter(call => call.op === 'put').slice(putsBefore);
+const replaceStaged = replaceCalls[0]?.body.path ?? '';
+push('a confirmed replacement publishes the staged file over the old one',
+    replaceCalls.length === 1 && replaceCalls[0].body.path !== 'docs/notes.bin'
+    && calls.some(call => call.op === 'move' && call.body.from === replaceStaged && call.body.to === 'docs/notes.bin'),
+    replaceStaged);
+push('🔴 the old file was moved aside first and removed only after the publish',
+    calls.some(call => call.op === 'move' && call.body.from === 'docs/notes.bin' && call.body.to.includes('.old'))
+    && calls.some(call => call.op === 'delete' && call.body.path.includes('.old')));
+push('the replaced file holds the new bytes', new TextDecoder().decode(blobs.get(key('workspace', 'docs/notes.bin'))) === 'new');
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 8c. A download refuses a file that grew since the folder was listed, and a
+//     Delete key on a focused row opens the confirm dialog (it used to throw).
+// ═══════════════════════════════════════════════════════════════════════════
+win.querySelector('.files-row[data-name="notes.bin"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await settle(40);
+// The listing said 5 bytes; the file is longer now.
+blobs.set(key('workspace', 'docs/notes.bin'), utf8('a longer file now'));
+dirs.get(key('workspace', 'docs')).set('notes.bin', { kind: 'file', size: 18, mtime: MTIME });
+const download = [...win.querySelectorAll('.files-preview .files-actions button')].find(node => node.textContent === 'Download');
+download.click();
+await settle(60);
+push('🔴 a file that grew since the listing is refused, not silently cut short',
+    /changed/i.test(win.querySelector('.files-status').textContent), win.querySelector('.files-status').textContent);
+
+const keyRow = win.querySelector('.files-row[data-name="notes.bin"]');
+keyRow.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+await settle(20);
+push('🔴 Delete on a focused row opens the confirm dialog instead of throwing',
+    !!win.querySelector('.files-dialog .is-danger'), win.querySelector('.files-dialog')?.textContent?.slice(0, 40));
+win.querySelectorAll('.files-dialog .files-actions button')[0].click();
+await settle(20);
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 8d. A Load more reply that lands after a navigate belongs to the folder that
+//     asked for it, so it is discarded rather than appended to another one.
+// ═══════════════════════════════════════════════════════════════════════════
+win.querySelector('.files-crumb[data-crumb=""]').click();
+await settle(40);
+win.querySelector('.files-row[data-name="many"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+await settle(70);
+win.querySelector('.files-more').click();
+// Navigate in the same tick: the page is still in flight.
+win.querySelector('.files-crumb[data-crumb=""]').click();
+await settle(80);
+push('🔴 a Load more page for a previous folder is discarded, not appended',
+    !rows().some(name => name.startsWith('file-')), JSON.stringify(rows()));
+win.querySelector('.files-row[data-name="docs"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+await settle(40);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 9. A file above the cap is refused BEFORE any put (never a half upload).
