@@ -422,7 +422,7 @@ class DirectedHostAbiTests(unittest.TestCase):
     DEPLOYED_R157 = 'b7700d49c946157cd75c862bce867caf7fd08810'
     DEPLOYED_R160 = 'fed9ba92a6bdf6fd956e1cf172d550d9fc4a67a7'
     DEPLOYED_1063 = '2133b294aad918806c29bcf750a726d5dfc4d0f4'
-    TARGET = '695acd803203b2dd42042eac228bc20f96e0e7fd'
+    TARGET = '0e297c739a1fb1c2a141dd9beb12168e7d2549b7'
     PREDECESSORS = {PREVIOUS: 'S 0c113cb4 standalone Git edge/history/resilience host',
                     'c87c304c42e1ce02164f5e3ea8d0e6f0eee24a9d': 'stage 1f4712c4 and 6a187841',
                     '7a35e4c5ec543abe83b9bccc8c6e5af815e02247': 'main 9ca8b3c0',
@@ -520,7 +520,7 @@ class DirectedHostAbiTests(unittest.TestCase):
                           ('f3a5a1ba954c56ab31aa0c844cb5719c88905dfc', self.DEPLOYED_R157, 8),
                           (self.DEPLOYED_R157, self.DEPLOYED_R160, 3),
                           (self.DEPLOYED_R160, self.DEPLOYED_1063, 7),
-                          (self.DEPLOYED_1063, self.TARGET, 8)])
+                          (self.DEPLOYED_1063, self.TARGET, 10)])
         for source, target, delta in self.maps():
             old, new = self.files(source), self.files(target)
             self.assertEqual({n: (old.get(n), new.get(n)) for n in old.keys() | new.keys() if old.get(n) != new.get(n)}, delta)

@@ -763,16 +763,20 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'test/test_standalone_git.py':('100644 a406d07d8c9ddc30800bc7f001be1929bdc91beb','100644 f613fb8458a16418c23680492991c48a50252837'),
     }),
     # Staging 1.0.63 99f37bca to the composed private-workbench editor token and app-origin-gated browser sidecar route (27e328f9),
-    # plus c0bd8a1e: the browser relay's response cap 16 KiB -> 96 KiB for one masked public tab capture (edge.py, its test).
-    ('2133b294aad918806c29bcf750a726d5dfc4d0f4','695acd803203b2dd42042eac228bc20f96e0e7fd',{
+    # plus c0bd8a1e: the browser relay's response cap 16 KiB -> 96 KiB for one masked public tab capture (edge.py, its test),
+    # plus 0796da43 + c3a46bb2: the host-verified, digest-pinned, computer/generation-keyed read-only bind of the
+    # user-installed Claude Code CLI (vendor_cli.py, its desktop.py hook and test).
+    ('2133b294aad918806c29bcf750a726d5dfc4d0f4','0e297c739a1fb1c2a141dd9beb12168e7d2549b7',{
         'lib/ezil_host/agent.py':('100644 64d6d21edeca13abe8a41e8b9b95c706bf6b0489','100644 92a9d6173414b085aeb75719ffdef55c9d9ccd1b'),
-        'lib/ezil_host/desktop.py':('100644 9ab8796b6a1418d1fe5de624d341f8616168fe78','100644 1cfca31d2fa6b2ca14e264ec17f9a8265478283f'),
+        'lib/ezil_host/desktop.py':('100644 9ab8796b6a1418d1fe5de624d341f8616168fe78','100644 fae391745ee18c7f96ce572f6339a0d75b5d0f70'),
         'lib/ezil_host/edge.py':('100644 bca17d8ca5af8c84f01ad766d9140f066b7bf0d9','100644 f0ca3251af86859f1f67b868baa25bb33a4f2f82'),
         'lib/ezil_host/pool.py':('100644 67140987cff0e97da366995efd2a1de9eef41237','100644 f7291417cc4621749c38874592f648cdef3ee9c2'),
+        'lib/ezil_host/vendor_cli.py':(None,'100644 7970415f7f1b6bb1f67e45b1c41faf274ff14d3b'),
         'test/run-offline.py':('100644 0b33c046c1784ba3251db91a246ad333dfa2107b','100644 a9afd464539a252cc7d45a52e2669bc38e768e91'),
         'test/test-edge.sh':('100755 7c4eed2c53741574515e0a46e0ac5c97d12dfd06','100755 c962d3474fd0d5edd25620c5febe7e9ced9586d3'),
         'test/test_edge_browser.py':(None,'100644 2d82ce6d6cc1dc26a2345f2e731c885d880f4c1a'),
         'test/test_ice.py':('100644 a88ac32df6ecf04f5324261a16fb9d3fdde688c3','100644 513e11f997a8e1e7933a5d784bf9db2019b1cce7'),
+        'test/test_vendor_cli.py':(None,'100644 f8e533bba4cf8441ed283d6a941c7fb370064a0d'),
     }),
 )
 
