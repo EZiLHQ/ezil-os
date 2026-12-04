@@ -91,6 +91,12 @@ Ghostty is a useful negative result because it is a modern, Swift-first GUI app:
   `Skipping partition of type Apple_APFS` and attaches an empty volume — Darling's
   `hdiutil` reads HFS+ images, and Apple has shipped APFS for years. The app was taken
   from the release's `ghostty-macos-universal.zip` instead.
+- **The VibeDarling forks do not change that.** Checked against what this image
+  pins: `VibeDarling/darling-installer` is the same commit Darling `v0.1.20260608`
+  pins (`88764e6`), and `VibeDarling/darling-dmg` is that pin plus five commits —
+  FUSE-free HFS extraction, `hdiutil` verify/fsck flags, gcc-15 fixes — with no APFS
+  code at all (zero matches in 72 files; partitions are matched as `Apple_HFS`/
+  `Apple_HFSX` only).
 - **dyld stops it before any code runs.** The binary links 46 dylibs; 10 of them are
   not in Darling's image: `SwiftUI`, `Combine`, `AppIntents`, `CoreTransferable`, and
   six Swift runtime libraries (`_Concurrency`, `_StringProcessing`, `System`, `Spatial`,
