@@ -20,6 +20,8 @@ export const KNOWN_SITES: ReadonlySet<string> = new Set([
     'ezil-os:ui/app-drawer#attach', 'ezil-os:ui/app-drawer#handler', 'ezil-os:window#onerror',
     'ezil-os:window#unhandledrejection', 'neko_serve_bind', 'sandbox.preview.desktop_ready',
     'sandbox.preview.identity', 'sandbox.preview.turn', 'workspace_hydration', 'xvfb',
+    // Feedback 0360d246: the server's stalled Cloudflare-to-AWS move (`migration-stall.ts`), one site per active state.
+    ...['requested', 'fenced', 'exported', 'provisioning', 'restored'].map(state => `compute.migration.${state}`),
 ]);
 
 export const KNOWN_CODES: ReadonlySet<string> = new Set([
@@ -37,7 +39,7 @@ export const KNOWN_CODES: ReadonlySet<string> = new Set([
     'ice_store_failed', 'idempotency_key_required', 'import_busy', 'import_corrupt', 'import_head_moved',
     'import_lost', 'import_mismatch', 'import_not_started', 'import_not_verified', 'input_too_large',
     'insufficient_credits', 'invalid', 'invalid_command', 'invalid_id_token', 'invalid_string',
-    'invalid_subscription_state', 'mint_ok', 'missing', 'mount_failed', 'move_read_cap_reached', 'must_be_unset',
+    'invalid_subscription_state', 'migration_stalled', 'mint_ok', 'missing', 'mount_failed', 'move_read_cap_reached', 'must_be_unset',
     'no_computer_in_payload', 'no_events', 'no_watcher', 'not_configured', 'not_found', 'null_window', 'ok',
     'opaque_origin_capabilities', 'origin_refused', 'os_ai_unavailable', 'os_completion_timeout',
     'os_invalid_request', 'os_model_not_included', 'os_plan_unavailable', 'os_proxy_unauthorized',
