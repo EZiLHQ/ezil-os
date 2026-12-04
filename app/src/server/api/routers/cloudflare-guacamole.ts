@@ -44,7 +44,7 @@ import { aiCreditsPendingFor } from '@/server/billing/ai-credits-pending';
 import { billingComputeMeter } from '@/server/billing/v2/compute-meter';
 import { recordComputeMeter } from '@/server/billing/v2/compute-meter-observation';
 import { syncAiCredential } from '@/server/lib/ai-credential';
-import { stampOpened } from './computer-store';
+import { liveComputersOf, pickDefaultComputer, stampOpened } from './computer-store';
 
 /** Loaded on use: the Supabase server module validates the server env at import time. */
 const supabaseServerClient = async () => (await import('@/utils/supabase/server')).createClient();
@@ -92,6 +92,7 @@ import type { PlacementDb } from '@/server/lib/compute/placement';
 import type { ComputeProvider } from '@/server/lib/compute/provider';
 import { stopComputerForPolicy } from '@/server/lib/compute/stop-policy';
 import { codeFolderAnswer, parseCodeFolderAsk } from '@/server/lib/compute/code-folder';
+import { FILES_OPS, requestFiles } from '@/server/lib/compute/files';
 import { createTRPCRouter, protectedProcedure } from '../trpc';
 
 /** Ownership check shared by every procedure below — never trust a bare computerId. */
@@ -1666,5 +1667,38 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
             const outcome = await resetCapacityAttempt(ctx.db as unknown as Parameters<typeof resetCapacityAttempt>[0],
                 { computerId: input.computerId, ownerUserId: ctx.user.id, attemptId: input.attemptId });
             return { ok: outcome !== 'not_found', outcome, provider: 'cloudflare-guacamole' as const };
+        }),
+
+    /**
+     * The Files app's ONE server seam (issue #455). Every
+     * `/api/shell/files/<op>` route calls this with the page's own small body.
+     *
+     * 🔴 The computer is resolved FROM THE CALLER, not from the request:
+     * `pickDefaultComputer` over the caller's live rows (`liveComputersOf`).
+     * There is no `computerId` in the input at all, so there is nothing for a
+     * page — or a compromised one — to substitute, and the Worker's sandbox
+     * name is derived from that row (`controlTarget`, which is also where an
+     * AWS placement takes its v2 claims).
+     *
+     * The answer is the Worker's own `{ok, ...}` / `{ok:false, error}` with the
+     * status it should be returned under; a refusal is not a tRPC error, because
+     * the shell needs the named code (`files_outside_root`, `files_too_large`,
+     * `files_unsupported_provider`, …) to show, not a message. Only "you have no
+     * computer" is a tRPC NOT_FOUND, like every other per-computer procedure.
+     */
+    files: protectedProcedure
+        .input(z.object({ op: z.enum(FILES_OPS), body: z.record(z.unknown()) }))
+        .mutation(async ({ ctx, input, signal }) => {
+            const rows = await ctx.db.query.computers.findMany({
+                where: liveComputersOf(ctx.user.id),
+                orderBy: (row, { asc }) => [asc(row.slot)],
+            });
+            const row = pickDefaultComputer(rows);
+            if (!row) throw new TRPCError({ code: 'NOT_FOUND', message: 'Computer not found' });
+            const computer = { userId: ctx.user.id, computerId: row.id };
+            const target = await controlTarget(ctx.db, ctx.user.id, row.id);
+            const config = resolveCloudflareGuacamoleConfig();
+            return requestFiles(config.workerUrl, process.env.CLOUDFLARE_GUACAMOLE_HMAC_SECRET?.trim() ?? '',
+                target, computer, input.op, input.body, { signal });
         }),
 });

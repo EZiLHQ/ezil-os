@@ -263,37 +263,43 @@ and are untouched by either rule (`style.css`'s own note beside the band).
 
 ## How an app gets content today
 
-🔴 **There is no shell-callable file API.** The Worker does have a
-`/project-files/*` HMAC-gated proxy (`worker/src/project-files.ts:1-45`) that
-performs `put`/`get`/`head`/`delete`/`list` against an R2 bucket — but it is
-wired only to `worker/src/workspace-persist.ts`, `workspace-seed.ts`, and
-`sandbox-control.ts` inside the Worker itself, and to
-`apps/web/client/src/server/lib/worker-proxy-transport.ts` in the separate
-EZiL Works app. **Nothing in `app/src/app/api/shell/` or
-`app/src/server/api/routers/` exposes it to this shell.** Verified by
-listing `app/src/app/api/shell/` — it has `activity`, `code-preview-url`,
-`desktop`, `focus`, `preview-url`, `restart`, `screen`, `session`,
-`telemetry` and nothing that touches project files — and by grepping
-`app/src/server/api/routers/` for any reference to it (none). One comment in
-this app even says so directly, about a *different* project-files endpoint:
-"`/project-files/delete` endpoint, which this app never calls"
-(`app/src/app/computers/_lib/delete-copy.ts:25`).
+A shell app can read and write the FILES OF THE USER'S COMPUTER through the
+Files routes (`/api/shell/files/{list,stat,get,put,mkdir,move,delete}`), which
+are the only shell-callable file API. They were added for the Files app (issue
+#455) and the surface is documented where it is implemented:
 
-This means a document-viewer-style app cannot ask the shell "give me the
-user's file" today. Two things follow:
+- **The routes** (`app/src/app/api/shell/files/*/route.ts`) authenticate with
+  `createTRPCContext` + `appRouter.createCaller` like every other
+  `/api/shell/*` route, and call one procedure,
+  `cloudflareGuacamole.files` (`app/src/server/api/routers/cloudflare-guacamole.ts`).
+- **The procedure resolves the computer from the caller** — `pickDefaultComputer`
+  over the caller's own live rows. Its input carries no computer id, so a page
+  cannot name one. An AWS computer answers the named refusal
+  `files_unsupported_provider`, which the app must show rather than retry.
+- **The Worker** (`POST /sandbox/:name/files/<op>`, `worker/src/files.ts`) is
+  v2-signed and runs one fixed helper inside the computer. Every path is
+  RELATIVE to one of two roots — `workspace` or `home` — and resolved with
+  `realpath` there; anything outside a root (including a symlink to `/etc`) is
+  `files_outside_root`.
+- **Caps are part of the contract**: one 64 KiB chunk per `get`/`put` call and
+  8 MiB per file. Above the cap the answer is 413, never a truncated body. A
+  `put` writes `create` for its first chunk and `append` for the rest, each
+  carrying its own SHA-256.
 
-1. **Meanwhile**, accept a file the user hands you directly: a
-   `<input type="file">` element in your window, or a drop target wired to
-   `dragenter`/`dragover`/`drop` inside your `body_content`. Either is
-   acceptable — nothing else is, because nothing else exists yet.
-2. **Track the real fix as community issue `SFA-01`** ("shell file API"). As
-   of this writing **no such issue is filed** on this repository's tracker —
-   if you need this capability, please open one under that name (checking
-   first that nobody else has) rather than building a second, private way to
-   reach `/project-files/*` from the shell. `SFA-01` is where a real
-   shell-callable read (and, if scoped, write) path against the same
-   HMAC-gated Worker proxy belongs, once someone designs the auth story for
-   handing a browser-side shell a token scoped to one user's own files.
+🔴 **These are the computer's files, not the visitor's.** A browser-side app
+still cannot reach a file on the person's own machine except through
+`<input type="file">` or a drop target, exactly as before: that is the
+browser's security boundary, not a missing API. And `/project-files/*`
+(`worker/src/project-files.ts`) remains a flat R2 key store wired only inside
+the Worker (`workspace-persist.ts`, `workspace-seed.ts`, `sandbox-control.ts`)
+and to the separate EZiL Works app; do not reach for it from the shell. It is
+not a file tree (`<computerId>/…` holds checkpoint archives), and
+`parseProjectFilesKey` accepts any key with no per-user scoping, so forwarding a
+client-chosen prefix would expose other users' data.
+
+A document viewer still gets its content by asking for a `get` of the file the
+user picked in Files, or by accepting a file the user hands it directly. Both
+are fine; a second, private way to the shared bucket is not.
 
 ## Hydration honesty
 

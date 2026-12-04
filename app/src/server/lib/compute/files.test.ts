@@ -1,0 +1,167 @@
+/**
+ * `compute/files.ts` — the OS server's half of the Files surface (issue #455).
+ *
+ * What matters here is what the app REFUSES: an AWS computer (named refusal, no
+ * network call), a body above one chunk (413, never signed), a worker answer it
+ * cannot bound or does not recognise (`files_failed`, never forwarded text), and
+ * a transport failure that must be a 504 rather than a hang.
+ */
+import { readFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+
+import { deriveGuacamoleSandboxId } from '@/server/lib/cloudflare-guacamole-provider';
+import type { ControlTarget } from '@/server/lib/compute/aws-control-auth';
+import {
+    FILES_ERROR_CODES,
+    FILES_MAX_BODY_BYTES,
+    FILES_OPS,
+    FILES_RESPONSE_MAX_BYTES,
+    filesBodyWithinBounds,
+    requestFiles,
+} from '@/server/lib/compute/files';
+
+const U1 = '11111111-1111-4111-8111-111111111111';
+const C1 = 'c1c1c1c1-c1c1-4c1c-8c1c-c1c1c1c1c1c1';
+const SANDBOX = deriveGuacamoleSandboxId(U1, C1);
+const COMPUTER = { userId: U1, computerId: C1 };
+const SECRET = 'files-secret';
+const cloudflareTarget: ControlTarget = { sandboxName: SANDBOX, auth: { kind: 'v1' } };
+const awsTarget: ControlTarget = {
+    sandboxName: SANDBOX,
+    auth: {
+        kind: 'v2',
+        claims: { sandboxId: SANDBOX, computerId: C1, userId: U1, provider: 'aws-ec2', store: '', generation: 3, leaseEpoch: 4 },
+    },
+};
+
+const okFetch = (body: unknown, status = 200) => vi.fn(async () => new Response(JSON.stringify(body), { status }));
+
+describe('requestFiles: what it sends', () => {
+    it('POSTs the op to THIS computer\'s sandbox name, v2-signed, with the body it serialised', async () => {
+        const answer = { ok: true, path: '', entries: [], total: 0, offset: 0, scanTruncated: false };
+        const fetchMock = okFetch(answer);
+        const body = { root: 'workspace', path: '', offset: 0, limit: 50 };
+        const result = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', body, { fetch: fetchMock as never });
+        expect(result).toEqual({ status: 200, answer });
+        const [url, init] = fetchMock.mock.calls[0]! as unknown as [URL, RequestInit];
+        expect(String(url)).toBe(`https://worker.example/sandbox/${SANDBOX}/files/list`);
+        expect(init.method).toBe('POST');
+        expect(init.body).toBe(JSON.stringify(body));
+        expect((init.headers as Record<string, string>)['x-ezil-auth']).toMatch(/^v2\./);
+        expect(init.redirect).toBe('error');
+        expect(init.cache).toBe('no-store');
+    });
+
+    it('passes a worker refusal through with its status and its named code', async () => {
+        const fetchMock = okFetch({ ok: false, error: 'files_outside_root' }, 403);
+        const result = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'stat', { root: 'workspace', path: 'pass' }, { fetch: fetchMock as never });
+        expect(result).toEqual({ status: 403, answer: { ok: false, error: 'files_outside_root' } });
+    });
+});
+
+describe('requestFiles: what it refuses before any network call', () => {
+    it('🔴 refuses an AWS computer with files_unsupported_provider and never calls fetch', async () => {
+        const fetchMock = vi.fn();
+        const result = await requestFiles('https://worker.example', SECRET, awsTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never });
+        expect(result).toEqual({ status: 409, answer: { ok: false, error: 'files_unsupported_provider' } });
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('refuses an op it does not implement, and a body that is not a JSON object', async () => {
+        const fetchMock = vi.fn();
+        for (const [op, body] of [['chmod', {}], ['list', null], ['list', []], ['list', 'x']] as Array<[string, unknown]>) {
+            const result = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, op, body, { fetch: fetchMock as never });
+            expect({ op, result }).toEqual({ op, result: { status: 400, answer: { ok: false, error: 'files_invalid_request' } } });
+        }
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('refuses a body above one chunk with 413, so an oversized upload is never signed or sent', async () => {
+        const fetchMock = vi.fn();
+        const body = { root: 'workspace', path: 'a.bin', mode: 'create', content: 'A'.repeat(FILES_MAX_BODY_BYTES), sha256: 'a'.repeat(64) };
+        expect(filesBodyWithinBounds(body)).toBe(false);
+        expect(await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'put', body, { fetch: fetchMock as never }))
+            .toEqual({ status: 413, answer: { ok: false, error: 'files_too_large' } });
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('refuses a put chunk whose content or digest is not shaped like one', async () => {
+        const fetchMock = vi.fn();
+        for (const body of [
+            { root: 'workspace', path: 'a.bin', mode: 'create', content: 'not base64', sha256: 'a'.repeat(64) },
+            { root: 'workspace', path: 'a.bin', mode: 'create', content: 'AAAA', sha256: 'not-a-digest' },
+        ]) {
+            expect(await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'put', body, { fetch: fetchMock as never }))
+                .toEqual({ status: 400, answer: { ok: false, error: 'files_invalid_request' } });
+        }
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('refuses a target that is not this computer, and a Worker that is not configured', async () => {
+        const fetchMock = vi.fn();
+        const other: ControlTarget = { sandboxName: 'guac-someone-else', auth: { kind: 'v1' } };
+        expect(await requestFiles('https://worker.example', SECRET, other, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never }))
+            .toEqual({ status: 502, answer: { ok: false, error: 'files_failed' } });
+        expect(await requestFiles('', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never }))
+            .toEqual({ status: 503, answer: { ok: false, error: 'files_failed' } });
+        expect(await requestFiles('https://worker.example', '', cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never }))
+            .toEqual({ status: 503, answer: { ok: false, error: 'files_failed' } });
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+});
+
+describe('requestFiles: the worker\'s answer is untrusted', () => {
+    it('answers files_failed for a 500, a non-JSON body, or a body above the response cap', async () => {
+        for (const response of [
+            new Response('upstream exploded', { status: 500 }),
+            new Response(JSON.stringify([1, 2, 3])),
+            new Response(JSON.stringify({ ok: true, padding: 'x'.repeat(FILES_RESPONSE_MAX_BYTES) })),
+        ]) {
+            const fetchMock = vi.fn(async () => response.clone());
+            const result = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never });
+            expect(result).toEqual({ status: 502, answer: { ok: false, error: 'files_failed' } });
+        }
+    });
+
+    it('never forwards an error code it does not know', async () => {
+        const fetchMock = okFetch({ ok: false, error: 'repo_open_git_failed' }, 502);
+        const result = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never });
+        expect(result).toEqual({ status: 502, answer: { ok: false, error: 'files_failed' } });
+    });
+
+    it('a 200 that says ok:false is not a refusal to trust', async () => {
+        const fetchMock = okFetch({ ok: false, error: 'files_not_found' }, 200);
+        expect(await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'stat', { root: 'workspace', path: 'a' }, { fetch: fetchMock as never }))
+            .toEqual({ status: 502, answer: { ok: false, error: 'files_not_found' } });
+    });
+
+    it('a timeout is 504 files_timeout; any other transport failure is 502 files_failed', async () => {
+        const timeout = vi.fn(async () => { throw Object.assign(new Error('timed out'), { name: 'TimeoutError' }); });
+        expect(await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: timeout as never }))
+            .toEqual({ status: 504, answer: { ok: false, error: 'files_timeout' } });
+        const broken = vi.fn(async () => { throw new Error('socket hang up'); });
+        expect(await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: broken as never }))
+            .toEqual({ status: 502, answer: { ok: false, error: 'files_failed' } });
+    });
+
+    it('an aborted caller signal is a timeout, not a success', async () => {
+        const controller = new AbortController();
+        controller.abort();
+        const fetchMock = vi.fn(async () => { throw Object.assign(new Error('aborted'), { name: 'AbortError' }); });
+        expect(await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never, signal: controller.signal }))
+            .toEqual({ status: 504, answer: { ok: false, error: 'files_timeout' } });
+    });
+});
+
+describe('the app\'s closed sets match the Worker\'s', () => {
+    it('every operation and every error code is the Worker\'s own (worker/src/files.ts), so the two cannot drift', () => {
+        const source = readFileSync(new URL('../../../../../worker/src/files.ts', import.meta.url), 'utf8');
+        const ops = /export const FILES_OPS = \[([^\]]*)\] as const;/.exec(source)![1]!;
+        const errors = /export const FILES_ERRORS = \[([\s\S]*?)\] as const;/.exec(source)![1]!;
+        for (const op of FILES_OPS) expect({ op, listed: ops.includes(`'${op}'`) }).toEqual({ op, listed: true });
+        for (const code of FILES_ERROR_CODES) expect({ code, listed: errors.includes(`'${code}'`) }).toEqual({ code, listed: true });
+        // …and nothing the Worker answers with is missing here.
+        const workerCodes = [...errors.matchAll(/'([a-z_]+)'/g)].map(match => match[1]!);
+        expect([...workerCodes].sort()).toEqual([...FILES_ERROR_CODES].sort());
+    });
+});
