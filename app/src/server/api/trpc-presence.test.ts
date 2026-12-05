@@ -7,7 +7,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const h = vi.hoisted(() => ({ user: null as { id: string } | null, bearer: undefined as { id: string } | null | undefined, note: vi.fn(), db: { execute: vi.fn() } }));
 vi.mock('server-only', () => ({}));
 vi.mock('@/server/db', () => ({ db: h.db }));
-vi.mock('@/utils/supabase/server', () => ({ createClient: async () => ({ auth: { getUser: async () => ({ data: { user: h.user } }) } }) }));
+// The cookie session's token is an ordinary one (no `client_id`), so `cookieSessionUser` keeps the user.
+vi.mock('@/utils/supabase/server', () => ({ createClient: async () => ({ auth: {
+    getUser: async () => ({ data: { user: h.user } }),
+    getSession: async () => ({ data: { session: { access_token: `e30.${Buffer.from('{"sub":"s"}').toString('base64url')}.sig` } } }),
+} }) }));
 vi.mock('./bearer-auth', () => ({ userFromBearer: async () => h.bearer }));
 vi.mock('@/server/lib/compute/pool-presence', () => ({ notePoolPresence: h.note }));
 

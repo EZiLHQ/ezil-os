@@ -3,10 +3,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('server-only', () => ({}));
-const stub = vi.hoisted(() => ({ stage: vi.fn(), set: vi.fn(), exchangeCode: vi.fn(), verifyIdToken: vi.fn(), bridge: vi.fn(), refuseSwitch: vi.fn(), retain: vi.fn(), getUser: vi.fn() }));
+const stub = vi.hoisted(() => ({ stage: vi.fn(), set: vi.fn(), exchangeCode: vi.fn(), verifyIdToken: vi.fn(), bridge: vi.fn(), existing: vi.fn(), refuseSwitch: vi.fn(), retain: vi.fn(), getUser: vi.fn() }));
 vi.mock('next/headers', () => ({ cookies: async () => ({ set: stub.set }) }));
 vi.mock('@/server/auth/auth0', async importOriginal => ({ ...await importOriginal<typeof import('@/server/auth/auth0')>(), exchangeCode: stub.exchangeCode, verifyIdToken: stub.verifyIdToken }));
-vi.mock('@/server/auth/bridge', () => ({ bridgeAuth0Identity: stub.bridge, refuseSilentAccountSwitch: stub.refuseSwitch }));
+vi.mock('@/server/auth/bridge', () => ({ bridgeAuth0Identity: stub.bridge, bridgeExistingAuth0Identity: stub.existing, refuseSilentAccountSwitch: stub.refuseSwitch }));
 vi.mock('@/server/auth/retained-identity', () => ({ retainProjectIdentity: stub.retain }));
 // Off by default, as everywhere but staging: the embedded assignment's silent child (`@/server/auth/work-auth`).
 vi.mock('@/server/git/assignment-enrollment', async original => ({
@@ -311,6 +311,51 @@ describe('Auth0 callback: Back after a successful sign-in (fd0 QA-SH-1)', () => 
         expect((await GET(request())).headers.get('location')).toBe(failed('auth0_disabled'));
         expect(stub.getUser).not.toHaveBeenCalled();
     });
+});
+
+describe('Auth0 callback headed for /oauth/consent: an existing linked account only', () => {
+    const consent = '/oauth/consent?authorization_id=AbC123_-xyz';
+    async function transactionFor(returnUrl: string) {
+        stub.set.mockClear();
+        const url = await buildAuthorizeUrl({ origin, returnUrl });
+        state = url.searchParams.get('state')!; cookie = stub.set.mock.calls[0][1];
+    }
+    beforeEach(() => { vi.spyOn(console, 'warn').mockImplementation(() => {}); });
+
+    it('🔴 takes the existing-account bridge, never the sign-up/enrollment bridge, and returns to the exact consent URL', async () => {
+        await transactionFor(consent);
+        const response = await GET(request());
+        expect(response.headers.get('location')).toBe(`${origin}${consent}`);
+        expect(stub.existing).toHaveBeenCalledWith({ sub: 'auth0|one', email: 'private@example.com' });
+        expect(stub.bridge).not.toHaveBeenCalled();
+        expect(stub.verifyIdToken.mock.invocationCallOrder[0]).toBeLessThan(stub.existing.mock.invocationCallOrder[0]);
+        expectCleared(response);
+    });
+
+    it('🔴 an unknown EZiL ID is refused with its own code, still headed for the consent page: no bridge, no session, no retained token', async () => {
+        await transactionFor(consent);
+        stub.existing.mockRejectedValue(new Auth0Error('consent_account_required'));
+        const response = await GET(request());
+        expect(response.headers.get('location')).toBe(failed('consent_account_required', consent));
+        expect(stub.bridge).not.toHaveBeenCalled();
+        expect(stub.retain).not.toHaveBeenCalled();
+        expectCleared(response);
+    });
+
+    it('an account linked to another EZiL ID is account_conflict here too', async () => {
+        await transactionFor(consent);
+        stub.existing.mockRejectedValue(new Auth0Error('account_conflict'));
+        expect((await GET(request())).headers.get('location')).toBe(failed('account_conflict', consent));
+        expect(stub.bridge).not.toHaveBeenCalled();
+    });
+
+    it.each(['/os', '/os?computer=one', '/app/browser', '/oauth/consent', '/oauth/consent?authorization_id=AbC&x=1'])(
+        'ordinary sign-in to %s is unchanged: the ordinary bridge, never the existing-account one', async returnUrl => {
+            await transactionFor(returnUrl);
+            await GET(request());
+            expect(stub.bridge).toHaveBeenCalledOnce();
+            expect(stub.existing).not.toHaveBeenCalled();
+        });
 });
 
 describe('Auth0 callback carries a promoter Billing link (?coupon=<alias>) through sign-in', () => {

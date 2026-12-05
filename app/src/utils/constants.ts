@@ -84,6 +84,41 @@ export const RETURN_URL_PARAM = 'returnUrl';
  */
 export const MAX_COMPUTERS_PER_USER = 2;
 
+/**
+ * The OAuth consent page (`app/oauth/consent`), where a signed-in person lets
+ * an app registered on EZiL OS's Supabase OAuth server use their account. Off
+ * unless `EZIL_OAUTH_CONSENT_ENABLED` is exactly `true`.
+ */
+export const OAUTH_CONSENT_PATH = '/oauth/consent';
+
+/**
+ * GoTrue's authorization id. auth-js puts it into
+ * `/oauth/authorizations/<id>` without encoding, alongside the signed-in
+ * person's token, so a `/`, `.` or `%` here would reach another Auth endpoint.
+ * Bounded, and only characters that are inert in a path segment.
+ */
+const AUTHORIZATION_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function isAuthorizationId(value: unknown): value is string {
+    return typeof value === 'string' && AUTHORIZATION_ID.test(value);
+}
+
+/** `/oauth/consent?authorization_id=<id>` for a valid id; throws on anything else. */
+export function oauthConsentRoute(authorizationId: string): string {
+    if (!isAuthorizationId(authorizationId)) throw new Error('Not an authorization id');
+    return `${OAUTH_CONSENT_PATH}?authorization_id=${authorizationId}`;
+}
+
+/**
+ * The consent page as a sign-in return, byte for byte: exactly
+ * `/oauth/consent?authorization_id=<id>`. No other parameter, no second
+ * `authorization_id`, no hash, no trailing slash.
+ */
+export function isOAuthConsentReturn(raw: string): boolean {
+    const prefix = `${OAUTH_CONSENT_PATH}?authorization_id=`;
+    return raw.startsWith(prefix) && isAuthorizationId(raw.slice(prefix.length));
+}
+
 /** Builds `?returnUrl=<path>` for a redirect back after login. */
 export function getReturnUrlQueryParam(pathname: string): string {
     return new URLSearchParams({ [RETURN_URL_PARAM]: pathname }).toString();
@@ -110,7 +145,10 @@ export function getReturnUrlQueryParam(pathname: string): string {
  *     backslash anywhere;
  *   - and its PATH must be, exactly, one this app sends people back to:
  *     `/os`, `/app/<shell app id>` (see `SHELL_APP_IDS`), `/computers`,
- *     `/billing/return`. Matching whole paths is also
+ *     `/billing/return`, or the whole consent URL
+ *     `/oauth/consent?authorization_id=<id>` (`isOAuthConsentReturn`; its
+ *     query is the one part of a return URL matched exactly, because it is
+ *     the only thing that page reads). Matching whole paths is also
  *     what refuses dot segments (`/app/../admin`) and encoded separators or
  *     dots (`/app/%2e%2e/x`, `/os%2fadmin`): none of those shapes can be on
  *     the list. The query is data and is kept as it is (`%2F` there is
@@ -163,8 +201,10 @@ export function safeReturnUrl(value: string | string[] | undefined | null): stri
     const path = end === -1 ? raw : raw.slice(0, end);
     // Case 3 — one of this app's return pages: kept byte for byte, query and
     // hash included. The query is data: `path=src/main.ts` keeps its `/`
-    // (see `returnUrlFor`) and `%2F` there is ordinary encoding.
-    if (isReturnPath(path) || workReturnAttempt(raw) || workReturnAttempt(raw, '/app/assignment-enrollment')) return raw;
+    // (see `returnUrlFor`) and `%2F` there is ordinary encoding. The consent
+    // page is the exception: kept only as its exact canonical URL.
+    if (isReturnPath(path) || workReturnAttempt(raw) || workReturnAttempt(raw, '/app/assignment-enrollment')
+        || isOAuthConsentReturn(raw)) return raw;
     // Case 4 — a rejected `/app` path (`/app`, `/app/`, `/app/unknown`,
     // `/app/Code`, `/app/../x`, `/app/%2e%2e/x`, `/app/code%2fx`,
     // `/app/code/x`): the person was on their way into the OS.

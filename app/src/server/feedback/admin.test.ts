@@ -14,7 +14,11 @@ const entrypoints = vi.hoisted(() => ({
 
 vi.mock('@/env', () => ({ env: entrypoints.env }));
 vi.mock('@/server/db', () => ({ db: { execute: entrypoints.execute } }));
-vi.mock('@/utils/supabase/server', () => ({ createClient: async () => ({ auth: { getUser: entrypoints.getUser } }) }));
+// The session's own token is an ordinary one (no `client_id`), so the screenshot route's `cookieSessionUser` keeps the user.
+vi.mock('@/utils/supabase/server', () => ({ createClient: async () => ({ auth: {
+    getUser: entrypoints.getUser,
+    getSession: async () => ({ data: { session: { access_token: `e30.${Buffer.from('{"sub":"s"}').toString('base64url')}.sig` } } }),
+} }) }));
 vi.mock('next/navigation', () => ({
     notFound: () => { throw new Error('NOT_FOUND'); },
     redirect: (location: string) => { throw new Error(`REDIRECT ${location}`); },

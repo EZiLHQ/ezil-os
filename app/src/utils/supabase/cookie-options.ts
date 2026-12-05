@@ -64,3 +64,6 @@ export function isHttpsRequest(headers: Pick<Headers, 'get'>): boolean {
  */
 export const isLegacyAuthCookie = (name: string): boolean =>
     /^sb-[a-z0-9]+-auth-token(?:\.\d+|-code-verifier)?$/.test(name);
+
+/** Any Supabase session cookie: the `__Host-` name and its chunks, or a library-default one. */
+export const isAuthCookie = (name: string): boolean => name.startsWith(SECURE_AUTH_COOKIE_NAME) || isLegacyAuthCookie(name);
