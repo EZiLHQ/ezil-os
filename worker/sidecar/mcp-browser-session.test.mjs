@@ -1,0 +1,428 @@
+// CI runs this through the worker's `bun test`, whose node:test shim breaks a file loaded after another node:test file
+// ("test() inside another test()"), and installs no sidecar dependencies; the sidecar itself ships on node.
+const NODE = typeof Bun === 'undefined';
+const { test } = NODE ? await import('node:test') : await import('bun:test');
+import assert from 'node:assert/strict';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID, X509Certificate } from 'node:crypto';
+import dns from 'node:dns';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { createSecureServer } from 'node:http2';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createMcpBrowserOpen } from './mcp-browser-open.mjs';
+import { browserSessionInput, CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
+import { createSidecarServer } from './server.mjs';
+
+const binding = 'a'.repeat(64);
+const sessionId = 'A'.repeat(22);
+
+test('accepts only the exact fields of each operation', () => {
+    const requestId = randomUUID();
+    assert.ok(browserSessionInput('launch', { binding, requestId, url: 'http://127.0.0.1:47621/', timeoutMs: 1000 }));
+    assert.ok(browserSessionInput('click', { binding, requestId, sessionId, ref: 'B'.repeat(22) }));
+    assert.ok(browserSessionInput('close', { binding, requestId, sessionId }));
+    for (const [operation, value] of [
+        ['launch', { binding, requestId, url: 'http://127.0.0.1:47621/' }],
+        ['launch', { binding, requestId, url: 'http://127.0.0.1:47621/', timeoutMs: 999 }],
+        ['launch', { binding, requestId, url: 'http://127.0.0.1:47621/', timeoutMs: 1000, computerId: 'x' }],
+        ['launch', { requestId, url: 'http://127.0.0.1:47621/', timeoutMs: 1000 }],
+        ['snapshot', { binding, requestId, sessionId: 'short' }],
+        ['click', { binding, requestId, sessionId, ref: 'e1' }],
+        ['close', { binding, requestId: 'not-a-uuid', sessionId }],
+        ['attach', { binding, requestId, sessionId }],
+    ]) assert.equal(browserSessionInput(operation, value), null, JSON.stringify([operation, value]));
+});
+
+test('refuses invalid input, unconfigured and malformed destinations before connecting to Chrome', async () => {
+    let connected = 0;
+    const session = createMcpBrowserSession({ connect: () => { connected += 1; throw Error('unexpected'); } }, {
+        allowedOrigins: 'http://127.0.0.1:47621',
+    });
+    const launch = url => session('launch', { binding, requestId: randomUUID(), url, timeoutMs: 1000 });
+    for (const url of ['http://127.0.0.1:47622/', 'ftp://127.0.0.1:47621/', 'javascript:alert(1)', 'http://user:pw@127.0.0.1:47621/',
+        'http://localhost:47621/', 'http://127.0.0.1:47621/a b', 'file:///etc/passwd', 'chrome://settings']) {
+        assert.equal((await launch(url)).error, 'destination_denied', url);
+    }
+    assert.equal((await session('launch', { binding, requestId: randomUUID(), url: 'http://127.0.0.1:47621/' })).error, 'invalid_request');
+    assert.equal((await session('snapshot', { binding, requestId: randomUUID(), sessionId })).error, 'browser_session_stale');
+    assert.equal(connected, 0);
+});
+
+test('never launches to the desktop\'s native OpenCode relay port, and a list naming it fails closed', async () => {
+    let connected = 0;
+    for (const allowedOrigins of ['http://127.0.0.1:47631', 'http://127.0.0.1:47621 http://127.0.0.1:47631', 'http://127.0.0.1:47621']) {
+        const session = createMcpBrowserSession({ connect: () => { connected += 1; throw Error('unexpected'); } }, { allowedOrigins });
+        const urls = ['http://127.0.0.1:47631/', 'http://127.0.0.1:47631/path?q=1'];
+        if (allowedOrigins.includes(':47631')) urls.push('http://127.0.0.1:47621/');
+        for (const url of urls) {
+            const result = await session('launch', { binding, requestId: randomUUID(), url, timeoutMs: 1000 });
+            assert.deepEqual([result.error, result.stage], ['destination_denied', 'destination'], JSON.stringify([allowedOrigins, url]));
+        }
+    }
+    assert.equal(connected, 0);
+});
+
+test('the sidecar gates every session operation on the Code capability, loopback and no Origin', async () => {
+    const seen = [];
+    const codeBrowserOpenToken = 'b'.repeat(43);
+    const server = createSidecarServer({ allSecrets: () => { throw Error('unexpected existing browser inspection'); } }, {
+        workerBrowserOpenToken: 'a'.repeat(43), codeBrowserOpenToken,
+        browserSession: async (operation, input) => { seen.push([operation, input]); return { ok: true, runId: input.requestId }; },
+        codeBrowserSessions: true,
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const endpoint = 'http://127.0.0.1:' + server.address().port;
+    const send = (path, token, body, headers = {}) => fetch(endpoint + path, { method: 'POST', headers: {
+        authorization: 'Bearer ' + token, 'content-type': 'application/json', ...headers,
+    }, body: JSON.stringify(body) });
+    const body = { requestId: randomUUID(), sessionId };
+    try {
+        assert.equal((await send(CODE_BROWSER_SESSION_PATH + '/close', 'a'.repeat(43), body)).status, 401);
+        assert.equal((await send(CODE_BROWSER_SESSION_PATH + '/close', codeBrowserOpenToken, body, { origin: 'http://localhost' })).status, 401);
+        assert.equal((await send(CODE_BROWSER_SESSION_PATH + '/attach', codeBrowserOpenToken, body)).status, 404);
+        assert.equal((await send(CODE_BROWSER_SESSION_PATH + '/close?x', codeBrowserOpenToken, body)).status, 404);
+        assert.equal((await send(CODE_BROWSER_SESSION_PATH + '/close', codeBrowserOpenToken, { ...body, binding })).status, 400);
+        assert.equal(seen.length, 0);
+        assert.equal((await send(CODE_BROWSER_SESSION_PATH + '/close', codeBrowserOpenToken, body)).status, 200);
+        assert.equal(seen[0][0], 'close');
+        assert.match(seen[0][1].binding, /^[a-f0-9]{64}$/);
+        assert.deepEqual({ ...seen[0][1], binding: undefined }, { ...body, binding: undefined });
+    } finally {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+    }
+    // Off by default: with the capability but without the session switch, every session route, status included, is 404.
+    const off = createSidecarServer({}, { codeBrowserOpenToken, browserSession: () => { throw Error('unexpected'); } });
+    off.listen(0, '127.0.0.1');
+    await once(off, 'listening');
+    try {
+        for (const operation of ['status', 'launch', 'close']) {
+            const response = await fetch('http://127.0.0.1:' + off.address().port + CODE_BROWSER_SESSION_PATH + '/' + operation, {
+                method: 'POST', headers: { authorization: 'Bearer ' + codeBrowserOpenToken }, body: JSON.stringify(body) });
+            assert.equal(response.status, 404, operation);
+        }
+    } finally {
+        off.closeAllConnections();
+        await new Promise(resolve => off.close(resolve));
+    }
+    const noCapability = createSidecarServer({}, { codeBrowserOpenToken: undefined, codeBrowserSessions: true, browserSession: () => { throw Error('unexpected'); } });
+    noCapability.listen(0, '127.0.0.1');
+    await once(noCapability, 'listening');
+    try {
+        const response = await fetch('http://127.0.0.1:' + noCapability.address().port + CODE_BROWSER_SESSION_PATH + '/close', {
+            method: 'POST', headers: { authorization: 'Bearer ' + 'b'.repeat(43) }, body: JSON.stringify(body) });
+        assert.equal(response.status, 401);
+    } finally {
+        noCapability.closeAllConnections();
+        await new Promise(resolve => noCapability.close(resolve));
+    }
+});
+
+/** Real Chromium on node only: the image runs the sidecar with node, and Playwright's connectOverCDP never completes under Bun. */
+const CHROME = NODE && process.env.EZIL_TEST_CHROMIUM;
+const chromeTest = (name, options, fn) => CHROME ? test(name, options, fn) : test.skip(name, fn);
+
+/** Test teardown: each step is registered as soon as its resource exists and runs, last first, even when another throws. */
+function teardown () {
+    const steps = [];
+    return {
+        add (step) { steps.push(step); },
+        async run () { for (const step of steps.splice(0).reverse()) await Promise.resolve().then(step).catch(() => undefined); },
+    };
+}
+
+/** The test's own Chrome: SIGTERM, then SIGKILL if it hasn't exited within 5 s; its profile is removed with retries. */
+async function openChrome (cleanup, flags = []) {
+    const { BrowserSurface } = await import('./browser.mjs');
+    const profile = await mkdtemp(join(tmpdir(), 'ezil-code-session-'));
+    cleanup.add(() => rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+    const child = spawn(CHROME, ['--headless=new', '--no-sandbox', '--disable-dev-shm-usage', '--disable-background-networking',
+        '--disable-component-update', '--no-first-run', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+        '--user-data-dir=' + profile, ...flags, 'about:blank'], { stdio: 'ignore' });
+    const exited = once(child, 'exit');
+    cleanup.add(async () => {
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        child.kill('SIGTERM');
+        if (await Promise.race([exited.then(() => true), delay(5000).then(() => false)])) return;
+        child.kill('SIGKILL');
+        await exited;
+    });
+    let port;
+    for (let i = 0; i < 80 && !port; i++) {
+        try { port = Number.parseInt(await readFile(join(profile, 'DevToolsActivePort'), 'utf8'), 10); }
+        catch { await delay(100); }
+    }
+    assert.ok(port);
+    const surface = new BrowserSurface('http://127.0.0.1:' + port);
+    return { surface, browser: await surface.connect() };
+}
+
+/** A fixture server closes with its open connections, so a kept-alive socket can't hold the test process open. */
+function serve (server, cleanup) {
+    const sockets = new Set();
+    server.on('connection', socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); });
+    cleanup.add(() => new Promise(resolve => {
+        server.close(() => resolve());
+        for (const socket of sockets) socket.destroy();
+    }));
+}
+
+async function listen (handler, cleanup) {
+    const server = createServer(handler);
+    serve(server, cleanup);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return { server, origin: 'http://127.0.0.1:' + server.address().port };
+}
+
+/**
+ * An https origin as staging serves one: TLS with HTTP/2 (no reason phrase) at a DNS name, reached only through the
+ * session's CONNECT tunnel. The name resolves to loopback in this process alone (the proxy runs here), and the test
+ * Chrome trusts exactly this throwaway key (its SPKI pin), nothing else: the product's certificate checks are unchanged.
+ */
+async function httpsOrigin (name, handler, cleanup) {
+    const dir = await mkdtemp(join(tmpdir(), 'ezil-code-tls-'));
+    cleanup.add(() => rm(dir, { recursive: true, force: true }));
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '1',
+        '-keyout', join(dir, 'key.pem'), '-out', join(dir, 'cert.pem'), '-subj', '/CN=' + name, '-addext', 'subjectAltName=DNS:' + name],
+    { stdio: 'ignore' });
+    const cert = await readFile(join(dir, 'cert.pem'));
+    const spki = createHash('sha256').update(new X509Certificate(cert).publicKey.export({ type: 'spki', format: 'der' })).digest('base64');
+    const server = createSecureServer({ key: await readFile(join(dir, 'key.pem')), cert }, handler);
+    serve(server, cleanup);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const original = dns.lookup;
+    dns.lookup = (host, options, callback) => {
+        if (typeof options === 'function') { callback = options; options = {}; }
+        if (host !== name) return original(host, options, callback);
+        return options?.all ? callback(null, [{ address: '127.0.0.1', family: 4 }]) : callback(null, '127.0.0.1', 4);
+    };
+    cleanup.add(() => { dns.lookup = original; });
+    return { origin: 'https://' + name + ':' + server.address().port, spki };
+}
+const trustOnly = (...origins) => ['--ignore-certificate-errors-spki-list=' + origins.map(origin => origin.spki).join(',')];
+const OPENSSL = CHROME && spawnSync('openssl', ['version'], { stdio: 'ignore' }).status === 0;
+const httpsFixtureTest = (name, options, fn) => OPENSSL ? test(name, options, fn) : test.skip(name, fn);
+
+chromeTest('real Chromium: launch an isolated session, snapshot, click, refuse redirects and other owners, close with cleanup', { timeout: 60_000 }, async () => {
+    const elsewhere = { hits: 0 };
+    const cleanup = teardown();
+    try {
+        const other = await listen((req, res) => { elsewhere.hits += 1; res.end('<title>Other</title>'); }, cleanup);
+        const fixture = await listen((req, res) => {
+            const url = new URL(req.url, 'http://fixture');
+            if (url.pathname === '/redirect') return res.writeHead(302, { location: other.origin + '/landing' }).end();
+            res.writeHead(200, { 'content-type': 'text/html' });
+            if (url.pathname === '/next') return res.end('<title>Next</title><p>Second page</p>');
+            res.end('<title>Fixture</title><p id="state">' + (req.headers.cookie ? 'cookie seen' : 'no cookie') + '</p>'
+                + '<button type="button" onclick="document.title=\'Clicked\'">Mark done</button>'
+                + '<a href="/next?q=private#frag">Next page</a>');
+        }, cleanup);
+        const { browser, surface } = await openChrome(cleanup);
+        let clock = Date.now();
+        const session = createMcpBrowserSession(surface, { allowedOrigins: fixture.origin, now: () => clock });
+        cleanup.add(() => session.closeAll());
+        const call = (operation, fields) => session(operation, { binding, requestId: randomUUID(), ...fields });
+        // The user's own browser state: a signed-in-looking cookie and an open tab in the default context.
+        const [owned] = browser.contexts()[0].pages();
+        await browser.contexts()[0].addCookies([{ name: 'sid', value: 'owner-secret', url: fixture.origin }]);
+        await owned.setContent('<title>Owner tab</title>');
+
+        const launchInput = { binding, requestId: randomUUID(), url: fixture.origin + '/fixture?debug=1#top', timeoutMs: 10_000 };
+        const launched = await session('launch', launchInput);
+        assert.equal(launched.ok, true, JSON.stringify(launched));
+        assert.match(launched.sessionId, /^[A-Za-z0-9_-]{22}$/);
+        assert.equal(launched.finalUrl, fixture.origin + '/fixture');
+        assert.equal(launched.title, 'Fixture');
+        assert.equal(launched.httpStatus, 200);
+        assert.equal(browser.contexts().length, 2);
+        assert.deepEqual(await session('launch', launchInput), launched);
+        assert.equal((await session('launch', { ...launchInput, url: fixture.origin + '/next' })).error, 'request_conflict');
+        const isolated = browser.contexts().find(context => context !== browser.contexts()[0]);
+        assert.equal(await isolated.pages()[0].textContent('#state'), 'no cookie');
+        assert.deepEqual(await isolated.cookies(), []);
+
+        const snapshot = await call('snapshot', { sessionId: launched.sessionId });
+        assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
+        assert.equal(snapshot.pageUrl, fixture.origin + '/fixture');
+        assert.deepEqual(snapshot.elements.map(({ kind, label }) => [kind, label]), [['button', 'Mark done'], ['link', 'Next page']]);
+        assert.equal((await call('snapshot', { sessionId: launched.sessionId, binding: 'b'.repeat(64) })).error, 'browser_session_stale');
+
+        const clicked = await call('click', { sessionId: launched.sessionId, ref: snapshot.elements[0].ref });
+        assert.deepEqual(clicked, { ok: true, runId: clicked.runId, sessionId: launched.sessionId, pageUrl: fixture.origin + '/fixture', title: 'Clicked' });
+        assert.equal((await call('click', { sessionId: launched.sessionId, ref: snapshot.elements[1].ref })).error, 'browser_session_stale');
+        const fresh = await call('snapshot', { sessionId: launched.sessionId });
+        const followed = await call('click', { sessionId: launched.sessionId, ref: fresh.elements.find(e => e.kind === 'link').ref });
+        assert.equal(followed.ok, true, JSON.stringify(followed));
+        assert.equal(followed.pageUrl, fixture.origin + '/next');
+        assert.equal(followed.title, 'Next');
+
+        const redirected = await call('navigate', { sessionId: launched.sessionId, url: fixture.origin + '/redirect', timeoutMs: 10_000 });
+        assert.equal(redirected.error, 'destination_denied', JSON.stringify(redirected));
+        assert.equal((await call('navigate', { sessionId: launched.sessionId, url: other.origin + '/', timeoutMs: 10_000 })).error, 'destination_denied');
+        assert.equal(elsewhere.hits, 0);
+        const back = await call('navigate', { sessionId: launched.sessionId, url: fixture.origin + '/fixture', timeoutMs: 10_000 });
+        assert.equal(back.ok, true, JSON.stringify(back));
+
+        assert.equal(await owned.title(), 'Owner tab');
+        assert.equal((await call('close', { sessionId: launched.sessionId, binding: 'b'.repeat(64) })).error, 'browser_session_stale');
+        const closed = await call('close', { sessionId: launched.sessionId });
+        assert.deepEqual(closed, { ok: true, runId: closed.runId, sessionId: launched.sessionId, closed: true });
+        assert.equal(browser.contexts().length, 1);
+        assert.equal(session.active(), 0);
+        assert.equal((await call('snapshot', { sessionId: launched.sessionId })).error, 'browser_session_stale');
+        assert.equal((await call('close', { sessionId: launched.sessionId })).error, 'browser_session_stale');
+        assert.equal((await browser.contexts()[0].cookies(fixture.origin))[0]?.value, 'owner-secret');
+
+        // An idle session expires; a session whose window is closed ends.
+        const idle = await call('launch', { url: fixture.origin + '/fixture', timeoutMs: 10_000 });
+        clock += 5 * 60_000;
+        assert.equal((await call('snapshot', { sessionId: idle.sessionId })).error, 'browser_session_stale');
+        assert.equal(browser.contexts().length, 1);
+        const shut = await call('launch', { url: fixture.origin + '/fixture', timeoutMs: 10_000 });
+        await browser.contexts().find(context => context !== browser.contexts()[0]).pages()[0].close();
+        await delay(100);
+        assert.equal(session.active(), 0);
+        assert.equal((await call('snapshot', { sessionId: shut.sessionId })).error, 'browser_session_stale');
+        assert.equal(browser.contexts().length, 1);
+
+        // A launch whose first document redirects elsewhere leaves nothing behind.
+        const refused = await call('launch', { url: fixture.origin + '/redirect', timeoutMs: 10_000 });
+        assert.equal(refused.error, 'destination_denied', JSON.stringify(refused));
+        assert.equal(browser.contexts().length, 1);
+        assert.equal(elsewhere.hits, 0);
+    } finally {
+        await cleanup.run();
+    }
+});
+
+// Staging, 2026-12-04: an https origin answers over HTTP/2, which has no reason phrase, and the guard handed that empty
+// phrase back to Fetch.continueResponse, which Chrome refuses. The document stayed paused: launch read navigation_timeout
+// and open_url connection_lost. Here the whole real path runs: CONNECT tunnel, TLS, HTTP/2, and the guard.
+httpsFixtureTest('real Chromium: an https HTTP/2 origin through the CONNECT tunnel launches, snapshots, clicks, navigates, opens and closes',
+    { timeout: 60_000 }, async () => {
+        const seen = [];
+        const cleanup = teardown();
+        try {
+            const other = await httpsOrigin('ws2-other.test', (req, res) => { seen.push('other ' + req.url); res.end('<title>Other</title>'); }, cleanup);
+            const fixture = await httpsOrigin('ws2-fixture.test', (req, res) => {
+                seen.push(req.httpVersion + ' ' + req.url);
+                res.writeHead(200, { 'content-type': 'text/html' });
+                res.end(req.url === '/next' ? '<title>Next</title>'
+                    : '<title>Secure</title><button type="button" onclick="document.title=\'Clicked\'">Mark done</button><a href="/next">Next page</a>');
+            }, cleanup);
+            const { browser, surface } = await openChrome(cleanup, trustOnly(fixture, other));
+            const session = createMcpBrowserSession(surface, { allowedOrigins: fixture.origin });
+            cleanup.add(() => session.closeAll());
+            const call = (operation, fields) => session(operation, { binding, requestId: randomUUID(), ...fields });
+
+            const started = Date.now();
+            const launched = await call('launch', { url: fixture.origin + '/', timeoutMs: 10_000 });
+            assert.equal(launched.ok, true, JSON.stringify(launched));
+            assert.deepEqual([launched.finalUrl, launched.title, launched.httpStatus], [fixture.origin + '/', 'Secure', 200]);
+            assert.ok(Date.now() - started < 5000, 'launch did not wait out its timeout');
+            assert.equal(seen[0], '2.0 /', 'the document arrived over HTTP/2 through the tunnel');
+            assert.ok(seen.every(line => line.startsWith('2.0 /')), JSON.stringify(seen));
+            const snapshot = await call('snapshot', { sessionId: launched.sessionId });
+            assert.deepEqual(snapshot.elements.map(({ kind, label }) => [kind, label]), [['button', 'Mark done'], ['link', 'Next page']]);
+            const clicked = await call('click', { sessionId: launched.sessionId, ref: snapshot.elements[0].ref });
+            assert.equal(clicked.title, 'Clicked', JSON.stringify(clicked));
+            const next = await call('navigate', { sessionId: launched.sessionId, url: fixture.origin + '/next', timeoutMs: 10_000 });
+            assert.equal(next.title, 'Next', JSON.stringify(next));
+            assert.equal((await call('navigate', { sessionId: launched.sessionId, url: other.origin + '/', timeoutMs: 10_000 })).error, 'destination_denied');
+            assert.equal((await call('close', { sessionId: launched.sessionId })).closed, true);
+
+            const open = createMcpBrowserOpen(surface, { allowedOrigins: fixture.origin });
+            const opened = await open({ binding, requestId: randomUUID(), url: fixture.origin + '/next', timeoutMs: 10_000 });
+            assert.equal(opened.ok, true, JSON.stringify(opened));
+            assert.equal(opened.title, 'Next');
+            assert.equal((await open({ binding, requestId: randomUUID(), url: other.origin + '/', timeoutMs: 10_000 })).error, 'destination_denied');
+            assert.ok(seen.every(line => !line.startsWith('other ')), 'the other origin was never reached');
+            assert.equal(browser.contexts().length, 1);
+        } finally {
+            await cleanup.run();
+        }
+    });
+
+// Opt-in, live network: a real public https origin through the CONNECT tunnel (e.g. EZIL_TEST_HTTPS_ORIGIN=https://example.com).
+const HTTPS_ORIGIN = CHROME && process.env.EZIL_TEST_HTTPS_ORIGIN;
+const liveHttpsTest = (name, options, fn) => HTTPS_ORIGIN ? test(name, options, fn) : test.skip(name, fn);
+liveHttpsTest('real Chromium: a live https origin through the CONNECT tunnel launches, snapshots and closes', { timeout: 60_000 }, async () => {
+    const cleanup = teardown();
+    try {
+        const { browser, surface } = await openChrome(cleanup);
+        const session = createMcpBrowserSession(surface, { allowedOrigins: HTTPS_ORIGIN });
+        cleanup.add(() => session.closeAll());
+        const call = (operation, fields) => session(operation, { binding, requestId: randomUUID(), ...fields });
+        const launched = await call('launch', { url: HTTPS_ORIGIN + '/', timeoutMs: 15_000 });
+        assert.equal(launched.ok, true, JSON.stringify(launched));
+        assert.equal(launched.finalUrl, HTTPS_ORIGIN + '/');
+        assert.equal((await call('snapshot', { sessionId: launched.sessionId })).ok, true);
+        assert.equal((await call('close', { sessionId: launched.sessionId })).closed, true);
+        const open = createMcpBrowserOpen(surface, { allowedOrigins: HTTPS_ORIGIN });
+        assert.equal((await open({ binding, requestId: randomUUID(), url: HTTPS_ORIGIN + '/', timeoutMs: 15_000 })).ok, true);
+        assert.equal(browser.contexts().length, 1);
+    } finally {
+        await cleanup.run();
+    }
+});
+
+chromeTest('real Chromium: a stuck operation is bounded, Close never waits, the record cap never blocks Close, launches reserve capacity',
+    { timeout: 90_000 }, async () => {
+        const cleanup = teardown();
+        try {
+            const fixture = await listen((req, res) => {
+                res.writeHead(200, { 'content-type': 'text/html' });
+                // A page whose script never yields: anything evaluated in it waits forever.
+                if (req.url.startsWith('/stuck')) return res.end('<title>Stuck</title><script>setTimeout(() => { for (;;) {} }, 50)</script>');
+                res.end('<title>Fine</title><button type="button">Go</button>');
+            }, cleanup);
+            const { browser, surface } = await openChrome(cleanup);
+            const session = createMcpBrowserSession(surface, { allowedOrigins: fixture.origin, opMs: 1500 });
+            cleanup.add(() => session.closeAll());
+            const call = (operation, fields) => session(operation, { binding, requestId: randomUUID(), ...fields });
+            // Three launches at once against a capacity of two: exactly two sessions, one busy refusal.
+            const launches = await Promise.all([1, 2, 3].map(() => call('launch', { url: fixture.origin + '/fine', timeoutMs: 10_000 })));
+            assert.deepEqual(launches.map(l => l.ok ? 'ok' : l.error).sort(), ['browser_busy', 'ok', 'ok']);
+            assert.equal(session.active(), 2);
+            assert.equal(session.launching(), 0);
+            assert.equal(browser.contexts().length, 3);
+            const [a, b] = launches.filter(l => l.ok);
+
+            // A snapshot on a page that never yields: Close is immediate, the snapshot ends, the context is gone.
+            assert.equal((await call('navigate', { sessionId: a.sessionId, url: fixture.origin + '/stuck', timeoutMs: 5000 })).ok, true);
+            await delay(200);
+            const started = Date.now();
+            const stuck = call('snapshot', { sessionId: a.sessionId });
+            await delay(100);
+            assert.equal((await call('snapshot', { sessionId: a.sessionId })).error, 'browser_busy');
+            const closed = await call('close', { sessionId: a.sessionId });
+            assert.equal(closed.closed, true, JSON.stringify(closed));
+            assert.ok(Date.now() - started < 1500, 'Close did not wait for the operation');
+            assert.equal((await stuck).ok, false);
+            assert.equal(browser.contexts().length, 2);
+
+            // Without a Close, the same stuck operation is bounded and ends its session.
+            assert.equal((await call('navigate', { sessionId: b.sessionId, url: fixture.origin + '/stuck', timeoutMs: 5000 })).ok, true);
+            await delay(200);
+            const bounded = await call('snapshot', { sessionId: b.sessionId });
+            assert.equal(bounded.error, 'connection_lost');
+            assert.equal(session.active(), 0);
+            assert.equal(browser.contexts().length, 1);
+
+            // With every request record in use, the owner's Close still runs.
+            const c = await call('launch', { url: fixture.origin + '/fine', timeoutMs: 10_000 });
+            for (let i = 0; i < 130; i++) await call('snapshot', { sessionId: 'Z'.repeat(22) });
+            assert.equal((await call('snapshot', { sessionId: c.sessionId })).error, 'browser_unavailable');
+            assert.equal((await call('close', { sessionId: c.sessionId })).closed, true);
+            assert.equal(browser.contexts().length, 1);
+        } finally {
+            await cleanup.run();
+        }
+    });

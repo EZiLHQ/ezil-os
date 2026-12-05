@@ -2,12 +2,13 @@
 // when the sandbox launched it, plus the owner-granted workspace attach (workspace-mcp.ts).
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { hasBrowserCapability } from './browser-mcp-stdio';
+import { browserDefinitionVersion, hasBrowserCapability } from './browser-mcp-stdio';
 import { WorkspaceMcpEndpoint, WorkspaceMcpGrant } from './workspace-mcp';
 
 export const GRANT_COMMAND = 'ezil-models.grantWorkspaceMcp';
 export const REVOKE_COMMAND = 'ezil-models.revokeWorkspaceMcp';
 export const GRANT_CHOICE = 'Attach for this window';
+export const BROWSER_UNTRUSTED_NOTICE = 'EZiL Browser tools start only in a trusted workspace; trust this workspace to use them in chat.';
 
 function localFolders(): string[] {
     return (vscode.workspace.workspaceFolders ?? []).map(folder => folder.uri.scheme === 'file' && !folder.uri.authority ? folder.uri.fsPath : '');
@@ -48,8 +49,10 @@ export function registerCodeMcp(context: vscode.ExtensionContext, open: (grant: 
             if (hasBrowserCapability(process.env)) {
                 const adapter = path.join(context.extensionPath, 'dist', 'browser-mcp-server.js');
                 // The workspace extension host and this stdio child inherit the sandbox boot environment.
-                // Keep the capability out of the definition, which also crosses to the workbench.
-                definitions.push(new vscode.McpStdioServerDefinition('EZiL Browser', process.execPath, [adapter], undefined, '1'));
+                // Keep the capability out of the definition, which also crosses to the workbench. The version is a
+                // per-boot hash of it, so a tool list cached on an earlier boot is outdated and refreshed on autostart.
+                definitions.push(new vscode.McpStdioServerDefinition('EZiL Browser', process.execPath, [adapter], undefined,
+                    browserDefinitionVersion(process.env.EZIL_CODE_BROWSER_MCP_TOKEN!)));
             }
             // Served only while granted; the socket path is the sole argument and stops working on revoke.
             if (active?.endpoint.open && active.grant.live()) {
@@ -59,6 +62,11 @@ export function registerCodeMcp(context: vscode.ExtensionContext, open: (grant: 
             return definitions;
         },
     }));
+    // Extension-provided servers are workspace-scoped: in an untrusted workspace VS Code's autostart skips them (it may
+    // not prompt there). Say so once, so a chat without Browser tools is not a silent failure.
+    if (hasBrowserCapability(process.env) && !vscode.workspace.isTrusted) {
+        void vscode.window.showInformationMessage(BROWSER_UNTRUSTED_NOTICE);
+    }
     context.subscriptions.push(
         changed,
         { dispose: () => { void detach(); } },

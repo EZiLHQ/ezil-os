@@ -13,6 +13,10 @@ check "edge guards and E2E (real agent socket, fixed ports 8181/8443) inside a d
     bash -c "cd '$HA/test' && $(declare -f pyns); NS='$NS' HA='$HA' pyns -m unittest -q test_edge"
 check "staged profile-browser route: signed fixed sidecar path, per-boot capability, staging hosts only, no presence" \
     bash -c "cd '$HA/test' && $(declare -f pyns); NS='$NS' HA='$HA' pyns -m unittest -q test_edge_browser"
+if command -v bun >/dev/null; then
+  check "Worker browser host through the real edge: owner cookie + current lease only, no 3000 origin, no host control" \
+      bash -c "cd '$HA/test' && $(declare -f pyns); NS='$NS' HA='$HA' pyns -m unittest -q test_aws_browser_route"
+fi
 # The default config binds the edge to 127.0.0.1 only: a non-loopback address in the
 # namespace must not reach it.
 ip -n "$NS" link add ed0 type dummy; ip -n "$NS" addr add 192.0.2.10/24 dev ed0; ip -n "$NS" link set ed0 up

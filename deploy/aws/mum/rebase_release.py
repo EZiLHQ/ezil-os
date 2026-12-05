@@ -785,6 +785,19 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'test/test_vendor_cli.py':(None,'100644 f8e533bba4cf8441ed283d6a941c7fb370064a0d'),
         'test/test_vendor_codex.py':(None,'100644 44f08ad81b4c25cafeef71757594e0c1a679dd0c'),
     }),
+    # Staging 1.0.66 f0e43b43 (cfe60584) to the AWS Code Browser host a22b9f61 (f4893788): the in-desktop Browser tool carried
+    # to an AWS desktop only through the signed route (agent.py, desktop.py, edge.py, test-edge.sh), its HTTPS CONNECT
+    # continuation, and their tests (Browser route driver and route, Code Browser, handshake). Eight paths.
+    ('cfe605848a4deca39dfa8c23044360c4bd78e760','f48937880a79389c731bd79fd41bd8954265c4d7',{
+        'lib/ezil_host/agent.py':('100644 92a9d6173414b085aeb75719ffdef55c9d9ccd1b','100644 9ae36102cf24017f948602d807157baf8dd21722'),
+        'lib/ezil_host/desktop.py':('100644 8e0684c04cdd89a0ad669e1a4f84279e728979e7','100644 c2e39350be2790c8c1bd686baa38c55a84bee25d'),
+        'lib/ezil_host/edge.py':('100644 f0ca3251af86859f1f67b868baa25bb33a4f2f82','100644 b799ef7ccfb0cbfdafa62f0833ce2bcbd4e096a0'),
+        'test/aws_browser_route_driver.ts':(None,'100644 945ac72d361152560012e52a8bcfe085d6962ec4'),
+        'test/test-edge.sh':('100755 c962d3474fd0d5edd25620c5febe7e9ced9586d3','100755 d3e1bdc5e9fe60574a90f4cda327b55c5092652e'),
+        'test/test_aws_browser_route.py':(None,'100644 1425dd0cdd3a0675fb04d12ff4a2d2fa41f4446d'),
+        'test/test_code_browser.py':(None,'100644 a6dac0866e24e2e3234559f2cacc8c9c845140b3'),
+        'test/test_code_browser_handshake.py':(None,'100644 712d10fbf5eb2b0350155b0ddab5897d119e6893'),
+    }),
 )
 
 
