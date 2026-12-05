@@ -1998,6 +1998,11 @@ _ezil_restore_editor_state() {
   ezil_editor_restore_extensions "$CODE_SERVER_USER_DATA_DIR" "$WORKSPACE_ROOT" "$CODE_SERVER_EXTENSIONS_DIR" "$CODE_SERVER_BIN" >>"$LOG" 2>&1
 }
 
+# Before code-server starts (so nothing else writes its extension index): pin the official Claude
+# Code extension in place when it is one of the wrapper's two versions, so auto-update stops there.
+# A local JSON edit only, never a download; the background restore below handles other versions.
+ezil_editor_pin_claude_code "$CODE_SERVER_EXTENSIONS_DIR" "$CODE_SERVER_BIN" "$CODE_SERVER_USER_DATA_DIR" pin >>"$LOG" 2>&1 || true
+
 if ! ezil_editor_prepare "$CODE_SERVER_USER_DATA_DIR" "$WORKSPACE_ROOT"; then
   log "ERROR: editor settings restoration failed; saved settings retained, retry opening the computer"
   terminate_stack "editor settings restoration failed"

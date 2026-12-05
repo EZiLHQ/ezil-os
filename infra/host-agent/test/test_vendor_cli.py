@@ -9,7 +9,10 @@ Code CLI (vendor_cli.py) and its bind in the desktop spec:
     other computer's or generation's copy is dropped;
   * short writes are completed, a stalled write aborts, and a temp copy that no longer has
     the pinned digest is never published (checked before the atomic replace);
-  * the profiles bind stays noexec, and only a computer's own desktop gets the bind.
+  * the profiles bind stays noexec, and only a computer's own desktop gets the bind;
+  * with a profile index, the single official entry code-server loads picks the version
+    (2.1.334 or the auto-updated 2.1.337), copied only at that version's compiled digest and
+    bound at that version's own path; anything unsupported or ambiguous binds nothing.
 Run: python3 -m unittest -v test_vendor_cli   (from infra/host-agent/test)."""
 import hashlib
 import json
@@ -24,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 from ezil_host import config, desktop, vendor_cli  # noqa: E402
 
+SHIPPED_ALSO = dict(vendor_cli.ALSO_OFFICIAL)   # as shipped, before any test patches it
 PROGRAM = b"\x7fELF official claude fixture\n" * 64
 OTHER = b"\x7fELF something else\n" * 64
 GALLERY, DIRECT = vendor_cli.SOURCES
@@ -232,6 +236,98 @@ class CompleteWrite(unittest.TestCase):
             self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [])
         rep.assert_not_called()
         self.assertEqual(os.listdir(store(self.cfg)), [], "no published file, no temp left")
+
+
+PROGRAM_337 = b"\x7fELF official claude 2.1.337 fixture\n" * 64
+NEXT = "2.1.337"
+
+
+def index(cfg, entries):
+    """code-server's extensions.json in the (hostile) profile."""
+    with open(os.path.join(cfg.dataMount, "profiles", "code-server-extensions", "extensions.json"), "w") as f:
+        f.write(entries if isinstance(entries, str) else json.dumps(entries))
+
+
+def entry(version, folder=None, ext_id="anthropic.claude-code"):
+    return {"identifier": {"id": ext_id}, "version": version,
+            "relativeLocation": folder or f"anthropic.claude-code-{version}-linux-x64",
+            "metadata": {"targetPlatform": "linux-x64"}}
+
+
+class ActiveVersion(unittest.TestCase):
+    """The version code-server loads (the profile's single official index entry) is the one copied
+    and bound, at its own path, and only at a compiled digest."""
+
+    def setUp(self):
+        self.d, self.cfg = scratch(self)
+        also = mock.patch.object(vendor_cli, "ALSO_OFFICIAL", {NEXT: hashlib.sha256(PROGRAM_337).hexdigest()})
+        also.start()
+        self.addCleanup(also.stop)
+
+    def bind(self, version):
+        return [(vendor_cli.store_dir(self.cfg, A, 1, version), f"/usr/local/lib/ezil/claude-code/{version}", ["ro", "nosuid", "nodev"])]
+
+    def test_auto_updated_337_only_profile_binds_the_users_337_at_its_own_path(self):
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)
+        index(self.cfg, [{"identifier": {"id": "ezil.ezil-models"}, "version": "0.1.0"}, entry(NEXT)])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(NEXT))
+        with open(os.path.join(vendor_cli.store_dir(self.cfg, A, 1, NEXT), vendor_cli.MEMBER), "rb") as f:
+            self.assertEqual(f.read(), PROGRAM_337)
+
+    def test_direct_vsix_layout_of_337(self):
+        install(self.cfg, f"anthropic.claude-code-{NEXT}", PROGRAM_337)
+        index(self.cfg, [entry(NEXT, f"anthropic.claude-code-{NEXT}")])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(NEXT))
+
+    def test_active_334_still_binds_as_before(self):
+        install(self.cfg, GALLERY)
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)   # stale folder, not the active one
+        index(self.cfg, [entry(vendor_cli.VERSION)])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(vendor_cli.VERSION))
+
+    def test_another_versions_bytes_in_the_337_folder_are_refused(self):
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM)       # 2.1.334's program, renamed
+        index(self.cfg, [entry(NEXT)])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [])
+
+    def test_unsupported_or_ambiguous_active_entry_binds_nothing_even_with_a_valid_334_folder(self):
+        install(self.cfg, GALLERY)
+        for entries in ([entry("2.1.340")], [], [entry(vendor_cli.VERSION), entry(NEXT)],
+                        [entry(NEXT, GALLERY)], [entry(vendor_cli.VERSION, "../" + GALLERY)],
+                        [entry(vendor_cli.VERSION, ext_id="anthropic.claude-code-nightly")],
+                        [{**entry(vendor_cli.VERSION), "relativeLocation": None}]):
+            index(self.cfg, entries)
+            self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [], entries)
+
+    def test_unreadable_index_falls_back_to_the_pinned_versions_folders_only(self):
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)
+        for bad in ("{not json", json.dumps({"a": 1}), " " * (vendor_cli.MAX_INDEX_BYTES + 1)):
+            index(self.cfg, bad)
+            self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [], "2.1.337 only through the index")
+        install(self.cfg, GALLERY)
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(vendor_cli.VERSION))
+
+    def test_symlinked_index_is_not_followed(self):
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)
+        outside = os.path.join(self.d, "outside.json")
+        with open(outside, "w") as f:
+            json.dump([entry(NEXT)], f)
+        os.symlink(outside, os.path.join(self.cfg.dataMount, "profiles", "code-server-extensions", "extensions.json"))
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [])
+
+    def test_spec_binds_337_read_only_with_exec_and_profiles_stay_noexec(self):
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)
+        index(self.cfg, [entry(NEXT)])
+        desktop.build_spec(self.cfg, LEASE_A, "desktop")
+        with open(os.path.join(self.cfg.runDir, "bundle", "config.json")) as f:
+            m = {x["destination"]: x for x in json.load(f)["mounts"]}
+        cli = m[f"/usr/local/lib/ezil/claude-code/{NEXT}"]
+        self.assertEqual(cli["options"], ["rbind", "ro", "nosuid", "nodev"])
+        self.assertNotIn(vendor_cli.CONTAINER_DIR, m)
+        self.assertIn("noexec", m["/var/lib/ezil-profiles"]["options"])
+
+    def test_compiled_337_digest_is_the_official_member(self):
+        self.assertEqual(SHIPPED_ALSO, {"2.1.337": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282"})
 
 
 class Spec(unittest.TestCase):

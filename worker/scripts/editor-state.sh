@@ -74,6 +74,14 @@ seed_claude_process_wrapper() {
 # without it is left alone, and so is the right version unpinned (the CLI skips a version that
 # is already installed, even with --force; should it drift later, the next start repairs it).
 # Best effort, after the host's bind: the reinstalled CLI is bound at the computer's next start.
+#
+# The wrapper also accepts one more official version ($also: 2.1.337, which auto-update put on
+# persisted profiles); the host binds whichever of the two code-server loads. Such a profile is
+# not reinstalled (no download, no mismatch with this start's bind). Before code-server starts
+# (start-neko.sh passes "pin"), its single index entry is marked pinned in place instead: the
+# same metadata.pinned field code-server writes for an installed-by-version extension, which its
+# auto-update skips. code-server's CLI has no way to pin an installed version. Only the official
+# entry's metadata changes, and only while code-server is not running.
 ezil_editor_claude_code_version() {
   [ -x "$EZIL_CLAUDE_PROCESS_WRAPPER" ] || return 1
   ezil_editor_path_noexec "$1" || return 1
@@ -81,11 +89,27 @@ ezil_editor_claude_code_version() {
 }
 
 ezil_editor_pin_claude_code() {
-  local extensions="$1" binary="$2" user_data="$3" version
+  local extensions="$1" binary="$2" user_data="$3" mode="${4:-}" version also
   [ -f "$extensions/extensions.json" ] || return 0
   version="$(ezil_editor_claude_code_version "$extensions")" || return 0
-  node -e 'const fs=require("fs"),[f,v]=process.argv.slice(1);const mine=JSON.parse(fs.readFileSync(f,"utf8")).filter((e)=>String(e?.identifier?.id).toLowerCase()==="anthropic.claude-code");process.exit(mine.some((e)=>e.version!==v)?0:1)' \
-    "$extensions/extensions.json" "$version" 2>/dev/null || return 0
+  also="$(sed -n 's/^also=\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$EZIL_CLAUDE_PROCESS_WRAPPER")"
+  # 0: another version is recorded, reinstall; anything else: nothing to reinstall (pinned in place
+  # when asked and needed, no extension, or an unreadable index left alone).
+  node -e '
+const fs = require("fs"), [f, version, also, mode] = process.argv.slice(1);
+const all = JSON.parse(fs.readFileSync(f, "utf8"));
+const mine = all.filter((e) => String(e?.identifier?.id).toLowerCase() === "anthropic.claude-code");
+if (!mine.length) process.exit(3);
+if (mine.length > 1 || ![version, also].includes(mine[0].version)) process.exit(0);
+if (mode !== "pin" || mine[0].metadata?.pinned === true) process.exit(3);
+mine[0].metadata = { ...(mine[0].metadata ?? {}), pinned: true };
+const temporary = `${f}.ezil-${process.pid}`;
+fs.writeFileSync(temporary, JSON.stringify(all), { flag: "wx", mode: fs.statSync(f).mode & 0o777 });
+fs.renameSync(temporary, f);
+console.log(`editor-state: pinned the official Claude Code extension at ${mine[0].version} (no auto-update)`);
+process.exit(3);' "$extensions/extensions.json" "$version" "${also:-$version}" "$mode" 2>/dev/null || return 0
+  # Before code-server starts nothing is downloaded: the background restore reinstalls.
+  [ "$mode" != pin ] || return 0
   echo "editor-state: reinstalling the official Claude Code extension at $version (pinned)"
   timeout 180 "$binary" --user-data-dir="$user_data" --extensions-dir="$extensions" \
     --install-extension "anthropic.claude-code@$version" --force || true

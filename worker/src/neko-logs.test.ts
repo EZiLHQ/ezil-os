@@ -379,6 +379,8 @@ describe('neko-logs: the writers this route actually exposes are enumerated', ()
     // marketplace errors. No env value, no page content, no workspace file
     // content — and `redactNekoLogContent` still rewrites absolute paths on
     // every line, same as for every other writer here.
+    // `ezil_editor_pin_claude_code` (before code-server starts) edits only the official Claude Code
+    // extension's index entry and prints one EZiL line naming its version; it runs no installer.
     // `setxkbmap` / `xset` configure the X keyboard (layout, repeat) at desktop start.
     // They print only X keyboard-configuration errors (e.g. an unknown layout name
     // from NEKO_XKB_LAYOUT): no env value beyond that operator-set layout, no page
@@ -386,7 +388,7 @@ describe('neko-logs: the writers this route actually exposes are enumerated', ()
     const known = new Set([
       'log()', 'echo', 'if', 'Xvfb', 'openbox', 'setsid', '--capture.video.display',
       '_screen_has_pixels', '--install-extension', 'ezil_editor_restore_extensions',
-      'setxkbmap', 'xset',
+      'ezil_editor_pin_claude_code', 'setxkbmap', 'xset',
     ]);
     for (const w of writers) expect(known.has(w)).toBe(true);
   });

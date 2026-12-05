@@ -21,8 +21,17 @@ host instead:
 The profiles bind stays noexec and the guest never gets a writable or profile-backed
 executable. A missing, changed or unreadable source only leaves the bind out: the desktop
 still starts and the wrapper tells the user what to do.
+
+Versions. The program is accepted only at a compiled digest: VERSION's, or one in
+ALSO_OFFICIAL (2.1.337, the official release marketplace auto-update put on persisted
+profiles). Which one is copied is the version code-server will load: the single official entry
+of the profile's extensions.json, whose folder must be that version's own (_active). It is
+bound at that version's own path, the one the image's wrapper runs for that version's
+extension. Without a readable index only VERSION's folders are looked at, as before. Nothing
+is redistributed: the bytes are always the user's own install.
 """
 import hashlib
+import json
 import os
 import secrets
 import shutil
@@ -34,6 +43,12 @@ from .lease import UUID_RE
 
 VERSION = "2.1.334"
 SHA256 = "38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05"
+# Other official linux-x64 releases accepted from the user's own install, by the digest of
+# extension/resources/native-binary/claude in the official Open VSX VSIX (2.1.337: VSIX sha256
+# 313c482e642e31c3e3f9b99ee2740468ec07d3c5a0035db38900e8a253b28dc3). Keep equal to the wrapper's
+# `also=` list (worker/claude-code/claude-process-wrapper.sh).
+ALSO_OFFICIAL = {"2.1.337": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282"}
+INDEX, MAX_INDEX_BYTES = "extensions.json", 1 << 20
 # Folder names code-server gives the official linux-x64 extension: gallery install, then a
 # direct install of the same official VSIX file.
 SOURCES = (f"anthropic.claude-code-{VERSION}-linux-x64", f"anthropic.claude-code-{VERSION}")
@@ -48,12 +63,66 @@ def root_dir(cfg):
     return os.path.join(cfg.stateDir, "vendor-cli")
 
 
-def store_dir(cfg, computer_id, generation):
+def store_dir(cfg, computer_id, generation, version=None):
     if not (isinstance(computer_id, str) and UUID_RE.fullmatch(computer_id)):
         raise Refused("vendor_cli_bad_computer")
     if not (type(generation) is int and generation >= 0):
         raise Refused("vendor_cli_bad_generation")
-    return os.path.join(root_dir(cfg), computer_id, f"g{generation}", "claude-code", VERSION)
+    return os.path.join(root_dir(cfg), computer_id, f"g{generation}", "claude-code", version or VERSION)
+
+
+def digest(version):
+    """The compiled official digest of a supported version (KeyError otherwise)."""
+    return SHA256 if version == VERSION else ALSO_OFFICIAL[version]
+
+
+def sources(version):
+    """Folder names code-server gives the official linux-x64 extension of `version`."""
+    return (f"anthropic.claude-code-{version}-linux-x64", f"anthropic.claude-code-{version}")
+
+
+def container_dir(version):
+    return f"/usr/local/lib/ezil/claude-code/{version}"
+
+
+def _active(cfg):
+    """The official extension code-server will load, from the profile's extensions.json (a HOSTILE
+    file, read no-follow and size-capped): (version, folder) for exactly one supported entry whose
+    folder is that version's own; False when the index is readable and names no such entry (nothing
+    is bound, whatever folders remain); None when there is no readable index (then only VERSION's
+    folders are looked at, as before this index check existed). Only selects among compiled
+    digests: the program itself is still verified byte for byte."""
+    try:
+        dfd = open_dir_below(cfg.dataMount, "profiles/code-server-extensions")
+    except Refused:
+        return None
+    try:
+        fd = os.open(INDEX, FILE_FLAGS, dir_fd=dfd)
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_INDEX_BYTES:
+            return None
+        data = os.read(fd, MAX_INDEX_BYTES + 1)
+    finally:
+        os.close(fd)
+    try:
+        entries = json.loads(data)
+    except ValueError:
+        return None
+    if not isinstance(entries, list):
+        return None
+    mine = [e for e in entries if isinstance(e, dict) and isinstance(e.get("identifier"), dict)
+            and str(e["identifier"].get("id", "")).lower() == "anthropic.claude-code"]
+    if len(mine) != 1:
+        return False
+    version, folder = mine[0].get("version"), mine[0].get("relativeLocation")
+    if version != VERSION and version not in ALSO_OFFICIAL:
+        return False
+    return (version, folder) if folder in sources(version) else False
 
 
 def _hash_fd(fd, limit=MAX_BYTES):
@@ -88,7 +157,7 @@ def _write_all(fd, data):
         view = view[n:]
 
 
-def _published(path):
+def _published(path, sha=None):
     """The stored copy, accepted only as a root-owned regular 0755 file of the pinned digest."""
     try:
         fd = os.open(path, FILE_FLAGS)
@@ -98,16 +167,17 @@ def _published(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o755:
             return False
-        return _hash_fd(fd) == SHA256
+        return _hash_fd(fd) == (sha or SHA256)
     except Refused:
         return False
     finally:
         os.close(fd)
 
 
-def _copy_verified(src_fd, dst_dir):
+def _copy_verified(src_fd, dst_dir, sha=None):
     """Copy the open source into dst_dir/MEMBER through a private temp file that is
     re-hashed before the atomic replace. True only on a verified publication."""
+    sha = sha or SHA256
     tmp = os.path.join(dst_dir, f".{MEMBER}.{secrets.token_hex(8)}.tmp")
     out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -118,7 +188,7 @@ def _copy_verified(src_fd, dst_dir):
                 raise Refused("vendor_cli_source_too_large")
             h.update(chunk)
             _write_all(out, chunk)
-        if h.hexdigest() != SHA256:
+        if h.hexdigest() != sha:
             raise Refused("vendor_cli_digest_mismatch")
         os.fchmod(out, 0o755)
         os.fsync(out)
@@ -126,7 +196,7 @@ def _copy_verified(src_fd, dst_dir):
         out = None
         check = os.open(tmp, FILE_FLAGS)
         try:
-            if _hash_fd(check) != SHA256:
+            if _hash_fd(check) != sha:
                 raise Refused("vendor_cli_copy_corrupt")
         finally:
             os.close(check)
@@ -163,11 +233,16 @@ def provision(cfg, lease):
     """Return the extra bind for this computer's verified CLI, or [] (never raises)."""
     try:
         computer_id, generation = lease.get("computerId"), lease.get("generation")
-        dst = store_dir(cfg, computer_id, generation)
-        os.makedirs(dst, mode=0o755, exist_ok=True)
+        store_dir(cfg, computer_id, generation)                     # validates the lease identity
+        os.makedirs(root_dir(cfg), mode=0o755, exist_ok=True)
         _drop_others(cfg, (computer_id, f"g{generation}"))
-        published = os.path.join(dst, MEMBER)
-        for name in SOURCES:
+        active = _active(cfg)
+        if active is False:
+            return []
+        for version, name in [active] if active else [(VERSION, n) for n in SOURCES]:
+            dst, sha = store_dir(cfg, computer_id, generation, version), digest(version)
+            os.makedirs(dst, mode=0o755, exist_ok=True)
+            published = os.path.join(dst, MEMBER)
             try:
                 src_dir = open_dir_below(cfg.dataMount, f"profiles/code-server-extensions/{name}/{MEMBER_DIR}")
             except Refused:
@@ -175,12 +250,12 @@ def provision(cfg, lease):
             try:
                 src = _open_source(src_dir)
                 try:
-                    if _published(published):
-                        if _hash_fd(src) == SHA256:
-                            return [(dst, CONTAINER_DIR, list(BIND_OPTIONS))]
+                    if _published(published, sha):
+                        if _hash_fd(src) == sha:
+                            return [(dst, container_dir(version), list(BIND_OPTIONS))]
                         raise Refused("vendor_cli_digest_mismatch")
-                    if _copy_verified(src, dst) and _published(published):
-                        return [(dst, CONTAINER_DIR, list(BIND_OPTIONS))]
+                    if _copy_verified(src, dst, sha) and _published(published, sha):
+                        return [(dst, container_dir(version), list(BIND_OPTIONS))]
                 finally:
                     os.close(src)
             except (Refused, OSError) as e:

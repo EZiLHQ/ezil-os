@@ -13,6 +13,12 @@
 # It never runs, copies or reads the profile's program. Any other first argument,
 # including another extension version, is refused rather than run.
 #
+# Two official versions are accepted: $version, and $also, the release marketplace auto-update
+# put on persisted profiles. The host copies and binds only the version code-server loads
+# (the profile's extensions.json), at its own compiled digest (vendor_cli.ALSO_OFFICIAL) and its
+# own path, so each version's extension runs exactly its own CLI. editor-state.sh pins whichever
+# of the two is installed, so auto-update stops there. The managed panel serves $version only.
+#
 # Managed panel: when the host has bound this computer's per-boot panel socket at
 # $panel_socket (the read-only bind of infra/host-agent/lib/ezil_host/panel_channel.py's
 # CONTAINER_DIR), the CLI runs on the host instead. After the same recognition, the relay
@@ -27,16 +33,32 @@
 set -eu
 version=2.1.334
 pinned=/usr/local/lib/ezil/claude-code/2.1.334/claude
+also=2.1.337
+also_pinned=/usr/local/lib/ezil/claude-code/2.1.337/claude
 panel_socket=/run/ezil/claude-panel/panel.sock
 panel_node=/usr/lib/code-server/lib/node
 panel_relay=/usr/local/lib/ezil/panel-relay.mjs
 extensions="${CODE_SERVER_EXTENSIONS_DIR:-/var/lib/ezil-profiles/code-server-extensions}"
-gallery="$extensions/anthropic.claude-code-$version-linux-x64/resources/native-binary/claude"
-direct="$extensions/anthropic.claude-code-$version/resources/native-binary/claude"
 
-if [ "$#" -ge 1 ] && { [ "$1" = "$gallery" ] || [ "$1" = "$direct" ]; }; then
+# The bundled path of version $1 in either layout?
+bundled() {
+  [ "$arg" = "$extensions/anthropic.claude-code-$1-linux-x64/resources/native-binary/claude" ] \
+    || [ "$arg" = "$extensions/anthropic.claude-code-$1/resources/native-binary/claude" ]
+}
+arg="${1-}" match= cli=
+if [ "$#" -ge 1 ]; then
+  if bundled "$version"; then match=$version cli=$pinned
+  elif bundled "$also"; then match=$also cli=$also_pinned
+  fi
+fi
+
+if [ -n "$match" ]; then
   unset EZIL_AI_PROXY_TOKEN EZIL_AI_BASE_URL EZIL_EDITOR_BRIDGE_TOKEN EZIL_PROFILE_EDITOR_BOOT_TOKEN
   if [ -S "$panel_socket" ]; then
+    if [ "$match" != "$version" ]; then
+      echo "EZiL: Claude Code cannot start here: this computer's managed panel serves Claude Code $version, but the installed extension is $match. Restart the computer and try again." >&2
+      exit 126
+    fi
     if [ ! -x "$panel_node" ] || [ ! -f "$panel_relay" ]; then
       echo "EZiL: Claude Code cannot start here: this computer's managed panel relay is missing. Restart the computer and try again." >&2
       exit 126
@@ -44,18 +66,18 @@ if [ "$#" -ge 1 ] && { [ "$1" = "$gallery" ] || [ "$1" = "$direct" ]; }; then
     shift
     exec "$panel_node" "$panel_relay" "$panel_socket" "$@"
   fi
-  if [ ! -x "$pinned" ]; then
-    echo "EZiL: Claude Code $version is installed but this computer has not enabled it yet. Restart the computer to finish setting it up." >&2
+  if [ ! -x "$cli" ]; then
+    echo "EZiL: Claude Code $match is installed but this computer has not enabled it yet. Restart the computer to finish setting it up." >&2
     exit 126
   fi
   shift
-  exec "$pinned" "$@"
+  exec "$cli" "$@"
 fi
 
-case "${1-}" in
+case "$arg" in
   */anthropic.claude-code-*/resources/native-binary/claude)
-    installed="${1%/resources/native-binary/claude}"
-    echo "EZiL: Claude Code cannot start here: this computer provides Claude Code $version, but the installed extension is ${installed##*/}. In Extensions, open Claude Code, choose Install Specific Version, pick $version, and turn off Auto Update for it." >&2
+    installed="${arg%/resources/native-binary/claude}"
+    echo "EZiL: Claude Code cannot start here: this computer provides Claude Code $version or $also, but the installed extension is ${installed##*/}. EZiL puts Claude Code $version back when the computer starts: restart the computer." >&2
     ;;
   *)
     echo "EZiL: Claude Code cannot start here: the launch request is not the Claude Code $version extension's." >&2
