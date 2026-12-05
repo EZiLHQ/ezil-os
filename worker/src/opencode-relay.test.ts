@@ -772,6 +772,6 @@ describe('ezil_editor_prepare starts the relay and keeps the terminal scrub', ()
 
     it('still removes every AI credential from integrated terminals', () => {
         const env = prepare().machine['terminal.integrated.env.linux'];
-        expect(env).toEqual({ EZIL_AI_PROXY_TOKEN: null, EZIL_AI_BASE_URL: null, EZIL_EDITOR_BRIDGE_TOKEN: null, EZIL_PROFILE_EDITOR_BOOT_TOKEN: null });
+        expect(env).toEqual({ EZIL_AI_PROXY_TOKEN: null, EZIL_AI_BASE_URL: null, EZIL_CODE_BROWSER_MCP_TOKEN: null, EZIL_EDITOR_BRIDGE_TOKEN: null, EZIL_PROFILE_EDITOR_BOOT_TOKEN: null });
     });
 });
