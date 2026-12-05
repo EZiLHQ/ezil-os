@@ -65,11 +65,13 @@ export function createPoolDeps(db: PlacementDb, env: Env): PoolDeps {
                 && d.region === p.region && d.zoneId === p.zoneId && d.deploymentDigest === b.deploymentDigest && d.kind === b.kind
                 && d.sourceGeneration === (b.source?.generation ?? null) && d.sourceLeaseEpoch === (b.source?.leaseEpoch ?? null) ? d : null;
         },
-        async validateCapacity(tx, p, lock, own) {
+        async validateCapacity(tx, p, lock, own, options) {
             const demand = await poolModule.readPoolDemand(tx, { region: p.region!, zoneId: p.zoneId!, instanceType: p.instanceType as poolModule.PoolClass['instanceType'] }, new Date());
             const migrations = await readPoolMigrationReservations(tx);
-            poolGuard('open_pool_capacity', env.EZIL_AWS_KILL_SWITCH !== '1' && !demand.killSwitch
-                && Number.isSafeInteger(migrations) && migrations >= 0, 503);
+            // The staging retained boot (admission re-proved its allowance under this lock) is counted like any open;
+            // only the pause's own terms do not refuse it.
+            const paused = !options?.stageRetainedBoot && (env.EZIL_AWS_KILL_SWITCH === '1' || demand.killSwitch);
+            poolGuard('open_pool_capacity', !paused && Number.isSafeInteger(migrations) && migrations >= 0, 503);
             // Reservation credit only for this open's own live, exactly bound demand (claimed before any pool lease).
             // Without a claim (legacy callers) there is no credit: every active demand counts as someone else's.
             const credit = own ? own.vcpu : 0;

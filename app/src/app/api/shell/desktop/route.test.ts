@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ImageJobConflictError } from '@/server/lib/compute/placement';
 
 const state = vi.hoisted(() => ({ owned: true, signedIn: true, previewUrl: null as null | ((input: unknown) => Promise<unknown>),
-    advance: vi.fn() }));
+    advance: vi.fn(), previewContexts: [] as Record<string, unknown>[] }));
 vi.mock('@/server/lib/compute/aws-auto-update', async original => ({
     ...await original<Record<string, unknown>>(), advanceStagingImageUpdate: state.advance,
 }));
@@ -21,8 +21,10 @@ vi.mock('@/server/api/root', async () => {
     return { appRouter: { createCaller: (ctx: Parameters<typeof cloudflareGuacamoleRouter.createCaller>[0]) => {
         const real = cloudflareGuacamoleRouter.createCaller(ctx);
         // r8: a POST test records what the route hands `previewUrl` (`state.previewUrl`); every other call is the real router's.
-        return { cloudflareGuacamole: new Proxy(real, { get: (target, key) =>
-            key === 'previewUrl' && state.previewUrl ? state.previewUrl : (target as unknown as Record<PropertyKey, unknown>)[key] }) };
+        return { cloudflareGuacamole: new Proxy(real, { get: (target, key) => {
+            if (key === 'previewUrl' && state.previewUrl) state.previewContexts.push(ctx as unknown as Record<string, unknown>);
+            return key === 'previewUrl' && state.previewUrl ? state.previewUrl : (target as unknown as Record<PropertyKey, unknown>)[key];
+        } }) };
     } } };
 });
 vi.mock('@/server/lib/cloudflare-guacamole-provider', async original => ({
@@ -38,7 +40,7 @@ const frameUrl = `${origin}/preview-bootstrap?token=test-bootstrap&path=%2F`;
 const request = (confirm = 'frame', candidate = frameUrl) => new Request(`https://app.example/api/shell/desktop?${new URLSearchParams({ computerId, confirm, frameUrl: candidate })}`);
 
 beforeEach(() => {
-    state.owned = true; state.signedIn = true; state.previewUrl = null;
+    state.owned = true; state.signedIn = true; state.previewUrl = null; state.previewContexts = [];
     state.advance.mockReset().mockResolvedValue(null);
     resetNekoAdminTokenCacheForTests();
     vi.stubEnv('EZIL_AWS_BROWSER_ZONE', 'preview.example');
@@ -195,5 +197,23 @@ describe('POST: automatic AWS image update on a desktop open (same engine and an
         vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
         expect(await (await post({ computerId, intent: 'open' })).json()).toEqual({ ok: true, previewUrl: 'https://x/preview-bootstrap?token=t' });
         expect(state.advance).not.toHaveBeenCalled();
+    });
+});
+
+// aws-stage-retained-boot.ts: only the route sets the retained-boot flag, for the owner's own same-origin staging open.
+describe('staging retained-boot flag on the desktop open', () => {
+    const open = (headers: Record<string, string>, body: unknown = { computerId, intent: 'open' }) => POST(new Request('https://os-staging.ezil.work/api/shell/desktop', {
+        method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }));
+    const firstParty = { origin: 'https://os-staging.ezil.work', 'sec-fetch-site': 'same-origin' };
+
+    it('the first-party open carries it; a warm, another origin or a bearer client does not', async () => {
+        state.previewUrl = async () => ({ ok: true });
+        await open(firstParty);
+        await open(firstParty, { computerId, intent: 'warm' });
+        await open({ ...firstParty, origin: 'https://os.ezil.work' });
+        await open({ ...firstParty, 'sec-fetch-site': 'same-site' });
+        await open({ ...firstParty, authorization: 'Bearer synthetic' });
+        await open({}, { computerId, intent: 'open', stageRetainedBootOpen: true });
+        expect(state.previewContexts.map(ctx => ctx.stageRetainedBootOpen === true)).toEqual([true, false, false, false, false, false]);
     });
 });

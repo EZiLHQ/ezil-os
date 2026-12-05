@@ -11,6 +11,7 @@ import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
 import { newCorrelationId, resolveCloudflareGuacamoleConfig } from '@/server/lib/cloudflare-guacamole-provider';
 import { controlTargetFor, type ControlTarget } from '@/server/lib/compute/aws-control-auth';
+import { isStageFirstPartyOpen } from '@/server/lib/compute/aws-stage-retained-boot';
 import { failureFields } from '@/server/lib/failure-diagnostics';
 import { createProviderMigrationStore } from '@/server/lib/compute/provider-migrate-store';
 import { PlacementOwnerError, type PlacementDb, type PlacementExecutor } from '@/server/lib/compute/placement';
@@ -152,7 +153,10 @@ export async function POST(req: Request) {
                     allowAssignmentPreload: !ctx.delegation && intent === 'open' && req.headers.get('origin') === osOrigin
                         && req.headers.get('sec-fetch-site') === 'same-origin' && !isCrossOriginWrite(req) });
             } else {
-                const preview = await caller.cloudflareGuacamole.codePreviewUrl({
+                // Staging retained boot (aws-stage-retained-boot.ts): only this request's own first-party open carries the flag.
+                const opener = isStageFirstPartyOpen(req, intent, !!ctx.delegation)
+                    ? appRouter.createCaller({ ...ctx, stageRetainedBootOpen: true }, { signal: req.signal }) : caller;
+                const preview = await opener.cloudflareGuacamole.codePreviewUrl({
                     computerId, intent, ...(codeFolder !== undefined ? { codeFolder } : {}),
                 });
                 response = shellJson(preview);

@@ -26,6 +26,11 @@ export type ProviderKind = 'cloudflare' | 'aws-ec2';
 export interface ComputeCtx {
     /** Propagated to the provider as its correlation id (`x-correlation-id`). */
     correlationId: string;
+    /**
+     * Set only by the shell's own staging Code/desktop open routes for a cookie-session, same-origin `intent: 'open'`
+     * POST (`aws-stage-retained-boot.ts` `isStageFirstPartyOpen`), never from request input. aws-ec2 alone reads it.
+     */
+    stageRetainedBootOpen?: true;
 }
 
 /** Which computer. Always an ownership-checked pair, never a client-supplied name. */

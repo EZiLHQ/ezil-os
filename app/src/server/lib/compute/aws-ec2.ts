@@ -72,6 +72,7 @@ import { plusPlanIds, tierForEntitlement, type EntitlementRecord } from './tier'
 import { requestAwsRestart } from './aws-restart';
 import { poolPriorityForEntitlement } from './select';
 import { releaseHealOf } from './release-heal';
+import { readStageRetainedBootAllowance, stageRetainedBootStopped, type StageRetainedBootExpected } from './aws-stage-retained-boot';
 
 export const AWS_DISABLED = 'aws_disabled';
 
@@ -545,15 +546,18 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
         workRef: { get(): LifecycleWork | undefined; set(work: LifecycleWork): void },
         after: { replenish?: () => Promise<void> } = {},
         /** Round 6 R2-2: why there is no pool tier (the caller knows): not STOPPED, or a failed pool-open release. */
-        untiered: 'not_stopped' | 'release_failed' = 'not_stopped') => {
+        untiered: 'not_stopped' | 'release_failed' = 'not_stopped',
+        /** Staging-only retained boot under the pause (aws-stage-retained-boot.ts): cold, no pool host, no demand. */
+        retained?: StageRetainedBootExpected) => {
         let own: CapacityDemand | null | undefined;
         // Paid compute policy v1: resolved before the admission lock, never inside it.
         const userHoursExempt = await callerUserHoursExempt(request.userId);
         // Round 6 R2-2: why this boot is not a warm adopt, for its one `aws-open` line (set where the pool path declines).
         let coldReason = 'unknown';
         const result = await reservePoolHostForBoot(deps.db,
-            db => runAdmission(db, request, { env: e, now, userHoursExempt }),
+            db => runAdmission(db, request, { env: e, now, userHoursExempt, ...(retained ? { stageRetainedBoot: retained } : {}) }),
             async (tx, p) => {
+                if (retained) { coldReason = 'retained_boot_allowance'; return null; }
                 const cold = workRef.get()!;
                 const deployment = cold.intent.deployment;
                 coldReason = !isPoolMode(deployment) ? 'not_pool' : !tier ? untiered : tier === 'free' ? 'tier_free'
@@ -585,13 +589,17 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
                 return { instanceId: host.instanceId, lifecycleJobId: work.intent.jobId, lifecycleDigest: work.digest,
                     enrollNonceHash: null, enrollConsumedHash: null, enrollExpiresAt: null, lastError: poolAdoptSource(cold.intent) };
             }, async (tx, p, lock) => {
-                if (isPoolMode(workRef.get()!.intent.deployment)) await deps.pool?.validateCapacity?.(tx, p, lock, own ?? null);
+                // The retained boot keeps the pool's capacity count but not its pause terms, and claims no demand.
+                if (isPoolMode(workRef.get()!.intent.deployment))
+                    await deps.pool?.validateCapacity?.(tx, p, lock, own ?? null, retained ? { stageRetainedBoot: true } : undefined);
             }, async (tx, p, lock) => {
                 const work = workRef.get();
-                if (work && isPoolMode(work.intent.deployment) && deps.pool?.claimDemand)
+                if (!retained && work && isPoolMode(work.intent.deployment) && deps.pool?.claimDemand)
                     own = await deps.pool.claimDemand(tx, p, lock, { kind: request.kind === 'create' ? 'create' : 'wake',
                         source: request.kind === 'lease' ? request.expected : null, deploymentDigest: demandDeploymentDigest(work.intent.deployment) });
             }).catch(async (error: unknown) => {
+                // The paused scheduler never serves a demand: a full region refuses the retained boot, nothing is reserved.
+                if (retained && error instanceof PoolCapacityPressure) return { admitted: false as const, reason: 'region_capacity' as const };
                 // Capacity alone refused: reserve durable demand (no placement, job, nonce or usage) and keep waiting.
                 const cold = workRef.get();
                 if (!(error instanceof PoolCapacityPressure) || !deps.pool?.reserveDemand || !cold || !isPoolMode(cold.intent.deployment)) throw error;
@@ -621,7 +629,7 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
     return {
         kind: 'aws-ec2',
 
-        async ensure(_ctx, c) {
+        async ensure(ctx, c) {
             const cfg = configured();
             if (!cfg.ok) return notReady(cfg.code);
             // Refuse before any write when a later step could not run.
@@ -777,7 +785,15 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
                     // A lost instance (INSTANCE_LOST: EC2 terminated it) can only come back as a REPLACE onto its volume.
                     const replace = resizeTo !== undefined || placement.lastError === ENROLLMENT_FAILED || placement.lastError === INSTANCE_LOST || cfg.wakeMode === 'replace' || isPoolMode(deployment) || placement.lastError === POOL_RELEASED;
                     const instanceType = resizeTo ? instanceTypeForTier(resizeTo) : placement.instanceType;
-                    let poolTier = placement.state === 'STOPPED' ? openTier : undefined;
+                    // Staging-only, under the operations pause (aws-stage-retained-boot.ts): the named owner's own first-party
+                    // open of the named STOPPED computer, at its own size on its retained volume. In pool mode only a released
+                    // volume qualifies (no pool-open release first). Admission re-proves it all under its lock.
+                    const retained: StageRetainedBootExpected | undefined = ctx.stageRetainedBootOpen === true
+                        && openTier !== undefined && resizeTo === undefined && !!deployment.lowerImageDigest
+                        && (!isPoolMode(deployment) || placement.lastError === POOL_RELEASED)
+                        && stageRetainedBootStopped(readStageRetainedBootAllowance(cfg.e), c.userId, placement)
+                        ? { volumeId: placement.volumeId, instanceType: placement.instanceType, lowerImageDigest: deployment.lowerImageDigest! } : undefined;
+                    let poolTier = placement.state === 'STOPPED' && !retained ? openTier : undefined;
                     if (placement.lastError === POOL_OPEN_RELEASE_FAILED) poolTier = undefined;
                     if (isPoolMode(deployment) && poolTier && poolTier !== 'free' && POOL_TYPES.includes(instanceType as PoolClass['instanceType'])) {
                         if (!deps.pool) return notReady('aws_intent_invalid');
@@ -851,6 +867,7 @@ export function createAwsEc2Provider(deps: AwsProviderDeps): ComputeProvider & {
                             },
                             poolTier, cfg.e, { get: () => work, set: value => { work = value; } }, afterLaunch,
                             placement.state === 'STOPPED' && placement.lastError === POOL_OPEN_RELEASE_FAILED ? 'release_failed' : 'not_stopped',
+                            retained,
                         );
                     } catch (error) {
                         if (error instanceof LifecycleIntentInvalidError) return notReady('aws_intent_invalid');

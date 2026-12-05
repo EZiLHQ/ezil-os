@@ -57,6 +57,11 @@ export interface TRPCContext {
     prepareProfileEditor?: import('@/server/computer-start/start').PrepareProfileEditor;
     /** Set only by that presenter, when its signed op input asked for the private workbench (`forEditor: true`). */
     profileForEditor?: true;
+    /**
+     * Set only by `/api/shell/desktop` and `/api/shell/code-preview-url` (plain Code open) for the owner's own
+     * cookie-session, same-origin staging `intent: 'open'` POST (`isStageFirstPartyOpen`). Never by `/api/trpc`.
+     */
+    stageRetainedBootOpen?: true;
 }
 
 export type { TrpcDelegationRequest };

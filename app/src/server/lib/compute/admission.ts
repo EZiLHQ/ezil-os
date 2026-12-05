@@ -35,6 +35,7 @@ import {
 } from './placement';
 import { AWS_REGION_PATTERN, instanceTypeForTier, instanceVcpu, isAwsTier, readAwsAdmissionConfig, type AwsAdmissionConfig, type AwsTier, type Env } from './aws-config';
 import { createProviderReverseStore, REVERSE_MOVE_MAX_ACTIVE } from './provider-reverse-store';
+import { logStageRetainedBoot, stageRetainedBootHolds, type StageRetainedBootExpected } from './aws-stage-retained-boot';
 import { BYTES_PER_GB, usageFor, utcMonthStart } from './usage';
 
 export type AdmissionRefusal =
@@ -196,6 +197,11 @@ export interface AdmissionDeps {
     now?: () => Date;
     /** Paid compute policy v1: resolved by the caller from billing BEFORE the admission lock; absent = not exempt. */
     userHoursExempt?: boolean;
+    /**
+     * Staging-only retained boot (aws-stage-retained-boot.ts), a plain lease only: what the first-party open saw. Re-proved
+     * under the lock (`stageRetainedBootHolds`); when it holds, the `kill_switch` reason alone is not a refusal.
+     */
+    stageRetainedBoot?: StageRetainedBootExpected;
 }
 
 /**
@@ -296,7 +302,19 @@ export async function runAdmission(db: PlacementDb, request: AdmissionRequest, d
         const instanceType = request.kind === 'create' ? instanceTypeForTier(request.tier)
             : request.resizeTo !== undefined ? instanceTypeForTier(request.resizeTo) : placement?.instanceType;
         const decision = decideAdmission({ config, counters, userId: request.userId, now, region, instanceType, userHoursExempt: deps.userHoursExempt });
-        if (!decision.admit) return { admitted: false, reason: decision.reason, reasons: decision.reasons };
+        if (!decision.admit) {
+            // The staging retained boot removes the pause's own reason and nothing else (as admitExportBoot's caps).
+            const retained = request.kind === 'lease' && request.resizeTo === undefined && config.killSwitch && deps.stageRetainedBoot !== undefined
+                && decision.reasons.includes('kill_switch')
+                && await stageRetainedBootHolds(tx, deps.env ?? process.env, request.userId, placement, deps.stageRetainedBoot);
+            const reasons = retained ? decision.reasons.filter(r => r !== 'kill_switch') : decision.reasons;
+            // `candidate` is the decision only: the ticket, lease CAS and pool capacity check follow, and the committed
+            // boot is aws-ec2.ts's `aws-open` cold/retained_boot_allowance line.
+            if (deps.stageRetainedBoot !== undefined) logStageRetainedBoot(request.computerId, !retained ? 'not_held' : reasons.length > 0 ? 'refused' : 'candidate');
+            if (reasons.length > 0) return { admitted: false, reason: reasons[0]!, reasons };
+        }
+        // Only a lease ever passes without an admit (above); a create always carries admission's region.
+        const createRegion = decision.admit ? decision.region : undefined;
 
         // The only place a ticket is minted: after the decision admitted this exact request.
         const ticket = mintAdmissionTicket(tx, lock, { computerId: request.computerId, userId: request.userId, kind: request.kind });
@@ -316,9 +334,9 @@ export async function runAdmission(db: PlacementDb, request: AdmissionRequest, d
                       ownerUserId: request.userId,
                       fields: {
                           ...request.fields,
-                          ...request.fieldsFor?.(decision.region!),
+                          ...request.fieldsFor?.(createRegion!),
                           // Admission's own decisions always win over caller-supplied fields.
-                          region: decision.region!,
+                          region: createRegion!,
                           instanceType: instanceTypeForTier(request.tier),
                       },
                   });

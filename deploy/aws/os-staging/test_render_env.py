@@ -67,6 +67,57 @@ class RenderEnvTests(unittest.TestCase):
             with self.subTest(missing=key), self.assertRaisesRegex(renderer.RenderError, "OAuth consent"):
                 renderer.validate({**self.values, **partial}, "staging")
 
+    def test_stage_retained_boot_allowance_is_staging_only_and_exact(self):
+        key = "EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE"
+        enroll = {"EZIL_AWS_ENROLL_URL": "https://os-staging.ezil.work/api/compute/aws/enroll"}
+        raw = ('{"schemaVersion":1,"ownerUserId":"11111111-1111-4111-8111-111111111111",'
+               '"computerId":"9cbb45b7-706f-4f9f-a32f-f8c1a5e0e871"}')
+        values = {**self.values, **enroll, key: raw}
+        self.assertNotIn(key, renderer.OPTIONAL)
+        self.assertEqual(renderer.validate(values, "staging"), values)
+        (app, cron), names = self.render_fixture(values)
+        self.assertIn(f"{key}={raw}", app.decode().splitlines())
+        self.assertNotIn(raw, names)
+        self.assertNotIn(key, cron.decode())
+        # Production never accepts it, whatever its value.
+        with self.assertRaisesRegex(renderer.RenderError, "Unknown key refused"):
+            renderer.validate(values, "production")
+        with self.assertRaisesRegex(renderer.RenderError, "staging-only"):
+            renderer.validate_retained_boot(values, "production")
+        # Only beside the staging enroll URL (the app ignores it anywhere else).
+        for url in (None, "https://os.ezil.work/api/compute/aws/enroll", "https://os-staging.ezil.work/api/compute/aws/enroll/"):
+            bad = {k: v for k, v in values.items() if k != "EZIL_AWS_ENROLL_URL"}
+            if url is not None:
+                bad["EZIL_AWS_ENROLL_URL"] = url
+            with self.subTest(url=url), self.assertRaisesRegex(renderer.RenderError, "staging enroll URL"):
+                renderer.validate(bad, "staging")
+        owner, computer = "11111111-1111-4111-8111-111111111111", "9cbb45b7-706f-4f9f-a32f-f8c1a5e0e871"
+        for bad in ('{"schemaVersion":2,"ownerUserId":"%s","computerId":"%s"}' % (owner, computer),
+                    '{"schemaVersion":true,"ownerUserId":"%s","computerId":"%s"}' % (owner, computer),
+                    '{"schemaVersion":1.0,"ownerUserId":"%s","computerId":"%s"}' % (owner, computer),
+                    '{"schemaVersion":"1","ownerUserId":"%s","computerId":"%s"}' % (owner, computer),
+                    '{"schemaVersion":1,"ownerUserId":"%s","computerId":"%s"}' % (owner, computer.upper()),
+                    '{"schemaVersion":1,"ownerUserId":"%s","computerId":"*"}' % owner,
+                    '{"schemaVersion":1,"ownerUserId":"%s"}' % owner,
+                    '{"schemaVersion":1,"ownerUserId":"%s","computerId":"%s","volumeId":"vol-1"}' % (owner, computer),
+                    '{"schemaVersion":1,"ownerUserId":"%s","computerId":"%s","computerId":"%s"}' % (owner, computer, computer),
+                    '[1]', 'not json', '{"schemaVersion":NaN}',
+                    '{"schemaVersion":1,"ownerUserId":"%s",%s"computerId":"%s"}' % (owner, " " * 512, computer)):
+            with self.subTest(bad=bad[:60]), self.assertRaisesRegex(renderer.RenderError, "Retained boot allowance"):
+                renderer.validate({**values, key: bad}, "staging")
+
+    def test_stage_retained_boot_rollback_order_needs_the_key_removed_first(self):
+        # A renderer built before this key (the rollback tag's) refuses it as unknown, after install stopped the
+        # timers: the key must leave the secret BEFORE such a tag is installed (README "Retained boot allowance").
+        key = "EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE"
+        enroll = {"EZIL_AWS_ENROLL_URL": "https://os-staging.ezil.work/api/compute/aws/enroll"}
+        raw = ('{"schemaVersion":1,"ownerUserId":"11111111-1111-4111-8111-111111111111",'
+               '"computerId":"9cbb45b7-706f-4f9f-a32f-f8c1a5e0e871"}')
+        with patch.object(renderer, "STAGING_RETAINED_BOOT", "NOT_" + key):
+            with self.assertRaisesRegex(renderer.RenderError, "Unknown key refused"):
+                renderer.validate({**self.values, **enroll, key: raw}, "staging")
+            self.assertEqual(renderer.validate({**self.values, **enroll}, "staging"), {**self.values, **enroll})
+
     def test_universe_project_repo_origin_is_optional(self):
         # Opening a Universe project in Code (app/src/server/works/project-repo.ts): off unless set.
         universe = {"UNIVERSE_PROJECT_REPO_ORIGIN": "https://universe-staging.example.invalid"}
