@@ -44,11 +44,22 @@ Decisions:
     for at most read_timeout.
   * Echo guard: if the grant ever appears in upstream response bytes, the stream is aborted
     before that read is relayed (outcome grant_echo_refused).
+
+Upstream kinds (`upstream_kind`):
+  * "gateway" (default): the Gateway origin, `POST /v1/messages` (`?beta=true` kept), with the
+    owner-scoped `ezg_` grant above;
+  * "os_proxy": this computer's EZiL OS AI proxy (the Worker's `/ai/v1`, worker/src/ai-proxy.ts),
+    `POST /ai/v1/messages` with no query, with the per-boot 64-hex proxy token the host already
+    receives in its relay desktop config (desktop.read_desktop_config). The proxy admits each
+    request with the owner's pushed session, the plan's included models and the payer's
+    reserve, exactly as for the desktop's other EZiL AI clients. The token stays on the host:
+    the CLI gets only the placeholder, and its network namespace has no route to the proxy.
 """
 import http.client
 import http.server
 import json
 import os
+import re
 import socket
 import socketserver
 import sys
@@ -74,6 +85,11 @@ GRANT_MIN_REMAINING_MS = 5000
 READ_CHUNK = 1 << 16
 REQUEST_HEADER = "x-ezil-panel-request"
 RELAYED_HEADERS = ("content-type", "request-id")
+# The OS proxy names its request id x-ezil-request-id (ai-proxy.ts PASS_THROUGH_RESPONSE_HEADERS).
+UPSTREAM_ID_HEADERS = ("request-id", "x-ezil-request-id")
+GATEWAY, OS_PROXY = "gateway", "os_proxy"
+OS_PROXY_PATH = "/ai/v1/messages"
+OS_PROXY_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
 
 
 def filter_betas(value):
@@ -147,10 +163,15 @@ class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 class Forwarder:
     def __init__(self, upstream, grant_provider, session, meter, *, authorized, clock=_now_ms,
-                 connect_timeout=10.0, read_timeout=300.0):
+                 connect_timeout=10.0, read_timeout=300.0, upstream_kind=GATEWAY):
         """clock returns epoch milliseconds, the unit of the grant's expires_at_ms. `authorized()`
         is True only while the owner intent this session was built from (panel_intent) is still
-        valid for its operation; it is asked before every upstream call."""
+        valid for its operation; it is asked before every upstream call. upstream_kind selects
+        the credential form and path (module docstring); grant_provider returns that kind's
+        (token, expires_at_ms)."""
+        if upstream_kind not in (GATEWAY, OS_PROXY):
+            raise ValueError("panel_forwarder: unknown upstream kind")
+        self.upstream_kind = upstream_kind
         self.scheme, self.host, self.port = _check_upstream(upstream)
         self.call_class, self.max_tokens = _check_session(session)
         self.session = session
@@ -189,8 +210,12 @@ class Forwarder:
             if g is None:
                 return None
             token, expires_at_ms = g
-            if not (isinstance(token, str) and token.startswith("ezg_") and token.isprintable()
-                    and " " not in token and type(expires_at_ms) is int):
+            if not (isinstance(token, str) and type(expires_at_ms) is int):
+                return None
+            if self.upstream_kind == OS_PROXY:
+                if not OS_PROXY_TOKEN_RE.fullmatch(token):
+                    return None
+            elif not (token.startswith("ezg_") and token.isprintable() and " " not in token):
                 return None
             if expires_at_ms - self.clock() <= GRANT_MIN_REMAINING_MS:
                 return None
@@ -308,6 +333,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         mt = doc.get("max_tokens")
         if type(mt) is not int or mt < 1 or mt > fw.max_tokens:
             raise _Refused(400, "max_tokens_over_cap")
+        if fw.upstream_kind == OS_PROXY:
+            return body, OS_PROXY_PATH
         return body, PATH + ("?beta=true" if u.query else "")
 
     def do_POST(self):
@@ -353,7 +380,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 return self._refuse(_Refused(504, "upstream_timeout"))
             except (OSError, http.client.HTTPException):
                 return self._refuse(_Refused(502, "upstream_unavailable"))
-            self.rec["upstreamRequestId"] = resp.getheader("request-id")
+            self.rec["upstreamRequestId"] = next(
+                (v for v in (resp.getheader(h) for h in UPSTREAM_ID_HEADERS) if v and v.isprintable() and token not in v), None)
             if 300 <= resp.status < 400:
                 return self._refuse(_Refused(502, "upstream_redirect"))
             return self._relay(resp, token)

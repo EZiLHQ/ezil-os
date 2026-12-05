@@ -105,6 +105,16 @@ class Gateway:
                 if gw.mode == "error":
                     return self._send(400, [b'{"type":"error","error":{"type":"invalid_request_error"}}'],
                                       model, ctype="application/json")
+                if gw.mode == "proxy":
+                    # The OS proxy's answer: its own x-ezil-request-id, no request-id.
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.send_header("x-ezil-request-id", f"os_{model}")
+                    self.send_header("transfer-encoding", "chunked")
+                    self.end_headers()
+                    self._chunk(b"event: message_stop\ndata: {}\n\n")
+                    self._chunk(b"")
+                    return
                 self._send(200, [b"event: message_start\ndata: {}\n\n", b"event: message_stop\ndata: {}\n\n"], model)
 
             def _start(self, model, status=200, ctype="text/event-stream"):
@@ -529,6 +539,86 @@ class Concurrency(Base):
         self.assertEqual(self.call()[0], 200)
         outcomes = sorted(r["outcome"] for r in self.wait_records(3))
         self.assertEqual(outcomes, ["ok", "ok", "panel_busy"])
+
+
+PROXY_TOKEN = "5e17" * 16   # 64 hex: the per-boot OS AI proxy token's form
+
+
+class OsProxy(Base):
+    """upstream_kind os_proxy: the Worker's /ai/v1 proxy with the per-boot proxy token."""
+
+    def setUp(self):
+        super().setUp()
+        self.gw.mode = "proxy"
+        self.proxy_grant = (PROXY_TOKEN, NOW + 600_000)
+        self.fw = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.proxy_grant, SESSION,
+                               self._meter, authorized=lambda: self.authorized, clock=lambda: NOW,
+                               connect_timeout=2, read_timeout=5, upstream_kind=pf.OS_PROXY)
+        self.sock_path = os.path.join(self.tmp, "proxy.sock")
+        self.start(pf.listen_unix(self.sock_path))
+
+    def tearDown(self):
+        super().tearDown()
+        with self.cond:
+            self.assertNotIn(PROXY_TOKEN, json.dumps(self.records))
+        self.assertNotIn(PROXY_TOKEN, self.stderr.getvalue())
+
+    def test_posts_to_ai_v1_messages_without_query_with_the_proxy_token_only(self):
+        sent = body()
+        status, hdrs, out = self.call(data=sent)
+        self.assertEqual(status, 200)
+        self.assertNotIn(PROXY_TOKEN.encode(), out)
+        [call] = self.gw.calls
+        self.assertEqual(call["path"], "/ai/v1/messages")
+        self.assertEqual(call["body"], sent)
+        up = {k.lower(): v for k, v in call["headers"]}
+        self.assertEqual(up["authorization"], f"Bearer {PROXY_TOKEN}")
+        self.assertEqual(sum(1 for k, _ in call["headers"] if k.lower() == "authorization"), 1)
+        for client_only in ("placeholder-cli-token", "sk-ant-client-key", "spoofed", "session=abc"):
+            self.assertNotIn(client_only, json.dumps(call["headers"]))
+        [rec] = self.wait_records(1)
+        self.assertEqual((rec["outcome"], rec["upstreamRequestId"], rec["callClass"]), ("ok", f"os_{FG}", "foreground"))
+
+    def test_the_path_ignores_the_clients_query(self):
+        self.call(path="/v1/messages")
+        self.assertEqual(self.gw.calls[0]["path"], "/ai/v1/messages")
+
+    def test_only_a_64_hex_proxy_token_is_used(self):
+        for bad in (SENTINEL, PROXY_TOKEN.upper(), PROXY_TOKEN[:-1], PROXY_TOKEN + "0", "Bearer " + PROXY_TOKEN, None, 7):
+            self.proxy_grant = (bad, NOW + 600_000)
+            got, _, out = self.call()
+            self.assertEqual((got, json.loads(out)["error"]["type"]), (503, "panel_grant_unavailable"), bad)
+        self.assertEqual(self.gw.calls, [])
+
+    def test_an_expired_relay_config_is_no_token(self):
+        self.proxy_grant = (PROXY_TOKEN, NOW + pf.GRANT_MIN_REMAINING_MS)
+        got, _, _ = self.call()
+        self.assertEqual(got, 503)
+        self.assertEqual(self.gw.calls, [])
+
+    def test_the_echo_guard_covers_the_proxy_token(self):
+        self.gw.mode = "echo"
+        c = self.conn()
+        c.request("POST", "/v1/messages", body=body(), headers=cli_headers())
+        r = c.getresponse()
+        out = b""
+        try:
+            while part := r.read1(65536):
+                out += part
+        except http.client.IncompleteRead as e:
+            out += e.partial
+        c.close()
+        self.assertNotIn(PROXY_TOKEN.encode(), out)
+        self.assertEqual(self.wait_records(1)[0]["outcome"], "grant_echo_refused")
+
+    def test_the_gateway_kind_never_sends_a_proxy_token_and_unknown_kinds_are_refused(self):
+        gw_kind = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.proxy_grant, SESSION,
+                               self._meter, authorized=lambda: True, clock=lambda: NOW)
+        self.assertIsNone(gw_kind.grant())
+        self.assertEqual(self.fw.grant(), PROXY_TOKEN)
+        with self.assertRaises(ValueError):
+            pf.Forwarder("https://gateway.example", lambda: self.grant, SESSION, self._meter, authorized=lambda: True,
+                         upstream_kind="worker")
 
 
 class Parity(unittest.TestCase):

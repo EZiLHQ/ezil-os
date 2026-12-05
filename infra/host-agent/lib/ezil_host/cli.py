@@ -147,6 +147,12 @@ def step(cfg, name, detach=False):
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         edgemod.Edge(cfg, lease, edgemod.load_key(cfg)).serve(stop)
         return "edge stopped"
+    if name == "panel":
+        refuse_while_stopping(cfg, name)
+        from . import panel_service       # the managed Claude Code panel (opted-in hosts only)
+        stop = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        return panel_service.serve(cfg, lease, stop)
     raise SystemExit(f"unknown step {name}")
 
 

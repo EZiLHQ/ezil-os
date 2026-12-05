@@ -1,0 +1,17 @@
+[Unit]
+Description=EZiL: managed Claude Code panel - per-boot socket, host-only forwarder and isolated CLI runtime while an owner intent is live (opted-in hosts only)
+Requires=ezil-enroll.service
+After=ezil-enroll.service ezil-edge.service
+# Without agent.json claudePanel the step exits 0 at once and stays down. A crash is restarted
+# (bounded); exit 2 is a refusal (runDir/stopping) and is never restarted.
+StartLimitIntervalSec=600
+StartLimitBurst=20
+[Service]
+Type=simple
+Environment=EZIL_HOST_CONFIG=/etc/ezil-host/agent.json
+UMask=0077
+ExecStart=/opt/ezil-host/bin/ezil-host-agent panel
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2

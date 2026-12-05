@@ -590,6 +590,25 @@ def _hosts_file(host):
     return f"127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n127.0.1.1\t{host}\n"
 
 
+PANEL_CONTAINER_DIR = "/run/ezil/claude-panel"      # panel_channel.CONTAINER_DIR (parity-tested)
+PANEL_BIND_OPTIONS = ["ro", "nosuid", "nodev", "noexec"]
+
+
+def _boot_id():
+    with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        return f.read().strip()
+
+
+def panel_socket_bind(cfg, lease, boot_id=None):
+    """(host dir, guest dir, options) of this boot's panel socket directory, created 0711 and
+    root-owned on runDir (tmpfs) so the bind source exists before the container starts."""
+    from .panel_channel import socket_dir_for
+    d = socket_dir_for(cfg.runDir, lease["computerId"], lease["generation"], boot_id or _boot_id())
+    os.makedirs(d, mode=0o711, exist_ok=True)
+    os.chmod(d, 0o711)
+    return d, PANEL_CONTAINER_DIR, list(PANEL_BIND_OPTIONS)
+
+
 def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, app_origin=None):
     """desktop_config: a validated relay config (relay mode) puts Cloudflare's neko ICE env
     and the derived neko credentials in place of local mode's direct-connect settings and
@@ -659,6 +678,11 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, 
     # (vendor_codex.py; listed after the profiles bind so it mounts on top of it).
     if mode == "desktop" and "computerId" in lease:
         mounts += [bind(s, d, o) for s, d, o in vendor_cli.provision(cfg, lease) + vendor_codex.provision(cfg, lease)]
+        # Opted-in hosts only (agent.json claudePanel): this boot's managed Claude Code panel
+        # socket directory, read-only. It stays empty, and the extension runs the user's own
+        # CLI, until the panel step serves a socket for a live owner intent (panel_service.py).
+        if isinstance(cfg.get("claudePanel"), dict):
+            mounts.append(bind(*panel_socket_bind(cfg, lease)))
     spec = {
         "ociVersion": "1.2.0",
         "process": {
