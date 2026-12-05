@@ -38,9 +38,14 @@
  *            `symlink` (size 0) for a link, as `list` reports it; `sha256` is
  *            only a regular file's
  *   get    {root, path, offset, length}
- *          → {ok, path, size, mtime, offset, length, sha256, content:<base64>}
+ *          → {ok, path, size, mtime, mtimeNs, offset, length, sha256,
+ *             content:<base64>}   `mtimeNs` is the version stamp a caller checks
+ *            across chunks: decimal digits, exact, because whole seconds miss
+ *            a same-second rewrite
  *   put    {root, path, mode:'create'|'append', content:<base64>, sha256:<hex>}
- *          → {ok, path, size, mtime}
+ *          → {ok, path, size, mtime}   `create` is EXCLUSIVE (`files_exists` on
+ *            an existing entry); a replacement stages its own name and moves it
+ *            over the destination once every chunk is written
  *   mkdir  {root, path}                → {ok, path}
  *   move   {root, from, to, toRoot?}   → {ok, from, to}
  *   delete {root, path}                → {ok, path}
@@ -374,7 +379,8 @@ def op_get(request):
         data = handle.read(length)
     if len(data) != length:
         fail('files_changed')
-    emit({'ok': True, 'path': rel, 'size': size, 'mtime': int(info.st_mtime), 'offset': offset,
+    emit({'ok': True, 'path': rel, 'size': size, 'mtime': int(info.st_mtime),
+          'mtimeNs': str(int(info.st_mtime_ns)), 'offset': offset,
           'length': length, 'sha256': hashlib.sha256(data).hexdigest(),
           'content': base64.b64encode(data).decode('ascii')})
 
@@ -393,6 +399,12 @@ def op_put(request, content):
         # A FIFO would block the write until its timeout, and a device node would
         # receive the uploaded bytes instead of a regular file being created.
         fail('files_not_a_file')
+    if mode == 'create' and info is not None:
+        # EXCLUSIVE: a chunked upload is several calls and cannot be atomic, so
+        # truncating here would let a later timeout, checksum mismatch or full
+        # disk leave a partial file where the original was. A replacement writes
+        # its own name and moves it over the destination once it is whole.
+        fail('files_exists')
     if mode == 'append' and info is None:
         fail('files_not_found')
     try:
@@ -576,7 +588,14 @@ export interface FilesStatAnswer {
   ok: true; op: 'stat'; path: string; kind: 'file' | 'dir' | 'symlink' | 'other'; size: number; mtime: number; mode: number; symlink: boolean; sha256?: string;
 }
 export interface FilesGetAnswer {
-  ok: true; op: 'get'; path: string; size: number; mtime: number; offset: number; length: number; sha256: string; content: string;
+  ok: true; op: 'get'; path: string; size: number; mtime: number;
+  /**
+   * `mtime` at nanosecond resolution, as decimal digits: one file version for a
+   * whole chunked read. A string because the value is past
+   * `Number.MAX_SAFE_INTEGER`, and a rounded version stamp is not a version.
+   */
+  mtimeNs: string;
+  offset: number; length: number; sha256: string; content: string;
 }
 export interface FilesPutAnswer {
   ok: true; op: 'put'; path: string; size: number; mtime: number;
@@ -598,6 +617,7 @@ const isCount = (value: unknown, max = Number.MAX_SAFE_INTEGER): value is number
 const isRoot = (value: unknown): value is FilesRoot => value === 'workspace' || value === 'home';
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+const NANOS = /^(0|[1-9][0-9]*)$/;
 
 /**
  * A path RELATIVE to a root, or null. No absolute path, no `.`/`..`/empty
@@ -882,9 +902,10 @@ export function parseFilesAnswer(op: FilesOp, stdout: string): FilesAnswer {
       // A zero length is the answer to a read that begins at the end of the file
       // — the only case it is legal in, and how an empty file is read.
       if (raw.length === 0 && raw.offset !== raw.size) return failed;
+      if (typeof raw.mtimeNs !== 'string' || !NANOS.test(raw.mtimeNs)) return failed;
       if (typeof raw.sha256 !== 'string' || !SHA256_HEX.test(raw.sha256)
         || typeof raw.content !== 'string' || !filesBase64Bytes(raw.content, raw.length)) return failed;
-      return { ok: true, op: 'get', path, size: raw.size, mtime: raw.mtime, offset: raw.offset, length: raw.length, sha256: raw.sha256, content: raw.content };
+      return { ok: true, op: 'get', path, size: raw.size, mtime: raw.mtime, mtimeNs: raw.mtimeNs, offset: raw.offset, length: raw.length, sha256: raw.sha256, content: raw.content };
     }
     case 'put': {
       if (path === null || !isCount(raw.size) || !isCount(raw.mtime)) return failed;

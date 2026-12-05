@@ -148,6 +148,25 @@ describe('get: a bounded range with its own digest', () => {
     expect(answer.sha256).toBe(sha(utf8('xxxxx')));
   });
 
+  it('carries a nanosecond version, so a same-second rewrite is still a new file', async () => {
+    const before = await run({ op: 'get', root: 'workspace', path: 'hello.txt', offset: 0, length: FILES_CHUNK_BYTES });
+    if (!before.ok) throw new Error(JSON.stringify(before));
+    // The stamp is `mtime` at finer resolution: within the same second, never
+    // a different one. Whole seconds alone cannot see a rewrite mid-download.
+    expect(Math.abs(Number(before.mtimeNs) - before.mtime * 1e9)).toBeLessThan(1e9);
+    // Chunks of one unchanged file all agree, which is what makes it a version.
+    const tail = await run({ op: 'get', root: 'workspace', path: 'hello.txt', offset: 6, length: FILES_CHUNK_BYTES });
+    if (!tail.ok) throw new Error(JSON.stringify(tail));
+    expect(tail.mtimeNs).toBe(before.mtimeNs);
+    // Same name, same size, same second — only the sub-second part moves.
+    writeFileSync(join(roots.workspace, 'hello.txt'), 'HELLO WORLD');
+    const after = await run({ op: 'get', root: 'workspace', path: 'hello.txt', offset: 0, length: FILES_CHUNK_BYTES });
+    if (!after.ok) throw new Error(JSON.stringify(after));
+    expect(after.size).toBe(before.size);
+    expect(after.sha256).not.toBe(before.sha256);
+    expect(BigInt(after.mtimeNs) > BigInt(before.mtimeNs)).toBe(true);
+  });
+
   it('a range that runs past the end is clamped and says so by `length`', async () => {
     const answer = await run({ op: 'get', root: 'workspace', path: 'hello.txt', offset: 6, length: FILES_CHUNK_BYTES });
     expect(answer).toMatchObject({ ok: true, length: 5, content: btoa('world') });
@@ -182,11 +201,37 @@ describe('put: create then append, each chunk proven by its digest', () => {
       .toMatchObject({ ok: true, kind: 'file', size: 11, sha256: sha(utf8('hello files')) });
   });
 
-  it('refuses a chunk whose digest does not match, and changes nothing', async () => {
-    const before = readFileSync(join(roots.workspace, 'hello.txt'), 'utf8');
-    const answer = await run({ op: 'put', root: 'workspace', path: 'hello.txt', mode: 'create', content: b64(utf8('tampered')), sha256: sha(utf8('different')) });
+  it('refuses a chunk whose digest does not match, and creates nothing', async () => {
+    const answer = await run({ op: 'put', root: 'workspace', path: 'tampered.txt', mode: 'create', content: b64(utf8('tampered')), sha256: sha(utf8('different')) });
     expect(answer).toEqual({ ok: false, error: 'files_checksum_mismatch' });
-    expect(readFileSync(join(roots.workspace, 'hello.txt'), 'utf8')).toBe(before);
+    expect(existsSync(join(roots.workspace, 'tampered.txt'))).toBe(false);
+  });
+
+  it('🔴 create is exclusive, so a replacement stages its own name and moves it over', async () => {
+    // Before this, `create` truncated: the first chunk of a replacement emptied
+    // the file, and a timeout or digest failure on any later chunk left the
+    // person with a partial upload where their document used to be.
+    const whole = utf8('hello files');
+    expect(await run({ op: 'put', root: 'workspace', path: 'hello.txt', mode: 'create', content: b64(whole), sha256: sha(whole) }))
+      .toEqual({ ok: false, error: 'files_exists' });
+    expect(readFileSync(join(roots.workspace, 'hello.txt'), 'utf8')).toBe('hello world');
+
+    // What the app does instead: write the staged name, then swap it in.
+    const staged = '.hello.txt.upload-abc123.part';
+    const kept = '.hello.txt.old-def456.part';
+    expect(await run({ op: 'put', root: 'workspace', path: staged, mode: 'create', content: b64(utf8('hello ')), sha256: sha(utf8('hello ')) }))
+      .toMatchObject({ ok: true, size: 6 });
+    // Half a replacement exists, and nothing points at it: the original is whole.
+    expect(readFileSync(join(roots.workspace, 'hello.txt'), 'utf8')).toBe('hello world');
+    expect(await run({ op: 'put', root: 'workspace', path: staged, mode: 'append', content: b64(utf8('files')), sha256: sha(utf8('files')) }))
+      .toMatchObject({ ok: true, size: 11 });
+    expect(await run({ op: 'move', root: 'workspace', from: 'hello.txt', to: kept, toRoot: 'workspace' }))
+      .toMatchObject({ ok: true });
+    expect(await run({ op: 'move', root: 'workspace', from: staged, to: 'hello.txt', toRoot: 'workspace' }))
+      .toMatchObject({ ok: true });
+    expect(await run({ op: 'delete', root: 'workspace', path: kept })).toMatchObject({ ok: true });
+    expect(readFileSync(join(roots.workspace, 'hello.txt'), 'utf8')).toBe('hello files');
+    expect(existsSync(join(roots.workspace, staged))).toBe(false);
   });
 
   it('creates a zero-byte file, which is what an empty upload is', async () => {

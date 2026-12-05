@@ -94,7 +94,7 @@ describe('POST /sandbox/:name/files/:op on the real route table', () => {
 
   it('passes a get answer (a chunk and its digest) back unchanged', async () => {
     const worker = await loadWorker();
-    const answer: FilesAnswer = { ok: true, op: 'get', path: 'a.txt', size: 3, mtime: 1, offset: 0, length: 3, sha256: 'a'.repeat(64), content: btoa('abc') };
+    const answer: FilesAnswer = { ok: true, op: 'get', path: 'a.txt', size: 3, mtime: 1, mtimeNs: '1000000001', offset: 0, length: 3, sha256: 'a'.repeat(64), content: btoa('abc') };
     const { binding } = fakeNamespace(answer);
     const body = JSON.stringify({ root: 'workspace', path: 'a.txt', offset: 0, length: 3 });
     const response = await worker.fetch(await signed({ signBody: body, path: `/sandbox/${SANDBOX}/files/get` }), env(binding));

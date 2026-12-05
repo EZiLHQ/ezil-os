@@ -274,23 +274,40 @@ describe('parseFilesAnswer — the container\'s stdout is untrusted', () => {
 
   it('checks a get body decodes to exactly the length it claims', () => {
     const good = 'ezil-files:' + JSON.stringify({
-      ok: true, path: 'a', size: 3, mtime: 1, offset: 0, length: 3, sha256: SHA, content: btoa('abc'),
+      ok: true, path: 'a', size: 3, mtime: 1, mtimeNs: '1000000007', offset: 0, length: 3, sha256: SHA, content: btoa('abc'),
     });
-    expect(parseFilesAnswer('get', good)).toMatchObject({ ok: true, op: 'get', length: 3, content: btoa('abc') });
+    expect(parseFilesAnswer('get', good)).toMatchObject({ ok: true, op: 'get', length: 3, mtimeNs: '1000000007', content: btoa('abc') });
     const lying = 'ezil-files:' + JSON.stringify({
-      ok: true, path: 'a', size: 3, mtime: 1, offset: 0, length: 9, sha256: SHA, content: btoa('abc'),
+      ok: true, path: 'a', size: 3, mtime: 1, mtimeNs: '1000000007', offset: 0, length: 9, sha256: SHA, content: btoa('abc'),
     });
     expect(parseFilesAnswer('get', lying)).toEqual({ ok: false, error: 'files_failed' });
   });
 
+  // Same-second rewrites are invisible to a whole-second mtime, so the version
+  // stamp a caller compares across chunks has to be the nanosecond one.
+  it('requires the nanosecond version on get, and never invents one', () => {
+    const body = { ok: true, path: 'a', size: 3, mtime: 1, offset: 0, length: 3, sha256: SHA, content: btoa('abc') };
+    const missing = 'ezil-files:' + JSON.stringify(body);
+    expect(parseFilesAnswer('get', missing)).toEqual({ ok: false, error: 'files_failed' });
+    // A JSON number would be rounded past 2^53, so only exact digits pass.
+    for (const mtimeNs of [undefined, null, -1, 1.5, 1_000_000_007, '1.5e9', ' 17', 'abc', true, {}]) {
+      const bad = 'ezil-files:' + JSON.stringify({ ...body, mtimeNs });
+      expect({ mtimeNs, value: parseFilesAnswer('get', bad) }).toEqual({ mtimeNs, value: { ok: false, error: 'files_failed' } });
+    }
+    const zero = 'ezil-files:' + JSON.stringify({ ...body, mtimeNs: '0' });
+    expect(parseFilesAnswer('get', zero)).toMatchObject({ ok: true, mtimeNs: '0' });
+    const biggest = 'ezil-files:' + JSON.stringify({ ...body, mtimeNs: '1700000000123456789' });
+    expect(parseFilesAnswer('get', biggest)).toMatchObject({ ok: true, mtimeNs: '1700000000123456789' });
+  });
+
   it('accepts a zero-length get ONLY at the end of the file — the empty-file read', () => {
-    const empty = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 0, mtime: 1, offset: 0, length: 0, sha256: SHA, content: '' });
-    expect(parseFilesAnswer('get', empty)).toEqual({ ok: true, op: 'get', path: 'a', size: 0, mtime: 1, offset: 0, length: 0, sha256: SHA, content: '' });
+    const empty = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 0, mtime: 1, mtimeNs: '2', offset: 0, length: 0, sha256: SHA, content: '' });
+    expect(parseFilesAnswer('get', empty)).toEqual({ ok: true, op: 'get', path: 'a', size: 0, mtime: 1, mtimeNs: '2', offset: 0, length: 0, sha256: SHA, content: '' });
     // Before EOF a zero length would mean bytes went missing, not that the file ended.
-    const dropped = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 3, mtime: 1, offset: 1, length: 0, sha256: SHA, content: '' });
+    const dropped = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 3, mtime: 1, mtimeNs: '2', offset: 1, length: 0, sha256: SHA, content: '' });
     expect(parseFilesAnswer('get', dropped)).toEqual({ ok: false, error: 'files_failed' });
     // Zero length with content is a contradiction, whatever the offset says.
-    const padded = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 0, mtime: 1, offset: 0, length: 0, sha256: SHA, content: btoa('x') });
+    const padded = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', size: 0, mtime: 1, mtimeNs: '2', offset: 0, length: 0, sha256: SHA, content: btoa('x') });
     expect(parseFilesAnswer('get', padded)).toEqual({ ok: false, error: 'files_failed' });
   });
 
