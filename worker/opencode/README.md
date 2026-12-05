@@ -47,15 +47,19 @@ connect it without giving the terminal a credential:
 - **OpenCode's managed config scope** at `/etc/opencode`, which OpenCode 1.19.0
   merges last on Linux (`packages/opencode/src/config/config.ts`, managed dir):
   - `opencode.json` declares the `ezil` provider: name `EZiL`, the relay's
-    `baseURL`, `apiKey` `{file:/run/ezil/opencode/relay-key}` (both pinned
-    SDKs refuse to start without one, and it keeps a person's own
-    `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` out of these requests), and
+    `baseURL`, the placeholder `apiKey` `ezil-relay-not-ready`, and
     `@ai-sdk/anthropic` as the fallback package. Without that fallback a model
     would default to the openai-compatible package, which uses
-    `/chat/completions`. That file reference is the only one the image build
-    and tests allow: no other `{file:}` and no `{env:}`.
+    `/chat/completions`. The placeholder is not a secret and the relay refuses
+    it. Both pinned SDKs refuse to start without an apiKey, and the placeholder
+    keeps a person's own `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` out of these
+    requests. The image build and tests allow no `{file:}` and no `{env:}` in
+    this file.
   - `opencode.jsonc` links to `/run/ezil/opencode/catalog.jsonc`, which the
-    relay writes after each verified catalog read.
+    relay writes after each verified catalog read. OpenCode reads it after
+    `opencode.json`. Besides the models, it sets the provider's `apiKey` to
+    `{file:/run/ezil/opencode/relay-key}`, the only file reference OpenCode is
+    given.
 
 ### The catalog
 
@@ -132,10 +136,15 @@ proxy's own messages are kept.
   file: a web page in the desktop browser, and loopback forwarders such as
   code-server's `/proxy/47631`. The Worker also refuses `/proxy` and
   `/absproxy` to 47631, and 47631 port hosts.
-- **OpenCode does not start without the key file.** OpenCode 1.19.0 refuses a
-  config whose `{file:}` is missing. `--start` writes the key before anything
-  else, with or without a proxy credential, and `ezil_editor_prepare` runs it
-  on every prepare.
+- **Without the relay key, OpenCode starts without EZiL models.** OpenCode
+  1.19.0 refuses to start on a config whose `{file:}` is missing. Only the
+  relay's catalog references the key file, and a catalog exists only after
+  `--start` has written the key. If the relay never started, or `--start`
+  could not write the key (it then also removes any earlier catalog), OpenCode
+  opens as usual. A person's own config, logins and history are kept, and
+  OpenCode's own providers are offered. No EZiL model is listed and nothing
+  is sent to the relay. If the key file is deleted while a catalog exists,
+  OpenCode does not start until the editor's next prepare writes a new key.
 - **Images are not sent.** Models are listed for text input only.
 - **The managed default wins at each start.** OpenCode's TUI checks the
   configured `model` before the person's recent picks, so every new OpenCode

@@ -15,7 +15,7 @@ import { isAssignmentPreloadForward, OPENCODE_RELAY_PORT } from './assignment-pr
 import * as relayModule from '../opencode/ezil-opencode-relay.mjs';
 
 const {
-    CATALOG_CONTRACT, IDEMPOTENCY_TTL_MS, INPUT_FRAMING, PROTOCOL_NPM, RELAY_PORT, adaptError, ensureRelayKey, idempotencyKeys,
+    CATALOG_CONTRACT, IDEMPOTENCY_TTL_MS, INPUT_FRAMING, PROTOCOL_NPM, RELAY_KEY_FILE, RELAY_PORT, adaptError, ensureRelayKey, idempotencyKeys,
     openCodeCatalog, parseIncludedModels, relayKeyPresented, sseTerminal, startRelay, userModelConfigured,
 } = relayModule as any;
 
@@ -71,6 +71,17 @@ describe('openCodeCatalog: the managed per-caller EZiL catalog', () => {
         expect(config.$schema).toBe('https://opencode.ai/config.json');
         expect(Object.keys(config).sort()).toEqual(['$schema', 'model', 'provider']);
         expect(config.model).toBe('ezil/claude-sonnet-5.5');
+    });
+
+    it('carries the only reference to the relay key file, which the static managed config leaves out', () => {
+        const config = openCodeCatalog(CATALOG, undefined);
+        expect(RELAY_KEY_FILE).toBe('/run/ezil/opencode/relay-key');
+        expect(Object.keys(config.provider)).toEqual(['ezil']);
+        expect(Object.keys(config.provider.ezil)).toEqual(['options', 'models']);
+        expect(config.provider.ezil.options).toEqual({ apiKey: `{file:${RELAY_KEY_FILE}}` });
+        const text = JSON.stringify(config);
+        expect(text.split('{file:')).toHaveLength(2);
+        expect(text).not.toContain('{env:');
     });
 
     it('budgets input from the smaller byte bound: the row\'s, or a transport cap the catalog states, never above the relay\'s own', () => {
@@ -687,6 +698,36 @@ describe('relay --start: the detached relay holds no credential in its environme
             await new Promise<void>(resolve => upstream.close(() => resolve()));
             rmSync(root, { recursive: true, force: true });
         }
+    });
+});
+
+describe('relay --start without a relay key: OpenCode still starts, with no EZiL models', () => {
+    it('exits non-zero, writes no key, starts no relay and removes an earlier catalog', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'opencode-nokey-'));
+        try {
+            // A shared directory such as /tmp is refused for the key, so the relay cannot initialize.
+            const shared = join(root, 'shared');
+            mkdirSync(shared);
+            chmodSync(shared, 0o777);
+            const keyFile = join(shared, 'relay-key');
+            const catalogFile = join(root, 'catalog.jsonc');
+            writeFileSync(catalogFile, JSON.stringify(openCodeCatalog(CATALOG, undefined)));
+            const pidFile = join(root, 'relay.pid');
+            const started = spawn('node', [relayScript, '--start'], { stdio: ['ignore', 'ignore', 'ignore'], env: {
+                PATH: process.env.PATH, HOME: root, EZIL_AI_BASE_URL: 'http://127.0.0.1:9/ai/v1', EZIL_AI_PROXY_TOKEN: TOKEN,
+                EZIL_OPENCODE_RELAY_KEY_FILE: keyFile, EZIL_OPENCODE_RELAY_PID_FILE: pidFile,
+                EZIL_OPENCODE_RELAY_LOG: join(root, 'relay.log'), EZIL_OPENCODE_CATALOG_FILE: catalogFile,
+            } });
+            expect(await new Promise(resolve => started.on('exit', resolve))).not.toBe(0);
+            expect(existsSync(keyFile)).toBe(false);
+            expect(existsSync(pidFile)).toBe(false);
+            // The catalog is the only place the key file is referenced; with it gone, OpenCode reads just the static
+            // managed file, which references no file, so it starts on its own providers and lists no EZiL model.
+            expect(existsSync(catalogFile)).toBe(false);
+            const managed = readFileSync(join(worker, 'opencode', 'managed', 'opencode.json'), 'utf8');
+            expect(managed).not.toMatch(/\{(file|env):/);
+            expect(JSON.parse(managed).provider.ezil.models).toBeUndefined();
+        } finally { rmSync(root, { recursive: true, force: true }); }
     });
 });
 

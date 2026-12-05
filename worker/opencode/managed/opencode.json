@@ -6,7 +6,7 @@
       "npm": "@ai-sdk/anthropic",
       "options": {
         "baseURL": "http://127.0.0.1:47631/v1",
-        "apiKey": "{file:/run/ezil/opencode/relay-key}"
+        "apiKey": "ezil-relay-not-ready"
       }
     }
   }

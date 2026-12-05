@@ -463,15 +463,17 @@ RUN echo 'ddec815ab9a4a481b351e1ea297996688a443d9ac02cb21b7d9b423ce315e0c4  /tmp
 # OpenCode reaches EZiL AI only through this computer's loopback relay (worker/opencode/README.md).
 # OpenCode's managed scope (/etc/opencode, read last) declares the EZiL provider and its relay
 # address; opencode.jsonc links to the per-caller catalog the relay writes after a verified
-# read, so no model is listed before one. No credential is in either file: the only file
-# reference allowed is the apiKey's relay key, which the relay writes at each start and
-# accepts from OpenCode alone (never the proxy token).
+# read, so no model is listed before one. No credential is in either file. The static file
+# references no file and no environment variable (OpenCode refuses to start on a missing
+# {file:}), and its apiKey is a non-secret placeholder the relay refuses. The catalog replaces
+# it with the relay key file, which the relay writes at each start and accepts from OpenCode
+# alone (never the proxy token).
 COPY opencode/ezil-opencode-relay.mjs /usr/local/lib/ezil/opencode/ezil-opencode-relay.mjs
 COPY opencode/managed/opencode.json /etc/opencode/opencode.json
 RUN chmod 0644 /usr/local/lib/ezil/opencode/ezil-opencode-relay.mjs /etc/opencode/opencode.json \
   && ln -s /run/ezil/opencode/catalog.jsonc /etc/opencode/opencode.jsonc \
   && node --check /usr/local/lib/ezil/opencode/ezil-opencode-relay.mjs \
-  && node -e "const j=require('/etc/opencode/opencode.json'),p=j.provider&&j.provider.ezil,raw=require('fs').readFileSync('/etc/opencode/opencode.json','utf8');if(Object.keys(j).join()!=='\$schema,provider'||Object.keys(j.provider).join()!=='ezil'||p.npm!=='@ai-sdk/anthropic'||Object.keys(p.options).join()!=='baseURL,apiKey'||p.options.baseURL!=='http://127.0.0.1:47631/v1'||p.options.apiKey!=='{file:/run/ezil/opencode/relay-key}'||p.models||raw.split('{file:').length!==2||/\{env:/.test(raw))throw new Error('unexpected managed OpenCode config');console.log('managed OpenCode config verified')"
+  && node -e "const j=require('/etc/opencode/opencode.json'),p=j.provider&&j.provider.ezil,raw=require('fs').readFileSync('/etc/opencode/opencode.json','utf8');if(Object.keys(j).join()!=='\$schema,provider'||Object.keys(j.provider).join()!=='ezil'||p.npm!=='@ai-sdk/anthropic'||Object.keys(p.options).join()!=='baseURL,apiKey'||p.options.baseURL!=='http://127.0.0.1:47631/v1'||p.options.apiKey!=='ezil-relay-not-ready'||p.models||/\{(env|file):/.test(raw))throw new Error('unexpected managed OpenCode config');console.log('managed OpenCode config verified')"
 
 # Required so `wrangler dev` can proxy the exposed port locally. 8080 serves the
 # Apache Guacamole HTML5 client (Tomcat); guacd (4822) and x11vnc (5901) stay

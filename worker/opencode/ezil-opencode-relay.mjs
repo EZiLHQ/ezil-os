@@ -13,12 +13,14 @@
  * Everything else, /v1/chat/completions included, is a local 404. Only loopback callers that name this relay as their
  * Host, carry no browser marker (Origin, Referer, Cookie, Sec-Fetch-Site, Sec-Fetch-Dest) and present this runtime's
  * relay key are served: a web page in the desktop's browser, or a loopback forwarder such as code-server's /proxy, gets
- * 403 or 401. The key is random, lives in RELAY_KEY_FILE (0600, directory 0700), and is what the managed OpenCode config
- * sends as its apiKey (`{file:...}`); the client's Authorization and x-api-key carry it and are never forwarded.
+ * 403 or 401. The key is random, lives in RELAY_KEY_FILE (0600, directory 0700), and is what the catalog this relay
+ * writes gives OpenCode as its apiKey (`{file:...}`); the client's Authorization and x-api-key carry it and are never
+ * forwarded. OpenCode refuses to start on a missing `{file:}`, so the static managed config references no file: without
+ * a key there is no catalog, and OpenCode starts with its own providers and no EZiL models.
  *
- * `--start` writes the key before anything else, so OpenCode (which refuses to start on a missing `{file:}`) can always
- * read it, then hands the key and the proxy token to the detached `--serve` process over its stdin pipe. Neither is
- * ever in that long-lived process's environment (/proc/<pid>/environ) or argv.
+ * `--start` writes the key before anything else (or, failing that, removes any earlier catalog), then hands the key and
+ * the proxy token to the detached `--serve` process over its stdin pipe. Neither is ever in that long-lived process's
+ * environment (/proc/<pid>/environ) or argv.
  *
  * The Gateway refuses an inference POST without an Idempotency-Key and answers a repeat of the same key and bytes with
  * 409 idempotency_replay, never a second charge (Gateway docs/OS-INTEGRATION-CONTRACT.md §6). The CLI sends no key and
@@ -223,7 +225,10 @@ export function openCodeCatalog (catalog, included, { userModel = false } = {}) 
             ? preferred : available.find(id => models[id].tool_call);
         if (pick) config.model = `${PROVIDER_ID}/${pick}`;
     }
-    config.provider = { [PROVIDER_ID]: { models } };
+    // The relay key is referenced here, not in the static managed file: OpenCode refuses to start on a missing `{file:}`,
+    // and this catalog exists only after `--start` wrote the key. Loaded after opencode.json, it replaces that file's
+    // non-secret placeholder.
+    config.provider = { [PROVIDER_ID]: { options: { apiKey: `{file:${RELAY_KEY_FILE}}` }, models } };
     return config;
 }
 
@@ -611,7 +616,14 @@ export function startRelay ({
  * launcher's environment without any credential; the key and the proxy token go over its stdin pipe, which is then closed.
  */
 function startDetached (script) {
-    const relayKey = ensureRelayKey(process.env.EZIL_OPENCODE_RELAY_KEY_FILE || RELAY_KEY_FILE);
+    let relayKey;
+    try {
+        relayKey = ensureRelayKey(process.env.EZIL_OPENCODE_RELAY_KEY_FILE || RELAY_KEY_FILE);
+    } catch (error) {
+        // No key: an earlier catalog (which references the key file) must not outlive it, or OpenCode would not start.
+        try { rmSync(process.env.EZIL_OPENCODE_CATALOG_FILE || CATALOG_FILE, { force: true }); } catch { /* nothing to remove */ }
+        throw error;
+    }
     const pidFile = process.env.EZIL_OPENCODE_RELAY_PID_FILE || PID_FILE;
     mkdirSync(dirname(pidFile), { recursive: true, mode: 0o700 });
     try {
