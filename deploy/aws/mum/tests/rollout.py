@@ -19,6 +19,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rebase import TOOL, RELEASE, HERE, release_record
 import rebase as stage1
+import registry_fixture as live
 import rebase_cloudformation as cfn
 import rebase_app as app_ops
 import rebase_manifest as manifest
@@ -101,7 +102,7 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(again,back)
 
     def test_registry_full_refuses_without_dropping_any_record(self):
-        records=[self.source,*[dict(self.source,amiId='ami-'+format(n,'017x'),recipeVersion='1.0.'+str(n)) for n in range(20,66)]]
+        records=[self.source,*[dict(self.source,amiId='ami-'+format(n,'017x'),recipeVersion='1.0.'+str(n)) for n in range(20,67)]]
         self.assertEqual(len(records),TOOL.ACTIVE_REGISTRY_CAPACITY)
         for record in records: manifest.validate(record, source=True, repository=TOOL.REPOSITORY)
         original=copy.deepcopy(records)
@@ -198,16 +199,16 @@ class RegistryTests(unittest.TestCase):
                         self.assertEqual(deployments[TOOL.REGION]['releases'],retained)
                         self.assertEqual(envelope,frozen)
 
-    def test_thirty_one_through_forty_seven_fit_both_secret_encodings_but_forty_eight_refused(self):
-        records=[self.target,*[dict(self.target,amiId='ami-'+format(n,'017x'),recipeVersion='1.0.'+str(n)) for n in range(20,67)]]
+    def test_thirty_one_through_forty_eight_fit_both_secret_encodings_but_forty_nine_refused(self):
+        records=[self.target,*[dict(self.target,amiId='ami-'+format(n,'017x'),recipeVersion='1.0.'+str(n)) for n in range(20,68)]]
         for record in records:
             manifest.validate(record,source=True,repository=TOOL.REPOSITORY)
             self.assertIsNotNone(record['previousLowerImageDigest'])
             self.assertIsNotNone(record['previousLowerImageRef'])
-        for count in range(31, 49):
+        for count in range(31, 50):
             d=dict(self.target,releases=records[:count])
             public=app_ops.public_deployment(d)
-            readback={'gitSha':'9'*40,'killSwitch':'1','deployment':public,'readerCapacity':47}
+            readback={'gitSha':'9'*40,'killSwitch':'1','deployment':public,'readerCapacity':48}
             self.assertNotIn('releases',public)
             self.assertRegex(public['releasesSha256'],r'^[0-9a-f]{64}$')
             self.assertLessEqual(len(json.dumps(readback,separators=(',',':')).encode('utf-8')),24000)
@@ -229,6 +230,27 @@ class RegistryTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError,'registry full'):
                             TOOL.edit_release_secret(envelope,self.new,self.new,[records[count-1]])
                     self.assertEqual(envelope,original)
+
+    def test_forty_eighth_record_fits_the_receipted_live_secret_exactly_for_promotion_and_rollback(self):
+        records=live.history(49)
+        self.assertEqual({live.compact_bytes(r) for r in records},{live.LIVE_RECORD_BYTES})
+        outer=live.secret(records[:47])
+        self.assertEqual(live.compact_bytes(outer),live.LIVE_SECRET_BYTES)
+        before,after,beyond=(TOOL.pair({'settings':{'deployment':r}}) for r in records[46:49])
+        promoted=TOOL.edit_release_secret({'SecretString':json.dumps(outer)},before,after,[records[46],records[47]])
+        rolled=TOOL.edit_release_secret({'SecretString':json.dumps(promoted)},after,before,[records[46]])
+        # 64,247 + one comma + one 1,232-byte record, in both directions; the readback carries only the hash.
+        for value in (promoted,rolled):
+            self.assertEqual(live.compact_bytes(value),65480)
+            d=value[TOOL.KEY][TOOL.REGION]
+            self.assertEqual(d['releases'],records[:48])
+            readback={'gitSha':'0'*40,'killSwitch':'1','deployment':app_ops.public_deployment(d),'readerCapacity':48}
+            self.assertEqual(live.compact_bytes(readback),live.LIVE_READBACK_BYTES)
+            self.assertLessEqual(live.compact_bytes(value[TOOL.KEY]),65536)  # the app's rendered-map parse limit
+        self.assertEqual(TOOL.pair({'settings':{'deployment':rolled[TOOL.KEY][TOOL.REGION]}}),before)
+        # A forty-ninth V1 record does not fit even with a larger count: the byte check refuses it before any put.
+        with patch.object(TOOL,'ACTIVE_REGISTRY_CAPACITY',49), self.assertRaisesRegex(ValueError,'SecretString exceeds Secrets Manager 65536-byte limit'):
+            TOOL.edit_release_secret({'SecretString':json.dumps(promoted)},after,beyond,[records[47],records[48]])
 
     def test_thirty_two_record_duplicate_and_immutable_conflicts_preserve_evidence(self):
         records=[self.source,*[dict(self.source,amiId='ami-'+format(n,'017x'),recipeVersion='1.0.'+str(n)) for n in range(20,51)]]
@@ -297,10 +319,10 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(caps,expected)
         self.assertEqual(TOOL.RELEASE_REGISTRY_CAPACITY,32)
         self.assertEqual(TOOL.LEGACY_REGISTRY_CAPACITY,{'mum':32,'prd':26})
-        self.assertEqual(TOOL.ACTIVE_REGISTRY_CAPACITY,47)
+        self.assertEqual(TOOL.ACTIVE_REGISTRY_CAPACITY,48)
         app_constant=(root/'app/src/server/lib/compute/aws-rebase-release.ts').read_text()
-        self.assertEqual(re.findall(r'^export const REBASE_RELEASE_REGISTRY_CAPACITY = ([0-9]+);$',app_constant,re.M),['47'])
-        self.assertEqual(RELEASE.CAPACITY_DECLARATION.findall(app_constant),['47'])
+        self.assertEqual(re.findall(r'^export const REBASE_RELEASE_REGISTRY_CAPACITY = ([0-9]+);$',app_constant,re.M),['48'])
+        self.assertEqual(RELEASE.CAPACITY_DECLARATION.findall(app_constant),['48'])
         # The health route reports that same constant; it is not a configured value.
         health=(root/'app/src/app/api/health/route.ts').read_text()
         self.assertIn('registryCapacity: REBASE_RELEASE_REGISTRY_CAPACITY',health)
@@ -1868,8 +1890,37 @@ class IntegrationTests(unittest.TestCase):
         self.assertFalse((self.directory/'apply-app-receipt.json').exists())
         self.assertNotIn(('secret','put-secret-value'),self.calls)
 
-    def test_full_forty_seven_record_registry_refuses_a_forty_eighth_before_install_or_secret_write(self):
-        self.reader_fixture(47,capacity=47);self.health_capacity=47
+    def test_forty_seventh_to_forty_eighth_record_requires_proven_reader_and_rollback_retains_all(self):
+        extra=self.reader_fixture(47,capacity=48);self.health_capacity=48
+        before=TOOL.pair({'settings':{'deployment':self.running_deployment}})
+        retained=copy.deepcopy(self.running_deployment['releases'])
+        self.through_app()
+        self.assertEqual(self.running_deployment['releases'],retained)
+        self.assertEqual(RELEASE.require_receipt(self.path,'apply-app')['readerCapacity'],48)
+        RELEASE.promote(self.manifest,True)
+        target=manifest.read(self.manifest)
+        self.assertEqual(len(self.running_deployment['releases']),48)
+        self.assertEqual(self.running_deployment['releases'][:47],retained)
+        RELEASE.promote(self.manifest,True,rollback=True)
+        self.assertEqual(len(self.running_deployment['releases']),48)
+        self.assertCountEqual(self.running_deployment['releases'],[self.source,*extra,target])
+        self.assertEqual(TOOL.pair({'settings':{'deployment':self.running_deployment}}),before)
+        self.assertEqual(self.running_sha,target['agentCommit'])
+
+    def test_forty_eighth_record_refuses_forty_seven_source_before_install(self):
+        self.reader_fixture(47,capacity=47);self.health_capacity=48
+        self.assert_apply_app_refused('target app cannot read the live release registry')
+
+    def test_forty_eighth_record_refuses_stale_forty_seven_runtime_before_receipt(self):
+        self.reader_fixture(47,capacity=48);self.health_capacity=47
+        self.through_ready()
+        with self.assertRaisesRegex(ValueError,'running app reader capacity is below'):
+            RELEASE.apply_app(self.manifest,True)
+        self.assertFalse((self.directory/'apply-app-receipt.json').exists())
+        self.assertNotIn(('secret','put-secret-value'),self.calls)
+
+    def test_full_forty_eight_record_registry_refuses_a_forty_ninth_before_install_or_secret_write(self):
+        self.reader_fixture(48,capacity=48);self.health_capacity=48
         self.assert_apply_app_refused('target app cannot read the live release registry')
         with self.assertRaisesRegex(ValueError,'registry full'):
             TOOL.edit_release_secret(copy.deepcopy(self.envelope),TOOL.pair({'settings':{'deployment':self.running_deployment}}),

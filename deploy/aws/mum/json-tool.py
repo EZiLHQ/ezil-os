@@ -28,8 +28,10 @@ RELEASE_REGISTRY_CAPACITY = LEGACY_REGISTRY_CAPACITY["mum"]
 # Every active operator reader and the normal append, in both namespaces. It equals the app's
 # REBASE_RELEASE_REGISTRY_CAPACITY (app/src/server/lib/compute/aws-rebase-release.ts); records past the
 # namespace legacy limit may only be appended once the running app proves it reads them (rebase_release.py,
-# normal apply-app then promote).
-ACTIVE_REGISTRY_CAPACITY = 47
+# normal apply-app then promote). At 48 the compact secret is exactly 65,480 bytes (the receipted
+# 64,247-byte 47-record secret plus one 1,232-byte record and its comma), for promotion and rollback alike;
+# a 49th record exceeds the 65,536-byte limit, which the writer refuses before any put.
+ACTIVE_REGISTRY_CAPACITY = 48
 BASE_ALLOWED = {"DesktopImageDigest", "DesktopImageId", "AgentSrcS3Uri"}
 PREVIOUS = {"PreviousDesktopImageDigest", "PreviousDesktopImageId"}
 ALLOWED = BASE_ALLOWED | PREVIOUS
