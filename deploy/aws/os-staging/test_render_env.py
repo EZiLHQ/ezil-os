@@ -907,6 +907,67 @@ class StagingPublicProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(renderer.RenderError, "disagree"):
             renderer.validate({**both, "EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-sonnet-5-5"}, "staging")
 
+    def test_jwks_variant_compacts_the_secret_and_renders_the_prior_files_byte_for_byte(self):
+        v1 = renderer.staging_public_profile_migrate(dict(self.v0), "jwks")
+        self.assertEqual(set(v1), set(self.v0) - set(self.MOVED) | {self.GATE})
+        self.assertEqual(v1[self.GATE], "jwks")
+        # Nothing is added: app.env and cron.env are byte-identical to the uncompacted secret's (no Claude pair).
+        self.assertEqual(self.rendered(v1), self.rendered(self.v0))
+        self.assertNotIn(b"EZIL_CLAUDE_PANEL", self.rendered(v1)[0])
+        compact = lambda v: len(json.dumps(v, separators=(",", ":")).encode())
+        saved = sum(compact({k: self.v0[k]}) - 1 for k in self.MOVED)  # each moved pair and its comma
+        self.assertEqual(compact(v1) - compact(self.v0), len(f',"{self.GATE}":"jwks"') - saved)
+        whole = renderer.staging_public_profile_migrate(dict(self.v0))
+        self.assertEqual(compact(whole) - compact(v1), len("enabled") - len("jwks"))
+        # The exact inverse, by the same default restore every caller uses.
+        self.assertEqual(renderer.staging_public_profile_restore(v1), self.v0)
+        self.assertEqual(self.rendered(renderer.staging_public_profile_restore(v1)), self.rendered(self.v0))
+        with self.assertRaisesRegex(renderer.RenderError, "already enabled"):
+            renderer.staging_public_profile_migrate(v1, "jwks")
+        with self.assertRaisesRegex(renderer.RenderError, "already enabled"):
+            renderer.staging_public_profile_migrate(v1)
+        with self.assertRaisesRegex(renderer.RenderError, "does not carry"):
+            renderer.staging_public_profile_restore(v1, ("EZIL_CLAUDE_PANEL_FOREGROUND_MODEL",))
+
+    def test_jwks_variant_keeps_browser_controls_retained_reopen_and_consent(self):
+        allowance = json.dumps({"schemaVersion": 1, "ownerUserId": "abcdef33-3333-4333-8333-333333333333",
+                                "computerId": "abcdef44-4444-4444-8444-444444444444"}, separators=(",", ":"))
+        v0 = {**self.v0, "EZIL_AWS_ENROLL_URL": "https://os-staging.ezil.work/api/compute/aws/enroll",
+              "EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE": allowance,
+              "CLOUDFLARE_GUACAMOLE_WORKER_URL": "https://api-desktop-staging.ezil.work",
+              "CLOUDFLARE_GUACAMOLE_HMAC_SECRET": "synthetic-worker-key",
+              "EZIL_BROWSER_TEST_ALLOWED_ORIGINS": "https://universe-staging.ezil.work",
+              "EZIL_SHELL_BROWSER_TOOLS": "enabled", "EZIL_SHELL_BROWSER_TOOLS_COMPUTERS": "abcdef44-4444-4444-8444-444444444444"}
+        v1 = renderer.staging_public_profile_migrate(dict(v0), "jwks")
+        self.assertEqual(self.rendered(v1), self.rendered(v0))
+        app = dict(line.split("=", 1) for line in self.rendered(v1)[0].decode().splitlines())
+        for key in ("EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE", "EZIL_SHELL_BROWSER_TOOLS", "EZIL_SHELL_BROWSER_TOOLS_COMPUTERS",
+                    "EZIL_OAUTH_CONSENT_ENABLED", "EZIL_OAUTH_CONSENT_CLIENT_ID", "EZIL_OAUTH_CONSENT_REDIRECT_URI", *self.MOVED):
+            self.assertEqual(app[key], v0[key], key)
+        self.assertEqual(renderer.staging_public_profile_restore(v1), v0)
+
+    def test_jwks_variant_is_staging_only_exact_and_refuses_a_different_copy(self):
+        for value in ("JWKS", "jwks ", " jwks", "jwks,enabled", "both", "claude", "true", ""):
+            with self.subTest(value=value), self.assertRaises(renderer.RenderError):
+                renderer.validate({**self.v0, self.GATE: value}, "staging")
+        for variant in ("JWKS", "both", "", None):
+            with self.subTest(variant=variant), self.assertRaisesRegex(renderer.RenderError, "Unknown public profile variant"):
+                renderer.staging_public_profile_migrate(dict(self.v0), variant)
+        with self.assertRaisesRegex(renderer.RenderError, "staging-only"):
+            renderer.validate({**self.production, self.GATE: "jwks"}, "production")
+        both = {**self.v0, self.GATE: "jwks"}
+        self.assertEqual(self.rendered(both), self.rendered(renderer.staging_public_profile_migrate(dict(self.v0), "jwks")))
+        other = json.dumps({"keys": [P256_G]}, separators=(",", ":"))
+        for key in self.MOVED:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(renderer.RenderError, "disagree"):
+                    renderer.validate({**both, key: other}, "staging")
+                with self.assertRaisesRegex(renderer.RenderError, "disagree"):
+                    renderer.staging_public_profile_migrate({**self.v0, key: other}, "jwks")
+        with patch.object(renderer, "STAGING_PUBLIC_PROFILE", {**renderer.STAGING_PUBLIC_PROFILE, "EZIL_CLAUDE_PANEL_SMALL_MODEL": "x"}), \
+                self.assertRaisesRegex(renderer.RenderError, "pin"):
+            renderer.validate(both, "staging")
+
     def test_the_gate_is_exact_and_staging_only(self):
         for value in ("true", "Enabled", "disabled", "", " enabled"):
             with self.subTest(value=value), self.assertRaises(renderer.RenderError):
