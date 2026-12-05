@@ -78,6 +78,10 @@ STAGING_UNIVERSE_PROFILE = "EZIL_UNIVERSE_PROFILE_TOOLS"
 STAGING_UNIVERSE_PRESENTER_JWKS = "EZIL_UNIVERSE_PRESENTER_JWKS"
 STAGING_UNIVERSE_ID_AUDIENCE = "EZIL_UNIVERSE_ID_TOKEN_AUDIENCE"
 STAGING_PREVIEW_TOKEN_V2 = "EZIL_PREVIEW_TOKEN_V2"
+# "Open Claude Code with EZiL" (app/src/server/lib/compute/claude-panel-models.ts): staging only, off unless both
+# are set, and then exactly the documented staging pair, which the stage Worker's PANEL_INTENT_*_MODELS must offer.
+STAGING_CLAUDE_PANEL_MODELS = {"EZIL_CLAUDE_PANEL_FOREGROUND_MODEL": "claude-sonnet-5-5",
+                               "EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-haiku-5-5"}
 BROWSER_LOCAL_CONTROL_PORTS = frozenset((3000, 3002, 4243, 8080, 8181, 8443, 9090, 9222, 9223))
 DELEGATION_PINS = ("EZIL_DELEGATION_ISSUER", "EZIL_DELEGATION_AUDIENCE",
                    "EZIL_DELEGATION_PUBLIC_JWKS", "EZIL_DELEGATION_CLIENT_IDS")
@@ -107,7 +111,7 @@ def validate(values, environment="staging"):
         STAGING_BROWSER_OBSERVE, STAGING_BROWSER_OPEN, STAGING_BROWSER_CONTROL, STAGING_BROWSER_ORIGINS,
         STAGING_PREVIEW_TOKEN_V2, STAGING_ONBOARDING, STAGING_MCP_AUTH0_CLIENT,
         STAGING_UNIVERSE_PROFILE, STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE,
-        ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS,
+        ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS, *STAGING_CLAUDE_PANEL_MODELS,
     ))
     allowed = REQUIRED | OPTIONAL | (staging_keys if environment == "staging" else frozenset())
     if any(key not in allowed and not REGIONAL.fullmatch(key) for key in values):
@@ -152,6 +156,9 @@ def validate(values, environment="staging"):
         or values.get("CLOUDFLARE_GUACAMOLE_WORKER_URL") != "https://api-desktop-staging.ezil.work"
     ):
         raise RenderError("Preview token v2 requires 1 and the canonical staging Worker URL")
+    panel = {key: values[key] for key in STAGING_CLAUDE_PANEL_MODELS if key in values}
+    if panel and panel != STAGING_CLAUDE_PANEL_MODELS:
+        raise RenderError("Claude panel models must be both set to the documented staging pair")
     onboarding = values.get(STAGING_ONBOARDING)
     if onboarding not in (None, "enabled", "disabled"):
         raise RenderError("Onboarding must be exactly enabled or disabled")

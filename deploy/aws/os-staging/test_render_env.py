@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 import unittest
@@ -154,6 +155,42 @@ class RenderEnvTests(unittest.TestCase):
                 renderer.validate({**self.values, unknown: "true"})
         with self.assertRaises(renderer.RenderError):
             renderer.validate({**self.values, key: ""})  # the existing non-empty string rule still applies
+
+    def test_claude_panel_models_are_staging_only_and_exactly_the_documented_pair(self):
+        pair = {"EZIL_CLAUDE_PANEL_FOREGROUND_MODEL": "claude-sonnet-5-5", "EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-haiku-5-5"}
+        self.assertEqual(renderer.STAGING_CLAUDE_PANEL_MODELS, pair)
+        self.assertTrue(pair.keys().isdisjoint(renderer.REQUIRED | renderer.OPTIONAL))
+        # Each passes the app's own model rule (claude-panel-models.ts), and they differ, so the action can turn on.
+        source = (Path(__file__).parents[3] / "app/src/server/lib/compute/claude-panel-models.ts").read_text()
+        model = re.compile(re.search(r"const MODEL = /(.+)/;", source).group(1))
+        self.assertTrue(all(model.fullmatch(value) for value in pair.values()))
+        self.assertNotEqual(*pair.values())
+        values = {**self.values, **pair}
+        self.assertEqual(renderer.validate(values, "staging"), values)
+        (app, cron), names = self.render_fixture(values)
+        rendered = dict(line.split("=", 1) for line in app.decode().splitlines())
+        self.assertEqual(rendered, values)
+        self.assertEqual(names.splitlines(), sorted(values))
+        self.assertNotIn("claude-", cron.decode())
+        # Absent is valid and never synthesized: the action stays off.
+        (app, _), _ = self.render_fixture(dict(self.values))
+        self.assertNotIn("EZIL_CLAUDE_PANEL", app.decode())
+        refused = [
+            {"EZIL_CLAUDE_PANEL_FOREGROUND_MODEL": "claude-sonnet-5-5"},
+            {"EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-haiku-5-5"},
+            {**pair, "EZIL_CLAUDE_PANEL_FOREGROUND_MODEL": "claude-haiku-5-5", "EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-sonnet-5-5"},
+            {**pair, "EZIL_CLAUDE_PANEL_FOREGROUND_MODEL": "claude-opus-5-5"},
+            {**pair, "EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-sonnet-5-5"},
+        ]
+        for extra in refused:
+            with self.subTest(extra=extra), self.assertRaisesRegex(renderer.RenderError, "documented staging pair"):
+                renderer.validate({**self.values, **extra}, "staging")
+        for extra in (pair, {"EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-haiku-5-5"}):
+            with self.subTest(production=extra), self.assertRaisesRegex(renderer.RenderError, "Unknown key refused"):
+                renderer.validate({**self.values, **extra}, "production")
+        for unknown in ("EZIL_CLAUDE_PANEL_MODEL", "EZIL_CLAUDE_PANEL_FOREGROUND_MODELS", "PANEL_INTENT_FOREGROUND_MODELS"):
+            with self.subTest(key=unknown), self.assertRaisesRegex(renderer.RenderError, "Unknown key refused"):
+                renderer.validate({**values, unknown: "claude-sonnet-5-5"}, "staging")
 
     def render_fixture(self, values):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
