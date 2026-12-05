@@ -90,6 +90,15 @@ UPSTREAM_ID_HEADERS = ("request-id", "x-ezil-request-id")
 GATEWAY, OS_PROXY = "gateway", "os_proxy"
 OS_PROXY_PATH = "/ai/v1/messages"
 OS_PROXY_TOKEN_RE = re.compile(r"[0-9a-f]{64}")
+OS_PROXY_ERROR_MAX = 8192
+OS_PROXY_REFUSAL_STATUS = 400
+# The OS proxy's 401/403 codes (ai-proxy.ts) and the fixed line the panel shows for each.
+OS_PROXY_REFUSALS = {
+    "os_session_missing": "EZiL: your EZiL session for this computer is not available. Keep EZiL OS open in your "
+                          "browser; it reconnects within a minute, then send your message again.",
+    "os_proxy_unauthorized": "EZiL: this computer is not authorized to use EZiL AI. Restart the computer from EZiL OS.",
+    "os_model_not_included": "EZiL: this model is not included in your EZiL plan.",
+}
 
 
 def filter_betas(value):
@@ -384,9 +393,49 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 (v for v in (resp.getheader(h) for h in UPSTREAM_ID_HEADERS) if v and v.isprintable() and token not in v), None)
             if 300 <= resp.status < 400:
                 return self._refuse(_Refused(502, "upstream_redirect"))
+            if fw.upstream_kind == OS_PROXY and resp.status in (401, 403):
+                return self._os_proxy_refusal(resp)
             return self._relay(resp, token)
         finally:
             conn.close()
+
+    def _os_proxy_refusal(self, resp):
+        """The OS proxy's own refusals (worker/src/ai-proxy.ts proxyError) concern the owner's EZiL
+        session, the computer or the plan, never the CLI's placeholder token. Relayed as 401 the CLI
+        takes them for its own credential and retries for minutes behind a spinner; as any 401/403
+        the CLI reports authentication_failed and the official panel (webview Kj()) sends the user to
+        Anthropic sign-in, which is not the remedy. A refusal whose code is in OS_PROXY_REFUSALS is
+        therefore answered as a non-retryable 400 invalid_request_error carrying a fixed EZiL line,
+        which the panel shows in the conversation; any other 401/403 keeps its status with a fixed
+        upstream_refused body. No upstream byte is relayed either way."""
+        try:
+            raw = resp.read(OS_PROXY_ERROR_MAX + 1)
+        except (OSError, http.client.HTTPException):
+            return self._refuse(_Refused(502, "upstream_unavailable"))
+        code = None
+        try:
+            doc = json.loads(raw) if len(raw) <= OS_PROXY_ERROR_MAX else None
+            if isinstance(doc, dict) and isinstance(doc.get("error"), dict) and isinstance(doc["error"].get("code"), str):
+                code = doc["error"]["code"]
+        except ValueError:
+            pass
+        message = OS_PROXY_REFUSALS.get(code)
+        if message is None:
+            return self._refuse(_Refused(resp.status, "upstream_refused"))
+        body = json.dumps({"type": "error", "error": {"type": "invalid_request_error", "message": message}}).encode()
+        try:
+            self.send_response(OS_PROXY_REFUSAL_STATUS)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("x-should-retry", "false")
+            self.send_header(REQUEST_HEADER, self.rec["requestId"])
+            self.send_header("connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.rec["responseBytes"] = len(body)
+        except OSError:
+            return OS_PROXY_REFUSAL_STATUS, "client_disconnected"
+        return OS_PROXY_REFUSAL_STATUS, code
 
     def _relay(self, resp, token):
         status = resp.status

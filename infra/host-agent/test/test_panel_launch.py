@@ -86,6 +86,33 @@ class Shapes(unittest.TestCase):
             argv, _ = build_command(SESSION + extra, session())
             self.assertEqual(argv[-4:], ["--model", "claude-haiku-5", "--resume", RESUME])
 
+    def test_the_shapes_the_official_panel_sent_through_the_managed_route(self):
+        # Captured from official 2.1.334 on the lab's managed route (.lab-managed guest-argv.jsonl):
+        # through a process wrapper the extension adds --ignore-persisted-trust (extension.js av()).
+        captured = [
+            ["--setting-sources", "user", "workspace-trust", "--json"],
+            ["--ignore-persisted-trust", "auth", "status", "--json"],
+            ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--thinking=disabled",
+             "--permission-prompt-tool=stdio", "--setting-sources=user", "--permission-mode=default", "--debug",
+             "--debug-to-stderr", "--enable-auth-status", "--no-chrome", "--replay-user-messages", "--ignore-persisted-trust"],
+            ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--max-thinking-tokens=31999",
+             "--permission-prompt-tool=stdio", "--setting-sources=user", "--permission-mode=default", "--debug",
+             "--debug-to-stderr", "--enable-auth-status", "--no-chrome", "--replay-user-messages", "--ignore-persisted-trust"],
+        ]
+        for shape in captured:
+            argv, _ = build_command(shape, session())
+            self.assertEqual(argv, [panel_launch.RUNTIME_CLI, *shape])
+        argv, _ = build_command(["--ignore-persisted-trust", *SETTINGS], session())
+        self.assertEqual(argv[1:], ["--ignore-persisted-trust", *SETTINGS])
+
+    def test_thinking_and_effort_take_only_the_sdks_values(self):
+        for value in ("adaptive", "disabled"):
+            argv, _ = build_command(SESSION[:5] + [f"--thinking={value}"] + SESSION[6:], session())
+            self.assertIn(f"--thinking={value}", argv)
+        for value in ("low", "medium", "high", "xhigh", "max"):
+            argv, _ = build_command(SESSION + [f"--effort={value}"], session())
+            self.assertIn(f"--effort={value}", argv)
+
     def test_the_session_model_sets_the_env(self):
         _, env = build_command(SESSION, session(model="claude-haiku-5", smallFastModel="claude-haiku-5"))
         self.assertEqual(env["ANTHROPIC_MODEL"], "claude-haiku-5")
@@ -139,8 +166,16 @@ class Refusals(unittest.TestCase):
     def test_probe_variants_and_malformed_argv_are_refused(self):
         for bad in (["auth", "status"], ["auth", "login"], ["auth", "status", "--json", "--x"],
                     SETTINGS + ["--json"], SETTINGS[:-1], [], None, "auth status --json",
-                    [1, 2], ["auth\x00", "status", "--json"], ["a" * 600], ["--verbose"] * 65):
+                    [1, 2], ["auth\x00", "status", "--json"], ["a" * 600], ["--verbose"] * 65,
+                    ["--ignore-persisted-trust", "auth", "login"], ["auth", "status", "--json", "--ignore-persisted-trust"],
+                    ["--ignore-persisted-trust", "--ignore-persisted-trust", "auth", "status", "--json"]):
             self.refused(bad)
+
+    def test_other_thinking_effort_and_display_values_are_refused(self):
+        for bad in (["--thinking=enabled"], ["--thinking=max"], ["--thinking", ""], ["--effort=ultra"], ["--effort=Max"],
+                    ["--effort"], ["--thinking-display=summarized"], ["--ignore-persisted-trust=1"],
+                    ["--ignore-persisted-trust", "--ignore-persisted-trust"]):
+            self.refused(SESSION + bad)
 
     def test_a_session_must_be_the_hosts(self):
         with self.assertRaises(Refused):

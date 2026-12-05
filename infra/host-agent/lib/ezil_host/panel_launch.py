@@ -28,16 +28,22 @@ from .lease import UUID_RE
 
 VERSION = "2.1.334"
 
-# The two probes the extension sends before a session, exactly as recorded.
+# The two probes the extension sends before a session, exactly as recorded. Launched through a
+# process wrapper, 2.1.334 puts "--ignore-persisted-trust" first (extension.js av(): the
+# extension, not the CLI, owns folder trust), so each probe is accepted with or without it.
+TRUST_FLAG = "--ignore-persisted-trust"
 SETTINGS_PROBE = ("--setting-sources", "user", "workspace-trust", "--json")
 AUTH_STATUS_PROBE = ("auth", "status", "--json")
+PROBES = (SETTINGS_PROBE, AUTH_STATUS_PROBE, (TRUST_FLAG, *SETTINGS_PROBE), (TRUST_FLAG, *AUTH_STATUS_PROBE))
 
 # The recorded session form, in the order the extension sends it:
 #   --output-format stream-json --verbose --input-format stream-json
-#   --max-thinking-tokens=31999 --permission-prompt-tool=stdio --setting-sources=user
-#   --permission-mode=default --debug --debug-to-stderr --enable-auth-status --no-chrome
-#   --replay-user-messages
-# Value flags: name -> validator. Fixed values are a one-element set.
+#   --max-thinking-tokens=31999 | --thinking=disabled | --thinking=adaptive
+#   --permission-prompt-tool=stdio --setting-sources=user --permission-mode=default --debug
+#   --debug-to-stderr --enable-auth-status --no-chrome --replay-user-messages
+#   --ignore-persisted-trust
+# (the official 2.1.334 panel, captured on the managed route; the thinking and effort forms are
+# the SDK argv builder's in extension.js). Value flags: fixed values, then closed sets.
 _FIXED = {
     "--output-format": "stream-json",
     "--input-format": "stream-json",
@@ -45,15 +51,19 @@ _FIXED = {
     "--setting-sources": "user",
     "--permission-mode": "default",
 }
+_CHOICES = {
+    "--thinking": frozenset(("adaptive", "disabled")),
+    "--effort": frozenset(("low", "medium", "high", "xhigh", "max")),
+}
 _SWITCHES = ("--verbose", "--debug", "--debug-to-stderr", "--enable-auth-status", "--no-chrome",
-             "--replay-user-messages")
+             "--replay-user-messages", TRUST_FLAG)
 # Required exactly once; the rest are optional (still at most once).
 _REQUIRED = ("--output-format", "--input-format", "--permission-prompt-tool", "--setting-sources",
              "--permission-mode", "--verbose")
-SESSION_ORDER = ("--output-format", "--verbose", "--input-format", "--max-thinking-tokens",
-                 "--permission-prompt-tool", "--setting-sources", "--permission-mode", "--debug",
+SESSION_ORDER = ("--output-format", "--verbose", "--input-format", "--max-thinking-tokens", "--thinking",
+                 "--effort", "--permission-prompt-tool", "--setting-sources", "--permission-mode", "--debug",
                  "--debug-to-stderr", "--enable-auth-status", "--no-chrome", "--replay-user-messages",
-                 "--model", "--resume")
+                 TRUST_FLAG, "--model", "--resume")
 MAX_THINKING_TOKENS = 128000
 SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}")
@@ -129,7 +139,7 @@ def _session_flags(args):
                 raise Refused("panel_bad_value", name)
             seen[name] = True
             continue
-        if name not in _FIXED and name not in ("--max-thinking-tokens", "--model", "--resume"):
+        if name not in _FIXED and name not in _CHOICES and name not in ("--max-thinking-tokens", "--model", "--resume"):
             raise Refused("panel_unknown_flag")
         if value is None:
             if i >= len(args):
@@ -148,6 +158,9 @@ def _validate_session(flags, session):
             raise Refused("panel_missing_flag", name)
     for name, want in _FIXED.items():
         if name in flags and flags[name] != want:
+            raise Refused("panel_bad_value", name)
+    for name, allowed in _CHOICES.items():
+        if name in flags and flags[name] not in allowed:
             raise Refused("panel_bad_value", name)
     if "--max-thinking-tokens" in flags:
         v = flags["--max-thinking-tokens"]
@@ -186,7 +199,7 @@ def build_command(guest_argv, session):
         if not (isinstance(a, str) and 0 < len(a) <= MAX_ARG_CHARS) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in a):
             raise Refused("panel_bad_argv")
     args = tuple(guest_argv)
-    if args == SETTINGS_PROBE or args == AUTH_STATUS_PROBE:
+    if args in PROBES:
         return [session.cli, *args], build_env(session)
     flags = _session_flags(args)
     _validate_session(flags, session)

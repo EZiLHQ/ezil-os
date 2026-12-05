@@ -105,6 +105,12 @@ class Gateway:
                 if gw.mode == "error":
                     return self._send(400, [b'{"type":"error","error":{"type":"invalid_request_error"}}'],
                                       model, ctype="application/json")
+                if gw.mode.startswith("refuse:"):
+                    # The OS proxy's own refusal (ai-proxy.ts proxyError): "refuse:<status>:<code>".
+                    _, status, code = gw.mode.split(":")
+                    return self._send(int(status), [json.dumps({"error": {"code": code, "message": "m",
+                                                                          "source": "ezil-os-proxy"}}).encode()],
+                                      model, ctype="application/json; charset=utf-8")
                 if gw.mode == "proxy":
                     # The OS proxy's answer: its own x-ezil-request-id, no request-id.
                     self.send_response(200)
@@ -610,6 +616,48 @@ class OsProxy(Base):
         c.close()
         self.assertNotIn(PROXY_TOKEN.encode(), out)
         self.assertEqual(self.wait_records(1)[0]["outcome"], "grant_echo_refused")
+
+    def test_the_proxys_session_and_plan_refusals_become_a_fixed_non_retryable_non_auth_error(self):
+        # Never 401/403: the CLI would report authentication_failed and the panel would offer Anthropic sign-in.
+        for status, code in ((401, "os_session_missing"), (401, "os_proxy_unauthorized"), (403, "os_model_not_included")):
+            self.gw.mode = f"refuse:{status}:{code}"
+            got, hdrs, out = self.call()
+            self.assertEqual(got, 400, code)
+            self.assertEqual(hdrs["x-should-retry"], "false")
+            doc = json.loads(out)
+            self.assertEqual(doc, {"type": "error", "error": {"type": "invalid_request_error", "message": pf.OS_PROXY_REFUSALS[code]}})
+            self.assertTrue(doc["error"]["message"].startswith("EZiL: "))
+        recs = self.wait_records(3)
+        self.assertEqual([(r["status"], r["outcome"]) for r in recs],
+                         [(400, "os_session_missing"), (400, "os_proxy_unauthorized"), (400, "os_model_not_included")])
+
+    def test_other_proxy_refusals_keep_their_status_and_no_upstream_bytes(self):
+        for mode in ("refuse:401:something_new", "refuse:403:x"):
+            self.gw.mode = mode
+            got, hdrs, out = self.call()
+            self.assertEqual((got, json.loads(out)), (int(mode.split(":")[1]), {"type": "error", "error": {"type": "upstream_refused"}}))
+            self.assertNotIn("x-should-retry", hdrs)
+        self.gw.mode = "error"
+        got, _, out = self.call()
+        self.assertEqual(got, 400)
+        self.assertIn(b"invalid_request_error", out)
+
+    def test_the_gateway_kind_relays_a_401_unchanged(self):
+        gw_kind = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.grant, SESSION,
+                               self._meter, authorized=lambda: True, clock=lambda: NOW)
+        path = os.path.join(self.tmp, "gw.sock")
+        t = threading.Thread(target=gw_kind.serve_forever, args=(pf.listen_unix(path),), daemon=True)
+        t.start()
+        while gw_kind.server is None:
+            time.sleep(0.01)
+        self.addCleanup(gw_kind.shutdown)
+        self.gw.mode = "refuse:401:os_session_missing"
+        c = _UnixHTTP(path, 10)
+        c.request("POST", "/v1/messages", body=body(), headers=cli_headers())
+        r = c.getresponse()
+        self.assertEqual(r.status, 401)
+        self.assertIn(b"os_session_missing", r.read())
+        c.close()
 
     def test_the_gateway_kind_never_sends_a_proxy_token_and_unknown_kinds_are_refused(self):
         gw_kind = pf.Forwarder(f"http://127.0.0.1:{self.gw.port}", lambda: self.proxy_grant, SESSION,
