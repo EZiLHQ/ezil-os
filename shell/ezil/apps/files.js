@@ -924,7 +924,33 @@ export async function openFilesWindow (ctx = {}) {
      * and never the destination. `isPlainName` already keeps the segment within
      * 255 bytes; the slice keeps the staged name inside that too.
      */
-    const stagedName = name => `.${name}`.slice(0, 120) + `.upload-${Math.random().toString(36).slice(2, 8)}.part`;
+    /** UTF-8 length of one code point, for the byte budget below. */
+    const pointBytes = point => {
+        const code = point.codePointAt(0);
+        if (code < 0x80) return 1;
+        if (code < 0x800) return 2;
+        return code < 0x10000 ? 3 : 4;
+    };
+
+    /**
+     * The hidden name an upload is staged under, built from the destination's
+     * own. Code point by code point and within a BYTE budget: a slice of UTF-16
+     * units can cut a surrogate pair in half, which is a path the Worker must
+     * refuse, and a name of emoji is four bytes per character — 120 of them
+     * would not fit in the 255-byte segment the destination itself may use.
+     * 200 leaves room for `.upload-xxxxxx.part` and the `.old` copy beside it.
+     */
+    const stagedName = name => {
+        let base = '.';
+        let bytes = 1;
+        for (const point of name) {
+            const size = pointBytes(point);
+            if (bytes + size > 200) break;
+            base += point;
+            bytes += size;
+        }
+        return `${base}.upload-${Math.random().toString(36).slice(2, 8)}.part`;
+    };
 
     /**
      * Publish a fully written staged file as `path`. The destination changes
@@ -937,7 +963,10 @@ export async function openFilesWindow (ctx = {}) {
             const moved = await api('move', { root, from: staged, to: path, toRoot: root });
             return moved.ok ? null : moved.code;
         }
-        const kept = `${stagedName(baseName(path))}.old`;
+        // The copy moved aside stays in the destination's OWN folder: a bare
+        // name here would land it in the root, a folder away, and leave the
+        // stray there if the app died before deleting it.
+        const kept = `${staged}.old`;
         const aside = await api('move', { root, from: path, to: kept, toRoot: root });
         if (!aside.ok) return aside.code;
         const moved = await api('move', { root, from: staged, to: path, toRoot: root });

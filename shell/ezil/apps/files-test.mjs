@@ -427,7 +427,7 @@ push('a confirmed replacement publishes the staged file over the old one',
     && calls.some(call => call.op === 'move' && call.body.from === replaceStaged && call.body.to === 'docs/notes.bin'),
     replaceStaged);
 push('🔴 the old file was moved aside first and removed only after the publish',
-    calls.some(call => call.op === 'move' && call.body.from === 'docs/notes.bin' && call.body.to.includes('.old'))
+    calls.some(call => call.op === 'move' && call.body.from === 'docs/notes.bin' && /^docs\/\..*\.old$/.test(call.body.to))
     && calls.some(call => call.op === 'delete' && call.body.path.includes('.old')));
 push('the replaced file holds the new bytes', new TextDecoder().decode(blobs.get(key('workspace', 'docs/notes.bin'))) === 'new');
 
@@ -596,6 +596,23 @@ push('🔴 the replaced delete prompt never fires against the row it named',
     calls.filter(call => call.op === 'delete').length === deletesBefore);
 win.querySelector('.files-crumb[data-crumb=""]').click();
 await settle(40);
+
+// 8m. A name full of emoji is staged without cutting a surrogate pair in half,
+//     and within the byte budget of one path segment.
+win.querySelector('.files-row[data-name="docs"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+await settle(50);
+const emojiName = `${'📁'.repeat(60)}.txt`;
+const putsBeforeEmoji = calls.filter(call => call.op === 'put').length;
+dropFile(new window.File([utf8('x')], emojiName, { type: 'text/plain' }));
+await settle(150);
+const emojiPuts = calls.filter(call => call.op === 'put').slice(putsBeforeEmoji);
+const emojiStaged = emojiPuts[0]?.body.path ?? '';
+push('🔴 a staged name for an emoji filename is well-formed and fits one segment',
+    emojiPuts.length === 1 && emojiStaged.isWellFormed()
+    && new TextEncoder().encode(emojiStaged.split('/').pop()).length <= 255,
+    `${emojiStaged.slice(0, 12)}… ${new TextEncoder().encode(emojiStaged.split('/').pop()).length} bytes`);
+push('and it still publishes under the real name, emoji intact',
+    calls.some(call => call.op === 'move' && call.body.to === `docs/${emojiName}`));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 9. A file above the cap is refused BEFORE any put (never a half upload).
