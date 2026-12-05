@@ -22,20 +22,16 @@
 
 import { filesRouter } from '@/server/api/routers/files';
 import { createTRPCContext } from '@/server/api/trpc';
-import { FILES_MAX_BODY_BYTES, type FilesOp } from '@/server/lib/compute/files';
+import { FILES_MAX_BODY_BYTES, filesRouteDeadlineAt, type FilesOp } from '@/server/lib/compute/files';
 import { traced } from '@/server/lib/trace-context';
 import { readFilesBody } from './files-body';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from './http';
 
-/**
- * Both the read and the mutation budgets of the Worker, plus its transport
- * margin. The Worker's own caps are 20 s and 60 s; this is the outer budget for
- * the coldest case (a chunked upload of a large file is many requests, each
- * short, so one request never approaches it).
- */
-export const FILES_ROUTE_MAX_DURATION_S = 120;
+
 
 async function handle(request: Request, op: FilesOp): Promise<Response> {
+    // Before anything else: the platform counts from here, not from the fetch.
+    const startedAt = Date.now();
     try {
         const headers = new Headers(request.headers);
         // `/api/trpc` tags its own callers; this one tags itself honestly.
@@ -46,8 +42,10 @@ async function handle(request: Request, op: FilesOp): Promise<Response> {
         const body = await readFilesBody(request);
         if (body instanceof Response) return body;
 
-        const caller = filesRouter.createCaller(ctx);
-        const result = await caller.files({ op, body });
+        // The caller's own abort signal rides along: a client that disconnects
+        // must stop the Worker call instead of leaving it to its full budget.
+        const caller = filesRouter.createCaller(ctx, { signal: request.signal });
+        const result = await caller.files({ op, body, deadlineAt: filesRouteDeadlineAt(op, startedAt) });
         return shellJson(result.answer, result.status);
     } catch (error) {
         return shellErrorResponse(error, `POST /api/shell/files/${op}`);

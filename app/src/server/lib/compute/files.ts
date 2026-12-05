@@ -59,6 +59,7 @@ export const FILES_ERROR_CODES = [
     'files_timeout',
     'files_too_large',
     'files_unsupported_provider',
+    'files_workspace_not_ready',
 ] as const;
 export type FilesErrorCode = (typeof FILES_ERROR_CODES)[number];
 
@@ -89,6 +90,24 @@ export const FILES_MUTATE_TIMEOUT_MS = 75_000;
  */
 export const FILES_TRANSPORT_MARGIN_MS = 10_000;
 export const FILES_ROUTE_HEADROOM_MS = 5_000;
+/**
+ * The platform's `maxDuration` for these routes — the same numbers the seven
+ * Route Handlers declare literally, because Next reads them statically.
+ *
+ * 🔴 It is measured from the handler's ENTRY, so the transport's deadline has to
+ * start there too: authentication and the caller's computer lookup run first,
+ * and a budget that started after them would let a hung Worker outlive the
+ * handler, killed by the platform before it could answer `files_timeout` (504).
+ */
+export const FILES_ROUTE_PLATFORM_MS = { read: FILES_READ_TIMEOUT_MS, mutate: FILES_MUTATE_TIMEOUT_MS } as const;
+/** Left for the handler to serialise its answer once the transport gives up. */
+export const FILES_ROUTE_ANSWER_MARGIN_MS = 1_000;
+
+/** The instant one request must be done by, counted from the handler's entry. */
+export function filesRouteDeadlineAt(op: FilesOp, startedAt: number): number {
+    const platform = op === 'move' || op === 'delete' || op === 'mkdir' ? FILES_ROUTE_PLATFORM_MS.mutate : FILES_ROUTE_PLATFORM_MS.read;
+    return startedAt + platform - FILES_ROUTE_ANSWER_MARGIN_MS;
+}
 
 const ERROR_SET = new Set<string>(FILES_ERROR_CODES);
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -170,7 +189,20 @@ export async function requestFiles(
     computer: ComputerRef,
     op: string,
     body: unknown,
-    deps: { fetch?: typeof fetch; now?: () => number; signal?: AbortSignal; correlationId?: string } = {},
+    deps: {
+        fetch?: typeof fetch;
+        now?: () => number;
+        signal?: AbortSignal;
+        correlationId?: string;
+        /**
+         * The epoch millisecond this request must be DONE by — the Route
+         * Handler's own `maxDuration` measured from its entry, not from here.
+         * Authentication and the computer lookup have already spent part of
+         * that budget, and a hung Worker still has to come back as
+         * `files_timeout` (504) before the platform kills the handler.
+         */
+        deadlineAt?: number;
+    } = {},
 ): Promise<FilesForwardResult> {
     if (!(FILES_OPS as readonly string[]).includes(op)) return filesRefusal('files_invalid_request', 400);
     if (!body || typeof body !== 'object' || Array.isArray(body)) return filesRefusal('files_invalid_request', 400);
@@ -206,7 +238,9 @@ export async function requestFiles(
     } catch {
         return filesRefusal('files_failed', 502);
     }
-    const budget = (op === 'move' || op === 'delete' || op === 'mkdir' ? FILES_MUTATE_TIMEOUT_MS : FILES_READ_TIMEOUT_MS) - FILES_ROUTE_HEADROOM_MS;
+    const allowed = (op === 'move' || op === 'delete' || op === 'mkdir' ? FILES_MUTATE_TIMEOUT_MS : FILES_READ_TIMEOUT_MS) - FILES_ROUTE_HEADROOM_MS;
+    const budget = deps.deadlineAt === undefined ? allowed : Math.min(allowed, deps.deadlineAt - now());
+    if (budget <= 0) return filesRefusal('files_timeout', 504);
     const own = AbortSignal.timeout(budget);
     const active = deps.signal ? AbortSignal.any([deps.signal, own]) : own;
     let response: Response;

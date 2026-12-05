@@ -42,7 +42,16 @@ export const filesRouter = createTRPCRouter({
      * body — the cap has already been enforced on the bytes by then.
      */
     files: protectedProcedure
-        .input(z.object({ op: z.enum(FILES_OPS), body: z.record(z.unknown()) }))
+        .input(z.object({
+            op: z.enum(FILES_OPS),
+            body: z.record(z.unknown()),
+            /**
+             * Server-only: the deadline the CALLING route must answer by, from
+             * its own entry. Not a browser field — this router is unmounted, so
+             * the seven shell routes are the only callers.
+             */
+            deadlineAt: z.number().int().finite().optional(),
+        }))
         .mutation(async ({ ctx, input, signal }) => {
             const rows = await ctx.db.query.computers.findMany({
                 where: liveComputersOf(ctx.user.id),
@@ -54,6 +63,6 @@ export const filesRouter = createTRPCRouter({
             const target = await controlTarget(ctx.db, ctx.user.id, row.id);
             const config = resolveCloudflareGuacamoleConfig();
             return requestFiles(config.workerUrl, process.env.CLOUDFLARE_GUACAMOLE_HMAC_SECRET?.trim() ?? '',
-                target, computer, input.op, input.body, { signal });
+                target, computer, input.op, input.body, { signal, deadlineAt: input.deadlineAt });
         }),
 });

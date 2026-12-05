@@ -18,9 +18,12 @@ import {
     FILES_OPS,
     FILES_READ_TIMEOUT_MS,
     FILES_RESPONSE_MAX_BYTES,
+    FILES_ROUTE_ANSWER_MARGIN_MS,
     FILES_ROUTE_HEADROOM_MS,
+    FILES_ROUTE_PLATFORM_MS,
     FILES_TRANSPORT_MARGIN_MS,
     filesBodyWithinBounds,
+    filesRouteDeadlineAt,
     requestFiles,
 } from '@/server/lib/compute/files';
 
@@ -183,6 +186,35 @@ describe('requestFiles: the worker\'s answer is untrusted', () => {
             .toEqual({ status: 502, answer: { ok: false, error: 'files_failed' } });
     });
 
+    it('🔴 a deadline already spent answers files_timeout with no Worker call at all', async () => {
+        const fetchMock = vi.fn();
+        expect(await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' },
+            { fetch: fetchMock as never, now: () => 10_000, deadlineAt: 9_999 }))
+            .toEqual({ status: 504, answer: { ok: false, error: 'files_timeout' } });
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('🔴 the deadline is the ROUTE\'s, from its entry: a hung Worker is cut off by it, not by the module\'s own budget', async () => {
+        // 34 s of the 35 s route are already gone on authentication and the
+        // computer lookup, so only the second that is left belongs to the Worker.
+        let clock = 1_000_000;
+        const deadlineAt = clock + FILES_READ_TIMEOUT_MS - FILES_ROUTE_ANSWER_MARGIN_MS;
+        clock += deadlineAt - clock - 1_000;
+        const hanging = vi.fn(async (_url: unknown, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+            const signal = init.signal as AbortSignal;
+            const stop = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+            if (signal.aborted) stop();
+            else signal.addEventListener('abort', stop);
+        }));
+        const began = Date.now();
+        const answer = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' },
+            { fetch: hanging as never, now: () => clock, deadlineAt });
+        expect(answer).toEqual({ status: 504, answer: { ok: false, error: 'files_timeout' } });
+        // About a second, not the module's own ~30 s: the abort fired at the
+        // route's deadline, and the handler still has time to answer.
+        expect(Date.now() - began).toBeLessThan(5_000);
+    });
+
     it('an aborted caller signal is a timeout, not a success', async () => {
         const controller = new AbortController();
         controller.abort();
@@ -229,6 +261,12 @@ describe('the transport budget fits inside the route budget', () => {
             const source = readFileSync(new URL(file, import.meta.url), 'utf8');
             const seconds = Number(/export const maxDuration = (\d+);/.exec(source)![1]);
             expect({ op, ms: seconds * 1000 }).toEqual({ op, ms: budget });
+            // …and the deadline the handler hands the transport starts from ITS
+            // entry at that same budget, leaving only the answer margin behind.
+            expect({ op, deadline: filesRouteDeadlineAt(op as never, 0) })
+                .toEqual({ op, deadline: seconds * 1000 - FILES_ROUTE_ANSWER_MARGIN_MS });
+            expect({ op, platform: seconds * 1000 })
+                .toEqual({ op, platform: op === 'mkdir' || op === 'move' || op === 'delete' ? FILES_ROUTE_PLATFORM_MS.mutate : FILES_ROUTE_PLATFORM_MS.read });
         }
     });
 });
