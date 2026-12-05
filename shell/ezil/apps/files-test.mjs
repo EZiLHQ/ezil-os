@@ -72,6 +72,8 @@ Object.defineProperty(window.URL, 'revokeObjectURL', { configurable: true, value
 const delays = { list: 0, stat: 0, get: 0 };
 /** When true, each `get` reports a newer mtime: a file rewritten between chunks. */
 let mtimeSplit = false;
+/** When true, `mtime` stays put and only `mtimeNs` moves: a SAME-second rewrite. */
+let mtimeNanoSplit = false;
 let mtimeTick = 0;
 
 const settle = (ms = 12) => new Promise(resolve => setTimeout(resolve, ms));
@@ -169,8 +171,13 @@ window.fetch = async (url, opts = {}) => {
         const bytes = blobs.get(key(body.root, body.path));
         if (!bytes) return json({ ok: false, error: 'files_not_found' }, 404);
         const slice = bytes.subarray(body.offset, Math.min(body.offset + body.length, bytes.length));
-        if (mtimeSplit) mtimeTick += 1;
-        return json({ ok: true, path: body.path, size: bytes.length, mtime: MTIME + (mtimeSplit ? mtimeTick : 0), offset: body.offset, length: slice.length, sha256: await hex(slice), content: encode(slice) });
+        if (mtimeSplit || mtimeNanoSplit) mtimeTick += 1;
+        const mtime = MTIME + (mtimeSplit ? mtimeTick : 0);
+        // The Worker's version stamp, built as DIGITS on purpose: `mtime * 1e9`
+        // is past 2^53, so adding a nanosecond to the float would lose it — the
+        // exact reason the Worker sends a string and not a number.
+        const mtimeNs = `${mtime}${String(mtimeNanoSplit ? mtimeTick : 0).padStart(9, '0')}`;
+        return json({ ok: true, path: body.path, size: bytes.length, mtime, mtimeNs, offset: body.offset, length: slice.length, sha256: await hex(slice), content: encode(slice) });
     }
     if (op === 'put') {
         const k = key(body.root, body.path);
@@ -504,6 +511,16 @@ await settle(90);
 push('🔴 a file rewritten between chunks is refused as changed',
     /changed/i.test(win.querySelector('.files-status').textContent), win.querySelector('.files-status').textContent);
 mtimeSplit = false;
+// The same rewrite inside ONE second: `mtime` never moves, only `mtimeNs` does,
+// so a download checked against whole seconds would stitch two file versions.
+mtimeNanoSplit = true;
+mtimeTick = 0;
+const downloadAgain = [...win.querySelectorAll('.files-preview .files-actions button')].find(node => node.textContent === 'Download');
+(downloadAgain ?? downloadUpload).click();
+await settle(90);
+push('🔴 a rewrite inside the same second is refused too, not only a new mtime',
+    /changed/i.test(win.querySelector('.files-status').textContent), win.querySelector('.files-status').textContent);
+mtimeNanoSplit = false;
 
 // 8h. Closing the window revokes the preview blob it created.
 win.querySelector('.files-row[data-name="pic.png"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));

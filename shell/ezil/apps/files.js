@@ -5,8 +5,9 @@
 //
 // ── Where the bytes come from ───────────────────────────────────────────────
 // Seven routes, `/api/shell/files/{list,stat,get,put,mkdir,move,delete}`, each
-// backed by `cloudflareGuacamole.files` and the v2-signed Worker route
-// (`worker/src/files.ts`). This file never names a computer id or a bucket key:
+// capped before its body is parsed, backed by the `files` procedure — on its own
+// router, deliberately not on public `appRouter` — and the v2-signed Worker
+// route (`worker/src/files.ts`). This file never names a computer id or a bucket key:
 // the server resolves the computer from the signed-in caller, and the Worker
 // resolves the two ROOTS. What the browser chooses is which root (`workspace`
 // or `home`) and a path RELATIVE to it.
@@ -719,7 +720,11 @@ export async function openFilesWindow (ctx = {}) {
      * Read a whole file in 64 KiB chunks, from ONE root and ONE version of the
      * file. A listing's `size` can be stale, and a file can be rewritten between
      * chunks with the same byte length: both would hand back bytes that are not
-     * the file the person asked for, so `size` and `mtime` must hold throughout.
+     * the file the person asked for, so `size` and the file's version must hold
+     * throughout. The version is `mtimeNs` — the Worker's nanosecond stamp, as
+     * digits — because a whole-second `mtime` does not move when a file is
+     * rewritten inside the same second; `mtime` is the fallback for a Worker
+     * that predates the stamp.
      */
     async function readAll (path, size, root = state.root) {
         if (size > MAX_FILE_BYTES) return { ok: false, code: 'files_too_large' };
@@ -732,8 +737,9 @@ export async function openFilesWindow (ctx = {}) {
             if (!answer.ok) return { ok: false, code: answer.code };
             if (answer.answer.size !== size) return { ok: false, code: 'files_changed' };
             if (answer.answer.length !== length) return { ok: false, code: 'files_changed' };
-            if (version === null) version = answer.answer.mtime;
-            else if (answer.answer.mtime !== version) return { ok: false, code: 'files_changed' };
+            const stamp = answer.answer.mtimeNs ?? answer.answer.mtime;
+            if (version === null) version = stamp;
+            else if (stamp !== version) return { ok: false, code: 'files_changed' };
             parts.push(fromBase64(answer.answer.content));
             offset += length;
         }
