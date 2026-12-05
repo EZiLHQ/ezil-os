@@ -47,6 +47,18 @@ import { assertAcceptanceScope, parseAcceptanceFault, activeAcceptanceFault, fai
  *          a fetch into a private repository, never the person's, within the
  *          caller's `timeoutMs`. An empty repository opens as an empty clone
  *          (`created`, no head). See `handleRepoOpen` / `./repo-open.ts`)
+ *   POST   /sandbox/:name/files/:op → { ok, ... } | { ok: false, error }
+ *          (v2-signed only. `op` is one of list | stat | get | put | mkdir |
+ *          move | delete. The caller names ONE root — `workspace` or `home` —
+ *          and a path RELATIVE to it; the absolute roots are resolved here and
+ *          never come from the request. One fixed Python helper inside the
+ *          computer `realpath`s every path and refuses anything outside the
+ *          root, including `..`, an absolute path, a NUL byte and a symlink
+ *          pointing at `/etc`. Reads and uploads are chunked, each capped at
+ *          `FILES_CHUNK_BYTES` per call and `FILES_MAX_FILE_BYTES` per file
+ *          (413 above the cap, never a truncated body). A stopped computer is
+ *          refused, never started; an AWS computer answers the named refusal
+ *          `files_unsupported_provider`. See `handleFiles` / `./files.ts`)
  *   DELETE /sandbox/:name          → { ok, sandboxName, terminated, stopped, outcome,
  *                                     wasRunning, runningAfter, mode }
  *          (HMAC-gated with the SAME token envelope as `/sandbox/preview` —
@@ -364,6 +376,13 @@ interface Env extends SandboxEnv {
   EZIL_NEKO_LOGS?: string;
 
   /**
+   * The home folder `POST /sandbox/:name/files` exposes as the `home` root
+   * (`./files.ts`). Defaults to `FILES_HOME_ROOT` (`/root`, where the computer's
+   * own `HOME` points). Non-secret: it is a directory name, never a credential.
+   */
+  EZIL_FILES_HOME_ROOT?: string;
+
+  /**
    * Non-secret kill-switch for the `/project-files/*` storage-proxy routes
    * (the `worker_proxy` `ProjectFilesTransport` backend — see `./project-files`).
    * Enabled by default; set to `off`/`false`/`0`/`disabled`/`no` to
@@ -645,6 +664,17 @@ import {
   type RepoOpenRoot,
 } from './repo-open';
 import {
+  FILES_HOME_ROOT,
+  FILES_MAX_BODY_BYTES,
+  filesStatus,
+  filesWhenRunning,
+  parseFilesRequest,
+  type FilesAnswer,
+  type FilesError,
+  type FilesRequest,
+  type FilesRoots,
+} from './files';
+import {
   parseRepoGrantRequest,
   repoGrantStatus,
   repoGrantSubject,
@@ -822,6 +852,11 @@ const PUBLIC_ERROR_CODES = [
   'diag_invalid_slot', 'diag_mount_failed', 'diag_stat_failed', 'diag_write_failed', 'export_capture_failed',
   'export_desktop_stop_failed', 'export_failed', 'export_head_invalid', 'export_host_mismatch',
   'export_refused', 'export_staging_space', 'export_unreachable', 'export_workspace_missing',
+  'files_checksum_mismatch', 'files_changed', 'files_exists', 'files_failed', 'files_invalid_request',
+  'files_is_a_directory', 'files_no_space', 'files_not_a_directory', 'files_not_a_file', 'files_not_found',
+  'files_outside_root', 'files_parent_missing', 'files_permission_denied', 'files_root_unavailable',
+  'files_runtime_not_running', 'files_timeout', 'files_too_large', 'files_unsupported_provider',
+  'files_workspace_not_ready',
   'final_checkpoint_failed', 'flag_write_failed', 'focus_app_missing_or_not_a_string', 'focus_disabled',
   'focus_switch_failed', 'focus_unsupported', 'focus_upstream_exception', 'generation_mismatch',
   'gw_bad_mac', 'gw_invalid_request', 'gw_stale', 'head_invalid', 'head_moved', 'head_unreadable',
@@ -1035,6 +1070,8 @@ interface EzilWorkspacePersistRpc {
   repoOpen(request: RepoOpenRequest, root: RepoOpenRoot, grantSubject?: string): Promise<RepoOpenAnswer>;
   /** `POST /sandbox/:name/repo-grant` (`./repo-grant.ts`): refresh push access only. A running computer only. */
   repoGrant(request: RepoGrantRequest, root: RepoOpenRoot, subject: string): Promise<RepoGrantAnswer>;
+  /** `POST /sandbox/:name/files/<op>` (`./files.ts`): browse/manage one root of a running computer. Never starts one. */
+  files(request: FilesRequest, roots: FilesRoots): Promise<FilesAnswer>;
 }
 
 /** Open (or create) the Sandbox DO for an id with consistent options. */
@@ -2848,6 +2885,16 @@ class EzilSandboxDO extends CFSandboxClass<Env> {
   /** `POST /sandbox/:name/repo-grant`: rewrite this repository's /run grant only; never fetches or touches the folder. */
   async repoGrant(request: RepoGrantRequest, root: RepoOpenRoot, subject: string): Promise<RepoGrantAnswer> {
     return repoGrantWhenRunning(this.repoOpenDeps(), request, root, subject);
+  }
+  /**
+   * `POST /sandbox/:name/files/<op>`: one bounded filesystem operation inside
+   * a RUNNING computer (`./files.ts`). Same running check and per-operation
+   * session as repo-open, because an `exec` on a stopped computer would
+   * cold-start it and a chunked upload must not queue behind the default
+   * session's probes.
+   */
+  async files(request: FilesRequest, roots: FilesRoots): Promise<FilesAnswer> {
+    return filesWhenRunning(this.repoOpenDeps(), request, roots);
   }
   private repoOpenDeps() {
     return {
@@ -5667,6 +5714,77 @@ async function handleRepoGrant(request: Request, env: Env, sandboxName: string):
 }
 
 /**
+ * The two roots a Files request may name. Neither is ever taken from the
+ * request: `workspace` is what repo-open itself mounts (else the image's
+ * unmounted root), and `home` is the computer's own home directory. A path that
+ * is not one of these two is not addressable at all.
+ *
+ * A workspace store that does not resolve is `null` — a refusal, never the
+ * unmounted fallback. `repoOpenRoot` answers null for exactly that case, and
+ * reading or writing `/home/neko/project` because the store is misconfigured
+ * would show an empty folder and accept writes that the person's real workspace
+ * never sees.
+ */
+function filesRoots(env: Env): FilesRoots | null {
+  const root = repoOpenRoot(env);
+  if (!root) return null;
+  const workspace = root.path;
+  const home = env.EZIL_FILES_HOME_ROOT?.trim() || FILES_HOME_ROOT;
+  if (!workspace.startsWith('/') || !home.startsWith('/')) return null;
+  // The hydration requirement comes WITH the root. An r2-binding workspace is
+  // empty until its `.ezil-hydrated.json` exists, and the restore replaces the
+  // mount: serving the empty folder would show files that are not there, and
+  // writing into it would be lost. repo-open refuses the same way.
+  return { workspace, home, requireHydrated: root.requireHydrated };
+}
+
+/**
+ * POST /sandbox/:name/files/<op> — see `./files.ts` for the contract.
+ *
+ * v2 ONLY: the route reads and writes a person's files, and a v1 token binds no
+ * sandbox, body or route (any fresh v1 token authorizes every route for every
+ * sandbox). `preauthorizeV2` (top of `fetch`) has already verified the
+ * signature over these exact body bytes and that the claims name THIS sandbox.
+ *
+ * Cloudflare computers only, and a stopped one is refused (409
+ * `files_runtime_not_running`), never started. An AWS computer's container is
+ * not reachable from here, so it gets the named refusal
+ * `files_unsupported_provider` that the app shows — never a hang.
+ *
+ * The caller names ONE root and a path relative to it; the absolute root is
+ * resolved here. Nothing the caller sends is ever a command, a program or an
+ * absolute path.
+ */
+async function handleFiles(request: Request, env: Env, sandboxName: string, op: string): Promise<Response> {
+  const v2 = verifiedV2Claims.get(request);
+  if (!v2) {
+    const error = request.headers.get(PREVIEW_TOKEN_V2_HEADER) !== null ? 'hmac_v2_unverified' : 'hmac_v2_required';
+    return json({ ok: false, error }, 401);
+  }
+  if (v2.provider !== 'cloudflare') {
+    const error: FilesError = 'files_unsupported_provider';
+    return json({ ok: false, error }, filesStatus(error));
+  }
+  const read = await readProjectFilesBody(request, FILES_MAX_BODY_BYTES);
+  if (!read.ok) return read.response;
+  const parsed = parseFilesRequest(op, read.body);
+  if (!parsed.ok) return json({ ok: false, error: parsed.error }, filesStatus(parsed.error));
+  const roots = filesRoots(env);
+  if (!roots) {
+    const error: FilesError = 'files_root_unavailable';
+    return json({ ok: false, error }, filesStatus(error));
+  }
+  let answer: FilesAnswer;
+  try {
+    answer = await openSandbox(env, sandboxName).files(parsed.request, roots);
+  } catch {
+    answer = { ok: false, error: 'files_failed' };
+  }
+  if (!answer.ok) return json({ ok: false, error: answer.error }, filesStatus(answer.error));
+  return json(answer);
+}
+
+/**
  * HMAC-gated workspace diagnostic endpoint.
  *
  * Mounts the R2/S3 workspace bucket (without launching the desktop) and
@@ -8247,6 +8365,13 @@ const worker = {
     if (method === 'POST' && repoGrantMatch) {
       // Refresh push access for a repository repo-open placed. v2-signed only; see `handleRepoGrant` / `./repo-grant.ts`.
       return handleRepoGrant(request, env, decodeURIComponent(repoGrantMatch[1]));
+    }
+
+    const filesMatch = path.match(/^\/sandbox\/([^/]+)\/files\/([a-z]+)$/);
+    if (method === 'POST' && filesMatch) {
+      // Browse/manage one root of a running computer for the shell's Files app.
+      // v2-signed only; see `handleFiles` / `./files.ts`.
+      return handleFiles(request, env, decodeURIComponent(filesMatch[1]), filesMatch[2]!);
     }
 
     const browserCanary = path.match(/^\/sandbox\/(guac-[a-z0-9]{16}-[a-z0-9]{16})\/(browser-open-url|browser-open-capabilities)$/);
