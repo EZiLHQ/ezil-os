@@ -175,6 +175,25 @@ class AssignmentEdge(unittest.TestCase):
         self.assertIsNone(reply)
         self.assertEqual(forward.call_args.args[2:], (8443, "/proxy/5678/"))
 
+    def test_opencode_loopback_relay_port_cannot_be_opened_via_public_edge_proxy(self):
+        self.assertIn(47631, edge.RESERVED_PORTS)
+        for path in (
+            "/__p/47631/",
+            "/__p/8443/proxy/47631/",
+            "/__p/8443/absproxy/47631/v1/models",
+            "/__p/8443/preview/proxy/47631/",
+            "/__p/8443/preview-ws//absproxy/47631/",
+            "/__p/8443/%2fproxy%2f%34%37%36%33%31/",
+            "/__p/8443/proxy/x/../47631/",
+        ):
+            with self.subTest(path=path):
+                reply, forward = self.response(path, None)
+                self.assertEqual(reply, (404, {"ok": False, "error": "not_found"}))
+                forward.assert_not_called()
+        reply, forward = self.response("/__p/8443/proxy/47632/", None)
+        self.assertIsNone(reply)
+        self.assertEqual(forward.call_args.args[2:], (8443, "/proxy/47632/"))
+
 
 class AssignmentSupervisor(unittest.TestCase):
     def test_reopen_allows_only_the_exact_platform_terminal_settings(self):

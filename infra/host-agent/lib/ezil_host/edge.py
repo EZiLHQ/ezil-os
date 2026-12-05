@@ -64,6 +64,10 @@ WS_PRESENCE_INTERVAL = 30
 MAX_HEAD = 32768
 MAX_CHUNK_LINE = 1024
 PORTS = (8181, 8080, 3002, 8443)
+# Desktop-local ports the public edge never reaches, directly or through code-server's
+# /proxy/<port> and /absproxy/<port>: 5679, the assignment preload; 47631, OpenCode's loopback
+# relay (defense in depth: it is not in PORTS either).
+RESERVED_PORTS = frozenset((5679, 47631))
 GW_RE = re.compile(r"^gw1\.(\d{1,12})\.([0-9a-f]{64})$")
 UUID_RE = re.compile(r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$")
 METHOD_RE = re.compile(r"^[A-Z]{1,16}$")
@@ -495,7 +499,7 @@ class Edge:
             normalized = "/" + unquote(target).replace(chr(92), "/").lstrip("/")
             code_proxy = re.match(r"^/(?:preview(?:-ws)?/)?(?:absproxy|proxy)/(\d+)(?:/|$)",
                                   posixpath.normpath(normalized))
-        if port == 5679 or port not in self.ports or (code_proxy and int(code_proxy.group(1)) == 5679):
+        if port in RESERVED_PORTS or port not in self.ports or (code_proxy and int(code_proxy.group(1)) in RESERVED_PORTS):
             _reply(client, 404, {"ok": False, "error": "not_found"})
             return
         self._proxy(client, head, port, target + query)
