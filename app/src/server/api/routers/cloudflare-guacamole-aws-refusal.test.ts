@@ -3,13 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BOOT_FAILURE_COPY, computeBootUiState, isRetryableBootErrorCode, type BootErrorCode } from '@/components/desktop/boot-phases';
 import { createFakePlacementDb, placementRow } from '@/server/lib/compute/fake-placement-db.test-support';
 
-const mocks = vi.hoisted(() => ({ route: vi.fn(), ensure: vi.fn(), preview: vi.fn(), restart: vi.fn(), prepare: vi.fn() }));
+const mocks = vi.hoisted(() => ({ route: vi.fn(), ensure: vi.fn(), preview: vi.fn(), restart: vi.fn(), prepare: vi.fn(), reverseOnOpen: vi.fn() }));
 vi.mock('@/server/api/trpc', () => {
-    const t = initTRPC.context<{ user: { id: string }; db: unknown }>().create();
+    const t = initTRPC.context<{ user: { id: string }; db: unknown; stageRetainedBootOpen?: true; delegation?: unknown }>().create();
     return { createTRPCRouter: t.router, protectedProcedure: t.procedure };
 });
 vi.mock('./compute-dispatch', async importOriginal => ({
-    ...await importOriginal<Record<string, unknown>>(), routeComputer: mocks.route,
+    ...await importOriginal<Record<string, unknown>>(), routeComputer: mocks.route, reverseMoveOnOpen: mocks.reverseOnOpen,
 }));
 vi.mock('./computer-store', () => ({ stampOpened: vi.fn(async () => {}) }));
 vi.mock('@/server/billing/deps', () => ({ getBillingDeps: () => ({ config: { enforcementEnabled: false, tabEnabled: false }, now: () => new Date() }) }));
@@ -152,6 +152,36 @@ describe.each(['previewUrl', 'codePreviewUrl', 'appPreviewUrl'] as const)('%s AW
     });
 });
 
+// aws-stage-retained-boot.ts: only the shell route's own first-party open (ctx flag) with `intent: 'open'` reaches ensure
+// with the retained-boot flag; the input can never set it, and a warm, a delegated call or no intent never carries it.
+describe.each(['previewUrl', 'codePreviewUrl'] as const)('%s staging retained-boot flag reaches ensure only for a first-party open', surface => {
+    const ask = (ctx: Record<string, unknown>, input: Record<string, unknown>) => {
+        mocks.ensure.mockResolvedValue({ ok: false, error: 'kill_switch', errorCode: 'kill_switch', retryable: false });
+        mocks.reverseOnOpen.mockReset().mockResolvedValue(undefined);
+        const caller = cloudflareGuacamoleRouter.createCaller({ user: { id: '11111111-1111-4111-8111-111111111111' },
+            db: { query: { computers: { findFirst: async () => ({ id: computerId }) } } }, ...ctx } as never);
+        return surface === 'previewUrl' ? caller.previewUrl({ computerId, sessionId: computerId, ...input } as never)
+            : caller.codePreviewUrl({ computerId, ...input } as never);
+    };
+    const ensuredWith = () => mocks.ensure.mock.calls.map(call => call[0] as Record<string, unknown>);
+
+    it('the route-set flag with intent open is passed to every ensure of that ask', async () => {
+        await ask({ stageRetainedBootOpen: true }, { intent: 'open' });
+        expect(ensuredWith()).toEqual([expect.objectContaining({ stageRetainedBootOpen: true })]);
+    });
+
+    it.each([
+        ['no route flag', {}, { intent: 'open' }],
+        ['the flag smuggled in the input', {}, { intent: 'open', stageRetainedBootOpen: true }],
+        ['a warm', { stageRetainedBootOpen: true }, { intent: 'warm' }],
+        ['no intent', { stageRetainedBootOpen: true }, {}],
+        ['a delegated call', { stageRetainedBootOpen: true, delegation: { status: 'accepted' } }, { intent: 'open' }],
+    ])('%s: ensure gets no flag', async (_name, ctx, input) => {
+        await ask(ctx, input);
+        expect(mocks.ensure).toHaveBeenCalled();
+        expect(ensuredWith().every(c => !('stageRetainedBootOpen' in c))).toBe(true);
+    });
+});
 
 describe('AWS desktop restart router', () => {
     const requestId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

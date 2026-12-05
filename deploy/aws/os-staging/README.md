@@ -235,6 +235,45 @@ without this change. The order below is the only guard:
 While the keys are in the secret, every staging install must use a tag that
 carries the allowlist.
 
+### Retained boot allowance (staging only): enable and roll back in this order
+
+`EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE` lets one owner reopen one existing AWS
+computer while `EZIL_AWS_KILL_SWITCH=1` stays on
+(`app/src/server/lib/compute/aws-stage-retained-boot.ts`). Its value is exactly:
+
+```text
+{"schemaVersion":1,"ownerUserId":"<lowercase uuid>","computerId":"<lowercase uuid>"}
+```
+
+`render-env.py` accepts it only for staging, and only beside
+`EZIL_AWS_ENROLL_URL=https://os-staging.ezil.work/api/compute/aws/enroll`.
+Production refuses it. The app ignores it unless all of these hold:
+- the kill switch is on;
+- the ask is that owner's own cookie-session, same-origin desktop or Code open
+  from `https://os-staging.ezil.work`;
+- the placement is that computer's `STOPPED` Mumbai row: no lifecycle job, the
+  deployment's recorded lower, no forward or reverse move, no capacity demand;
+- in pool mode, its host was released (`last_error = pool_released`).
+
+Admission removes only the `kill_switch` reason. Capacity, caps, billing,
+ownership, the lease compare-and-swap and idempotency still refuse as usual. The
+boot is cold onto the retained volume: no pool adoption, no replenish, no
+durable demand. Restart, switches, `computer.start`, delegated calls, new
+computers, resizes and every other owner or computer stay paused.
+
+A tag built before this key ships a `render-env.py` that refuses it ("Unknown
+key refused"), after install has stopped the timers. So:
+
+- **Enable:**
+  1. Install a build carrying this key with the key absent.
+  2. Add the key to the secret.
+  3. Reinstall the same tag.
+- **Roll back** to any tag without this key:
+  1. Remove the key from the secret first.
+  2. Then run `install <that tag>`.
+- **Allowance only, off:** remove the key, then reinstall the current tag. With
+  the key absent, the pause applies to that computer again.
+
 ## Production (`OS_ENV=production`)
 
 Export `OS_ENV=production` for every command. Production never reads the

@@ -131,9 +131,10 @@ export type { PoolClass, PoolHostRow } from './ready-pool';
 import type { PoolClass } from './ready-pool';
 export interface PoolDeps {
     readyAt?: typeof import('./ready-pool').readPoolSessionReadyAt;
-    /** Throws PoolCapacityPressure when only capacity refuses; consumes the computer's own demand once it fits. */
+    /** Throws PoolCapacityPressure when only capacity refuses; consumes the computer's own demand once it fits.
+     * `stageRetainedBoot` (aws-stage-retained-boot.ts, admission already re-proved it) drops only the pause terms. */
     validateCapacity?(tx: PlacementExecutor, p: Placement, lock: import('./placement').AdmissionLock,
-        own?: import('./capacity-demand').CapacityDemand | null): Promise<void>;
+        own?: import('./capacity-demand').CapacityDemand | null, options?: { stageRetainedBoot?: true }): Promise<void>;
     /** Lock this computer's active demand and return it only if live (DB clock) and bound to this exact open. */
     claimDemand?(tx: PlacementExecutor, p: Placement, lock: import('./placement').AdmissionLock,
         binding: { kind: 'create' | 'wake'; source: { generation: number; leaseEpoch: number } | null; deploymentDigest: string }): Promise<import('./capacity-demand').CapacityDemand | null>;

@@ -13,15 +13,18 @@ vi.mock('server-only', () => ({}));
 
 const state = vi.hoisted(() => ({
     signedIn: true, seen: [] as unknown[], answer: { ok: true } as unknown,
-    error: null as Error | null, advance: vi.fn().mockResolvedValue(null),
+    error: null as Error | null, advance: vi.fn().mockResolvedValue(null), contexts: [] as Record<string, unknown>[],
+    delegation: undefined as unknown,
 }));
 const userId = '11111111-1111-4111-8111-111111111111';
 const computerId = '22222222-2222-4222-8222-222222222222';
 vi.mock('@/server/api/trpc', () => ({
-    createTRPCContext: async () => ({ user: state.signedIn ? { id: userId } : null, db: {} }),
+    createTRPCContext: async () => ({ user: state.signedIn ? { id: userId } : null, db: {},
+        ...(state.delegation ? { delegation: state.delegation } : {}) }),
 }));
-vi.mock('@/server/api/root', () => ({ appRouter: { createCaller: () => ({ cloudflareGuacamole: {
+vi.mock('@/server/api/root', () => ({ appRouter: { createCaller: (ctx: Record<string, unknown>) => ({ cloudflareGuacamole: {
     codePreviewUrl: async (input: unknown) => {
+        state.contexts.push(ctx);
         state.seen.push(input);
         if (state.error) throw state.error;
         return state.answer;
@@ -36,7 +39,7 @@ const post = (body: unknown) => POST(new Request('https://app.example/api/shell/
     method: 'POST', headers: { 'content-type': 'application/json' }, body: typeof body === 'string' ? body : JSON.stringify(body) }));
 
 beforeEach(() => {
-    state.signedIn = true; state.seen = []; state.answer = { ok: true }; state.error = null;
+    state.signedIn = true; state.seen = []; state.answer = { ok: true }; state.error = null; state.contexts = []; state.delegation = undefined;
     state.advance.mockReset().mockResolvedValue(null);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
 });
@@ -65,6 +68,41 @@ describe('POST /api/shell/code-preview-url hands the body to codePreviewUrl as g
     it('a body that is not JSON is a 400, and codePreviewUrl never runs', async () => {
         expect((await post('{not json')).status).toBe(400);
         expect(state.seen).toEqual([]);
+    });
+});
+
+// aws-stage-retained-boot.ts: the route alone sets the retained-boot flag, from the request itself, for the owner's own
+// cookie-session same-origin staging open. The body is forwarded unchanged either way.
+describe('staging retained-boot flag on the plain Code open', () => {
+    const firstParty = { origin: 'https://os-staging.ezil.work', 'sec-fetch-site': 'same-origin' };
+    const open = (headers: Record<string, string>, body: Record<string, unknown> = { computerId, intent: 'open' }) =>
+        POST(new Request('https://os-staging.ezil.work/api/shell/code-preview-url', {
+            method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }));
+
+    it('the first-party open carries it, with the body unchanged', async () => {
+        await open(firstParty);
+        expect(state.contexts).toEqual([expect.objectContaining({ stageRetainedBootOpen: true })]);
+        expect(state.seen).toStrictEqual([{ computerId, intent: 'open' }]);
+    });
+
+    it.each([
+        ['a warm', firstParty, { computerId, intent: 'warm' }],
+        ['no intent', firstParty, { computerId }],
+        ['the flag in the body', {}, { computerId, intent: 'open', stageRetainedBootOpen: true }],
+        ['production origin', { ...firstParty, origin: 'https://os.ezil.work' }, undefined],
+        ['a same-site page', { ...firstParty, 'sec-fetch-site': 'same-site' }, undefined],
+        ['no fetch metadata (SDK, MCP, cron)', { origin: firstParty.origin }, undefined],
+        ['a bearer client', { ...firstParty, authorization: 'Bearer synthetic' }, undefined],
+    ])('%s does not', async (_name, headers, body) => {
+        await open(headers, body);
+        expect(state.contexts).toHaveLength(1);
+        expect(state.contexts[0]).not.toHaveProperty('stageRetainedBootOpen');
+    });
+
+    it('a delegated context does not', async () => {
+        state.delegation = { status: 'accepted' };
+        await open(firstParty);
+        expect(state.contexts[0]).not.toHaveProperty('stageRetainedBootOpen');
     });
 });
 

@@ -4,6 +4,7 @@ import type { PlacementDb } from '@/server/lib/compute/placement';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
 import { imageUpdateForOpenAnswer, imageUpdateForOpenError } from '@/server/shell/image-update-open';
 import { isCrossOriginWrite } from '@/utils/request-origin';
+import { isStageFirstPartyOpen } from '@/server/lib/compute/aws-stage-retained-boot';
 
 /**
  * `/api/shell/desktop` — start a computer's desktop, and poll whether it is up.
@@ -168,9 +169,12 @@ export async function POST(req: Request) {
         // Only the image update this route adds is denied to a cross-origin write (as the Code open gates its preload);
         // the wake/warm itself keeps its established path.
         const updateIntent = isCrossOriginWrite(req) ? undefined : intent;
+        // Staging retained boot (aws-stage-retained-boot.ts): only this request's own first-party open carries the flag.
+        const opener = isStageFirstPartyOpen(req, intent, !!ctx.delegation)
+            ? appRouter.createCaller({ ...ctx, stageRetainedBootOpen: true }, { signal: req.signal }) : caller;
         let preview: unknown;
         try {
-            preview = await caller.cloudflareGuacamole.previewUrl({
+            preview = await opener.cloudflareGuacamole.previewUrl({
                 // The session id is a correlation key only; it defaults to the
                 // computer id, so one computer's requests correlate in logs.
                 sessionId: sessionId ?? computerId,

@@ -939,3 +939,130 @@ describe('a volume on another lower is refused before any host is spent', () => 
         expect(s.starts).toHaveLength(1);
     });
 });
+
+// aws-stage-retained-boot.ts: under the operations pause, the named owner's own first-party open of the named STOPPED
+// computer boots cold on its retained volume at its own size. No pool host, no demand, no replenish; everything else paused.
+describe('staging retained boot under the operations pause', () => {
+    const CURRENT = 'sha256:' + 'b'.repeat(64), PREVIOUS = 'sha256:' + 'a'.repeat(64);
+    const machine = (ns: string, name: string) => `arn:aws:states:${D.region}:${D.accountId}:stateMachine:ezil-${ns}-${name}:1`;
+    const lowered = (d: typeof D): typeof D => ({ ...d, lowerImageDigest: CURRENT, previousLowerImageDigest: PREVIOUS,
+        preparationStateMachineVersionArn: machine(d.namespace, 'rebase-preparation'), recoveryStateMachineVersionArn: machine(d.namespace, 'recovery') });
+    const POOLED = lowered(D), PLAIN = lowered(PILOT);
+    const allowance = (over: Record<string, unknown> = {}) => JSON.stringify({ schemaVersion: 1, ownerUserId: U, computerId: C, ...over });
+    const PAUSED = { EZIL_AWS_KILL_SWITCH: '1', EZIL_AWS_ENROLL_URL: 'https://os-staging.ezil.work/api/compute/aws/enroll',
+        EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE: allowance() };
+    const row = (over: Record<string, unknown> = {}) => stopped({ lower_image_digest: CURRENT, ...over });
+    const firstParty = { correlationId: 'pool-test', stageRetainedBootOpen: true as const };
+    const open = async (s: ReturnType<typeof setup>, context: typeof ctx | typeof firstParty = firstParty) => {
+        const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+        try {
+            const result = await s.provider.ensure(context, computer, options);
+            const lines = info.mock.calls.map(call => String(call[0])).filter(line => line.startsWith('{"event":"aws-')).map(line => JSON.parse(line));
+            return { result, lines };
+        } finally { info.mockRestore(); }
+    };
+    const expectPaused = (s: ReturnType<typeof setup>, result: unknown, before: Record<string, unknown>) => {
+        expect(result).toMatchObject({ ok: false, errorCode: 'kill_switch' });
+        expect(s.pool.leasePoolHost).not.toHaveBeenCalled();
+        expect(s.starts).toEqual([]);
+        expect(s.demands).toEqual([]);
+        expect(s.placements[0]).toEqual(before);
+    };
+
+    it('the released Mumbai computer boots cold on its own volume at its own size, with no pool host, demand or replenish', async () => {
+        const s = setup({ rows: [row()], deployment: POOLED, env: PAUSED });
+        s.pool.reserveDemand = vi.fn(); s.pool.claimDemand = vi.fn();
+        const { result, lines } = await open(s);
+        expect(result).toMatchObject({ ok: false, errorCode: 'computer_starting', retryable: true });
+        expect(s.starts).toHaveLength(1);
+        expect(s.starts[0].intent).toMatchObject({ operation: 'replace', computerId: C, dataVolumeId: VOLUME, instanceType: 'm6i.large',
+            previousGeneration: 3, targetGeneration: 4, leaseEpoch: 5, deployment: { namespace: 'mum' } });
+        expect(s.pool.leasePoolHost).not.toHaveBeenCalled();
+        expect(s.pool.replenish).not.toHaveBeenCalled();
+        expect(s.pool.claimDemand).not.toHaveBeenCalled();
+        expect(s.pool.reserveDemand).not.toHaveBeenCalled();
+        expect(s.pool.validateCapacity).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.anything(), expect.anything(), null, { stageRetainedBoot: true });
+        expect(s.demands).toEqual([]);
+        expect(s.placements).toHaveLength(1);
+        expect(await s.placement()).toMatchObject({ state: 'STARTING', generation: 4, leaseEpoch: 5, volumeId: VOLUME, instanceType: 'm6i.large' });
+        expect(lines).toEqual([
+            { event: 'aws-stage-retained-boot', computer: C.slice(0, 8), outcome: 'candidate' },
+            { event: 'aws-open', computer: C.slice(0, 8), path: 'cold', reason: 'retained_boot_allowance' },
+        ]);
+    });
+
+    it('a non-pool deployment starts the same stopped instance in place (start wake mode)', async () => {
+        const s = setup({ rows: [row({ last_error: null })], deployment: PLAIN, env: PAUSED });
+        expect((await open(s)).result).toMatchObject({ errorCode: 'computer_starting' });
+        expect(s.starts.map(w => w.intent)).toMatchObject([{ operation: 'start', providerInstanceId: 'i-11111111111111111', dataVolumeId: VOLUME, leaseEpoch: 5 }]);
+        expect(s.pool.leasePoolHost).not.toHaveBeenCalled();
+    });
+
+    it('the next poll after the boot is admitted does not boot again', async () => {
+        const s = setup({ rows: [row()], deployment: POOLED, env: PAUSED });
+        await open(s); await open(s);
+        expect(s.starts).toHaveLength(1);
+    });
+
+    it.each([
+        ['no first-party flag (status, capacity retry, switch, computer.start, delegated, /api/trpc)', {}, [row()], POOLED, 'ctx'],
+        ['production enroll URL', { EZIL_AWS_ENROLL_URL: 'https://os.ezil.work/api/compute/aws/enroll' }, [row()], POOLED, 'flag'],
+        ['allowance absent', { EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE: undefined }, [row()], POOLED, 'flag'],
+        ['allowance malformed', { EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE: '{"schemaVersion":1}' }, [row()], POOLED, 'flag'],
+        ['allowance names another owner', { EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE: allowance({ ownerUserId: '22222222-2222-4222-8222-222222222222' }) }, [row()], POOLED, 'flag'],
+        ['allowance names another computer', { EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE: allowance({ computerId: 'c2c2c2c2-c2c2-4c2c-8c2c-c2c2c2c2c2c2' }) }, [row()], POOLED, 'flag'],
+        ['pool mode with the volume not released (would need a pool-open release)', {}, [row({ last_error: null })], POOLED, 'flag'],
+        ['a lost instance', {}, [row({ last_error: 'instance_lost' })], POOLED, 'flag'],
+        ['a failed pool-open release', {}, [row({ last_error: POOL_OPEN_RELEASE_FAILED })], POOLED, 'flag'],
+        ['a deployment without a recorded lower', {}, [row()], D, 'flag'],
+    ] as const)('%s: the pause refuses, nothing is touched', async (_name, env, rows, deployment, context) => {
+        const s = setup({ rows: rows.map(r => ({ ...r })), deployment, env: { ...PAUSED, ...env } as Record<string, string> });
+        const before = structuredClone(s.placements[0]!);
+        expectPaused(s, (await open(s, context === 'ctx' ? ctx : firstParty)).result, before);
+    });
+
+    it('a recorded lower that is not the deployment\'s keeps the rebase refusal, before anything else', async () => {
+        const s = setup({ rows: [row({ lower_image_digest: PREVIOUS })], deployment: POOLED, env: PAUSED });
+        expect((await open(s)).result).toMatchObject({ errorCode: 'computer_rebase_required' });
+        expect(s.starts).toEqual([]);
+    });
+
+    it('a paid plan change (resize) is not a retained boot', async () => {
+        const s = setup({ rows: [row()], deployment: POOLED, env: PAUSED, entitlement: { ...paid, planId: 'premium_monthly_v3', size: 'cmp-4' } });
+        const before = structuredClone(s.placements[0]!);
+        expectPaused(s, (await open(s)).result, before);
+    });
+
+    it('a running computer is not booted again: it is answered as running', async () => {
+        const s = setup({ rows: [row({ state: 'RUNNING', last_error: null, lease_until: new Date(NOW.getTime() + 3_600_000) })], deployment: POOLED, env: PAUSED });
+        expect((await open(s)).result).toEqual({ ok: true });
+        expect(s.starts).toEqual([]);
+        expect(s.pool.leasePoolHost).not.toHaveBeenCalled();
+    });
+
+    it('a full region refuses the retained boot and reserves no demand (the paused scheduler would never serve it)', async () => {
+        const s = setup({ rows: [row()], deployment: POOLED, env: PAUSED });
+        s.pool.validateCapacity = vi.fn(async () => { throw new PoolCapacityPressure({ computerId: C, region: D.region, zoneId: D.zoneId, instanceType: 'm6i.large' }); });
+        s.pool.reserveDemand = vi.fn();
+        const before = structuredClone(s.placements[0]!);
+        const { result } = await open(s);
+        expect(result).toMatchObject({ ok: false, errorCode: 'capacity_unavailable', error: 'region_capacity' });
+        expect(s.pool.reserveDemand).not.toHaveBeenCalled();
+        expect(s.demands).toEqual([]);
+        expect(s.starts).toEqual([]);
+        expect(s.placements[0]).toEqual(before);
+    });
+
+    it('the fleet budget still refuses the retained boot', async () => {
+        const s = setup({ rows: [row()], deployment: POOLED, env: { ...PAUSED, AWS_MAX_RUNNING: '0' } });
+        expect((await open(s)).result).toMatchObject({ ok: false, errorCode: 'capacity_unavailable', error: 'max_running' });
+        expect(s.starts).toEqual([]);
+    });
+
+    it('with the pause off the same open is today\'s warm adopt (the flag is inert)', async () => {
+        const s = setup({ rows: [row()], deployment: POOLED, env: { ...PAUSED, EZIL_AWS_KILL_SWITCH: '0' } });
+        const { lines } = await open(s);
+        expect(lines).toEqual([{ event: 'aws-open', computer: C.slice(0, 8), path: 'warm', reason: 'adopted' }]);
+        expect(s.starts.map(w => w.intent.operation)).toEqual(['adopt']);
+    });
+});

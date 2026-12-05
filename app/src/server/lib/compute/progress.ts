@@ -5,6 +5,7 @@ import { SIZES, type SizeCode } from '@/server/billing/v2/contract';
 import { OPENING_MILESTONES_V3, type OpeningMilestoneV3, type OpeningPathV3, type SwitchPhaseV3 } from '@/server/billing/v3/contract';
 import type { EntitlementRecord } from './tier';
 import { isAwsComputersEnabled, isPlacementReadEnabled, type Env } from './aws-config';
+import { readStageRetainedBootAllowance, stageRetainedBootNames } from './aws-stage-retained-boot';
 import { ENROLLMENT_SUCCEEDED, isUnenrolledPastGrace, POOL_SESSION_PENDING, PlacementOwnerError, readPlacement, type Placement, type PlacementState, type PlacementExecutor } from './placement';
 import { ENROLL_NONCE_TTL_SECONDS } from './aws-rebase-lease';
 import { MIGRATION_STATES, pendingRecovery, TERMINAL_MIGRATION_STATES, type MigrationState } from './provider-migrate';
@@ -85,7 +86,10 @@ export function describeProgress(computerId: string, placement: Placement | null
     const active = migration && !TERMINAL_MIGRATION_STATES.includes(migration.state) ? migration : null;
     const aws = placement?.provider === 'aws-ec2' || !!active
         || (entitlement?.provider === 'aws' && entitlement.status === 'active' && !entitlement.paymentIssue);
-    const paused = aws && (!isAwsComputersEnabled(env) || (env.EZIL_AWS_KILL_SWITCH !== undefined && env.EZIL_AWS_KILL_SWITCH !== '0'));
+    // The staging retained-boot allowance (aws-stage-retained-boot.ts) names one owner's placement: its own opens are not
+    // paused, so its progress is not either. Every other computer under the same pause still reads operations_paused.
+    const paused = aws && (!isAwsComputersEnabled(env) || (env.EZIL_AWS_KILL_SWITCH !== undefined && env.EZIL_AWS_KILL_SWITCH !== '0'))
+        && !(!active && stageRetainedBootNames(readStageRetainedBootAllowance(env), placement));
     const lifecycle = placement?.provider === 'aws-ec2' ? placement.state : null;
     let operation: 'migration' | 'opening' | 'stopping' | 'none' = active ? 'migration' : 'none';
     let stage: Lowercase<PlacementState> | MigrationState | 'recovering' | 'unavailable' = 'unavailable';

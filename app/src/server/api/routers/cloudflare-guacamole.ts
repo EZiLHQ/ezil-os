@@ -88,7 +88,7 @@ import {
     routeComputer, stopCooldownAnswer, withAwsFailureDiagnostics,
 } from './compute-dispatch';
 import type { PlacementDb } from '@/server/lib/compute/placement';
-import type { ComputeProvider } from '@/server/lib/compute/provider';
+import type { ComputeCtx, ComputeProvider } from '@/server/lib/compute/provider';
 import { stopComputerForPolicy } from '@/server/lib/compute/stop-policy';
 import { codeFolderAnswer, parseCodeFolderAsk } from '@/server/lib/compute/code-folder';
 import { createTRPCRouter, protectedProcedure } from '../trpc';
@@ -164,6 +164,14 @@ function awsAnswered<T extends { ok: boolean }>(kind: string, surface: 'desktop'
  * `computeMoveNeedsAttention`, WITHOUT `awsPreviewAnswer`'s rewrite: `error` keeps the provider code, which is the reason
  * `awsAnswered` logs. The ensure of a reverse provider is a constant: it never boots, adopts or reaches the Worker.
  */
+/**
+ * The AWS ensure context of a desktop or Code open: the staging retained-boot flag only when the route set it for this
+ * request (`ctx.stageRetainedBootOpen`, never `/api/trpc` or a delegated call) AND this ask is `intent: 'open'`.
+ */
+function stageRetainedBootCtx(ctx: { stageRetainedBootOpen?: true; delegation?: unknown }, intent: unknown, correlationId: string): ComputeCtx {
+    return ctx.stageRetainedBootOpen === true && !ctx.delegation && intent === 'open' ? { correlationId, stageRetainedBootOpen: true } : { correlationId };
+}
+
 async function reverseRouteAnswer(provider: ComputeProvider, correlationId: string, computer: { userId: string; computerId: string }) {
     const result = await provider.ensure({ correlationId }, computer, { sessionId: computer.computerId, desktopMode: 'neko' });
     // Unreachable: both reverse providers answer a refusal. Never let an ok through as an open.
@@ -315,12 +323,13 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
             });
             if (routed.kind === 'aws-ec2') {
                 let preview: AwsPreviewResult | undefined;
+                const computeCtx = stageRetainedBootCtx(ctx, input.intent, correlationId);
                 const answer = await awsPreviewAnswer(
-                    await routed.provider.ensure({ correlationId }, computer, ensureOptions),
+                    await routed.provider.ensure(computeCtx, computer, ensureOptions),
                     async () => (preview = await requestAwsPreview(ctx.db, computer, ensureOptions, config, hmacSecret, correlationId)),
                     () => prepareAwsPoolSession(ctx.db, computer, ensureOptions, config, hmacSecret, correlationId),
                     { wait: () => waitForAwsPreviewPlacement(ctx.db, computer, signal),
-                        ensure: () => routed.provider.ensure({ correlationId }, computer, ensureOptions), signal },
+                        ensure: () => routed.provider.ensure(computeCtx, computer, ensureOptions), signal },
                 );
                 return awsAnswered(routed.kind, 'desktop', input.computerId,
                     withAwsFailureDiagnostics(answer, correlationId, 'cloudflareGuacamole.previewUrl'), startedAt, preview);
@@ -865,7 +874,8 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
                 // WARM-118: after the ownership and billing gates, the (never-throwing) credential sync overlaps the
                 // first ensure. Both settle before any preview or relay preparation; an ensure rejection is rethrown
                 // only once the sync has drained, so nothing is left running. Cloudflare keeps its order below.
-                const [ensured] = await Promise.allSettled([routed.provider.ensure({ correlationId }, computer, ensureOptions), syncCredential()]);
+                const computeCtx = stageRetainedBootCtx(ctx, input.intent, correlationId);
+                const [ensured] = await Promise.allSettled([routed.provider.ensure(computeCtx, computer, ensureOptions), syncCredential()]);
                 if (ensured.status === 'rejected') throw ensured.reason;
                 let preview: AwsPreviewResult | undefined;
                 const answer = await awsPreviewAnswer(
@@ -874,7 +884,7 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
                     async () => (preview = await requestAwsPreview(ctx.db, computer, { ...ensureOptions, surface: 'code' }, config, hmacSecret, correlationId)),
                     () => prepareAwsPoolSession(ctx.db, computer, ensureOptions, config, hmacSecret, correlationId),
                     { wait: () => waitForAwsPreviewPlacement(ctx.db, computer, signal),
-                        ensure: () => routed.provider.ensure({ correlationId }, computer, ensureOptions), signal },
+                        ensure: () => routed.provider.ensure(computeCtx, computer, ensureOptions), signal },
                 );
                 // Per-tab folder continuity: the Worker's code passes through the preview allowlist (aws-preview.ts);
                 // a hint this app refused says `invalid` here. Only on an open, never on a refusal.

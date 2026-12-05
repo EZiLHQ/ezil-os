@@ -78,6 +78,11 @@ STAGING_UNIVERSE_PROFILE = "EZIL_UNIVERSE_PROFILE_TOOLS"
 STAGING_UNIVERSE_PRESENTER_JWKS = "EZIL_UNIVERSE_PRESENTER_JWKS"
 STAGING_UNIVERSE_ID_AUDIENCE = "EZIL_UNIVERSE_ID_TOKEN_AUDIENCE"
 STAGING_PREVIEW_TOKEN_V2 = "EZIL_PREVIEW_TOKEN_V2"
+# One owner's retained AWS computer may reopen under the operations pause (app aws-stage-retained-boot.ts): staging
+# only, exactly {"schemaVersion":1,"ownerUserId":UUID,"computerId":UUID}, and only beside the staging enroll URL.
+STAGING_RETAINED_BOOT = "EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE"
+STAGING_ENROLL_URL = "https://os-staging.ezil.work/api/compute/aws/enroll"
+LOWER_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # OAuth consent for EZiL Chat (app/src/server/auth/oauth-consent.ts readConsentConfig): staging only, off by
 # default. The receiver treats anything but the exact triple as off, so the renderer refuses partial or loose values.
 STAGING_OAUTH_CONSENT = ("EZIL_OAUTH_CONSENT_ENABLED", "EZIL_OAUTH_CONSENT_CLIENT_ID", "EZIL_OAUTH_CONSENT_REDIRECT_URI")
@@ -112,7 +117,7 @@ def validate(values, environment="staging"):
         STAGING_BROWSER_OBSERVE, STAGING_BROWSER_OPEN, STAGING_BROWSER_CONTROL, STAGING_BROWSER_ORIGINS,
         STAGING_PREVIEW_TOKEN_V2, STAGING_ONBOARDING, STAGING_MCP_AUTH0_CLIENT,
         STAGING_UNIVERSE_PROFILE, STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE,
-        ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS, *STAGING_OAUTH_CONSENT,
+        ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS, *STAGING_OAUTH_CONSENT, STAGING_RETAINED_BOOT,
     ))
     allowed = REQUIRED | OPTIONAL | (staging_keys if environment == "staging" else frozenset())
     if any(key not in allowed and not REGIONAL.fullmatch(key) for key in values):
@@ -150,6 +155,8 @@ def validate(values, environment="staging"):
             raise RenderError("Retained rebase approval is staging-only")
         if len(bridge_approval.encode("utf-8")) > 4096:
             raise RenderError("Retained rebase approval exceeds its byte limit")
+    if STAGING_RETAINED_BOOT in values:
+        validate_retained_boot(values, environment)
     validate_delegation(values, environment)
     validate_staging_editor(values, environment)
     if STAGING_PREVIEW_TOKEN_V2 in values and (
@@ -301,6 +308,36 @@ def validate_delegation(values, environment):
     if not clients or any(len(client) > 512 or client == "*" for client in clients):
         raise RenderError("Delegation client IDs must be explicit, non-empty and not a wildcard")
     delegation_jwks(values["EZIL_DELEGATION_PUBLIC_JWKS"])
+
+
+def validate_retained_boot(values, environment):
+    """Refuse what the app would silently ignore: the receiver treats anything else as no allowance."""
+    if environment != "staging":
+        raise RenderError("Retained boot allowance is staging-only")
+    if values.get("EZIL_AWS_ENROLL_URL") != STAGING_ENROLL_URL:
+        raise RenderError("Retained boot allowance requires the staging enroll URL")
+    raw = values[STAGING_RETAINED_BOOT]
+
+    def no_duplicates(pairs):
+        names = [name for name, _ in pairs]
+        if len(set(names)) != len(names):
+            raise RenderError("Retained boot allowance refuses duplicate members")
+        return dict(pairs)
+
+    def no_constant(_):
+        raise RenderError("Retained boot allowance refuses non-JSON numbers")
+
+    try:
+        if len(raw.encode("utf-8")) > 512:
+            raise ValueError
+        allowance = json.loads(raw, object_pairs_hook=no_duplicates, parse_constant=no_constant)
+    except (ValueError, RecursionError):
+        raise RenderError("Retained boot allowance must be bounded JSON") from None
+    if (not isinstance(allowance, dict) or set(allowance) != {"schemaVersion", "ownerUserId", "computerId"}
+            or type(allowance["schemaVersion"]) is not int or allowance["schemaVersion"] != 1
+            or not all(isinstance(allowance[key], str) and LOWER_UUID.fullmatch(allowance[key])
+                       for key in ("ownerUserId", "computerId"))):
+        raise RenderError("Retained boot allowance must be schemaVersion 1 with one lowercase owner and computer UUID")
 
 
 def validate_staging_editor(values, environment):
