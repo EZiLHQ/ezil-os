@@ -18,7 +18,12 @@
 # CONTAINER_DIR), the CLI runs on the host instead. After the same recognition, the relay
 # (panel-relay.mjs, run by code-server's own node) sends the remaining arguments and stdio
 # over that socket, and no environment. The host checks the caller and rebuilds the argv
-# and env itself; the guest never gets a credential. Without the socket nothing changes.
+# and env itself; the guest never gets a credential. Without the socket (no owner intent is
+# live for this computer) the user's own CLI runs as before, with their own sign-in.
+#
+# Either way the desktop's EZiL boot credentials (the OS AI proxy token, the editor bridge
+# and profile editor tokens; editor-state.sh keeps them out of terminals too) are removed from
+# the environment first, so neither the CLI nor its tools inherit them.
 set -eu
 version=2.1.334
 pinned=/usr/local/lib/ezil/claude-code/2.1.334/claude
@@ -30,6 +35,7 @@ gallery="$extensions/anthropic.claude-code-$version-linux-x64/resources/native-b
 direct="$extensions/anthropic.claude-code-$version/resources/native-binary/claude"
 
 if [ "$#" -ge 1 ] && { [ "$1" = "$gallery" ] || [ "$1" = "$direct" ]; }; then
+  unset EZIL_AI_PROXY_TOKEN EZIL_AI_BASE_URL EZIL_EDITOR_BRIDGE_TOKEN EZIL_PROFILE_EDITOR_BOOT_TOKEN
   if [ -S "$panel_socket" ]; then
     if [ ! -x "$panel_node" ] || [ ! -f "$panel_relay" ]; then
       echo "EZiL: Claude Code cannot start here: this computer's managed panel relay is missing. Restart the computer and try again." >&2

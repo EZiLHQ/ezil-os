@@ -5,8 +5,10 @@
 // The host binds this computer's per-boot panel socket read-only into the guest
 // (infra/host-agent/lib/ezil_host/panel_channel.py). The host checks the caller, rebuilds
 // the argv and env itself and runs the CLI in its own isolated runtime; this relay only
-// carries the extension's arguments and stdio. It sends no environment, no path of the
-// extension's bundled program and nothing else: the request is exactly {"argv": [...]}.
+// carries the extension's arguments, its working folder and stdio. It sends no environment,
+// no path of the extension's bundled program and nothing else: the request is exactly
+// {"argv": [...], "cwd": "<folder>"}. The host runs in that folder only if it is the
+// workspace or below it.
 //
 // Frames: [u8 type][u32be length][payload], payload at most 1 MiB.
 //   relay -> host: OPEN (JSON {argv}), STDIN, STDIN_EOF
@@ -57,7 +59,7 @@ sock.on('close', () => finish(126, connected ? CLOSED : UNREACHABLE));
 
 sock.on('connect', () => {
     connected = true;
-    sock.write(frame(OPEN, Buffer.from(JSON.stringify({ argv: args }), 'utf8')));
+    sock.write(frame(OPEN, Buffer.from(JSON.stringify({ argv: args, cwd: process.cwd() }), 'utf8')));
     process.stdin.on('data', (chunk) => {
         for (let at = 0; at < chunk.length; at += MAX_FRAME) {
             if (!sock.write(frame(STDIN, chunk.subarray(at, at + MAX_FRAME)))) {

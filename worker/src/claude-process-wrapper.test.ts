@@ -28,13 +28,23 @@ function executable(path: string, body: string) {
     chmodSync(path, 0o755);
 }
 
+// The desktop's EZiL boot credentials: present in the extension host's env, never passed to the CLI.
+const BOOT_ENV = {
+    EZIL_AI_BASE_URL: 'https://gateway.example',
+    EZIL_AI_PROXY_TOKEN: 'a'.repeat(64),
+    EZIL_EDITOR_BRIDGE_TOKEN: 'b'.repeat(64),
+    EZIL_PROFILE_EDITOR_BOOT_TOKEN: 'c'.repeat(64),
+};
+// What the recording CLI saw of them, then of the user's own variable (kept).
+const CLI_ENV_SEEN = 'env:unset|unset|unset|unset|user-own';
+
 // The shipped wrapper with only its pinned path redirected to a recording fixture.
 function wrapperFixture() {
     const root = mkdtempSync(join(tmpdir(), 'claude-wrapper-'));
     const record = join(root, 'pinned-argv');
     const profileRan = join(root, 'profile-ran');
     const pinned = join(root, 'image', 'claude');
-    executable(pinned, `#!/bin/sh\nprintf '%s\\n' "$@" > '${record}'\nprintf '%s\\n' "\${EZIL_AI_BASE_URL-unset}" >> '${record}'\nexit 7\n`);
+    executable(pinned, `#!/bin/sh\nprintf '%s\\n' "$@" > '${record}'\nprintf 'env:%s|%s|%s|%s|%s\\n' "\${EZIL_AI_BASE_URL-unset}" "\${EZIL_AI_PROXY_TOKEN-unset}" "\${EZIL_EDITOR_BRIDGE_TOKEN-unset}" "\${EZIL_PROFILE_EDITOR_BOOT_TOKEN-unset}" "\${ANTHROPIC_API_KEY-unset}" >> '${record}'\nexit 7\n`);
     expect(wrapperSource).toContain(`pinned=${PINNED}\n`);
     const wrapper = join(root, 'wrapper');
     executable(wrapper, wrapperSource.replace(`pinned=${PINNED}\n`, `pinned=${pinned}\n`));
@@ -45,19 +55,19 @@ function wrapperFixture() {
         executable(bundledUnder(extensions, '2.1.340', layout), profileProgram);
     }
     const run = (args: string[], env: Record<string, string | undefined> = { CODE_SERVER_EXTENSIONS_DIR: extensions }) =>
-        spawnSync(wrapper, args, { encoding: 'utf8', env: { PATH: process.env.PATH, EZIL_AI_BASE_URL: 'https://gateway.example', ...env } });
+        spawnSync(wrapper, args, { encoding: 'utf8', env: { PATH: process.env.PATH, ...BOOT_ENV, ANTHROPIC_API_KEY: 'user-own', ...env } });
     const recorded = () => existsSync(record) ? readFileSync(record, 'utf8').trimEnd().split('\n') : null;
     return { root, extensions, run, recorded, profileRan: () => existsSync(profileRan) };
 }
 
 describe('claude-process-wrapper', () => {
     for (const layout of LAYOUTS) {
-        it(`drops the recognized ${layout} bundled path and execs the pinned CLI with the remaining args and env`, () => {
+        it(`drops the recognized ${layout} bundled path and execs the pinned CLI with the remaining args and the user's env, without the EZiL boot credentials`, () => {
             const f = wrapperFixture();
             try {
                 const result = f.run([bundledUnder(f.extensions, VERSION, layout), '--output-format', 'stream-json', '--model', 'a b']);
                 expect(result.status).toBe(7);
-                expect(f.recorded()).toEqual(['--output-format', 'stream-json', '--model', 'a b', 'https://gateway.example']);
+                expect(f.recorded()).toEqual(['--output-format', 'stream-json', '--model', 'a b', CLI_ENV_SEEN]);
                 expect(f.profileRan()).toBe(false);
             } finally { rmSync(f.root, { recursive: true }); }
         });
@@ -67,7 +77,7 @@ describe('claude-process-wrapper', () => {
             try {
                 const result = f.run([bundledUnder(AWS_EXTENSIONS, VERSION, layout), '--version'], {});
                 expect(result.status).toBe(7);
-                expect(f.recorded()).toEqual(['--version', 'https://gateway.example']);
+                expect(f.recorded()).toEqual(['--version', CLI_ENV_SEEN]);
             } finally { rmSync(f.root, { recursive: true }); }
         });
 
@@ -288,7 +298,7 @@ function panelFixture() {
     const marker = 'EZIL_PANEL_ENV_MARKER_51c3';
     const run = (args: string[], input = '') => new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
         const child = spawn(wrapper, args, {
-            env: { PATH: process.env.PATH, CODE_SERVER_EXTENSIONS_DIR: f.extensions, EZIL_AI_BASE_URL: marker, ANTHROPIC_API_KEY: marker },
+            env: { PATH: process.env.PATH, CODE_SERVER_EXTENSIONS_DIR: f.extensions, ...BOOT_ENV, EZIL_AI_BASE_URL: marker, ANTHROPIC_API_KEY: marker },
         });
         let stdout = '', stderr = '';
         child.stdout.on('data', (d) => { stdout += d; });
@@ -327,8 +337,9 @@ describe('claude-process-wrapper managed panel relay', () => {
                 expect(host.connections).toHaveLength(1);
                 const [open, ...rest] = host.connections[0]!;
                 expect(open!.type).toBe(F.OPEN);
-                expect(open!.payload.toString()).toBe(JSON.stringify({ argv: args }));
+                expect(open!.payload.toString()).toBe(JSON.stringify({ argv: args, cwd: process.cwd() }));
                 expect(open!.payload.toString()).not.toContain(f.marker);
+                for (const value of Object.values(BOOT_ENV)) expect(open!.payload.toString()).not.toContain(value);
                 expect(open!.payload.toString()).not.toContain('native-binary');
                 expect(Buffer.concat(rest.filter((x) => x.type === F.STDIN).map((x) => x.payload)).toString()).toBe('hello stdin');
                 expect(rest.at(-1)!.type).toBe(F.STDIN_EOF);
@@ -417,14 +428,15 @@ describe('claude-process-wrapper managed panel relay', () => {
     it('keeps running the pinned CLI when the socket path is absent or not a socket', async () => {
         const f = panelFixture();
         try {
+            const seen = `env:unset|unset|unset|unset|${f.marker}`;
             let result = await f.run([bundledUnder(f.extensions, VERSION), '--version']);
             expect(result.status).toBe(7);
-            expect(f.recorded()).toEqual(['--version', f.marker]);
+            expect(f.recorded()).toEqual(['--version', seen]);
             rmSync(join(f.root, 'pinned-argv'));
             writeFileSync(f.socketPath, 'not a socket');
             result = await f.run([bundledUnder(f.extensions, VERSION), '--version']);
             expect(result.status).toBe(7);
-            expect(f.recorded()).toEqual(['--version', f.marker]);
+            expect(f.recorded()).toEqual(['--version', seen]);
         } finally { rmSync(f.root, { recursive: true }); }
     });
 
