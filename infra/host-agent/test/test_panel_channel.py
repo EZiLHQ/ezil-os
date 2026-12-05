@@ -432,7 +432,15 @@ class Binding(unittest.TestCase):
             pc.PanelServer("/nonexistent/x.sock", session(), own_namespaces, lambda *a: None)
 
     def test_socket_dir_and_bind_are_per_computer_generation_and_boot(self):
-        self.assertEqual(pc.socket_dir("/run/ezil", session()), f"/run/ezil/panel/{A}/g2/{BOOT}")
+        d = pc.socket_dir("/run/ezil", session())
+        self.assertRegex(d, r"^/run/ezil/panel/g2-[0-9a-f]{16}$")
+        self.assertEqual(d, pc.socket_dir_for("/run/ezil", A, 2, BOOT))
+        others = {pc.socket_dir_for("/run/ezil", B, 2, BOOT), pc.socket_dir_for("/run/ezil", A, 3, BOOT),
+                  pc.socket_dir_for("/run/ezil", A, 2, BOOT[::-1])}
+        self.assertNotIn(d, others)
+        self.assertEqual(len(others), 3)
+        # sun_path is 108 bytes with the NUL: the production runDir and the largest generation fit.
+        self.assertLessEqual(len(os.path.join(pc.socket_dir_for("/run/ezil-host", A, 2**31 - 1, BOOT), pc.SOCKET_NAME)), 107)
         self.assertEqual(pc.bind_spec("/run/ezil", session(B))[1:], (pc.CONTAINER_DIR, ["ro", "nosuid", "nodev", "noexec"]))
 
 

@@ -212,6 +212,9 @@ class OnOff(Base):
         self.assertEqual(call["path"], "/ai/v1/messages")
         self.assertEqual(call["headers"]["authorization"], f"Bearer {PROXY_TOKEN}")
         self.assertNotIn(panel_launch.PLACEHOLDER_TOKEN, json.dumps(call["headers"]))
+        deadline = time.monotonic() + 5     # the forwarder meters just after the client's last byte
+        while not any(r["outcome"] == "ok" for r in self.records) and time.monotonic() < deadline:
+            time.sleep(0.01)
         rec = next(r for r in self.records if r["outcome"] == "ok")
         self.assertEqual((rec["operationId"], rec["model"], rec["upstreamRequestId"]), (OP1, FG, "os-req-1"))
 

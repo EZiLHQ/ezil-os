@@ -113,4 +113,6 @@ check "units: the desktop restarts on exit except on a refusal (exit 2); the age
 check "desktop step (relay mode): applied or ice_missing, desktop last in the relay boot order, no credential printed" pyunit test_ice.DesktopStep
 check "edge: real edge + real agent socket (ephemeral ports): 401 forwards nothing, strip, no smuggling, framing, WS, presence, control" pyunit test_edge.EdgeE2E
 check "edge folder op (per-tab Code folder continuity): shared walk vectors, no symlink followed (root, middle, leaf, raced), signed digest, framing and body refusals, rel never echoed or logged" pyunit test_folder
+check "managed Claude Code panel: owner intent (pi1) verify, launch counts, store; host-built argv/env for the official 2.1.334 shapes" pyunit test_panel_intent test_panel_intent_store test_panel_launch
+check "managed Claude Code panel: per-boot socket (peer namespaces, framing, intent per launch), forwarder (gateway + OS proxy kinds, no credential leak), runc runtime spec, opt-in composition" pyunit test_panel_channel test_panel_forwarder test_panel_runtime test_panel_service
 summary "units + pure functions"
