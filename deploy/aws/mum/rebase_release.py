@@ -788,10 +788,10 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
     # Staging 1.0.66 f0e43b43 (cfe60584) to the combined native-provider host de4569e3 (ef7970ed): the AWS Code Browser
     # host a22b9f61 (signed Browser route in agent.py/edge.py/test-edge.sh, its tests), plus the Claude panel managed lane
     # 9753f706 with the panel race fix 6ab7467a (panel_* modules, ezil-panel.service in ezil-host.target, cli.py and
-    # desktop.py hooks, their tests), plus 0668faa9: build-host-ami.sh bakes claudePanel {} only for the exact staging
-    # enroll URL (its test). Replaces the never-deployed cfe60584 -> f4893788 and cfe60584 -> ef7970ed candidate edges.
-    # 30 paths, to host tree 31e056a9.
-    ('cfe605848a4deca39dfa8c23044360c4bd78e760','31e056a9ae8a4eec4492cf5859ca1c09c272fc94',{
+    # desktop.py hooks, their tests), plus 0668faa9 + cdffaca0: build-host-ami.sh bakes claudePanel {} only for the exact
+    # staging enroll URL (its test, run by test-units.sh). Replaces the never-deployed cfe60584 -> f4893788 and
+    # cfe60584 -> ef7970ed candidate edges. 30 paths, to host tree 90ad652e.
+    ('cfe605848a4deca39dfa8c23044360c4bd78e760','90ad652ec8d530b66ce55d010450aac632f983c9',{
         'ami/build-host-ami.sh':('100755 622d6aed163e4540b91b89dc171d7255c81fecca','100755 709131c432a279477852eb5f4568bdbea6fd4560'),
         'lib/ezil_host/agent.py':('100644 92a9d6173414b085aeb75719ffdef55c9d9ccd1b','100644 9ae36102cf24017f948602d807157baf8dd21722'),
         'lib/ezil_host/cli.py':('100644 23d82c44207b9741f346edcca06cf2928aed94fa','100644 0e119843fab43a6bcbb14dfa280f3df67fb201eb'),
@@ -808,7 +808,7 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'systemd/ezil-panel.service':(None,'100644 3550d67d65afac9cdff773dafbf2f2ab8ae834aa'),
         'test/aws_browser_route_driver.ts':(None,'100644 945ac72d361152560012e52a8bcfe085d6962ec4'),
         'test/test-edge.sh':('100755 c962d3474fd0d5edd25620c5febe7e9ced9586d3','100755 d3e1bdc5e9fe60574a90f4cda327b55c5092652e'),
-        'test/test-units.sh':('100755 adedb61b4475977cb44fff69eb58add1c1faefa1','100755 f17f98835a2694f0d13d7fd2e9f1c69d97bdd57a'),
+        'test/test-units.sh':('100755 adedb61b4475977cb44fff69eb58add1c1faefa1','100755 3714c4902f76dc84de217188abc3b187e4c0b12a'),
         'test/test_ami_agent_config.py':(None,'100644 21f7c48518e37a91d899013b17a09b51b9271534'),
         'test/test_aws_browser_route.py':(None,'100644 1425dd0cdd3a0675fb04d12ff4a2d2fa41f4446d'),
         'test/test_code_browser.py':(None,'100644 a6dac0866e24e2e3234559f2cacc8c9c845140b3'),

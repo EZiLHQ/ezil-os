@@ -426,7 +426,7 @@ class DirectedHostAbiTests(unittest.TestCase):
     DEPLOYED_R160 = 'fed9ba92a6bdf6fd956e1cf172d550d9fc4a67a7'
     DEPLOYED_1063 = '2133b294aad918806c29bcf750a726d5dfc4d0f4'
     DEPLOYED_1066 = 'cfe605848a4deca39dfa8c23044360c4bd78e760'
-    TARGET = '31e056a9ae8a4eec4492cf5859ca1c09c272fc94'
+    TARGET = '90ad652ec8d530b66ce55d010450aac632f983c9'
     PREDECESSORS = {PREVIOUS: 'S 0c113cb4 standalone Git edge/history/resilience host',
                     'c87c304c42e1ce02164f5e3ea8d0e6f0eee24a9d': 'stage 1f4712c4 and 6a187841',
                     '7a35e4c5ec543abe83b9bccc8c6e5af815e02247': 'main 9ca8b3c0',
