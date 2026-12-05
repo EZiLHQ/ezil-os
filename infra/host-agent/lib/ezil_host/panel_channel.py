@@ -55,6 +55,7 @@ import socket
 import stat
 import struct
 import threading
+import time
 
 from .fsops import Refused
 from . import panel_launch
@@ -67,6 +68,8 @@ MAX_OPEN = 64 * 1024
 DEFAULT_MAX_SESSION_BYTES = 256 << 20
 READ_CHUNK = 64 * 1024
 OPEN_TIMEOUT = 10.0
+FAIL_DRAIN_SECONDS = 2.0
+DRAIN_MAX_BYTES = 1 << 20
 # Fixed codes the relay maps to fixed messages; nothing else is ever sent in ERROR.
 ERROR_CODES = frozenset(("namespace", "stale", "busy", "protocol", "too_large", "refused", "launch_failed",
                          "not_authorized"))
@@ -218,16 +221,41 @@ class _Conn:
         with self.lock:
             self.sock.sendall(data)
 
-    def error(self, code):
+    def error(self, code, drain=0.0):
         assert code in ERROR_CODES
+        sent = False
         if self.lock.acquire(timeout=1.0):
             try:
                 self.sock.sendall(encode(ERROR, code.encode("ascii")))
+                sent = True
             except OSError:
                 pass
             finally:
                 self.lock.release()
+        if sent and drain > 0:
+            self._drain(drain)
         self.shutdown()
+
+    def _drain(self, timeout):
+        """Half-close, then read until the peer's EOF (or the deadline / byte cap). Closing a
+        socket that still holds unread inbound bytes makes the kernel send RST, which can
+        discard the ERROR frame the peer has not read yet: a host refusal then reads as a
+        generic "closed the connection". Bounded, so a peer that never closes costs `timeout`."""
+        deadline = time.monotonic() + timeout
+        left = DRAIN_MAX_BYTES
+        try:
+            self.sock.shutdown(socket.SHUT_WR)
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return
+                self.sock.settimeout(remaining)
+                chunk = self.sock.recv(min(left, 65536))
+                if not chunk:
+                    return
+                left -= len(chunk)
+        except (OSError, socket.timeout):
+            pass
 
     def shutdown(self):
         try:
@@ -428,7 +456,7 @@ class _Session:
     def fail(self, code):
         self.kill()
         self.release()
-        self.conn.error(code)
+        self.conn.error(code, drain=FAIL_DRAIN_SECONDS)
 
     def abort(self):
         self.kill()

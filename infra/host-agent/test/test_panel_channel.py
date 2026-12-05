@@ -295,6 +295,26 @@ class Open(unittest.TestCase):
             self.assert_error(h, "refused", (pc.OPEN, open_frame(argv)))
         self.assertEqual(h.calls, [])
 
+    def test_a_refusal_survives_inbound_bytes_the_host_never_read(self):
+        """The host fails the session while the peer's bytes sit unread in its receive buffer; closing
+        then would RST and drop the ERROR frame. The peer reads only after the host has failed, so the
+        ordering is fixed, not a race: it must still get exactly ERROR refused, then a clean EOF."""
+        h = Harness(self)
+        for _ in range(5):
+            with h.connect() as s:
+                send(s, pc.OPEN, open_frame(["--dangerously-skip-permissions"]))
+                send(s, pc.STDIN, b"x" * 60000)
+                self.assertTrue(wait_for(lambda: not h.server.active))
+                time.sleep(0.2)
+                buf = b""
+                while True:
+                    chunk = s.recv(65536)  # a reset here is the failure being pinned
+                    if not chunk:
+                        break
+                    buf += chunk
+            self.assertEqual(buf, pc.encode(pc.ERROR, b"refused"))
+        self.assertEqual(h.calls, [])
+
     def test_malformed_open_stdin_first_and_a_second_open_are_protocol_errors(self):
         h = Harness(self)
         self.assert_error(h, "protocol", (pc.OPEN, b"not json"))
