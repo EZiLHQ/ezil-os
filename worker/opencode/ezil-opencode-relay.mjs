@@ -175,6 +175,28 @@ export function userModelConfigured (configDir) {
 }
 
 /**
+ * OpenCode 1.19.0 gives every `@ai-sdk/anthropic` model this matches (Claude 5.1 and later, not Mythos 5.1) a default
+ * `thinking: {type: "adaptive", blockBinding: {prefixMismatchBehavior: "drop_block"}}`, which the SDK sends as
+ * `thinking.block_binding`; the Gateway's Messages validator accepts only `type`, `budget_tokens` and `display` there
+ * (validate.ts THINKING_KEYS) and refuses the request. Same regex as provider/transform.ts at v1.19.0.
+ */
+export function bindsThinkingBlocks (id) {
+    const match = /claude-(?:([a-z]+)-)?(\d+)(?:[.-](\d{1,2}))?(?:-([a-z]+))?(?:[.@-]|$)/i.exec(id);
+    if (!match) return false;
+    const major = Number(match[2]), minor = Number(match[3] ?? 0);
+    if (major === 5 && minor === 1 && (match[1] ?? match[4])?.toLowerCase() === 'mythos') return false;
+    return major > 5 || (major === 5 && minor >= 1);
+}
+
+/**
+ * OpenCode's own opt-out (provider/transform.ts v1.19.0): `thinking.blockBinding === false` is consumed before the
+ * request is built and the rest of `thinking` is sent as is. `type: "adaptive"` is the thinking those models get by
+ * default, so they keep it; without it the opt-out would leave `thinking` empty and drop it. A variant's options merge
+ * over these and keep the opt-out.
+ */
+const BLOCK_BINDING_OPT_OUT = Object.freeze({ thinking: Object.freeze({ type: 'adaptive', blockBinding: false }) });
+
+/**
  * The managed OpenCode config for one verified catalog read, or null for a catalog this client cannot use (not the v1
  * contract: a legacy catalog lists nothing). Ported from ezil-models gateway.ts (parseGatewayModels, selectableProtocol,
  * pausedCatalogRow, withCatalogDefault): a row is listed when it is enabled, `available` for this caller (or unavailable
@@ -215,6 +237,7 @@ export function openCodeCatalog (catalog, included, { userModel = false } = {}) 
             attachment: false,
             modalities: { input: ['text'], output: ['text'] },
             limit: { context: input + output, input, output },
+            ...protocol === 'anthropic-messages' && bindsThinkingBlocks(row.id) && { options: BLOCK_BINDING_OPT_OUT },
         };
         if (!pausedOnly) available.push(row.id);
     }

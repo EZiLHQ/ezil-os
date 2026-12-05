@@ -16,7 +16,7 @@ import * as relayModule from '../opencode/ezil-opencode-relay.mjs';
 
 const {
     CATALOG_CONTRACT, IDEMPOTENCY_TTL_MS, INPUT_FRAMING, PROTOCOL_NPM, RELAY_KEY_FILE, RELAY_PORT, adaptError, ensureRelayKey, idempotencyKeys,
-    openCodeCatalog, parseIncludedModels, relayKeyPresented, sseTerminal, startRelay, userModelConfigured,
+    bindsThinkingBlocks, openCodeCatalog, parseIncludedModels, relayKeyPresented, sseTerminal, startRelay, userModelConfigured,
 } = relayModule as any;
 
 const worker = join(import.meta.dir, '..');
@@ -95,6 +95,19 @@ describe('openCodeCatalog: the managed per-caller EZiL catalog', () => {
         expect(unknown['gemini-3.8-flash'].limit.input).toBe(39_788);
         const big = openCodeCatalog({ ...CATALOG, data: [row('big', 'openai-responses', { max_input_tokens: 1_000_000 })] }, undefined);
         expect(big.provider.ezil.models.big.limit.input).toBe(Math.floor(262_144 / 5));
+    });
+
+    it('opts Claude 5.1+ Messages rows out of OpenCode\'s thinking block binding, keeping its adaptive default', () => {
+        const ids = ['claude-sonnet-5-5', 'claude-sonnet-5.5', 'claude-opus-5-5', 'claude-haiku-5-5', 'claude-fable-5-1',
+            'claude-sonnet-5', 'claude-haiku-4-5', 'claude-mythos-5-1', 'gemini-3.8-flash', 'qwen.qwen3-coder-next'];
+        const data = [...ids.map(id => row(id, 'anthropic-messages')), row('claude-opus-5-5-responses', 'openai-responses')];
+        const models = openCodeCatalog({ ...CATALOG, data }, undefined).provider.ezil.models;
+        const optedOut = Object.keys(models).filter(id => models[id].options !== undefined);
+        expect(optedOut).toEqual(['claude-sonnet-5-5', 'claude-sonnet-5.5', 'claude-opus-5-5', 'claude-haiku-5-5', 'claude-fable-5-1']);
+        for (const id of optedOut) expect(models[id].options).toEqual({ thinking: { type: 'adaptive', blockBinding: false } });
+        expect(bindsThinkingBlocks('claude-opus-6')).toBe(true);
+        expect(bindsThinkingBlocks('anthropic.claude-sonnet-5-5@2026')).toBe(true);
+        expect(bindsThinkingBlocks('claude-3-7-sonnet')).toBe(false);
     });
 
     it('lists no row whose byte bound leaves no room once Messages framing is taken out', () => {

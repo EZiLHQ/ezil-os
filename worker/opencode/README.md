@@ -146,6 +146,13 @@ proxy's own messages are kept.
   is sent to the relay. If the key file is deleted while a catalog exists,
   OpenCode does not start until the editor's next prepare writes a new key.
 - **Images are not sent.** Models are listed for text input only.
+- **No thinking block binding.** For Claude 5.1 and later, OpenCode 1.19.0 asks
+  for adaptive thinking with `thinking.block_binding` (and its
+  `thinking-binding-controls` beta). The Gateway's Messages validator refuses
+  that field. Each such Messages row in the catalog carries OpenCode's own
+  opt-out, `options.thinking: {type: "adaptive", blockBinding: false}`, so the
+  CLI sends `thinking: {type: "adaptive"}` and nothing else changes. The relay
+  never edits a request body.
 - **The managed default wins at each start.** OpenCode's TUI checks the
   configured `model` before the person's recent picks, so every new OpenCode
   start opens on the EZiL default, even after another model was picked in an
