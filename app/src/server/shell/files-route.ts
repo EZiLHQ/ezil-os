@@ -8,8 +8,9 @@
  *   1. authenticates with `createTRPCContext` (a 401 for an anonymous caller,
  *      before the body is read), exactly like the other `/api/shell/*` routes;
  *   2. caps the body BEFORE `JSON.parse` — one base64 chunk plus its keys;
- *   3. calls `cloudflareGuacamole.files`, the ONE place that resolves the
- *      caller's computer and forwards to the signed Worker route;
+ *   3. calls the files procedure on its own unmounted router, the ONE place
+ *      that resolves the caller's computer and forwards to the signed Worker
+ *      route; it is not on `appRouter` precisely so this is the only way in;
  *   4. returns the Worker's own `{ok, ...}` / `{ok:false, error}` with its
  *      status, so the shell can show `files_outside_root` rather than a
  *      generic message.
@@ -19,7 +20,7 @@
  * resolves both roots from its own configuration.
  */
 
-import { appRouter } from '@/server/api/root';
+import { filesRouter } from '@/server/api/routers/files';
 import { createTRPCContext } from '@/server/api/trpc';
 import { FILES_MAX_BODY_BYTES, type FilesOp } from '@/server/lib/compute/files';
 import { traced } from '@/server/lib/trace-context';
@@ -45,8 +46,8 @@ async function handle(request: Request, op: FilesOp): Promise<Response> {
         const body = await readFilesBody(request);
         if (body instanceof Response) return body;
 
-        const caller = appRouter.createCaller(ctx);
-        const result = await caller.cloudflareGuacamole.files({ op, body });
+        const caller = filesRouter.createCaller(ctx);
+        const result = await caller.files({ op, body });
         return shellJson(result.answer, result.status);
     } catch (error) {
         return shellErrorResponse(error, `POST /api/shell/files/${op}`);

@@ -269,9 +269,13 @@ are the only shell-callable file API. They were added for the Files app (issue
 #455) and the surface is documented where it is implemented:
 
 - **The routes** (`app/src/app/api/shell/files/*/route.ts`) authenticate with
-  `createTRPCContext` + `appRouter.createCaller` like every other
-  `/api/shell/*` route, and call one procedure,
-  `cloudflareGuacamole.files` (`app/src/server/api/routers/cloudflare-guacamole.ts`).
+  `createTRPCContext` like every other `/api/shell/*` route, cap the body
+  BEFORE it is parsed, and call one procedure,
+  `files` (`app/src/server/api/routers/files.ts`). That procedure lives on its
+  own router, which is deliberately NOT part of `appRouter`: a mounted
+  procedure is a public `/api/trpc` endpoint whose body tRPC parses before the
+  procedure runs, so mounting it would have left a second door with a weaker
+  cap than these routes. There is no `/api/trpc` path to the file surface.
 - **The procedure resolves the computer from the caller** — `pickDefaultComputer`
   over the caller's own live rows. Its input carries no computer id, so a page
   cannot name one. An AWS computer answers the named refusal
@@ -284,7 +288,13 @@ are the only shell-callable file API. They were added for the Files app (issue
 - **Caps are part of the contract**: one 64 KiB chunk per `get`/`put` call and
   8 MiB per file. Above the cap the answer is 413, never a truncated body. A
   `put` writes `create` for its first chunk and `append` for the rest, each
-  carrying its own SHA-256.
+  carrying its own SHA-256. `create` is EXCLUSIVE (`files_exists` on an
+  existing entry): a replacement uploads to a staged name of its own and moves
+  it over the destination only once every chunk is written, so a timeout or a
+  bad chunk cannot leave a partial file where the original was. A `get` also
+  reports `mtimeNs` — the file version as decimal nanosecond digits — which is
+  what a chunked read compares between chunks; whole seconds miss a
+  same-second rewrite.
 
 🔴 **These are the computer's files, not the visitor's.** A browser-side app
 still cannot reach a file on the person's own machine except through

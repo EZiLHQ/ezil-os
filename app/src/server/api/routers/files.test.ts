@@ -1,5 +1,9 @@
 /**
- * The `files` procedure through the REAL `cloudflareGuacamoleRouter` (issue #455).
+ * The `files` procedure through the REAL `filesRouter` (issue #455).
+ *
+ * It is not on `appRouter`: a mounted procedure is reachable at `/api/trpc`
+ * with a body tRPC parses before the procedure runs, and the shell routes cap
+ * that body first. `files-route.ts` is the only caller, via `createCaller`.
  *
  * The one rule this suite exists for: the computer is resolved FROM THE CALLER.
  * The input has no computer id, the default computer is `pickDefaultComputer`
@@ -28,7 +32,7 @@ vi.mock('@/server/api/trpc', () => {
 vi.mock('@/server/db', () => ({ db: {} }));
 vi.mock('@/env', () => ({ env: { CRON_SECRET: 'cron', CLOUDFLARE_GUACAMOLE_HMAC_SECRET: 'env-secret' } }));
 
-import { cloudflareGuacamoleRouter } from '@/server/api/routers/cloudflare-guacamole';
+import { filesRouter } from '@/server/api/routers/files';
 import { deriveGuacamoleSandboxId } from '@/server/lib/cloudflare-guacamole-provider';
 import { readBillingConfig } from '@/server/billing/config';
 
@@ -41,7 +45,7 @@ function dbWith(rows: Array<{ id: string; slot: number; lastOpenedAt: Date | nul
     const findMany = vi.fn(async (_args: unknown) => rows);
     return { findMany, db: { query: { computers: { findMany } } } };
 }
-const caller = (db: unknown, user = U1) => cloudflareGuacamoleRouter.createCaller({ user: { id: user }, db } as never);
+const caller = (db: unknown, user = U1) => filesRouter.createCaller({ user: { id: user }, db } as never);
 
 let fetchMock: ReturnType<typeof vi.fn>;
 beforeEach(() => {
@@ -58,7 +62,7 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
-describe('cloudflareGuacamole.files', () => {
+describe('files procedure', () => {
     it('resolves the caller\'s computer, forwards to ITS derived sandbox, and returns the answer', async () => {
         const { db } = dbWith([{ id: C1, slot: 0, lastOpenedAt: null }]);
         const result = await caller(db).files({ op: 'list', body: { root: 'workspace', path: '', offset: 0, limit: 50 } });

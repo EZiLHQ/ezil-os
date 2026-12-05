@@ -5,9 +5,9 @@
  * cannot be named, and the app confirms before it calls this.
 
  * A TRANSPORT only: authentication is `createTRPCContext`, the work goes
- * through `cloudflareGuacamole.files` (`appRouter.createCaller`), and that
- * procedure resolves the computer FROM THE CALLER. No computer id, sandbox
- * name or absolute path is accepted from the browser.
+ * through the files procedure (`filesRouter.createCaller`), and that procedure
+ * resolves the computer FROM THE CALLER. No computer id, sandbox name or
+ * absolute path is accepted from the browser.
  */
 import { filesRoute } from '@/server/shell/files-route';
 
