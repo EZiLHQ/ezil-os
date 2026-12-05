@@ -166,6 +166,33 @@ export async function openFilesWindow (ctx = {}) {
         return null;
     }
 
+    // 🔴 Declared before the window exists: `on_close` fires during teardown and
+    // must be able to see them (the same shape `app-store.js` uses).
+    let disposed = false;
+    let traceEnded = false;
+    let load_seq = 0;
+    let preview_seq = 0;
+    let notice_timer = null;
+    let dialog_close = null;
+    let object_url = null;
+    let loading_more = false;
+
+    /**
+     * Window teardown. Nothing in flight may paint after this, the preview blob
+     * is revoked here because no other path ever would, and a boot trace that
+     * never reached its listing is closed out as `ok`: closing the window is a
+     * deliberate stop, not a failed boot.
+     */
+    function teardown () {
+        disposed = true;
+        loading_more = false;
+        preview_seq += 1;
+        clearTimeout(notice_timer);
+        if (object_url) { URL.revokeObjectURL(object_url); object_url = null; }
+        dialog_close = null;
+        endTrace('ok');
+    }
+
     const el_window = await UIWindow({
         title: ctx.appName || 'Files',
         title_tooltip: computer.name ? `${ctx.appName || 'Files'} — ${computer.name}` : (ctx.appName || 'Files'),
@@ -182,6 +209,7 @@ export async function openFilesWindow (ctx = {}) {
         selectable_body: false,
         window_class: 'ezil-files-window',
         body_css: { padding: '0', overflow: 'hidden' },
+        on_close: () => { teardown(); },
         body_content: `
             <div class="files">
                 <div class="files-roots" role="tablist" aria-label="Where to look">
@@ -254,18 +282,13 @@ export async function openFilesWindow (ctx = {}) {
         refusal: null,
         notice: '',
     };
-    let disposed = false;
-    let traceEnded = false;
-    let load_seq = 0;
-    let notice_timer = null;
-    let dialog_close = null;
-    let object_url = null;
-
     const endTrace = outcome => {
         if (traceEnded) return;
         traceEnded = true;
         trace.end(outcome);
     };
+    /** Where an entry lives right now: the root and folder its row was painted in. */
+    const here = () => ({ root: state.root, folder: state.path });
     const rootPath = () => state.roots[state.root] ?? '';
     const absolute = path => (rootPath() ? `${rootPath()}/${path}` : '');
 
@@ -434,31 +457,41 @@ export async function openFilesWindow (ctx = {}) {
     }
 
     async function loadMore () {
-        if (state.phase !== 'ready') return;
-        // The page belongs to the folder that asked for it: capture both the
-        // folder and the load generation, so a reply that lands after a navigate
-        // (or a reload) is discarded instead of appended to a different folder.
-        const root = state.root;
-        const path = state.path;
-        const seq = load_seq;
-        const offset = state.entries.length;
-        const answer = await api('list', {
-            root,
-            path,
-            offset,
-            limit: PAGE_LIMIT,
-            sort: state.sort,
-            direction: state.direction,
-            showHidden: state.showHidden,
-            filter: state.filter,
-        });
-        if (disposed || root !== state.root || path !== state.path || seq !== load_seq) return;
-        if (!answer.ok) { setNotice((REFUSALS[answer.code] ?? REFUSALS.files_failed).title, { sticky: true }); return; }
-        const list = answer.answer;
-        state.entries = state.entries.concat(Array.isArray(list.entries) ? list.entries : []);
-        state.total = Number.isFinite(list.total) ? list.total : state.entries.length;
-        state.scanTruncated = state.scanTruncated || list.scanTruncated === true;
-        render();
+        if (state.phase !== 'ready' || loading_more) return;
+        // 🔴 One page at a time: two quick presses ask for the SAME offset, and
+        // both answers would append the same rows.
+        loading_more = true;
+        try {
+            // The page belongs to the folder that asked for it: capture both the
+            // folder and the load generation, so a reply that lands after a
+            // navigate (or a reload) is discarded instead of appended elsewhere.
+            const root = state.root;
+            const path = state.path;
+            const seq = load_seq;
+            const offset = state.entries.length;
+            const answer = await api('list', {
+                root,
+                path,
+                offset,
+                limit: PAGE_LIMIT,
+                sort: state.sort,
+                direction: state.direction,
+                showHidden: state.showHidden,
+                filter: state.filter,
+            });
+            if (disposed || root !== state.root || path !== state.path || seq !== load_seq) return;
+            if (!answer.ok) { setNotice((REFUSALS[answer.code] ?? REFUSALS.files_failed).title, { sticky: true }); return; }
+            // A different page landed while this one was in flight: appending now
+            // would duplicate or skip rows.
+            if (offset !== state.entries.length) return;
+            const list = answer.answer;
+            state.entries = state.entries.concat(Array.isArray(list.entries) ? list.entries : []);
+            state.total = Number.isFinite(list.total) ? list.total : state.entries.length;
+            state.scanTruncated = state.scanTruncated || list.scanTruncated === true;
+            render();
+        } finally {
+            loading_more = false;
+        }
     }
 
     function render () {
@@ -475,6 +508,8 @@ export async function openFilesWindow (ctx = {}) {
     async function load () {
         if (disposed) return;
         const seq = ++load_seq;
+        // A preview still in flight belongs to the folder being left.
+        preview_seq += 1;
         state.phase = 'loading';
         state.refusal = null;
         state.selected = null;
@@ -526,15 +561,20 @@ export async function openFilesWindow (ctx = {}) {
         await showPreview(entry);
     }
 
-    function previewButtons (entry) {
+    /**
+     * The preview's action buttons, bound to the root and folder the preview was
+     * painted in: a later navigate must never retarget them at another folder.
+     */
+    function previewButtons (entry, folder, root) {
+        const where = { root, folder };
         const actions = document.createElement('div');
         actions.className = 'files-actions';
-        const folder = entry.kind === 'dir' ? joinPath(state.path, entry.name) : parentOf(joinPath(state.path, entry.name));
+        const code_folder = entry.kind === 'dir' ? joinPath(folder, entry.name) : parentOf(joinPath(folder, entry.name));
         const code = document.createElement('button');
         code.type = 'button';
         code.textContent = 'Open in Code';
         code.addEventListener('click', () => {
-            const target = absolute(folder);
+            const target = absolute(code_folder);
             if (!target || plainFolderPath(target) === null) {
                 setNotice('Code can’t be opened at this folder yet.');
                 return;
@@ -550,31 +590,38 @@ export async function openFilesWindow (ctx = {}) {
             const download = document.createElement('button');
             download.type = 'button';
             download.textContent = 'Download';
-            download.addEventListener('click', () => { void downloadEntry(entry); });
+            download.addEventListener('click', () => { void downloadEntry(entry, where); });
             actions.appendChild(download);
             // 🔴 Distinct names from the functions they call: a `const rename`
             // here and `rename(entry)` in its own handler would call the BUTTON.
             const rename_button = document.createElement('button');
             rename_button.type = 'button';
             rename_button.textContent = 'Rename';
-            rename_button.addEventListener('click', () => { void rename(entry); });
+            rename_button.addEventListener('click', () => { void rename(entry, where); });
             actions.appendChild(rename_button);
             const move_button = document.createElement('button');
             move_button.type = 'button';
             move_button.textContent = 'Move';
-            move_button.addEventListener('click', () => { void moveEntry(entry); });
+            move_button.addEventListener('click', () => { void moveEntry(entry, where); });
             actions.appendChild(move_button);
         }
         const remove = document.createElement('button');
         remove.type = 'button';
         remove.className = 'is-danger';
         remove.textContent = 'Delete';
-        remove.addEventListener('click', () => { void removeEntry(entry); });
+        remove.addEventListener('click', () => { void removeEntry(entry, where); });
         actions.appendChild(remove);
         return actions;
     }
 
     async function showPreview (entry) {
+        // 🔴 A preview belongs to ONE entry in ONE folder. Capture both and give
+        // this call a sequence number, so a response that lands after a navigate
+        // (or another selection) is dropped instead of painting stale controls.
+        const seq = ++preview_seq;
+        const root = state.root;
+        const folder = state.path;
+        const path = joinPath(folder, entry.name);
         if (object_url) { URL.revokeObjectURL(object_url); object_url = null; }
         el_preview.hidden = false;
         el_main.classList.add('has-preview');
@@ -583,13 +630,12 @@ export async function openFilesWindow (ctx = {}) {
         head.className = 'files-preview-head';
         head.textContent = entry.name;
         el_preview.appendChild(head);
-        const path = joinPath(state.path, entry.name);
 
         if (entry.outside) {
             const note = document.createElement('div');
             note.className = 'files-preview-note';
             note.textContent = REFUSALS.files_outside_root.body;
-            el_preview.append(note, previewButtons(entry));
+            el_preview.append(note, previewButtons(entry, folder, root));
             return;
         }
         if (entry.kind === 'dir') {
@@ -604,19 +650,19 @@ export async function openFilesWindow (ctx = {}) {
             del.type = 'button';
             del.className = 'is-danger';
             del.textContent = 'Delete';
-            del.addEventListener('click', () => { void removeEntry(entry); });
+            del.addEventListener('click', () => { void removeEntry(entry, { root, folder }); });
             actions.appendChild(del);
             el_preview.appendChild(actions);
             return;
         }
 
-        const stat = await api('stat', { root: state.root, path, sha256: false });
-        if (disposed) return;
+        const stat = await api('stat', { root, path, sha256: false });
+        if (disposed || seq !== preview_seq) return;
         if (!stat.ok) {
             const note = document.createElement('div');
             note.className = 'files-preview-note';
             note.textContent = (REFUSALS[stat.code] ?? REFUSALS.files_failed).body;
-            el_preview.append(note, previewButtons(entry));
+            el_preview.append(note, previewButtons(entry, folder, root));
             return;
         }
         const info = document.createElement('div');
@@ -625,8 +671,8 @@ export async function openFilesWindow (ctx = {}) {
         el_preview.appendChild(info);
 
         if (entry.kind === 'file' && IMAGE_EXT.test(entry.name) && stat.answer.size <= MAX_FILE_BYTES) {
-            const bytes = await readAll(path, stat.answer.size);
-            if (disposed) return;
+            const bytes = await readAll(path, stat.answer.size, root);
+            if (disposed || seq !== preview_seq) return;
             if (bytes.ok) {
                 const blob = new Blob([bytes.bytes], { type: 'application/octet-stream' });
                 object_url = URL.createObjectURL(blob);
@@ -642,8 +688,8 @@ export async function openFilesWindow (ctx = {}) {
                 el_preview.appendChild(note);
             }
         } else if (entry.kind === 'file' && (TEXT_EXT.test(entry.name) || stat.answer.size <= TEXT_PREVIEW_BYTES) && stat.answer.size <= TEXT_PREVIEW_BYTES) {
-            const bytes = await readAll(path, stat.answer.size);
-            if (disposed) return;
+            const bytes = await readAll(path, stat.answer.size, root);
+            if (disposed || seq !== preview_seq) return;
             if (bytes.ok) {
                 const pre = document.createElement('pre');
                 pre.className = 'files-preview-text';
@@ -666,26 +712,28 @@ export async function openFilesWindow (ctx = {}) {
             note.textContent = 'No preview for this kind of file. Open it in Code, or download it.';
             el_preview.appendChild(note);
         }
-        el_preview.appendChild(previewButtons(entry));
+        el_preview.appendChild(previewButtons(entry, folder, root));
     }
 
     /**
-     * Read a whole file in 64 KiB chunks. Refuses above the cap rather than
-     * truncating, and refuses a file whose reported size is not the size that
-     * was asked for: a listing's `size` can be stale, and reading exactly that
-     * many bytes would hand back a different file (or drop an appended tail)
-     * without saying so.
+     * Read a whole file in 64 KiB chunks, from ONE root and ONE version of the
+     * file. A listing's `size` can be stale, and a file can be rewritten between
+     * chunks with the same byte length: both would hand back bytes that are not
+     * the file the person asked for, so `size` and `mtime` must hold throughout.
      */
-    async function readAll (path, size) {
+    async function readAll (path, size, root = state.root) {
         if (size > MAX_FILE_BYTES) return { ok: false, code: 'files_too_large' };
         const parts = [];
         let offset = 0;
+        let version = null;
         while (offset < size) {
             const length = Math.min(CHUNK_BYTES, size - offset);
-            const answer = await api('get', { root: state.root, path, offset, length });
+            const answer = await api('get', { root, path, offset, length });
             if (!answer.ok) return { ok: false, code: answer.code };
             if (answer.answer.size !== size) return { ok: false, code: 'files_changed' };
             if (answer.answer.length !== length) return { ok: false, code: 'files_changed' };
+            if (version === null) version = answer.answer.mtime;
+            else if (answer.answer.mtime !== version) return { ok: false, code: 'files_changed' };
             parts.push(fromBase64(answer.answer.content));
             offset += length;
         }
@@ -695,10 +743,10 @@ export async function openFilesWindow (ctx = {}) {
         return { ok: true, bytes };
     }
 
-    async function downloadEntry (entry) {
-        const path = joinPath(state.path, entry.name);
+    async function downloadEntry (entry, where = here()) {
+        const path = joinPath(where.folder, entry.name);
         setNotice(`Preparing ${entry.name}…`);
-        const bytes = await readAll(path, entry.size);
+        const bytes = await readAll(path, entry.size, where.root);
         if (disposed) return;
         if (!bytes.ok) { setNotice((REFUSALS[bytes.code] ?? REFUSALS.files_failed).title); return; }
         const blob = new Blob([bytes.bytes], { type: 'application/octet-stream' });
@@ -785,53 +833,64 @@ export async function openFilesWindow (ctx = {}) {
         return false;
     }
 
+    // 🔴 Every operation below captures root, folder and target BEFORE it opens a
+    // dialog. Files stays interactive behind the dialog, so reading `state` after
+    // the await would let a navigate retarget the confirmed action.
     async function newFolder () {
-        const name = await openDialog({ title: 'New folder', body: `In ${state.path || (state.root === 'workspace' ? 'Workspace' : 'Home')}`, fields: [{ label: 'Name', value: '' }], confirm: 'Create' });
+        const where = here();
+        const name = await openDialog({ title: 'New folder', body: `In ${where.folder || (where.root === 'workspace' ? 'Workspace' : 'Home')}`, fields: [{ label: 'Name', value: '' }], confirm: 'Create' });
         if (name === null) return;
         if (!isPlainName(name)) { setNotice('Use a plain folder name — no slashes, no “..”.'); return; }
-        const answer = await api('mkdir', { root: state.root, path: joinPath(state.path, name) });
+        const answer = await api('mkdir', { root: where.root, path: joinPath(where.folder, name) });
         await report(answer, `Created ${name}.`);
     }
 
-    async function rename (entry) {
+    async function rename (entry, where = here()) {
         const name = await openDialog({ title: 'Rename', body: entry.name, fields: [{ label: 'New name', value: entry.name }], confirm: 'Rename' });
         if (name === null || name === entry.name) return;
         if (!isPlainName(name)) { setNotice('Use a plain file name — no slashes, no “..”.'); return; }
         const answer = await api('move', {
-            root: state.root,
-            from: joinPath(state.path, entry.name),
-            to: joinPath(state.path, name),
-            toRoot: state.root,
+            root: where.root,
+            from: joinPath(where.folder, entry.name),
+            to: joinPath(where.folder, name),
+            toRoot: where.root,
         });
         await report(answer, `Renamed to ${name}.`);
     }
 
-    async function moveEntry (entry) {
-        const folder = await openDialog({ title: 'Move', body: `Where should “${entry.name}” go?`, fields: [{ label: 'Folder (relative to this root; empty is the root)', value: state.path }], confirm: 'Move' });
-        if (folder === null) return;
-        const cleaned = folder.replace(/^\/+|\/+$/g, '');
+    async function moveEntry (entry, where = here()) {
+        const destination = await openDialog({ title: 'Move', body: `Where should “${entry.name}” go?`, fields: [{ label: 'Folder (relative to this root; empty is the root)', value: where.folder }], confirm: 'Move' });
+        if (destination === null) return;
+        const cleaned = destination.replace(/^\/+|\/+$/g, '');
         if (cleaned !== '' && cleaned.split('/').some(segment => segment === '' || segment === '.' || segment === '..')) {
             setNotice('That folder path isn’t allowed.');
             return;
         }
         const answer = await api('move', {
-            root: state.root,
-            from: joinPath(state.path, entry.name),
+            root: where.root,
+            from: joinPath(where.folder, entry.name),
             to: joinPath(cleaned, entry.name),
-            toRoot: state.root,
+            toRoot: where.root,
         });
         await report(answer, `Moved ${entry.name}.`);
     }
 
-    async function removeEntry (entry) {
+    async function removeEntry (entry, where = here()) {
+        const root = where.root;
+        const path = joinPath(where.folder, entry.name);
         const ok = await confirmDialog({
             title: `Delete “${entry.name}”?`,
             body: entry.kind === 'dir' ? 'The folder and everything inside it will be removed. This cannot be undone.' : 'This cannot be undone.',
             confirm: 'Delete', danger: true,
         });
         if (ok !== true) return;
-        const answer = await api('delete', { root: state.root, path: joinPath(state.path, entry.name) });
-        if (answer.ok) { el_preview.hidden = true; el_main.classList.remove('has-preview'); state.selected = null; }
+        const answer = await api('delete', { root, path });
+        // Only the view the confirmation was opened in may drop its preview.
+        if (answer.ok && state.root === root && state.path === where.folder) {
+            el_preview.hidden = true;
+            el_main.classList.remove('has-preview');
+            state.selected = null;
+        }
         await report(answer, `Deleted ${entry.name}.`);
     }
 

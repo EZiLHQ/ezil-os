@@ -64,8 +64,15 @@ Object.defineProperty(window, 'crypto', {
     configurable: true,
     value: { getRandomValues: a => webcrypto.getRandomValues(a), subtle: webcrypto.subtle, randomUUID: () => webcrypto.randomUUID() },
 });
-Object.defineProperty(window.URL, 'createObjectURL', { configurable: true, value: () => 'blob:ezil-files-test' });
-Object.defineProperty(window.URL, 'revokeObjectURL', { configurable: true, value: () => {} });
+const objectUrls = [];
+const revoked = [];
+Object.defineProperty(window.URL, 'createObjectURL', { configurable: true, value: () => { objectUrls.push('blob:ezil-files-test'); return 'blob:ezil-files-test'; } });
+Object.defineProperty(window.URL, 'revokeObjectURL', { configurable: true, value: url => revoked.push(url) });
+/** Per-op artificial latency, so a navigate can race a request deterministically. */
+const delays = { list: 0, stat: 0, get: 0 };
+/** When true, each `get` reports a newer mtime: a file rewritten between chunks. */
+let mtimeSplit = false;
+let mtimeTick = 0;
 
 const settle = (ms = 12) => new Promise(resolve => setTimeout(resolve, ms));
 const encode = bytes => {
@@ -107,11 +114,13 @@ function seed() {
     add('workspace', '', '.env', { kind: 'file', size: 5, mtime: MTIME });
     add('workspace', 'docs', 'q1.md', { kind: 'file', size: 5, mtime: MTIME });
     add('workspace', 'docs', 'notes.bin', { kind: 'file', size: 5, mtime: MTIME });
+    add('workspace', 'docs', 'pic.png', { kind: 'file', size: 4, mtime: MTIME });
     add('home', '', 'todo.txt', { kind: 'file', size: 4, mtime: MTIME });
     blobs.set(key('workspace', 'hello.txt'), utf8('hello world'));
     blobs.set(key('workspace', '.env'), utf8('A=1\n'));
     blobs.set(key('workspace', 'docs/q1.md'), utf8('# q1\n'));
     blobs.set(key('workspace', 'docs/notes.bin'), utf8('plain'));
+    blobs.set(key('workspace', 'docs/pic.png'), utf8('PNG!'));
     blobs.set(key('home', 'todo.txt'), utf8('todo'));
 }
 seed();
@@ -148,6 +157,7 @@ window.fetch = async (url, opts = {}) => {
     const op = match[1];
     const body = JSON.parse(opts.body);
     calls.push({ op, body });
+    if (delays[op]) await settle(delays[op]);
     if (refusals[op]) return json({ ok: false, error: refusals[op] }, 409);
     if (op === 'list') return json(listAnswer(body.root, body.path, body));
     if (op === 'stat') {
@@ -159,7 +169,8 @@ window.fetch = async (url, opts = {}) => {
         const bytes = blobs.get(key(body.root, body.path));
         if (!bytes) return json({ ok: false, error: 'files_not_found' }, 404);
         const slice = bytes.subarray(body.offset, Math.min(body.offset + body.length, bytes.length));
-        return json({ ok: true, path: body.path, size: bytes.length, mtime: MTIME, offset: body.offset, length: slice.length, sha256: await hex(slice), content: encode(slice) });
+        if (mtimeSplit) mtimeTick += 1;
+        return json({ ok: true, path: body.path, size: bytes.length, mtime: MTIME + (mtimeSplit ? mtimeTick : 0), offset: body.offset, length: slice.length, sha256: await hex(slice), content: encode(slice) });
     }
     if (op === 'put') {
         const k = key(body.root, body.path);
@@ -241,7 +252,7 @@ push('the files icon is an inline EZiL SVG data URI', /^data:image\/svg\+xml/.te
 // ═══════════════════════════════════════════════════════════════════════════
 await window.ezil.registry.launch('files', client);
 await settle(40);
-const win = window.document.querySelector('.window[data-app="files"]');
+let win = window.document.querySelector('.window[data-app="files"]');
 push('launching files builds its window', !!win);
 push('the window is titled Files', win?.querySelector('.window-head-title')?.textContent?.trim() === 'Files', win?.querySelector('.window-head-title')?.textContent);
 const rows = () => [...(win?.querySelectorAll('.files-row') ?? [])].map(row => row.dataset.name);
@@ -447,6 +458,77 @@ push('🔴 a Load more page for a previous folder is discarded, not appended',
     !rows().some(name => name.startsWith('file-')), JSON.stringify(rows()));
 win.querySelector('.files-row[data-name="docs"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
 await settle(40);
+
+// 8e. A double-pressed Load more asks for ONE page, not two.
+win.querySelector('.files-crumb[data-crumb=""]').click();
+await settle(40);
+win.querySelector('.files-row[data-name="many"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+await settle(70);
+const moreButton = win.querySelector('.files-more');
+moreButton.click();
+moreButton.click();
+await settle(150);
+push('🔴 a double-pressed Load more appends one page, not two', rows().length === 250, `${rows().length} rows`);
+win.querySelector('.files-crumb[data-crumb=""]').click();
+await settle(40);
+win.querySelector('.files-row[data-name="docs"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+await settle(50);
+
+// 8f. Delete captures its target before the dialog: navigating behind the
+//     confirmation cannot retarget what gets deleted.
+win.querySelector('.files-row[data-name="notes.bin"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await settle(50);
+const deleteRow = [...win.querySelectorAll('.files-preview .files-actions button')].find(node => node.textContent === 'Delete');
+deleteRow.click();
+await settle(12);
+win.querySelector('.files-crumb[data-crumb=""]').click();
+await settle(45);
+win.querySelector('.files-dialog .is-danger').click();
+await settle(70);
+push('🔴 a Delete confirmed after a navigate removes the row that was named',
+    calls.some(call => call.op === 'delete' && call.body.path === 'docs/notes.bin')
+    && !calls.some(call => call.op === 'delete' && call.body.path === 'notes.bin'));
+
+// 8g. A file rewritten between chunks is refused, even at the same byte length.
+win.querySelector('.files-crumb[data-crumb=""]').click();
+await settle(40);
+win.querySelector('.files-row[data-name="docs"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+await settle(50);
+mtimeSplit = true;
+mtimeTick = 0;
+win.querySelector('.files-row[data-name="upload.bin"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await settle(45);
+const downloadUpload = [...win.querySelectorAll('.files-preview .files-actions button')].find(node => node.textContent === 'Download');
+downloadUpload.click();
+await settle(90);
+push('🔴 a file rewritten between chunks is refused as changed',
+    /changed/i.test(win.querySelector('.files-status').textContent), win.querySelector('.files-status').textContent);
+mtimeSplit = false;
+
+// 8h. Closing the window revokes the preview blob it created.
+win.querySelector('.files-row[data-name="pic.png"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await settle(60);
+const revokedBefore = revoked.length;
+window.$('.window[data-app="files"]').close();
+await settle(30);
+push('🔴 closing Files revokes the preview blob it created', revoked.length > revokedBefore, `${revoked.length} revoked`);
+await window.ezil.registry.launch('files', client);
+await settle(50);
+win = window.document.querySelector('.window[data-app="files"]');
+push('a re-opened Files lists again', rows().length > 0, JSON.stringify(rows()));
+
+// 8i. A preview that lands after a navigate is discarded, not painted into the
+//     folder the person moved to.
+win.querySelector('.files-row[data-name="docs"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+await settle(50);
+delays.stat = 80;
+win.querySelector('.files-row[data-name="pic.png"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await settle(10);
+win.querySelector('.files-crumb[data-crumb=""]').click();
+await settle(160);
+delays.stat = 0;
+push('🔴 a preview that lands after a navigate is discarded',
+    win.querySelector('.files-preview')?.hidden === true && !win.querySelector('.files-preview-image'));
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 9. A file above the cap is refused BEFORE any put (never a half upload).
