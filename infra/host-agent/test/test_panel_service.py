@@ -30,7 +30,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
 from ezil_host import config, desktop, panel_channel as pc, panel_intent, panel_intent_store  # noqa: E402
-from ezil_host import panel_launch, panel_runtime, panel_service  # noqa: E402
+from ezil_host import panel_launch, panel_runtime, panel_service, vendor_cli  # noqa: E402
 from ezil_host.fsops import Refused  # noqa: E402
 
 KEY = b"\x11" * 32
@@ -44,6 +44,7 @@ LEASE = {"generation": 3, "leaseEpoch": 4, "computerId": A}
 BINDING = {"computerId": A, "generation": 3, "leaseEpoch": 4, "bootId": BOOT}
 FG, SMALL = "claude-sonnet-5-5", "claude-haiku-5-5"
 PROXY_TOKEN = "9a" * 32
+NEW_TOKEN = "4c" * 32
 AUTH = ["auth", "status", "--json"]
 
 
@@ -113,14 +114,14 @@ class Base(unittest.TestCase):
         self.now = int(time.time() * 1000)
         self.proxy = Proxy()
         self.addCleanup(self.proxy.close)
-        self.route_on, self.desktop_on = True, True
+        self.route_on, self.desktop_on, self.cli_on, self.token = True, True, True, PROXY_TOKEN
         self.records, self.logs, self.launches, self.children = [], [], [], []
         self.conf = dict(panel_service.DEFAULTS, forwarderPort=free_port())
         self.svc = panel_service.PanelService(
             self.cfg, LEASE, self.conf, key=KEY, boot_id=BOOT, launcher=self.launcher, netns_path="/unused",
             namespaces=lambda: pc.namespaces_of(os.getpid()) if self.desktop_on else None,
             clock_ms=lambda: self.now, route=self.route, log=self.logs.append, meter=self.records.append,
-            forwarder_timeouts=(2.0, 5.0), listen=plain_listen, live_boot_id=lambda: BOOT)
+            forwarder_timeouts=(2.0, 5.0), listen=plain_listen, live_boot_id=lambda: BOOT, cli_ready=lambda: self.cli_on)
         self.addCleanup(self.cleanup)
 
     def cleanup(self):
@@ -131,9 +132,10 @@ class Base(unittest.TestCase):
                 p.wait()
         dumped = json.dumps(self.records) + json.dumps(self.logs) + self.stderr.getvalue()
         self.assertNotIn(PROXY_TOKEN, dumped)
+        self.assertNotIn(NEW_TOKEN, dumped)
 
     def route(self):
-        return (self.proxy.origin, PROXY_TOKEN, self.now + 600_000) if self.route_on else None
+        return (self.proxy.origin, self.token, self.now + 600_000) if self.route_on else None
 
     def launcher(self, argv, env, session, cwd):
         self.launches.append((argv, env, session, cwd))
@@ -224,19 +226,40 @@ class OnOff(Base):
         self.assertEqual(self.message(model="claude-opus-5-5")[0], 403)
         self.assertEqual(self.proxy.calls, [])
 
-    def test_off_without_the_os_proxy_route_or_a_running_desktop(self):
+    def test_off_until_a_route_was_seen_with_a_running_desktop_and_a_verified_cli(self):
         self.deliver(self.intent())
         self.route_on = False
         self.assertFalse(self.svc.tick())
         self.route_on, self.desktop_on = True, False
         self.assertFalse(self.svc.tick())
-        self.desktop_on = True
+        self.desktop_on, self.cli_on = True, False
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(os.path.exists(self.socket_path()))
+        self.cli_on = True
         self.assertTrue(self.svc.tick())
-        self.route_on = False
+        self.desktop_on = False
         self.assertFalse(self.svc.tick())
         self.assertFalse(os.path.exists(self.socket_path()))
         with self.assertRaises(OSError):
             self.message()
+
+    def test_an_expired_relay_config_never_ends_a_running_panel(self):
+        # The relay config is re-pushed only by an open (<= 30 min ahead); the proxy token is per boot.
+        self.deliver(self.intent(notAfter=self.now + 3_000_000))
+        self.assertTrue(self.svc.tick())
+        self.route_on = False
+        self.now += 31 * 60_000
+        self.assertTrue(self.svc.tick())
+        self.assertTrue(os.path.exists(self.socket_path()))
+        self.assertEqual(self.message()[0], 200)
+        self.assertEqual(self.proxy.calls[-1]["headers"]["authorization"], f"Bearer {PROXY_TOKEN}")
+
+    def test_a_fresh_route_replaces_the_token_seen_earlier(self):
+        self.deliver(self.intent())
+        self.svc.tick()
+        self.token = NEW_TOKEN
+        self.assertEqual(self.message()[0], 200)
+        self.assertEqual(self.proxy.calls[-1]["headers"]["authorization"], f"Bearer {NEW_TOKEN}")
 
     def test_expiry_turns_it_off_and_the_socket_leaves_the_guest(self):
         self.deliver(self.intent(notAfter=self.now + 60_000))
@@ -282,6 +305,25 @@ class Reads(unittest.TestCase):
         for c in (None, {"v": 1, "expiresAt": 1}):
             with mock.patch.object(desktop, "read_desktop_config", return_value=c):
                 self.assertIsNone(panel_service.os_proxy_route(config.Config({}), 1))
+
+    def test_the_cli_counts_only_as_the_published_root_0755_regular_file(self):
+        d = tempfile.mkdtemp(prefix="ezil-panel-cli-")
+        self.addCleanup(shutil.rmtree, d, True)
+        cfg = config.Config({"stateDir": d})
+        store = vendor_cli.store_dir(cfg, A, 3)
+        path = os.path.join(store, vendor_cli.MEMBER)
+        self.assertFalse(panel_service.cli_published(cfg, LEASE))
+        os.makedirs(store)
+        with open(path, "wb") as f:
+            f.write(b"\x7fELF")
+        os.chmod(path, 0o644)
+        self.assertFalse(panel_service.cli_published(cfg, LEASE))
+        os.chmod(path, 0o755)
+        self.assertTrue(panel_service.cli_published(cfg, LEASE))
+        os.rename(path, path + ".real")
+        os.symlink(path + ".real", path)
+        self.assertFalse(panel_service.cli_published(cfg, LEASE))
+        self.assertFalse(panel_service.cli_published(cfg, {"computerId": "x", "generation": 3}))
 
     def test_desktop_namespaces_only_for_a_running_container(self):
         cfg = config.Config(json.loads(json.dumps(config.DEFAULTS)))

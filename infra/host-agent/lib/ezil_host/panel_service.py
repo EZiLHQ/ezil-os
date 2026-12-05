@@ -9,8 +9,11 @@ The managed route is ON only while ALL of these hold:
   * the lease is a computer's (computerId), never a pool host's;
   * the stored owner intent verifies NOW for this computer, generation, lease epoch and boot
     under this epoch's control key (IntentGate.current, the check every launch repeats);
-  * the relay desktop config carries `ai`, the OS proxy origin and this boot's proxy token,
-    and has not expired;
+  * this boot's OS proxy route (origin and proxy token) has been seen in the relay desktop
+    config. The config itself expires (at most 30 min ahead, re-pushed only when an open needs
+    it), but the proxy token is per boot (ai-proxy.ts deriveAiProxyToken), so the route is kept
+    for the rest of the boot: an expired config never ends a running panel;
+  * the host-verified official CLI copy is published for this computer (vendor_cli);
   * the desktop container is running; its init process gives the expected namespaces.
 
 Otherwise it is OFF: there is no socket in the guest's /run/ezil/claude-panel, so the official
@@ -20,17 +23,23 @@ route and its consent stay the user's.
 ON, for one intent operation: the forwarder listens on 127.0.0.1:<forwarderPort> inside the
 panel netns, the PanelServer serves the per-boot socket for that operation, and every launch
 runs in panel_runtime. A different operation or proxy origin restarts both. OFF closes the
-server first, so the socket leaves the guest, then the forwarder. The proxy token is re-read
-from the desktop config for every request and never logged, metered or written anywhere.
+server first, so the socket leaves the guest, then the forwarder. The proxy token is read from
+the desktop config whenever a fresh one is there (else the one last seen this boot) for every
+request, and never logged, metered or written anywhere.
 """
 import json
 import os
+import stat
 import sys
 import threading
 import time
 
-from . import desktop, panel_channel, panel_forwarder, panel_intent, panel_intent_store, panel_runtime
+from . import desktop, panel_channel, panel_forwarder, panel_intent, panel_intent_store, panel_runtime, vendor_cli
 from .fsops import Refused
+
+# The forwarder refuses a credential within 5 s of its expiry; the per-boot proxy token has none
+# of its own, so each request gets a rolling minute.
+ROUTE_GRANT_MS = 60_000
 
 DEFAULTS = {"forwarderPort": 8787, "maxTokens": 128000, "memoryMiB": panel_runtime.DEFAULT_MEMORY_MIB,
             "pidsLimit": panel_runtime.DEFAULT_PIDS, "intervalSeconds": 5}
@@ -60,6 +69,18 @@ def os_proxy_route(cfg, now_ms):
     if not ai or not ai["baseUrl"].endswith(OS_PROXY_SUFFIX):
         return None
     return ai["baseUrl"][: -len(OS_PROXY_SUFFIX)], ai["proxyToken"], c["expiresAt"]
+
+
+def cli_published(cfg, lease):
+    """True when this computer's verified CLI copy is in place: a root-owned regular 0755 file in
+    the vendor_cli store. Its digest was checked when vendor_cli published it on the host root
+    volume; re-hashing ~200 MB every tick would buy nothing."""
+    try:
+        st = os.stat(os.path.join(vendor_cli.store_dir(cfg, lease["computerId"], lease["generation"]), vendor_cli.MEMBER),
+                     follow_symlinks=False)
+    except (OSError, Refused):
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o755
 
 
 def container_namespaces(cfg):
@@ -93,13 +114,15 @@ class PanelService:
     def __init__(self, cfg, lease, conf, *, key, boot_id, launcher, netns_path, namespaces=None,
                  clock_ms=lambda: int(time.time() * 1000), route=None, log=_log, meter=_meter,
                  forwarder_timeouts=(10.0, 300.0), listen=panel_runtime.listen_in_netns,
-                 live_boot_id=panel_channel.current_boot_id):
+                 live_boot_id=panel_channel.current_boot_id, cli_ready=None):
         self.cfg, self.lease, self.conf = cfg, lease, conf
         self.binding = {"computerId": lease["computerId"], "generation": lease["generation"],
                         "leaseEpoch": lease["leaseEpoch"], "bootId": boot_id}
         self.clock_ms, self.log, self.meter = clock_ms, log, meter
         self.namespaces = namespaces or (lambda: container_namespaces(cfg))
         self.route = route or (lambda: os_proxy_route(cfg, clock_ms()))
+        self.cli_ready = cli_ready or (lambda: cli_published(cfg, lease))
+        self._route_seen = None
         self.launcher, self.netns_path, self.listen, self.live_boot_id = launcher, netns_path, listen, live_boot_id
         self.forwarder_timeouts = forwarder_timeouts
         self.gate = panel_intent.IntentGate(panel_intent_store.stored_source(cfg.runDir), lambda: key, self.binding,
@@ -112,13 +135,21 @@ class PanelService:
                                                          self.binding["generation"], self.binding["bootId"]),
                             panel_channel.SOCKET_NAME)
 
+    def current_route(self):
+        """(origin, proxy token): the relay config's when it is fresh, else the one last seen this
+        boot (the token is per boot; only the config expires), else None."""
+        route = self.route()
+        if route is not None:
+            self._route_seen = (route[0], route[1])
+        return self._route_seen
+
     def desired(self):
         """(intent, proxy origin) when every ON condition holds, else None."""
         intent = self.gate.current()
         if intent is None:
             return None
-        route = self.route()
-        if route is None or self.namespaces() is None:
+        route = self.current_route()
+        if route is None or not self.cli_ready() or self.namespaces() is None:
             return None
         return intent, route[0]
 
@@ -138,8 +169,8 @@ class PanelService:
                 self._off("stopping")
 
     def _grant(self):
-        route = self.route()
-        return None if route is None else (route[1], route[2])
+        route = self.current_route()
+        return None if route is None else (route[1], self.clock_ms() + ROUTE_GRANT_MS)
 
     def _on(self, intent, origin, key):
         b = self.binding
