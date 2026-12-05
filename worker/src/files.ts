@@ -47,6 +47,8 @@
  *            an existing entry); a replacement stages its own name and moves it
  *            over the destination once every chunk is written
  *   mkdir  {root, path}                → {ok, path}
+ *   (any op on `workspace` answers `files_workspace_not_ready`, 409, while the
+ *    workspace store has not been hydrated — the mount is empty until then)
  *   move   {root, from, to, toRoot?}   → {ok, from, to}
  *   delete {root, path}                → {ok, path}
  *
@@ -130,6 +132,7 @@ export const FILES_ERRORS = [
   'files_timeout',
   'files_too_large',
   'files_unsupported_provider',
+  'files_workspace_not_ready',
 ] as const;
 export type FilesError = (typeof FILES_ERRORS)[number];
 
@@ -162,7 +165,7 @@ export const FILES_EXEC_TIMEOUT_MS = 20_000;
 export const FILES_MUTATE_TIMEOUT_MS = 60_000;
 /** The one fixed helper. Positional args: `<op> <base64(json payload)> [<base64 content>]`. */
 export const FILES_SCRIPT = String.raw`
-import base64, binascii, errno, hashlib, json, os, shutil, stat, sys
+import base64, binascii, errno, fcntl, hashlib, json, os, shutil, stat, sys, tempfile
 
 def emit(value):
     sys.stdout.write('ezil-files:' + json.dumps(value, separators=(',', ':'), sort_keys=True) + '\n')
@@ -225,6 +228,13 @@ def root_of(name):
     path = os.environ.get('EZIL_FILES_ROOT_' + name.upper()) or ''
     if not path.startswith('/') or not os.path.isdir(path):
         fail('files_root_unavailable')
+    # An r2-binding workspace is EMPTY until the restore writes its marker, and
+    # the restore then replaces the mount: reading it would show a folder that
+    # is not really there, and writing into it would be lost. repo-open refuses
+    # the same way, and for the same reason.
+    if name == 'workspace' and os.environ.get('EZIL_FILES_REQUIRE_HYDRATED') == '1':
+        if not os.path.isfile(os.path.join(path, '.ezil-hydrated.json')):
+            fail('files_workspace_not_ready')
     return os.path.realpath(path)
 
 def inside(base, path):
@@ -384,6 +394,22 @@ def op_get(request):
           'length': length, 'sha256': hashlib.sha256(data).hexdigest(),
           'content': base64.b64encode(data).decode('ascii')})
 
+def put_guard():
+    """One writer at a time, ACROSS exec sessions.
+
+    The existence rule and the size cap are read-then-write decisions: two
+    overlapping puts would each read the same "before" state, and the later
+    one would then truncate the first writer's file or push the total past the
+    cap. The lock file lives in the temp directory, never in a root, so it is
+    not a folder entry the app could show or the person could delete. Closing
+    the handle releases it, and so does the process exiting.
+    """
+    path = os.path.join(tempfile.gettempdir(), 'ezil-files-put.lock')
+    try:
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        fail_errno(exc)
+
 def op_put(request, content):
     rel, real, _base = resolve(needed(request, 'root'), needed(request, 'path'))
     if rel == '':
@@ -391,22 +417,8 @@ def op_put(request, content):
     mode = request.get('mode')
     if mode not in ('create', 'append'):
         fail('files_invalid_request')
-    if os.path.isdir(real):
-        fail('files_is_a_directory')
-    info = os.lstat(real) if os.path.lexists(real) else None
-    size = int(info.st_size) if info is not None else 0
-    if info is not None and not stat.S_ISREG(info.st_mode):
-        # A FIFO would block the write until its timeout, and a device node would
-        # receive the uploaded bytes instead of a regular file being created.
-        fail('files_not_a_file')
-    if mode == 'create' and info is not None:
-        # EXCLUSIVE: a chunked upload is several calls and cannot be atomic, so
-        # truncating here would let a later timeout, checksum mismatch or full
-        # disk leave a partial file where the original was. A replacement writes
-        # its own name and moves it over the destination once it is whole.
-        fail('files_exists')
-    if mode == 'append' and info is None:
-        fail('files_not_found')
+    # The bytes and their digest are checked before any state is read: a bad
+    # chunk must not take the lock, let alone reach the file.
     try:
         data = base64.b64decode(content, validate=True)
     except (binascii.Error, ValueError):
@@ -417,27 +429,57 @@ def op_put(request, content):
     if len(data) == 0 and mode == 'append':
         fail('files_invalid_request')
     limited = integer(request, 'maxFile', 0)
-    start = size if mode == 'append' else 0
-    if start + len(data) > limited:
-        fail('files_too_large')
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if mode == 'append' else os.O_TRUNC)
-    flags = flags | getattr(os, 'O_NOFOLLOW', 0)
+    guard = put_guard()
     try:
-        handle = os.open(real, flags, 0o644)
-    except OSError as exc:
-        fail_errno(exc)
-    try:
-        view = memoryview(data)
-        while len(view) > 0:
-            written = os.write(handle, view)
-            view = view[written:]
-        os.fsync(handle)
-    except OSError as exc:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+        except OSError:
+            # A filesystem without flock still gets the checks below; refusing
+            # the write instead would break uploads on it.
+            pass
+        if os.path.isdir(real):
+            fail('files_is_a_directory')
+        info = os.lstat(real) if os.path.lexists(real) else None
+        size = int(info.st_size) if info is not None else 0
+        if info is not None and not stat.S_ISREG(info.st_mode):
+            # A FIFO would block the write until its timeout, and a device node
+            # would receive the uploaded bytes instead of a regular file.
+            fail('files_not_a_file')
+        if mode == 'create' and info is not None:
+            # EXCLUSIVE: a chunked upload is several calls and cannot be atomic,
+            # so truncating here would let a later timeout, checksum mismatch or
+            # full disk leave a partial file where the original was. A
+            # replacement writes its own name and moves it over the destination
+            # once it is whole.
+            fail('files_exists')
+        if mode == 'append' and info is None:
+            fail('files_not_found')
+        start = size if mode == 'append' else 0
+        if start + len(data) > limited:
+            fail('files_too_large')
+        # create is exclusive AT THE OPEN as well: O_EXCL is what makes two
+        # racing first chunks answer files_exists instead of truncating each
+        # other between the check above and this line.
+        flags = os.O_WRONLY | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0)
+        flags = flags | (os.O_APPEND if mode == 'append' else os.O_EXCL)
+        try:
+            handle = os.open(real, flags, 0o644)
+        except OSError as exc:
+            fail_errno(exc)
+        try:
+            view = memoryview(data)
+            while len(view) > 0:
+                written = os.write(handle, view)
+                view = view[written:]
+            os.fsync(handle)
+        except OSError as exc:
+            os.close(handle)
+            fail_errno(exc)
         os.close(handle)
-        fail_errno(exc)
-    os.close(handle)
-    after = os.lstat(real)
-    emit({'ok': True, 'path': rel, 'size': int(after.st_size), 'mtime': int(after.st_mtime)})
+        after = os.lstat(real)
+        emit({'ok': True, 'path': rel, 'size': int(after.st_size), 'mtime': int(after.st_mtime)})
+    finally:
+        os.close(guard)
 
 def op_mkdir(request):
     rel, real, _base = resolve(needed(request, 'root'), needed(request, 'path'))
@@ -550,8 +592,16 @@ export interface FilesRoots {
   workspace: string;
   /** The computer's home folder (`FILES_HOME_ROOT` unless configured). */
   home: string;
+  /**
+   * The workspace's own hydration requirement, carried from `repoOpenRoot`.
+   * An r2-binding workspace is empty until `.ezil-hydrated.json` exists, and it
+   * is the restore that writes it: reading the empty mount shows a folder that
+   * is not there, and writing into it would be replaced by the restore. `home`
+   * is never subject to it.
+   */
+  requireHydrated: boolean;
 }
-export type FilesRoot = keyof FilesRoots;
+export type FilesRoot = 'workspace' | 'home';
 
 export type FilesSort = 'name' | 'size' | 'modified';
 export type FilesDirection = 'asc' | 'desc';
@@ -829,7 +879,11 @@ export function filesCommand(request: FilesRequest, roots: FilesRoots): { comman
   if (request.op === 'put') args.push(filesShq(request.content));
   return {
     command: `${args.join(' ')}`,
-    env: { EZIL_FILES_ROOT_WORKSPACE: roots.workspace, EZIL_FILES_ROOT_HOME: roots.home },
+    env: {
+      EZIL_FILES_ROOT_WORKSPACE: roots.workspace,
+      EZIL_FILES_ROOT_HOME: roots.home,
+      EZIL_FILES_REQUIRE_HYDRATED: roots.requireHydrated ? '1' : '0',
+    },
     timeout: request.op === 'move' || request.op === 'delete' || request.op === 'mkdir' ? FILES_MUTATE_TIMEOUT_MS : FILES_EXEC_TIMEOUT_MS,
   };
 }
@@ -949,6 +1003,7 @@ export function filesStatus(error: FilesError): number {
     case 'files_root_unavailable':
     case 'files_runtime_not_running':
     case 'files_unsupported_provider':
+    case 'files_workspace_not_ready':
       return 409;
     case 'files_timeout':
       return 504;

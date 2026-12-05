@@ -51,7 +51,7 @@ const docker = (args: string[]): Promise<{ code: number; stdout: string; stderr:
 let hostWorkspace = '';
 let hostHome = '';
 let container = '';
-const roots: FilesRoots = { workspace: '/workspace', home: '/root' };
+const roots: FilesRoots = { workspace: '/workspace', home: '/root', requireHydrated: false };
 const sha = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const utf8 = (text: string) => new TextEncoder().encode(text);
 const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));

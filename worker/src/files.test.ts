@@ -29,7 +29,7 @@ import {
   type FilesRoots,
 } from './files';
 
-const ROOTS: FilesRoots = { workspace: '/workspace', home: '/root' };
+const ROOTS: FilesRoots = { workspace: '/workspace', home: '/root', requireHydrated: false };
 const SHA = 'a'.repeat(64);
 const b64 = (text: string) => btoa(text);
 /** Every argv token that decodes as base64-then-JSON: the command carries exactly one. */
@@ -197,7 +197,7 @@ describe('filesCommand — the caller\'s strings are data, never shell syntax', 
     const plan = filesCommand(request(), ROOTS);
     expect(plan.command.startsWith("python3 -I -c '")).toBe(true);
     expect(plan.command).toContain("'stat'");
-    expect(plan.env).toEqual({ EZIL_FILES_ROOT_WORKSPACE: '/workspace', EZIL_FILES_ROOT_HOME: '/root' });
+    expect(plan.env).toEqual({ EZIL_FILES_ROOT_WORKSPACE: '/workspace', EZIL_FILES_ROOT_HOME: '/root', EZIL_FILES_REQUIRE_HYDRATED: '0' });
   });
 
   it('🔴 never lets a path with shell metacharacters become shell syntax', () => {
@@ -343,6 +343,7 @@ describe('filesStatus — the caller\'s mistake is a 4xx, the computer\'s failur
       files_root_unavailable: 409,
       files_runtime_not_running: 409,
       files_unsupported_provider: 409,
+      files_workspace_not_ready: 409,
       files_timeout: 504,
       files_no_space: 507,
       files_failed: 502,

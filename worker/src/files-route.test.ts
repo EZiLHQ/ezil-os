@@ -80,7 +80,7 @@ describe('POST /sandbox/:name/files/:op on the real route table', () => {
     expect(calls[0]).toEqual({
       request: { op: 'list', root: 'workspace', path: '', offset: 0, limit: 50, sort: 'name', direction: 'asc', showHidden: false, filter: '' },
       // The workspace repo-open mounts, and the computer's own home — never a path the caller sent.
-      roots: { workspace: '/workspace', home: '/root' },
+      roots: { workspace: '/workspace', home: '/root', requireHydrated: true },
     });
   });
 
@@ -89,7 +89,7 @@ describe('POST /sandbox/:name/files/:op on the real route table', () => {
     const { binding, calls } = fakeNamespace();
     const body = JSON.stringify({ root: 'home', path: 'notes', offset: 0, limit: 10 });
     await worker.fetch(await signed({ signBody: body }), env(binding, { EZIL_FILES_HOME_ROOT: '/home/neko' }));
-    expect(calls[0]!.roots).toEqual({ workspace: '/workspace', home: '/home/neko' });
+    expect(calls[0]!.roots).toEqual({ workspace: '/workspace', home: '/home/neko', requireHydrated: true });
   });
 
   it('passes a get answer (a chunk and its digest) back unchanged', async () => {

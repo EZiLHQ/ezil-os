@@ -64,7 +64,7 @@ const utf8 = (text: string) => new TextEncoder().encode(text);
  */
 beforeEach(() => {
   base = base || mkdtempSync(join(tmpdir(), 'ezil-files-'));
-  roots = { workspace: join(base, 'workspace'), home: join(base, 'home') };
+  roots = { workspace: join(base, 'workspace'), home: join(base, 'home'), requireHydrated: false };
   for (const dir of [roots.workspace, roots.home]) rmSync(dir, { recursive: true, force: true });
   mkdirSync(roots.workspace, { recursive: true });
   mkdirSync(roots.home, { recursive: true });
@@ -84,6 +84,31 @@ afterAll(() => {
 });
 
 const run = (request: FilesRequest) => runFiles(exec, request, roots);
+
+describe('a workspace store that has not been hydrated', () => {
+  it('🔴 refuses every op until the marker is there, and never answers from the empty mount', async () => {
+    const wanting: FilesRoots = { ...roots, requireHydrated: true };
+    const runWanting = (request: FilesRequest) => runFiles(exec, request, wanting);
+    const listing: FilesRequest = { op: 'list', root: 'workspace', path: '', offset: 0, limit: 10, sort: 'name', direction: 'asc', showHidden: false, filter: '' };
+    const content = utf8('x');
+    // The mount is empty until the restore writes the marker. Serving it would
+    // show a folder that is not really there; writing into it would be lost.
+    expect(await runWanting(listing)).toEqual({ ok: false, error: 'files_workspace_not_ready' });
+    expect(await runWanting({ op: 'put', root: 'workspace', path: 'new.txt', mode: 'create', content: b64(content), sha256: sha(content) }))
+      .toEqual({ ok: false, error: 'files_workspace_not_ready' });
+    expect(existsSync(join(roots.workspace, 'new.txt'))).toBe(false);
+    // `home` is never subject to the workspace's hydration.
+    expect(await runWanting({ ...listing, root: 'home' })).toMatchObject({ ok: true });
+    // The marker is what repo-open waits for, and it is what unblocks Files.
+    writeFileSync(join(roots.workspace, '.ezil-hydrated.json'), '{}');
+    expect(await runWanting(listing)).toMatchObject({ ok: true });
+  });
+
+  it('does not apply it when the root does not need it (a plain mount)', async () => {
+    expect(await run({ op: 'list', root: 'workspace', path: '', offset: 0, limit: 10, sort: 'name', direction: 'asc', showHidden: false, filter: '' }))
+      .toMatchObject({ ok: true });
+  });
+});
 
 describe('list: a real directory, paged, sorted, filtered', () => {
   it('returns names, kinds and sizes; hides dotfiles by default; marks an escaping symlink', async () => {
@@ -199,6 +224,16 @@ describe('put: create then append, each chunk proven by its digest', () => {
     expect(readFileSync(join(roots.workspace, 'made.txt'), 'utf8')).toBe('hello files');
     expect(await run({ op: 'stat', root: 'workspace', path: 'made.txt', sha256: true }))
       .toMatchObject({ ok: true, kind: 'file', size: 11, sha256: sha(utf8('hello files')) });
+  });
+
+  it('keeps its put lock OUT of the roots: a listing gains no entry from it', async () => {
+    const made = utf8('locked');
+    expect(await run({ op: 'put', root: 'workspace', path: 'lock-probe.txt', mode: 'create', content: b64(made), sha256: sha(made) }))
+      .toMatchObject({ ok: true });
+    const listed = await run({ op: 'list', root: 'workspace', path: '', offset: 0, limit: 200, sort: 'name', direction: 'asc', showHidden: true, filter: '' });
+    if (!listed.ok) throw new Error(JSON.stringify(listed));
+    expect(listed.entries.map(entry => entry.name)).toContain('lock-probe.txt');
+    expect(listed.entries.map(entry => entry.name).filter(name => name.includes('lock'))).toEqual(['lock-probe.txt']);
   });
 
   it('refuses a chunk whose digest does not match, and creates nothing', async () => {
@@ -398,7 +433,7 @@ describe('confinement: the helper refuses every escape, whatever the spelling', 
   });
 
   it('answers files_root_unavailable when a configured root is not there, rather than guessing', async () => {
-    const missing: FilesRoots = { workspace: roots.workspace, home: join(base, 'not-mounted') };
+    const missing: FilesRoots = { workspace: roots.workspace, home: join(base, 'not-mounted'), requireHydrated: false };
     expect(await runFiles(exec, { op: 'list', root: 'home', path: '', offset: 0, limit: 10, sort: 'name', direction: 'asc', showHidden: false, filter: '' }, missing))
       .toEqual({ ok: false, error: 'files_root_unavailable' });
   });

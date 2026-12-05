@@ -856,6 +856,7 @@ const PUBLIC_ERROR_CODES = [
   'files_is_a_directory', 'files_no_space', 'files_not_a_directory', 'files_not_a_file', 'files_not_found',
   'files_outside_root', 'files_parent_missing', 'files_permission_denied', 'files_root_unavailable',
   'files_runtime_not_running', 'files_timeout', 'files_too_large', 'files_unsupported_provider',
+  'files_workspace_not_ready',
   'final_checkpoint_failed', 'flag_write_failed', 'focus_app_missing_or_not_a_string', 'focus_disabled',
   'focus_switch_failed', 'focus_unsupported', 'focus_upstream_exception', 'generation_mismatch',
   'gw_bad_mac', 'gw_invalid_request', 'gw_stale', 'head_invalid', 'head_moved', 'head_unreadable',
@@ -5730,7 +5731,11 @@ function filesRoots(env: Env): FilesRoots | null {
   const workspace = root.path;
   const home = env.EZIL_FILES_HOME_ROOT?.trim() || FILES_HOME_ROOT;
   if (!workspace.startsWith('/') || !home.startsWith('/')) return null;
-  return { workspace, home };
+  // The hydration requirement comes WITH the root. An r2-binding workspace is
+  // empty until its `.ezil-hydrated.json` exists, and the restore replaces the
+  // mount: serving the empty folder would show files that are not there, and
+  // writing into it would be lost. repo-open refuses the same way.
+  return { workspace, home, requireHydrated: root.requireHydrated };
 }
 
 /**
