@@ -15,8 +15,8 @@
  *   success   200  { "result": { "data": {superjson} } }
  *   failure        { "error":  { "json": { "message", "code", "data" } } }
  *
- * An input of `undefined` is omitted entirely rather than sent as `null`,
- * because tRPC treats those differently for procedures with no input.
+ * No-input queries omit the input parameter. Mutations always send valid JSON,
+ * including the superjson representation of undefined for no-input procedures.
  */
 import superjson from 'superjson';
 
@@ -26,7 +26,7 @@ interface TrpcSuccess {
     result?: { data?: unknown };
 }
 interface TrpcFailure {
-    error?: { json?: { message?: string; code?: string; data?: { code?: string; httpStatus?: number } } };
+    error?: { json?: { message?: string; code?: number; data?: { code?: string; httpStatus?: number } } };
 }
 
 const joinUrl = (baseUrl: string, path: string): string => {
@@ -63,7 +63,7 @@ export const call = async <T>(
         }
     } else {
         headers['content-type'] = 'application/json';
-        body = input === undefined ? '' : JSON.stringify(superjson.serialize(input));
+        body = JSON.stringify(superjson.serialize(input));
     }
 
     // One timeout that also honours a caller-supplied signal. Without the
@@ -76,6 +76,7 @@ export const call = async <T>(
         : timer.signal;
 
     let res: Response;
+    let text: string;
     try {
         res = await opts.fetchImpl(url.toString(), {
             method: kind === 'query' ? 'GET' : 'POST',
@@ -83,6 +84,7 @@ export const call = async <T>(
             ...(body === undefined ? {} : { body }),
             signal,
         });
+        text = await res.text();
     } catch (cause) {
         const timedOut = timer.signal.aborted;
         throw new EzilError(
@@ -93,7 +95,6 @@ export const call = async <T>(
         clearTimeout(timeout);
     }
 
-    const text = await res.text();
     let parsed: unknown;
     try {
         parsed = text ? JSON.parse(text) : {};
@@ -109,7 +110,7 @@ export const call = async <T>(
     if (failure) {
         throw new EzilError(failure.message ?? `${path} failed`, {
             path,
-            code: failure.code ?? failure.data?.code ?? null,
+            code: failure.data?.code ?? null,
             status: failure.data?.httpStatus ?? res.status,
         });
     }

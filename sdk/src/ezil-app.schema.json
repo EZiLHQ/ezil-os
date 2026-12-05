@@ -1,0 +1,45 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "EZiL OS Linux app manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "version", "publisher", "license", "sourceRepository", "kind", "artifacts", "entry", "open", "installedSize", "access"],
+  "properties": {
+    "id": { "type": "string", "maxLength": 64, "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$", "not": { "enum": ["desktop", "settings", "preview", "code", "app-store", "files", "secure-browser"] } },
+    "name": { "$ref": "#/definitions/label" },
+    "version": { "type": "string", "maxLength": 64, "pattern": "^[0-9]+(?:\\.[0-9]+)+(?:-[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*)?$" },
+    "publisher": { "$ref": "#/definitions/label" },
+    "license": { "$ref": "#/definitions/label" },
+    "sourceRepository": { "$ref": "#/definitions/https" },
+    "kind": { "enum": ["appimage", "tarball", "deb"] },
+    "artifacts": {
+      "type": "object", "additionalProperties": false, "required": ["x86_64"],
+      "properties": {
+        "x86_64": {
+          "type": "object", "additionalProperties": false, "required": ["url", "sha256"],
+          "properties": {
+            "url": { "allOf": [{ "$ref": "#/definitions/https" }, { "not": { "pattern": "/(?:[lL][aA][tT][eE][sS][tT]|main|master|HEAD|refs/heads|branches)(?:[/._-]|$)" } }] },
+            "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+          }
+        }
+      }
+    },
+    "entry": { "description": "Executable path relative to the extracted package root, without arguments.", "type": "string", "maxLength": 256, "pattern": "^[A-Za-z0-9_][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_][A-Za-z0-9._+-]*)*$" },
+    "open": {
+      "oneOf": [
+        { "type": "object", "required": ["mode"], "additionalProperties": false, "properties": { "mode": { "const": "desktop" } } },
+        { "type": "object", "required": ["mode", "port"], "additionalProperties": false, "properties": { "mode": { "const": "preview" }, "port": { "const": 3002 } } }
+      ]
+    },
+    "installedSize": { "type": "integer", "minimum": 1, "maximum": 4294967296, "description": "Upper bound in bytes for extracted regular files." },
+    "access": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" },
+    "fileTypes": {
+      "type": "array", "maxItems": 64, "uniqueItems": true,
+      "items": { "type": "string", "maxLength": 128, "pattern": "^(?:\\.[a-zA-Z0-9][a-zA-Z0-9.+_-]*|[a-z0-9][a-z0-9.+_-]*/[a-z0-9][a-z0-9.+_-]*)$" }
+    }
+  },
+  "definitions": {
+    "https": { "type": "string", "maxLength": 2048, "pattern": "^https://[A-Za-z0-9.-]+/[^\\s?#\\\\]+$" },
+    "label": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[^\\u0000-\\u001f\\u007f]+$" }
+  }
+}

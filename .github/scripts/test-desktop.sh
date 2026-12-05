@@ -3,6 +3,8 @@ set -euo pipefail
 : "${EZIL_VALIDATE_IMAGE:?must test the image built for this source}"
 docker image inspect "$EZIL_VALIDATE_IMAGE" >/dev/null
 bun test --reporter=junit --reporter-outfile=container-junit.xml \
+  worker/src/workspace-checkpoint.container.test.ts \
+  worker/src/store-apps.container.test.ts \
   worker/src/browser-sidecar.container.test.ts \
   worker/src/neko-browser-window.container.test.ts \
   worker/scripts/mobile-keyboard.container.test.ts 2>&1 | tee container-test.log

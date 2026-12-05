@@ -18,16 +18,59 @@ Open actions for the built-in tools. Its catalog is derived from
 `registry.resolve(payload)`, so a hosted launcher that the server withholds
 does not become available through the store. Browsing does not start compute.
 
-Repository installation and a server-managed marketplace are not implemented
-by this UI. Reticle is explicitly a planned integration with no Install or
-Open action. It has a text monogram, not an approved publisher logo. The store
-does not create installations, store grants, or claim that a healthy runtime
-exists. Its implementation is in `shell/ezil/apps/app-store.js` and
-`shell/ezil/apps/app-store.css`.
+The store also loads a reviewed Linux catalog and per-computer installation
+records from the apps API. Installed apps appear in Your apps, the launcher and
+the dock. The provider installs the pinned artifact in the user's computer.
+The built-in windows use the static `APPS` array in
+`shell/ezil/apps/registry.js`. Each has an **`AppDescriptor`** and an
+`open(ctx)` function that builds its DOM window.
 
-The launchable tools remain a static `APPS` array in
-`shell/ezil/apps/registry.js`. An app is an **`AppDescriptor`** plus an
-`open(ctx)` function that builds a real DOM window and returns it.
+## Publish an installable app
+
+Package your Linux x86_64 app as a type-2 AppImage, a self-contained tarball,
+or a self-contained Debian package. Publish the artifact at a versioned HTTPS
+URL. For GitHub, use a release asset with a tag matching the version, optionally
+prefixed with `v`. For your own server, put the exact version in the path or use
+the SHA-256 as a path component. Use a public DNS name and a direct URL without
+credentials or query parameters.
+
+Start with the [Xournal++ manifest in the catalog](../sdk/src/catalog.json).
+Copy the single JSON object into a draft manifest. Set your app's ID, name,
+version, publisher, license, repository, artifact kind and artifact URL. Set
+`entry` to the executable path relative to the extracted root. For an AppImage
+this is normally `AppRun`. For a Debian package, give the path in its data
+archive, for example `usr/bin/notes`. Include dependencies inside the package.
+The installer extracts the data archive without invoking maintainer scripts.
+Keep the entry process in the foreground for the lifetime of its window, so
+Open can focus it and Uninstall can stop it.
+
+Set `open` to `{"mode":"desktop"}` for a graphical app. A web app can serve port
+3002 and set `{"mode":"preview","port":3002}`. Serve a successful HTTP response
+or redirect at `/` for readiness. Stop any other running project or app using
+that port first. In `access`, describe the files,
+network services and other data your software uses. Apps run under a dedicated unprivileged Linux account with access to
+the shared desktop display. The optional `fileTypes` array declares extensions such as
+`.xopp` or MIME types such as `application/pdf`.
+
+From the `sdk/` directory, run the publisher tools on the artifact and a copy
+of its extracted payload. The pack command streams the artifact to compute
+its SHA-256, counts regular file bytes in the extracted directory, and checks
+that the entry is executable. If your draft omits `installedSize`, pack fills
+it in. If supplied, the size is an upper bound in bytes up to 4 GiB.
+
+```sh
+bun install --frozen-lockfile
+bun run --silent ezil-app pack draft.json notes-1.0.0.tar.gz extracted > ezil-app.json
+bun run ezil-app validate ezil-app.json
+```
+
+Host `ezil-app.json` alongside the artifact. Users can paste the manifest URL
+in App Store or follow `/app/app-store?manifest=<URL-encoded-manifest-URL>` and
+confirm installation. The store labels these apps **Unreviewed**. To propose a
+reviewed app, submit the manifest in [the catalog](../sdk/src/catalog.json)
+with the release URL and license. CI checks every entry against the
+[JSON Schema](../sdk/src/ezil-app.schema.json) and runtime validation rules.
+For a new release, publish a new artifact and manifest version.
 
 ## The `AppDescriptor` fields
 
@@ -52,7 +95,7 @@ callback; it does not import the registry back into itself.
 
 Its Chromium acceptance suite, `shell/ezil/apps/app-store-browser-test.mjs`,
 covers dock/launcher reachability, single-window behavior, real Settings
-launching, search/filter recovery, honest Reticle availability, served-app
+launching, search/filter recovery, installation states, served-app
 gating, safe text rendering, and narrow/phone layouts. These fixture checks
 are separate from testing the actual authenticated `/os` page locally.
 

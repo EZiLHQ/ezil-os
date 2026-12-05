@@ -331,6 +331,7 @@ export interface ShellDesktopState {
 }
 
 export interface ShellBootPayload {
+    appsEnabled?: true;
     user: ShellBootUser;
     computer: ShellBootComputer;
     apps: readonly ShellBootApp[];
@@ -414,6 +415,7 @@ export function buildShellBootPayload(input: {
         user: toShellBootUser(input.user),
         computer: toShellBootComputer(input.computer, input.isNew),
         apps: SHELL_APPS,
+        appsEnabled: true,
         desktopState: toShellDesktopState(input.provider, input.shellFeatures),
         ...(features ? { features } : {}),
     };

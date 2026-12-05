@@ -151,7 +151,13 @@ export function payload () {
  */
 let chosenComputer = null;
 export function currentComputer () { return chosenComputer ?? payload()?.computer ?? null; }
-export function setCurrentComputer (computer) { chosenComputer = computer?.id ? computer : null; }
+export function setCurrentComputer (computer) {
+    const previousId = currentComputer()?.id;
+    chosenComputer = computer?.id ? computer : null;
+    if (previousId !== currentComputer()?.id && typeof globalThis.window?.CustomEvent === 'function') {
+        window.dispatchEvent(new window.CustomEvent('ezil:current-computer'));
+    }
+}
 
 /** Where the Route Handlers live. Mirrors `SHELL_API_ROUTES` in boot-payload.ts. */
 export const ENDPOINTS = {

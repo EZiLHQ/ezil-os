@@ -142,7 +142,7 @@ describe('serializeBootPayload — the payload is inlined into a <script>', () =
 });
 
 describe('buildShellBootPayload', () => {
-    it('carries exactly { user, computer, apps, desktopState } and nothing else', () => {
+    it('advertises hosted store support alongside the user, computer, built-ins and desktop state', () => {
         const payload = buildShellBootPayload({
             user: USER,
             computer: computer(),
@@ -150,7 +150,8 @@ describe('buildShellBootPayload', () => {
             provider: { isConfigured: true, hasHmacSecret: true },
         });
 
-        expect(Object.keys(payload).sort()).toEqual(['apps', 'computer', 'desktopState', 'user']);
+        expect(payload.appsEnabled).toBe(true);
+        expect(Object.keys(payload).sort()).toEqual(['apps', 'appsEnabled', 'computer', 'desktopState', 'user']);
     });
 
     it('crosses dates as ISO strings — the shell is jQuery, there is no superjson', () => {

@@ -1,4 +1,5 @@
 export * from './auth-users';
+export * from './app-installations';
 export * from './billing';
 export * from './computers';
 export * from './os-access';

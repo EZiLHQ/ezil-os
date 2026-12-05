@@ -69,8 +69,8 @@ export type FlushManifest = Record<string, { size: number; modifiedAt: string }>
 export interface FlushOutcome {
   /** Set by the Worker when this flush's FINAL system-layer checkpoint is retryable-unsaved (busy / failed). */
   systemCheckpointFailed?: boolean;
-  /** Set by the Worker when a FINAL system checkpoint saved nothing: busy | failed | stale | not_restored. */
-  systemFinalReason?: 'busy' | 'failed' | 'stale' | 'not_restored';
+  /** Set by the Worker when a FINAL system checkpoint saved nothing: busy | failed | stale | not_restored | too_large. */
+  systemFinalReason?: 'busy' | 'failed' | 'stale' | 'not_restored' | 'too_large';
   ok: boolean;
   uploaded: string[];
   skippedUnchanged: number;

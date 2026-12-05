@@ -15,7 +15,7 @@
 export const ALIASES = Object.freeze({ browser: 'desktop' });
 export const SECTIONS = new Set(['account', 'usage', 'billing', 'computers', 'system', 'appearance', 'about', 'troubleshoot']);
 // Every key this parser reads. A repeated one makes the whole link ambiguous.
-const KEYS = ['app', 'settings', 'tab', 'project', 'repo', 'path', 'folder'];
+const KEYS = ['app', 'settings', 'tab', 'project', 'repo', 'path', 'folder', 'manifest'];
 /** What a relative `folder` is relative to: the workspace root of every computer (Cloudflare mount, AWS). */
 export const FOLDER_ROOT = '/workspace';
 const FOLDER_MAX_BYTES = 2048;
@@ -230,8 +230,19 @@ export function parseAppLink (location, apps) {
         if ( id === 'settings' && section === null ) section = params.get('tab');
     }
     if ( ! id || ! apps.some(app => app.id === id) ) return null;
+    // Link navigation only prefills the store form. Fetching the manifest and
+    // installing always require an explicit click in the signed-in shell.
+    const manifest = params.get('manifest');
+    let manifestUrl;
+    if (id === 'app-store' && manifest && manifest.length <= 2048) {
+        try {
+            const url = new URL(manifest);
+            if (url.protocol === 'https:' && !url.username && !url.password) manifestUrl = url.href;
+        } catch { /* Open the store without a malformed URL. */ }
+    }
     return {
         id,
+        ...(manifestUrl ? { manifestUrl } : {}),
         ...(id === 'settings' && SECTIONS.has(section) ? { initialTab: section } : {}),
         ...(id === 'code' ? parseCode(params, search) : {}),
     };

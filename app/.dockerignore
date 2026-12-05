@@ -10,6 +10,12 @@
 !app/src/**
 !app/public/
 !app/public/**
+!sdk/
+!sdk/src/
+!sdk/src/app-manifest.ts
+!sdk/src/catalog.ts
+!sdk/src/catalog.json
+!sdk/src/ezil-app.schema.json
 !native/
 !native/src/
 !native/src/contract.ts

@@ -1,7 +1,7 @@
 # `@ezil-os/sdk`
 
 A typed client for the EZiL-OS computer API: list, create and delete a user's
-computers, and mint URLs for their desktop, their dev server and their editor.
+computers, manage installed apps, and mint URLs for their desktop, their dev server and their editor.
 
 It is a thin, honest wrapper over the same tRPC endpoint the product's own web
 app calls. It adds no capability the API does not already grant, and it is not
@@ -10,7 +10,7 @@ by anything here.
 
 ## Install
 
-Not published to npm yet. Depend on it from within this repository:
+The SDK stays private for v1. Use the repository checkout and Bun:
 
 ```bash
 cd sdk && bun install
@@ -63,6 +63,10 @@ const { url } = await ezil.desktop.open(computer.id);
 | `computers.rename(id, name)` | |
 | `computers.systemInfo(id)` | Where the computer is recorded to run (`cloudflare`, `aws-ec2`, `unassigned` or `unknown`) and the configured size of that machine. Read only; never assigns a provider. `usage` is `null`: nothing is measured yet. |
 | `computers.delete(id)` | Soft-deletes and terminates the container. The row survives. |
+| `apps.catalog()` | Reviewed Linux app manifests. |
+| `apps.install(id, appIdOrManifestUrl)` | Install a catalog app by ID or an unreviewed app from its HTTPS manifest URL. |
+| `apps.status(id)` | Server-side install records for this computer, including state and the last error. |
+| `apps.uninstall(id, appId)` | Remove an app and its payload reference from a computer. |
 | `desktop.status(id)` | Cheap poll. Boots nothing. |
 | `desktop.open(id)` | Starts or attaches the desktop and mints its URL. **Cold boot ~22s.** |
 | `desktop.appPreviewUrl(id)` | URL for the dev server running inside the container. |
@@ -70,6 +74,11 @@ const { url } = await ezil.desktop.open(computer.id);
 | `desktop.restart(id)` | Re-runs the boot script in the *same* container. |
 | `desktop.terminate(id)` | Destroys the container. Workspace is persisted to R2 first. |
 | `isConfigured()` | Whether this deployment has a desktop provider wired up at all. |
+
+Installation and removal require a running Cloudflare computer. Call
+`await ezil.desktop.open(computerId)` first if it needs to start. The browser
+shell starts the computer for the user. The apps API reports
+`apps_unsupported_provider` for AWS computers in v1.
 
 ## Three things that will bite you
 
@@ -112,6 +121,13 @@ package stands alone. `src/surface.test.ts` is the other half of that trade: it
 reads the real routers in `app/src/server/api/routers/` and fails if this client
 calls a procedure the server doesn't have, or if the server grows one nobody
 decided about. Run `bun test` to check it.
+
+CI also drives the SDK against the local Next.js and Supabase deployment with two
+real accounts. With `bun run dev:setup` complete and the local web app running, run
+`bun --env-file=../app/.env.local integration/local-deployment.ts` from `sdk/`.
+
+For artifact formats, packaging commands and the manifest schema, see
+[Publish an installable app](../docs/CONTRIBUTING-APPS.md#publish-an-installable-app).
 
 ## License
 

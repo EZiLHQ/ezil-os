@@ -1,0 +1,20 @@
+[
+  {
+    "id": "xournalpp",
+    "name": "Xournal++",
+    "version": "1.2.7",
+    "publisher": "Xournal++ Team",
+    "license": "GPL-2.0-or-later",
+    "sourceRepository": "https://github.com/xournalpp/xournalpp",
+    "kind": "appimage",
+    "artifacts": { "x86_64": {
+      "url": "https://github.com/xournalpp/xournalpp/releases/download/v1.2.7/xournalpp-1.2.7-x86_64.AppImage",
+      "sha256": "aac0096b849a6d6b06627ecaacd0e3af6c65843741201079887117bd5930b9e0"
+    } },
+    "entry": "AppRun",
+    "open": { "mode": "desktop" },
+    "installedSize": 140115803,
+    "access": "Opens and saves handwritten notes and PDF annotations on your computer. Runs under a dedicated Linux account with access to the shared desktop display and network.",
+    "fileTypes": [".xopp", ".xoj", "application/pdf"]
+  }
+]

@@ -68,6 +68,7 @@ export function appUrl (id, params = {}) {
 export function linkParams (link) {
     if ( ! link ) return {};
     if ( link.id === 'settings' ) return link.initialTab ? { tab: link.initialTab } : {};
+    if ( link.id === 'app-store' && link.manifestUrl ) return { manifest: link.manifestUrl };
     if ( link.id !== 'code' ) return {};
     // A repository address (founder 547ed35a) is written back as `repo` alone, so history, reload and relaunch keep it.
     const project = link.project?.repoUrl ? { repo: link.project.repoUrl }
@@ -193,6 +194,7 @@ export function routeLaunchContext (link, { hasWindow = false, recordedView } = 
     return {
         ...(link.initialTab ? { initialTab: link.initialTab } : {}),
         ...(link.project ? { project: link.project } : {}),
+        ...(link.manifestUrl ? { manifestUrl: link.manifestUrl } : {}),
         ...(typeof link.folder === 'string' ? { folder: link.folder } : {}),
         ...(link.folderRejected ? { folderRejected: link.folderRejected } : {}),
         ...(view ? { view } : {}),

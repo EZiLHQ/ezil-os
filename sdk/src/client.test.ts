@@ -28,7 +28,7 @@ const stub = (reply: { status?: number; body: unknown }) => {
 
 const ok = (data: unknown) => ({ result: { data: superjson.serialize(data) } });
 const fail = (code: string, message: string, httpStatus: number) => ({
-    error: { json: { message, code, data: { code, httpStatus } } },
+    error: { json: { message, code: -32000, data: { code, httpStatus } } },
 });
 
 const client = (fetchImpl: typeof globalThis.fetch, token: unknown = 'tok') =>
@@ -154,6 +154,20 @@ describe('createEzilClient', () => {
         expect(e.path).toBe('computer.list');
         expect(e.isUnauthorized).toBe(true);
         expect(e.isNotFound).toBe(false);
+    });
+
+    it('applies the timeout while an install response is still streaming', async () => {
+        const fetchImpl = (async (_url: string, init: RequestInit) => {
+            const stream = new ReadableStream({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode('{'));
+                    init.signal!.addEventListener('abort', () => controller.error(init.signal!.reason), { once: true });
+                },
+            });
+            return new Response(stream);
+        }) as unknown as typeof globalThis.fetch;
+        const c = createEzilClient({ baseUrl: 'https://example.test', token: 'token', timeoutMs: 20, fetch: fetchImpl });
+        await expect(c.apps.install('c1', 'notes')).rejects.toThrow('apps.install timed out');
     });
 
     it('flags a missing or someone-else\'s computer as not-found', async () => {

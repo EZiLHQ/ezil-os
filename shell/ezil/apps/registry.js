@@ -61,6 +61,7 @@
 import { openDesktopWindow } from './desktop-window.js';
 import { openPreviewWindow } from './preview.js';
 import { openCodeWindow } from './code.js';
+import { appRequest } from './installed.js';
 import { openAppStoreWindow } from './app-store.js';
 import { openSecureBrowser } from './native.js';
 import { isNative } from '../native-runtime.js';
@@ -376,7 +377,9 @@ export const APPS = [
             // The store window outlives a Settings Switch (it is not a sandbox
             // window), so resolve the computer at click time, not open time
             // (`launchContext`, below).
+            currentComputer: () => launchContext(ctx).computer,
             launchApp: id => launch(id, gestureContext(launchContext(ctx))),
+            launchInstalled: appId => launchInstalled(appId, launchContext(ctx)),
         }),
     },
     {
@@ -491,6 +494,16 @@ function gestureContext (ctx = {}) {
  */
 export function launchContext (ctx) {
     return isNative(ctx) ? ctx : { ...ctx, computer: session.currentComputer() ?? ctx.computer };
+}
+
+/** Launch the pinned entry on the computer, then display its declared surface. */
+export async function launchInstalled (appId, ctx) {
+    const computerId = ctx.computer.id;
+    const open = await appRequest('open', { computerId, appId });
+    if (launchContext(ctx).computer?.id !== computerId) return null;
+    const surface = open.mode === 'preview' ? 'preview' : 'desktop';
+    if (!resolve(ctx.payload).some(app => app.id === surface)) throw new Error('This computer cannot display the app.');
+    return launch(surface, { ...gestureContext(ctx), installedAppId: appId });
 }
 
 export function getApp (id) {
@@ -905,4 +918,4 @@ async function launchOnce (id, ctx = {}) {
     }
 }
 
-export default { APPS, getApp, resolve, launch, launchContext, settingsDrawerAction };
+export default { APPS, getApp, resolve, launch, launchInstalled, launchContext, settingsDrawerAction };

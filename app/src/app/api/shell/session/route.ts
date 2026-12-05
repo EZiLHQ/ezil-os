@@ -65,6 +65,7 @@ async function handleGET(req: Request) {
             user: toShellBootUser(ctx.user),
             computer: lowest ? toShellBootComputer(lowest, false) : null,
             apps: SHELL_APPS,
+            appsEnabled: true,
             desktopState: toShellDesktopState(provider, shellFeaturesFor(ctx.user.email, env)),
         };
 

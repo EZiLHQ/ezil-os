@@ -145,6 +145,11 @@
       "path": "app/drizzle/0043_compute_presence.sql",
       "sha256": "aa3ef7050425f79a4a134107f8ed1bcf29f90fde419e354668ff14a35088cb67",
       "kind": "snapshot"
+    },
+    {
+      "path": "app/drizzle/0044_app_installations.sql",
+      "sha256": "20c838588870612c165da644a912a76dff7dc11ecd440ebc9965599d4a405479",
+      "kind": "snapshot"
     }
   ],
   "initialCatalog": {

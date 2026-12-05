@@ -1,0 +1,472 @@
+#!/usr/bin/python3 -I
+"""Materialize a pinned store payload and launch it in the computer's X session."""
+import base64
+import fcntl
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+ROOT = Path('/opt/ezil-apps')
+DESKTOP = Path('/usr/local/share/applications')
+APPS_HOME = Path('/home/ezil-apps')
+MAX_BYTES = 4 * 1024 ** 3
+ID = re.compile(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*')
+VERSION = re.compile(r'[0-9]+(?:\.[0-9]+)+(?:-[a-zA-Z0-9]+(?:[.-][a-zA-Z0-9]+)*)?')
+ENTRY = re.compile(r'[a-zA-Z0-9_][a-zA-Z0-9._+-]*(?:/[a-zA-Z0-9_][a-zA-Z0-9._+-]*)*')
+CLEAN_ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+MAX_ENTRIES = 100000
+
+
+class Refusal(Exception):
+    pass
+
+
+def checked(condition, error='apps_invalid_artifact'):
+    if not condition:
+        raise Refusal(error)
+
+
+def checked_manifest(m):
+    checked(ID.fullmatch(m['id']) and len(m['id']) <= 64 and VERSION.fullmatch(m['version']))
+    checked(ENTRY.fullmatch(m['entry']) and re.fullmatch(r'[a-f0-9]{64}', m['artifacts']['x86_64']['sha256']))
+    checked(m['kind'] in ('appimage', 'tarball', 'deb') and 0 < m['installedSize'] <= MAX_BYTES)
+    checked(m['name'] and all(ord(c) >= 32 and c != '\x7f' for c in m['name']))
+    checked(m['open'] in ({'mode': 'desktop'}, {'mode': 'preview', 'port': 3002}))
+    return m
+
+
+def unprivileged_account(name):
+    account = pwd.getpwnam(name)
+    checked(account.pw_uid != 0 and account.pw_gid != 0)
+    return account
+
+
+def as_user(name):
+    account = unprivileged_account(name)
+    return dict(user=account.pw_uid, group=account.pw_gid, extra_groups=[], env=CLEAN_ENV)
+
+
+def unpack_tar(stream, dest, limit):
+    total = 0
+    with tarfile.open(fileobj=stream, mode='r|*') as archive:
+        for index, member in enumerate(archive):
+            path = Path(member.name)
+            checked(index < MAX_ENTRIES and not path.is_absolute() and '..' not in path.parts)
+            if not path.parts:
+                checked(member.isdir())
+                continue
+            out = dest / path
+            # No archive entry may write through a symlink, even a link to another file in the payload.
+            checked(out.parent.resolve() == out.parent and not out.is_symlink())
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if member.isdir():
+                out.mkdir(exist_ok=True)
+            elif member.isreg():
+                total += member.size
+                checked(total <= limit, 'apps_too_large')
+                with out.open('xb') as target:
+                    shutil.copyfileobj(archive.extractfile(member), target)
+                out.chmod(0o755 if member.mode & 0o111 else 0o644)
+            elif member.issym():
+                checked(not os.path.isabs(member.linkname) and (out.parent / member.linkname).resolve().is_relative_to(dest))
+                out.symlink_to(member.linkname)
+            elif member.islnk():
+                target = (dest / member.linkname).resolve()
+                checked(target.is_relative_to(dest) and target.is_file())
+                os.link(target, out)
+            else:
+                raise Refusal('apps_invalid_artifact')
+
+
+def unpack(image, dest, m):
+    if m['kind'] == 'tarball':
+        with image.open('rb') as stream:
+            unpack_tar(stream, dest, m['installedSize'])
+    elif m['kind'] == 'deb':
+        # Relocatable packages only. Extract the data archive without running
+        # maintainer scripts, triggers or apt as root or touching the dpkg db.
+        arch = subprocess.check_output(['dpkg-deb', '-f', image, 'Architecture']).strip()
+        checked(arch in (b'amd64', b'all'))
+        with subprocess.Popen(['dpkg-deb', '--fsys-tarfile', image], stdout=subprocess.PIPE) as ar:
+            try:
+                unpack_tar(ar.stdout, dest, m['installedSize'])
+                ar.stdout.read(1024 * 1024)
+            finally:
+                ar.stdout.close()
+            checked(ar.wait() == 0)
+    else:
+        # Type 2 x86_64 AppImage. Read its embedded SquashFS, never execute
+        # the publisher's ELF runtime (including for --appimage-extract).
+        with image.open('rb') as f:
+            header = f.read(64)
+            checked(header[:6] == b'\x7fELF\x02\x01' and header[8:11] == b'AI\x02')
+            checked(struct.unpack_from('<H', header, 18)[0] == 62)
+            # 🔴 THE PAYLOAD OFFSET IS the end of the SECTION-header table:
+            # `e_shoff` (ELF64 offset 40) plus `e_shentsize * e_shnum`
+            # (offsets 58/60). A Type 2 image is runtime + SquashFS
+            # concatenated at the runtime's byte length, and for the runtimes
+            # AppImageKit ships the table is the last thing in the file, so
+            # this IS that length. MEASURED, not assumed, on the pinned
+            # artifact (`sdk/src/catalog.json`, Xournal++ 1.2.7):
+            # `e_shoff = 942712`, `e_shentsize = 64`, `e_shnum = 30`, so
+            # 944632 — and offset 944632 holds a valid SquashFS 4.0 superblock
+            # (`hsqs`, 976 inodes, 128 KiB blocks).
+            #
+            # 🔴 DO NOT replace this with a scan for the `hsqs` magic. That
+            # artifact also contains the bytes `hsqs` at offset 194134, inside
+            # the runtime's own data — a magic scan finds THAT first and
+            # extracts garbage. Reading the header is the only form that picks
+            # the real payload.
+            #
+            # The read below is the check that this reasoning still holds: a
+            # runtime that ever moves the payload (`e_shnum == 0`, a stripped
+            # table, or padding after the table) lands on bytes that are not
+            # `hsqs` and is refused as `apps_invalid_artifact` rather than
+            # half-extracted.
+            stride, count = struct.unpack_from('<HH', header, 58)
+            offset = struct.unpack_from('<Q', header, 40)[0] + stride * count
+            f.seek(offset)
+            magic, inodes = struct.unpack('<4sI', f.read(8))
+            checked(magic == b'hsqs' and inodes <= MAX_ENTRIES)
+        options = ['unsquashfs', '-offset', str(offset)]
+        # Check before writing disk blocks. Hard links can appear more than
+        # once in this listing; validate the declared footprint after extraction.
+        with subprocess.Popen([*options, '-lln', image], stdout=subprocess.PIPE) as listing:
+            total = 0
+            try:
+                for line in listing.stdout:
+                    if line.startswith(b'-'):
+                        total += int(line.split(maxsplit=3)[2])
+                        checked(total <= MAX_BYTES, 'apps_too_large')
+            finally:
+                listing.stdout.close()
+            checked(listing.wait() == 0)
+        subprocess.run([*options, '-force', '-no-progress', '-no-xattrs', '-processors', '2',
+                        '-d', dest, image], stdout=subprocess.DEVNULL, check=True)
+
+
+def verify_tree(root, manifest):
+    seen, total = set(), 0
+    for directory, dirs, files in os.walk(root):
+        for child in dirs + files:
+            p = Path(directory, child)
+            s = p.lstat()
+            if stat.S_ISLNK(s.st_mode):
+                checked(not p.readlink().is_absolute() and p.resolve().is_relative_to(root))
+                continue
+            checked(stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode))
+            if stat.S_ISREG(s.st_mode) and s.st_ino not in seen:
+                total += s.st_size
+                seen.add(s.st_ino)
+                checked(total <= manifest['installedSize'], 'apps_too_large')
+            # Freeze the installed tree after extraction, remove all special
+            # permission bits, and make its contents readable by the GUI user.
+            os.chown(p, 0, 0)
+            p.chmod(0o755 if stat.S_ISDIR(s.st_mode) or s.st_mode & 0o111 else 0o644)
+    entry = root / manifest['entry']
+    checked(entry.is_file() and os.access(entry, os.X_OK), 'apps_entry_missing')
+    with entry.open('rb') as executable:
+        header = executable.read(64)
+    checked(header.startswith(b'#!') or (header[:6] == b'\x7fELF\x02\x01'
+            and len(header) == 64 and struct.unpack_from('<H', header, 18)[0] == 62))
+    os.chown(root, 0, 0)
+    root.chmod(0o755)
+
+
+def write_atomic(path, content):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        f.write(content)
+        os.fchmod(f.fileno(), 0o644)
+    os.replace(f.name, path)
+
+
+def record(app_id):
+    try:
+        return checked_manifest(json.loads((ROOT / app_id / 'manifest.json').read_text()))
+    except FileNotFoundError:
+        return None
+
+
+def desktop_path(app_id):
+    return DESKTOP / ('ezil-store-' + app_id + '.desktop')
+
+
+def installed(m):
+    return record(m['id']) == m and (ROOT / m['id'] / m['version'] / m['entry']).is_file() and desktop_path(m['id']).is_file()
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def install(data):
+    m = checked_manifest(data['manifest'])
+    if installed(m):
+        return
+    old = record(m['id'])
+    checked(not old or old == m, 'apps_version_conflict')
+    parent = ROOT / m['id']
+    parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.install-', dir=parent) as work:
+        stage = Path(work)
+        stage.chmod(0o711)
+        image = stage / 'artifact'
+        digest = hashlib.sha256()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        checked(data['url'].startswith('https://'), 'apps_download_failed')
+        request = urllib.request.Request(data['url'], headers={'x-ezil-auth': data['token']})
+        try:
+            with opener.open(request, timeout=60) as source, image.open('xb') as output:
+                while block := source.read(1024 * 1024):
+                    checked(output.tell() + len(block) <= MAX_BYTES, 'apps_too_large')
+                    digest.update(block)
+                    output.write(block)
+        except OSError:
+            raise Refusal('apps_download_failed')
+        checked(digest.hexdigest() == m['artifacts']['x86_64']['sha256'], 'apps_checksum_mismatch')
+        image.chmod(0o444)
+        tree = stage / 'tree'
+        tree.mkdir()
+        extract_user = unprivileged_account('nobody')
+        os.chown(tree, extract_user.pw_uid, extract_user.pw_gid)
+        result = subprocess.run([sys.executable, '-I', __file__, 'unpack', image, tree],
+                                input=json.dumps(m), text=True, stdout=subprocess.PIPE,
+                                **as_user('nobody'))
+        if result.returncode:
+            raise Refusal('apps_too_large' if result.stdout.strip() == 'apps_too_large' else 'apps_invalid_artifact')
+        verify_tree(tree, m)
+        dest = parent / m['version']
+        if dest.exists():
+            shutil.rmtree(dest)
+        tree.rename(dest)
+        write_atomic(parent / 'manifest.json', json.dumps(m))
+        DESKTOP.mkdir(parents=True, exist_ok=True)
+        write_atomic(desktop_path(m['id']), '[Desktop Entry]\nType=Application\nName=' +
+                     m['name'].replace('\\', '\\\\') + '\nExec=/usr/local/bin/ezil-app-install launch ' + m['id'] + '\nTerminal=false\n')
+
+
+def pidfile(app_id):
+    return Path('/run', 'ezil-store-' + app_id + '.pid')
+
+
+def start_time(pid):
+    # comm can contain spaces and parentheses; starttime is field 22.
+    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    return None if fields[0] == 'Z' else fields[19]
+
+
+def running(app_id):
+    try:
+        pid, started = pidfile(app_id).read_text().split()
+        if start_time(int(pid)) == started and os.getpgid(int(pid)) == int(pid):
+            return int(pid)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+DEV_MODE = Path('/tmp/devserver.mode')
+DEV_PHASE = Path('/tmp/devserver.phase')
+DEV_PID = Path('/tmp/devserver.pid')
+PLACEHOLDER = '/tmp/ezil-devserver-placeholder'
+PREVIEW_OWNER = Path('/run/ezil-store-preview')
+
+
+def read_value(file):
+    try:
+        return file.read_text().strip()
+    except FileNotFoundError:
+        return ''
+
+
+def port_free():
+    with socket.socket() as probe:
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(('0.0.0.0', 3002))
+            return True
+        except OSError:
+            return False
+
+
+def reserve_preview(app_id):
+    if read_value(DEV_MODE) == 'placeholder' and not port_free():
+        # A stale PID alone is never sufficient to stop a process. Check the
+        # actual executable and complete command under a pidfd (prevents reuse).
+        fd = None
+        try:
+            pid = int(read_value(DEV_PID))
+            checked(pid > 1, 'apps_preview_port_in_use')
+            fd = os.pidfd_open(pid)
+            proc = Path('/proc', str(pid))
+            argv = (proc / 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+            args = [os.fsdecode(x) for x in argv[1:]]
+            checked((proc / 'exe').resolve() == Path('/usr/bin/python3').resolve()
+                    and args in (['-m', 'http.server', '3002', '--directory', PLACEHOLDER],
+                                 ['-I', '-m', 'http.server', '3002', '--directory', PLACEHOLDER]),
+                    'apps_preview_port_in_use')
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except (OSError, ValueError):
+            raise Refusal('apps_preview_port_in_use')
+        finally:
+            if fd is not None:
+                os.close(fd)
+        for _ in range(40):
+            if port_free():
+                break
+            time.sleep(0.05)
+    checked(port_free(), 'apps_preview_port_in_use')
+    # Never race a project mid-install or mid-start that has not bound yet.
+    checked(read_value(DEV_PHASE).split(' ')[0] not in ('installing_deps', 'starting'),
+            'apps_preview_port_in_use')
+    write_atomic(PREVIEW_OWNER, app_id)
+
+
+def release_preview(app_id):
+    if read_value(PREVIEW_OWNER) != app_id:
+        return
+    PREVIEW_OWNER.unlink(missing_ok=True)
+    if read_value(DEV_MODE) not in ('placeholder', 'store-app'):
+        return
+    if not port_free():
+        return
+    # The existing polling/restart path restores the right project or placeholder
+    # when Preview is next viewed. The next launch must not trust a stale PID.
+    DEV_PID.unlink(missing_ok=True)
+    write_atomic(DEV_MODE, 'store-app')
+    write_atomic(DEV_PHASE, 'crashed 0')
+
+
+def wait_preview(process):
+    for _ in range(50):
+        if process.poll() is not None:
+            break
+        conn = http.client.HTTPConnection('127.0.0.1', 3002, timeout=0.5)
+        try:
+            conn.request('GET', '/')
+            if 200 <= conn.getresponse().status < 400:
+                return
+        except (OSError, http.client.HTTPException):
+            pass
+        finally:
+            conn.close()
+        time.sleep(0.1)
+    raise Refusal('apps_launch_failed')
+
+
+def open_app(app_id):
+    m = record(app_id)
+    checked(m and installed(m), 'apps_not_installed')
+    pid = running(app_id)
+    preview = m['open']['mode'] == 'preview'
+    if pid:
+        if not preview and shutil.which('xdotool'):
+            subprocess.run(['xdotool', 'search', '--onlyvisible', '--pid', str(pid), 'windowactivate'],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           env={**CLEAN_ENV, 'DISPLAY': ':99'})
+        return
+    tree = ROOT / app_id / m['version']
+    account = unprivileged_account('ezil-app')
+    app_home = APPS_HOME / app_id
+    checked(not APPS_HOME.is_symlink() and not app_home.is_symlink())
+    app_home.mkdir(parents=True, exist_ok=True)
+    os.chown(app_home, account.pw_uid, account.pw_gid)
+    app_home.chmod(0o700)
+    env = {**CLEAN_ENV, 'HOME': str(app_home), 'DISPLAY': ':99', 'USER': account.pw_name,
+           'APPDIR': str(tree), 'XDG_RUNTIME_DIR': str(app_home / '.run')}
+    if m['kind'] == 'appimage':
+        # Bundled GTK input modules may require distro resources outside the image.
+        env['GTK_IM_MODULE'] = 'gtk-im-context-simple'
+    if preview:
+        env['PORT'] = '3002'
+    runtime = app_home / '.run'
+    # The app owns its home. Create the runtime directory after dropping
+    # privileges, never chown/chmod a user-selected path through a symlink.
+    subprocess.run(['mkdir', '-p', '-m', '700', runtime], check=True, **as_user('ezil-app'))
+    if preview:
+        reserve_preview(app_id)
+    process = None
+    try:
+        process = subprocess.Popen(['setpriv', '--no-new-privs', str(tree / m['entry'])],
+                                   cwd=tree, env=env, user=account.pw_uid, group=account.pw_gid,
+                                   extra_groups=[], start_new_session=True, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        started = start_time(process.pid)
+        if preview:
+            wait_preview(process)
+            write_atomic(DEV_PID, str(process.pid))
+            write_atomic(DEV_MODE, 'store-app')
+            write_atomic(DEV_PHASE, f'running {int(time.time())}')
+        else:
+            time.sleep(0.3)
+            checked(process.poll() is None, 'apps_launch_failed')
+        if process.returncode is None:
+            write_atomic(pidfile(app_id), f'{process.pid} {started}')
+    except Exception:
+        if process and process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        if preview:
+            release_preview(app_id)
+        raise
+
+
+def main():
+    verb = sys.argv[1]
+    if verb == 'unpack':
+        checked(os.getuid() != 0)
+        unpack(Path(sys.argv[2]), Path(sys.argv[3]), checked_manifest(json.load(sys.stdin)))
+        return
+    data = {'appId': sys.argv[2]} if verb == 'launch' else json.loads(base64.b64decode(os.environ.pop('EZIL_APP_INPUT'), validate=True))
+    app_id = data.get('appId', data.get('manifest', {}).get('id', ''))
+    checked(ID.fullmatch(app_id) and len(app_id) <= 64)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    with open('/run/ezil-apps.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if verb == 'check':
+            print('installed' if installed(checked_manifest(data['manifest'])) else 'absent')
+        elif verb == 'install':
+            install(data)
+        elif verb in ('launch', 'open'):
+            open_app(app_id)
+        elif verb == 'uninstall':
+            pid = running(app_id)
+            if pid:
+                try:
+                    os.killpg(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            release_preview(app_id)
+            pidfile(app_id).unlink(missing_ok=True)
+            desktop_path(app_id).unlink(missing_ok=True)
+            if (ROOT / app_id).exists():
+                shutil.rmtree(ROOT / app_id)
+        else:
+            raise Refusal('apps_invalid_artifact')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Refusal as error:
+        print(error)
+        sys.exit(1)
+    except Exception:
+        print('apps_invalid_artifact')
+        sys.exit(1)

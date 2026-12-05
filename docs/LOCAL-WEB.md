@@ -46,7 +46,8 @@ owner-only permissions; `app/.local-web/` and Supabase temporary files are ignor
 2. Checks CLI status for the exact local API/database destinations and verifies
    the database container's project label. Captures CLI output without printing
    its keys. Privileged Auth requests cannot follow redirects.
-3. Applies `0000_massive_mole_man.sql`, `0001_telemetry.sql`, and `0002_os_access.sql`
+3. Applies `0000_massive_mole_man.sql`, `0001_telemetry.sql`, `0002_os_access.sql`, and
+   `0044_app_installations.sql`
    in one transaction with an advisory lock. A private `ezil_local_dev.migrations`
    ledger records filenames and hashes. Repeat runs apply zero migrations;
    changed or unknown history fails instead of guessing or resetting data.

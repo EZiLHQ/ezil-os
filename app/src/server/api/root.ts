@@ -1,9 +1,11 @@
+import { appsRouter } from './routers/apps';
 import { billingRouter } from './routers/billing';
 import { cloudflareGuacamoleRouter } from './routers/cloudflare-guacamole';
 import { computerRouter } from './routers/computer';
 import { createCallerFactory, createTRPCRouter } from './trpc';
 
 export const appRouter = createTRPCRouter({
+    apps: appsRouter,
     billing: billingRouter,
     computer: computerRouter,
     cloudflareGuacamole: cloudflareGuacamoleRouter,

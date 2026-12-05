@@ -93,7 +93,7 @@ export async function localAccounts(file: string): Promise<LocalAccounts> {
     return accounts;
 }
 
-export const MIGRATIONS = ['0000_massive_mole_man.sql', '0001_telemetry.sql', '0002_os_access.sql'] as const;
+export const MIGRATIONS = ['0000_massive_mole_man.sql', '0001_telemetry.sql', '0002_os_access.sql', '0044_app_installations.sql'] as const;
 export type Migration = { name: string; hash: string; sql: string };
 
 export async function loadMigrations(directory: string): Promise<Migration[]> {

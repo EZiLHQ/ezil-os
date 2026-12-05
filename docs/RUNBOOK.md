@@ -64,6 +64,32 @@ leaves the release unpublished. After the signed Apple Silicon installer arrives
 digest and publishes the draft with the verified identities. `deploy.yml` and
 `deploy-app.yml` remain dispatch-only fallbacks directing operators to this flow.
 
+### Rolling out installable desktop apps
+
+Apply `app/drizzle/0044_app_installations.sql` to the target database through
+its reviewed migration process. The hosted production manifest inventories
+this file as a snapshot, so the deployment does not apply it automatically.
+Roll out the desktop image containing `/usr/local/bin/ezil-app-install` and
+the Worker with its workspace R2 binding before enabling the new web build.
+An existing container takes the new image when it is replaced.
+
+The staging install check uses a dedicated account and computer. Set
+`EZIL_E2E_APP`, `EZIL_E2E_EMAIL`, `EZIL_E2E_PASSWORD`,
+`EZIL_E2E_COMPUTER_ID`, `EZIL_E2E_APP_STORE_INSTALL=1` and
+`EZIL_E2E_APP_STORE_ISOLATED_ACCOUNT=1`, then run
+`node e2e/prod-app-store.mjs`. The check installs Xournal++, signs in again,
+opens it and verifies removal. A preexisting Xournal++ installation is preserved.
+
+**Installs are Cloudflare-only.** `apps.install` refuses an AWS computer with
+`apps_unsupported_provider` (`app/src/server/apps/worker.ts`), while
+`apps.status` still answers — so a reader that only tries the install learns the
+refusal too late. The store therefore asks `computer.systemInfo` first
+(`shell/ezil/apps/app-store.js`), disables Install on a computer whose recorded
+provider is refused, and offers the user their other computers instead. The
+server-side check stays the authority; the client never substitutes its own
+guess for it. If a new provider joins, add it to that file's
+`REFUSED_PROVIDERS` only if the server refuses it too.
+
 ## What is live (as of 2026-10-01)
 
 > **2026-10-18:** production moved to `https://os.ezil.work`, which is the

@@ -113,6 +113,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       tomcat9 \
       default-jre-headless \
       python3 \
+      squashfs-tools \
       wget \
       curl \
       unzip \
@@ -134,6 +135,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && test -x /usr/sbin/guacd \
   && fc-cache -f \
   && rm -rf /var/lib/apt/lists/*
+
+# The fixed store installer extracts packages without running maintainer scripts.
+# Launches receive a dedicated non-login desktop account.
+COPY scripts/ezil-app-install /usr/local/bin/ezil-app-install
+RUN chmod 0755 /usr/local/bin/ezil-app-install \
+  && useradd --system --user-group --no-create-home --shell /usr/sbin/nologin ezil-app
 
 # Apache Guacamole HTML5 client web application (version-matched to guacd).
 # Exploded at build time into webapps/guacamole/ so Tomcat serves /guacamole/
