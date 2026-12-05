@@ -130,7 +130,10 @@ test('the app\'s browser tools reach Code\'s own session service on the observe 
             { binding, browserTool: [launch] },
         ]) {
             const response = await appTool(on.endpoint, body);
-            assert.deepEqual([response.status, (await response.json()).error], [200, 'invalid_request'], JSON.stringify(body));
+            const answer = await response.json();
+            assert.deepEqual([response.status, answer.error], [200, 'invalid_request'], JSON.stringify(body));
+            // A well-formed request ID is named, so the Worker relays the refusal as this call's answer.
+            assert.equal(answer.runId, Array.isArray(body.browserTool) ? null : requestId, JSON.stringify(body));
         }
         assert.equal(seen.length, 0);
 

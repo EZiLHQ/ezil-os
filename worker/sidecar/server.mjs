@@ -63,6 +63,7 @@ const MAX_BODY_BYTES = 256 * 1024;
 const BROWSER_OPEN_BODY_BYTES = 4096;
 const BOOT_CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
 const APP_BINDING = /^[0-9a-f]{64}$/;
+const APP_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // The app's lane of the one session service: its calls cross the Worker (8 s) and the AWS host edge (9 s), so each
 // one is bounded inside them, and it holds at most one session and 64 request records beside Code's own.
 const APP_TIMEOUT_MS = 6_000;
@@ -304,16 +305,18 @@ export function createSidecarServer (surface, {
      * relays no others.
      */
     async function handleAppBrowserTool (req, res, input) {
-        const fail = (status, error, stage) => respond(res, status, browserOpenFailure(null, error, stage), 'browser-open');
+        const fail = (status, error, stage, runId = null) => respond(res, status, browserOpenFailure(runId, error, stage), 'browser-open');
         if (!appBrowserTools || !validBrowserOpenAuthorization(req.headers.authorization, workerBrowserOpenToken)) {
             return fail(401, 'browser_unavailable', 'authorization');
         }
         const keys = Object.keys(input);
         const tool = input.browserTool;
+        // A refusal names a well-formed request ID, so the Worker relays it as this call's answer (not as unavailable).
+        const runId = typeof tool?.requestId === 'string' && APP_REQUEST_ID.test(tool.requestId) ? tool.requestId : null;
         if (keys.length !== 2 || !keys.includes('binding') || typeof input.binding !== 'string' || !APP_BINDING.test(input.binding)
             || !tool || typeof tool !== 'object' || Array.isArray(tool) || Object.hasOwn(tool, 'binding')
             || (Object.hasOwn(tool, 'timeoutMs') && !(Number.isInteger(tool.timeoutMs) && tool.timeoutMs <= APP_TIMEOUT_MS))) {
-            return fail(200, 'invalid_request', 'request');
+            return fail(200, 'invalid_request', 'request', runId);
         }
         const { operation, ...fields } = tool;
         const value = { ...fields, binding: input.binding };
@@ -324,7 +327,7 @@ export function createSidecarServer (surface, {
             let result;
             if (operation === 'open_url') result = await browserOpen(value, cancel.signal);
             else if (BROWSER_SESSION_OPERATIONS.includes(operation)) result = await browserSession(operation, value, cancel.signal, 'app');
-            else return fail(200, 'invalid_request', 'request');
+            else return fail(200, 'invalid_request', 'request', runId);
             if (!res.destroyed) return respond(res, 200, result, 'browser-open');
         } finally {
             res.off('close', disconnect);
