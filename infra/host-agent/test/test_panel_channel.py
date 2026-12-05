@@ -98,6 +98,7 @@ class Harness:
         test.addCleanup(shutil.rmtree, self.dir, True)
         self.mode = mode
         self.calls = []
+        self.cwds = []
         self.children = []
         self.path = os.path.join(self.dir, "boot", pc.SOCKET_NAME)
         sess = sess or session()
@@ -105,8 +106,9 @@ class Harness:
                                      operation_id=OP, boot_id=boot, **kw).start()
         test.addCleanup(self.cleanup)
 
-    def launcher(self, argv, env, sess):
+    def launcher(self, argv, env, sess, cwd):
         self.calls.append((argv, env, sess))
+        self.cwds.append(cwd)
         p = subprocess.Popen([sys.executable, "-c", CHILD, self.mode], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"})
         self.children.append(p)
@@ -205,9 +207,15 @@ class Frames(unittest.TestCase):
     def test_open_payload_is_exactly_argv(self):
         self.assertEqual(pc.parse_open(b'{"argv":["a"]}'), ["a"])
         for bad in (b'{"argv":["a"],"computerId":"%s"}' % B.encode(), b'{"argv":["a"],"argv":["b"]}',
-                    b'{"argv":"a"}', b'{"argv":[1]}', b'["a"]', b"{", b"\xff", b'{"env":{}}', b"{}"):
+                    b'{"argv":"a"}', b'{"argv":[1]}', b'["a"]', b"{", b"\xff", b'{"env":{}}', b"{}",
+                    b'{"argv":["a"],"cwd":1}', b'{"argv":["a"],"cwd":"/w","cwd":"/x"}', b'{"cwd":"/workspace"}',
+                    b'{"argv":["a"],"cwd":"/workspace","env":{}}'):
             with self.assertRaises(pc.ProtocolError, msg=bad):
                 pc.parse_open(bad)
+
+    def test_open_may_name_a_working_folder_and_nothing_else(self):
+        self.assertEqual(pc.parse_open_request(b'{"argv":["a"]}'), (["a"], None))
+        self.assertEqual(pc.parse_open_request(b'{"argv":["a"],"cwd":"/workspace/app"}'), (["a"], "/workspace/app"))
 
     def test_exit_codes_map_signals_like_a_shell(self):
         self.assertEqual([pc.exit_code(c) for c in (0, 3, -9, -15, None)], [0, 3, 137, 143, 255])
@@ -251,6 +259,15 @@ class Relay(unittest.TestCase):
         self.assertEqual(argv[1:], SESSION_ARGV + ["--model", "claude-opus-5-5"])
         self.assertEqual(env, panel_launch.build_env(h.server.session))
         self.assertIs(sess, h.server.session)
+        self.assertEqual(h.cwds, [None])
+
+    def test_the_guests_working_folder_reaches_the_launcher_as_a_request(self):
+        h = Harness(self)
+        with h.connect() as s:
+            send(s, pc.OPEN, open_frame(AUTH, cwd="/workspace/app"))
+            send(s, pc.STDIN_EOF)
+            frames(s)
+        self.assertEqual(h.cwds, ["/workspace/app"])
 
     def test_a_signalled_child_exits_128_plus_the_signal(self):
         h = Harness(self, mode="signal")

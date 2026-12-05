@@ -26,7 +26,8 @@ Then, per OPEN, before anything runs:
      intent is ERROR not_authorized, and nothing is launched.
 
 Framing: `[u8 type][u32be length][payload]`, payload at most MAX_FRAME bytes.
-  guest -> host: OPEN (JSON {"argv": [...]}, exactly once, first), STDIN, STDIN_EOF;
+  guest -> host: OPEN (JSON {"argv": [...]} or {"argv": [...], "cwd": "<the extension's
+                 workspace folder>"}, exactly once, first), STDIN, STDIN_EOF;
   host -> guest: STDOUT, STDERR, EXIT (i32be exit code), ERROR (a fixed ASCII code).
 Every frame is written whole under one lock, so each stream keeps its order. EXIT follows
 the child's last stdout and stderr bytes. STDIN_EOF closes only the child's stdin; the
@@ -35,10 +36,13 @@ type, a second OPEN, STDIN after STDIN_EOF or more than max_session_bytes from t
 sends ERROR, kills the child and closes.
 
 The server is bound to one PanelSession {computerId, generation, bootId, models, ...}.
-OPEN carries only argv: the guest cannot name a computer, generation, model set or env,
-and every OPEN is run against the server's own session.
+OPEN carries only argv and a working folder: the guest cannot name a computer, generation,
+model set or env, and every OPEN is run against the server's own session. The folder is only
+a request: the launcher runs in it only if it is the workspace or below it
+(panel_runtime.runtime_cwd), else in the workspace root.
 """
 import collections
+import hashlib
 import json
 import os
 import socket
@@ -81,9 +85,16 @@ def encode(ftype, payload=b""):
     return HEADER.pack(ftype, len(payload)) + payload
 
 
+def socket_dir_for(run_dir, computer_id, generation, boot_id):
+    """Host-owned per-computer, per-generation, per-boot directory holding the socket. The
+    computer and boot are a 16-hex digest, not two UUIDs: a unix socket path must fit
+    sun_path (107 bytes), and runDir/panel/<uuid>/g<n>/<uuid>/panel.sock does not."""
+    key = hashlib.sha256(f"{computer_id}|{generation}|{boot_id}".encode()).hexdigest()[:16]
+    return os.path.join(run_dir, "panel", f"g{generation}-{key}")
+
+
 def socket_dir(run_dir, session):
-    """Host-owned per-computer, per-generation, per-boot directory holding the socket."""
-    return os.path.join(run_dir, "panel", session.computerId, f"g{session.generation}", session.bootId)
+    return socket_dir_for(run_dir, session.computerId, session.generation, session.bootId)
 
 
 def bind_spec(run_dir, session):
@@ -160,18 +171,24 @@ def _no_duplicates(pairs):
     return dict(pairs)
 
 
-def parse_open(payload):
-    """The argv list of an OPEN payload: exactly {"argv": [str, ...]}."""
+def parse_open_request(payload):
+    """(argv, cwd or None) of an OPEN payload: exactly {"argv": [str, ...]}, optionally with
+    "cwd": str."""
     if len(payload) > MAX_OPEN:
         raise ProtocolError("too_large")
     try:
         body = json.loads(payload.decode("utf-8", "strict"), object_pairs_hook=_no_duplicates)
     except (UnicodeDecodeError, ValueError):
         raise ProtocolError("protocol") from None
-    if not (isinstance(body, dict) and set(body) == {"argv"} and isinstance(body["argv"], list)
-            and all(isinstance(a, str) for a in body["argv"])):
+    if not (isinstance(body, dict) and set(body) in ({"argv"}, {"argv", "cwd"}) and isinstance(body["argv"], list)
+            and all(isinstance(a, str) for a in body["argv"]) and isinstance(body.get("cwd", ""), str)):
         raise ProtocolError("protocol")
-    return body["argv"]
+    return body["argv"], body.get("cwd")
+
+
+def parse_open(payload):
+    """The argv list of an OPEN payload (parse_open_request)."""
+    return parse_open_request(payload)[0]
 
 
 def exit_code(returncode):
@@ -221,8 +238,9 @@ class _Conn:
 
 
 class PanelServer:
-    """The per-computer panel socket. `launcher(argv, env, session)` returns a Popen-like
-    object with binary stdin/stdout/stderr pipes, wait() and kill()."""
+    """The per-computer panel socket. `launcher(argv, env, session, cwd)` returns a Popen-like
+    object with binary stdin/stdout/stderr pipes, wait() and kill(); cwd is the guest's
+    requested folder or None."""
 
     def __init__(self, path, session, expected_namespaces, launcher, *, intent_gate, operation_id, boot_id=current_boot_id,
                  max_session_bytes=DEFAULT_MAX_SESSION_BYTES, open_timeout=OPEN_TIMEOUT, proc="/proc"):
@@ -414,7 +432,7 @@ class _Session:
             self._count(len(payload))
             if ftype != OPEN:
                 raise ProtocolError("protocol")
-            argv = parse_open(payload)
+            argv, cwd = parse_open_request(payload)
         except ProtocolError as e:
             self.fail(e.code)
             return
@@ -430,7 +448,7 @@ class _Session:
             self.fail("not_authorized")
             return
         try:
-            self.child = server.launcher(cmd, env, server.session)
+            self.child = server.launcher(cmd, env, server.session, cwd)
         except Exception:  # noqa: BLE001
             self.fail("launch_failed")
             return
