@@ -354,6 +354,15 @@ try {
             assert.match(await store.innerText(), /Can install apps/);
             await choose.click();
             await store.getByRole('button', { name: 'Install Sketch', exact: true }).waitFor();
+            // 🔴 `waitFor` says the button is on screen, NOT that it is enabled:
+            // the store deliberately disables a Linux app until the new
+            // computer's `apps.status` has been read (pinned by "the store
+            // waits for authoritative status"), so asserting straight away
+            // raced that read and went red on a slower runner.
+            await page.waitForFunction(() => {
+                const button = document.querySelector('.window[data-app="app-store"] .ezil-store-detail-action .ezil-store-open');
+                return !!button && !button.disabled;
+            });
             assert.equal(await store.getByRole('button', { name: 'Install Sketch', exact: true }).isDisabled(), false);
             assert.match(await store.locator('.ezil-store-computer').innerText(), /Work computer/);
             // The switch is the store's, not a second Settings-only path: the
@@ -408,6 +417,23 @@ try {
             assert.match(await store.innerText(), /can’t be opened or removed from here/);
             assert.equal(await store.getByRole('button', { name: 'Install Sketch', exact: true }).count(), 0);
             assert.equal(requests.some(request => ['/api/trpc/apps.open', '/api/trpc/apps.uninstall'].includes(request.path)), false);
+        } finally { await page.close(); }
+    });
+    await check('a failed record on a refused computer offers no Uninstall either', async () => {
+        // The P2 on this revision: `stranded` covers an INSTALLED record, but a
+        // `failed` one is not stranded — and Uninstall went through the Worker
+        // regardless, so it was still rendered and still refused. Every button
+        // that ends in `requestAppAction` has to agree, not just the primary.
+        const { page, store, server, requests } = await boot();
+        try {
+            server.error = 'apps_unsupported_provider';
+            await page.locator('.taskbar-item[data-app="app-store"]').click();
+            await store.getByRole('button', { name: 'Details for Sketch' }).click();
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).click();
+            await store.locator('.ezil-store-status').filter({ hasText: 'apps_unsupported_provider' }).waitFor();
+            await store.getByRole('button', { name: 'Installation unavailable for Sketch', exact: true }).waitFor();
+            assert.equal(await store.getByRole('button', { name: 'Uninstall Sketch' }).count(), 0);
+            assert.equal(requests.some(request => request.path === '/api/trpc/apps.uninstall'), false);
         } finally { await page.close(); }
     });
     await check('a publisher link prefills the Unreviewed form and waits for Install', async () => {

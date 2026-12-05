@@ -192,7 +192,12 @@ export async function openAppStoreWindow (ctx = {}) {
     //               Worker (`app/src/server/apps/installations.ts`), so
     //               neither can succeed; offering them drew buttons that could
     //               only error. Offering neither is the honest state until a
-    //               server-side discard exists (tracked separately).
+    //               server-side discard exists (#479).
+    //
+    // 🔴 Uninstall is gated on `!refusedHere()` and NOT on `!stranded`: a
+    // `failed` record on a refused computer is not "stranded" (nothing of it
+    // runs here) but Uninstall still goes through the Worker and is still
+    // refused. Every button that ends in `requestAppAction` has to agree.
     const blocked = app => !app.included && refusedHere()
         && !['installed', 'installing', 'removing'].includes(app.state);
     const stranded = app => !app.included && app.state === 'installed' && refusedHere();
@@ -311,7 +316,7 @@ export async function openAppStoreWindow (ctx = {}) {
             content.innerHTML = `<button type="button" class="ezil-store-back" data-action="back">← Back to ${state.view === 'yours' ? 'your apps' : 'Discover'}</button>
                 <div class="ezil-store-detail-heading">${icon(app)}<div>${badge(app)}<h1 tabindex="-1">${html_encode(app.name)}</h1><p>${html_encode(app.summary)}</p></div></div>
                 <div class="ezil-store-detail-action">${isStranded ? '' : primaryAction(app, unavailable)}
-                    ${!isStranded && ['installed', 'failed'].includes(app.state) ? `<button class="ezil-store-details" type="button" data-id="${html_encode(app.id)}" data-action="uninstall" aria-label="Uninstall ${html_encode(app.name)}">Uninstall</button>` : ''}
+                    ${!refusedHere() && ['installed', 'failed'].includes(app.state) ? `<button class="ezil-store-details" type="button" data-id="${html_encode(app.id)}" data-action="uninstall" aria-label="Uninstall ${html_encode(app.name)}">Uninstall</button>` : ''}
                     <span>${app.included ? 'Included with EZiL-OS' : unavailable || isStranded ? 'Not available on this computer' : html_encode(app.state || 'Available to install')}</span></div>
                 ${isStranded ? `<div class="ezil-store-notice ezil-store-incompatible"><p>${html_encode(app.name)} was installed on a different kind of computer and can’t run on ${html_encode(name)}. It can’t be opened or removed from here.</p></div>` : ''}
                 ${unavailable ? `<div class="ezil-store-notice ezil-store-incompatible"><p>App installations aren’t available on ${html_encode(name)}. Choose a computer that can install ${html_encode(app.name)}.</p>
