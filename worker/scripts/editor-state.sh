@@ -65,6 +65,32 @@ seed_claude_process_wrapper() {
   node -e 'const fs=require("fs"),[f,w]=process.argv.slice(1),j=JSON.parse(fs.readFileSync(f,"utf8"));j["claudeCode.claudeProcessWrapper"]=w;fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$1" "$EZIL_CLAUDE_PROCESS_WRAPPER"
 }
 
+# Where the wrapper is in use, launches work only with exactly the official extension version
+# it names (the host verifies that version's CLI, vendor_cli.py). A marketplace auto-update in
+# the persisted profile replaces it, and then every launch is refused. When the editor records
+# the official extension at another version, reinstall exactly the wrapper's: code-server's CLI
+# installs a version named as id@version pinned (installGivenVersion), and auto-update skips
+# pinned extensions. Only this extension changes; its settings and stored data stay. A user
+# without it is left alone, and so is the right version unpinned (the CLI skips a version that
+# is already installed, even with --force; should it drift later, the next start repairs it).
+# Best effort, after the host's bind: the reinstalled CLI is bound at the computer's next start.
+ezil_editor_claude_code_version() {
+  [ -x "$EZIL_CLAUDE_PROCESS_WRAPPER" ] || return 1
+  ezil_editor_path_noexec "$1" || return 1
+  sed -n 's/^version=\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' "$EZIL_CLAUDE_PROCESS_WRAPPER" | grep . || return 1
+}
+
+ezil_editor_pin_claude_code() {
+  local extensions="$1" binary="$2" user_data="$3" version
+  [ -f "$extensions/extensions.json" ] || return 0
+  version="$(ezil_editor_claude_code_version "$extensions")" || return 0
+  node -e 'const fs=require("fs"),[f,v]=process.argv.slice(1);const mine=JSON.parse(fs.readFileSync(f,"utf8")).filter((e)=>String(e?.identifier?.id).toLowerCase()==="anthropic.claude-code");process.exit(mine.some((e)=>e.version!==v)?0:1)' \
+    "$extensions/extensions.json" "$version" 2>/dev/null || return 0
+  echo "editor-state: reinstalling the official Claude Code extension at $version (pinned)"
+  timeout 180 "$binary" --user-data-dir="$user_data" --extensions-dir="$extensions" \
+    --install-extension "anthropic.claude-code@$version" --force || true
+}
+
 seed_codeserver_machine_settings() {
   local dst="$1/Machine/settings.json" temporary
   mkdir -p "$(dirname "$dst")" || return 1
@@ -474,15 +500,20 @@ ezil_editor_extension_ids() {
 }
 
 ezil_editor_restore_extensions() (
-  local user_data="$1" workspace="$2" extensions="$3" binary="$4" id installed
+  local user_data="$1" workspace="$2" extensions="$3" binary="$4" id installed claude spec
   local manifest="${EZIL_EDITOR_STATE_DIR:-$workspace/.ezil}/extensions.txt"
+  ezil_editor_pin_claude_code "$extensions" "$binary" "$user_data"
   [ -s "$manifest" ] || exit 0
   installed="$(ezil_editor_extension_ids "$extensions")"
+  claude="$(ezil_editor_claude_code_version "$extensions")" || claude=
   while IFS= read -r id; do
     [[ "$id" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*\.[A-Za-z0-9][A-Za-z0-9_.-]*$ ]] || continue
     printf '%s\n' "$installed" | grep -qx "$id" && continue
+    # The manifest keeps ids only; the official Claude Code extension comes back at the wrapper's version, pinned.
+    spec="$id"
+    if [ -n "$claude" ] && [ "${id,,}" = anthropic.claude-code ]; then spec="$id@$claude"; fi
     timeout 180 "$binary" --user-data-dir="$user_data" --extensions-dir="$extensions" \
-      --install-extension "$id" || true
+      --install-extension "$spec" || true
   done < "$manifest"
 )
 

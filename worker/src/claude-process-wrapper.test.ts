@@ -195,6 +195,96 @@ describe('editor-state seeds the Claude Code process wrapper', () => {
     });
 });
 
+// The background extension restore, through the shipped helper, against a recorded editor CLI.
+// `installed` is the editor's own extensions.json (null: none); findmnt reports `options`.
+function pinFixture(installed: object[] | string | null,
+    { options = 'rw,nosuid,nodev,noexec', wrapperExists = true, manifest = null as string[] | null } = {}) {
+    const root = mkdtempSync(join(tmpdir(), 'claude-pin-'));
+    const userData = join(root, 'user');
+    const workspace = join(root, 'workspace');
+    const extensions = join(root, 'profiles', 'code-server-extensions');
+    mkdirSync(join(workspace, '.ezil'), { recursive: true });
+    if (manifest) writeFileSync(join(workspace, '.ezil', 'extensions.txt'), manifest.join('\n') + '\n');
+    mkdirSync(extensions, { recursive: true });
+    const settings = join(extensions, 'anthropic.claude-code-2.1.337-linux-x64', 'user-data.json');
+    const hasClaude = typeof installed === 'string'
+        || !!installed?.some((e) => (e as { identifier?: { id?: string } }).identifier?.id === 'anthropic.claude-code');
+    if (installed) writeFileSync(join(extensions, 'extensions.json'), typeof installed === 'string' ? installed : JSON.stringify(installed));
+    if (hasClaude) {
+        mkdirSync(join(settings, '..'), { recursive: true });
+        writeFileSync(settings, '{"kept":true}');
+    }
+    const wrapper = join(root, 'image', 'claude-process-wrapper');
+    if (wrapperExists) executable(wrapper, wrapperSource);
+    const calls = join(root, 'cli-calls');
+    const cli = join(root, 'code-server');
+    executable(cli, `#!/bin/sh\nprintf '%s\\n' "$@" >> '${calls}'\n`);
+    const result = spawnSync('bash', ['-c',
+        `set -euo pipefail\nfindmnt() { printf '%s\\n' '${options}'; }\n. "$1"\nEZIL_CLAUDE_PROCESS_WRAPPER="$4"\nezil_editor_restore_extensions "$2" "$3" "$5" "$6"`,
+        'bash', join(worker, 'scripts', 'editor-state.sh'), userData, workspace, wrapper, extensions, cli], { encoding: 'utf8' });
+    const argv = existsSync(calls) ? readFileSync(calls, 'utf8').trimEnd().split('\n') : null;
+    const kept = hasClaude ? readFileSync(settings, 'utf8') : null;
+    rmSync(root, { recursive: true });
+    return { result, argv, userData: userData, extensions, kept };
+}
+const official = (version: string, pinned?: boolean) => ({
+    identifier: { id: 'anthropic.claude-code' }, version,
+    relativeLocation: `anthropic.claude-code-${version}-linux-x64`,
+    metadata: { targetPlatform: 'linux-x64', ...(pinned === undefined ? {} : { pinned }) },
+});
+const other = { identifier: { id: 'ezil.ezil-models' }, version: '0.1.0', metadata: {} };
+
+describe('editor-state puts the official Claude Code extension back on the wrapper version, pinned', () => {
+    it('reinstalls exactly the wrapper version, pinned by naming it, when auto-update replaced it (2.1.337)', () => {
+        const s = pinFixture([other, official('2.1.337')]);
+        expect(s.result.status).toBe(0);
+        expect(s.argv).toEqual([`--user-data-dir=${s.userData}`, `--extensions-dir=${s.extensions}`,
+            '--install-extension', `anthropic.claude-code@${VERSION}`, '--force']);
+        expect(s.kept).toBe('{"kept":true}');  // the helper itself never touches the extension's files
+    });
+
+    it('repairs whenever any recorded copy is another version', () => {
+        for (const installed of [[official('2.1.300', true)], [official(VERSION, true), official('2.1.337')]]) {
+            const s = pinFixture(installed);
+            expect(s.result.status).toBe(0);
+            expect(s.argv).toContain(`anthropic.claude-code@${VERSION}`);
+        }
+    });
+
+    // code-server's CLI skips id@version when that version is installed, even with --force, so a call could
+    // not pin it; the right version launches, and if it drifts later the version check above repairs it.
+    it('makes no call for the wrapper version, pinned or not, a user without the extension, or look-alike ids', () => {
+        for (const installed of [[official(VERSION, true), other], [official(VERSION)], [official(VERSION, false)], [other], [],
+            [{ ...official('2.1.337'), identifier: { id: 'anthropic.claude-code-nightly' } }], null]) {
+            const s = pinFixture(installed);
+            expect(s.result.status).toBe(0);
+            expect(s.argv).toBeNull();
+        }
+    });
+
+    it('does nothing where the extensions dir can execute, without the image wrapper, or without a readable registry', () => {
+        for (const s of [
+            pinFixture([official('2.1.337')], { options: 'rw,nosuid,nodev,relatime' }),
+            pinFixture([official('2.1.337')], { wrapperExists: false }),
+            pinFixture(null),
+            pinFixture('{not json'),
+        ]) {
+            expect(s.result.status).toBe(0);
+            expect(s.argv).toBeNull();
+        }
+    });
+
+    it('restores the official extension from the id-only manifest at the wrapper version, other ids as before', () => {
+        const s = pinFixture([other], { manifest: ['ezil.ezil-models', 'Anthropic.claude-code', 'acme.tool'] });
+        expect(s.result.status).toBe(0);
+        const installs = s.argv!.filter((arg, i, all) => all[i - 1] === '--install-extension');
+        expect(installs).toEqual(['ezil.ezil-models', `Anthropic.claude-code@${VERSION}`, 'acme.tool']);
+        // Where the vendor default runs (no wrapper in use), the manifest's id is installed as before.
+        const open = pinFixture([other], { options: 'rw,relatime', manifest: ['anthropic.claude-code'] });
+        expect(open.argv!.filter((arg, i, all) => all[i - 1] === '--install-extension')).toEqual(['anthropic.claude-code']);
+    });
+});
+
 // Join Docker continuations and drop comments so documentation cannot stand in for an instruction.
 const instructions = readFileSync(join(worker, 'Dockerfile'), 'utf8')
     .replace(/^\s*#.*$/gm, '')
