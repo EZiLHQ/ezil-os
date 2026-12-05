@@ -111,16 +111,16 @@ def _active(cfg):
         os.close(fd)
     try:
         entries = json.loads(data)
-    except ValueError:
+    except (ValueError, RecursionError):        # malformed, or nested deep enough to exhaust the parser
         return None
     if not isinstance(entries, list):
         return None
     mine = [e for e in entries if isinstance(e, dict) and isinstance(e.get("identifier"), dict)
-            and str(e["identifier"].get("id", "")).lower() == "anthropic.claude-code"]
+            and isinstance(e["identifier"].get("id"), str) and e["identifier"]["id"].lower() == "anthropic.claude-code"]
     if len(mine) != 1:
         return False
     version, folder = mine[0].get("version"), mine[0].get("relativeLocation")
-    if version != VERSION and version not in ALSO_OFFICIAL:
+    if not (isinstance(version, str) and isinstance(folder, str)) or (version != VERSION and version not in ALSO_OFFICIAL):
         return False
     return (version, folder) if folder in sources(version) else False
 
@@ -263,6 +263,6 @@ def provision(cfg, lease):
             finally:
                 os.close(src_dir)
         return []
-    except (Refused, OSError) as e:
+    except Exception as e:  # noqa: BLE001 — the profile is hostile: nothing it holds may stop the desktop
         print(f"vendor-cli: not provisioned: {getattr(e, 'code', type(e).__name__)}", file=sys.stderr)
         return []

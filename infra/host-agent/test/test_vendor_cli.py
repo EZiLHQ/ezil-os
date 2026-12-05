@@ -14,7 +14,9 @@ Code CLI (vendor_cli.py) and its bind in the desktop spec:
     (2.1.334 or the auto-updated 2.1.337), copied only at that version's compiled digest and
     bound at that version's own path; anything unsupported or ambiguous binds nothing.
 Run: python3 -m unittest -v test_vendor_cli   (from infra/host-agent/test)."""
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -306,6 +308,46 @@ class ActiveVersion(unittest.TestCase):
             self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [], "2.1.337 only through the index")
         install(self.cfg, GALLERY)
         self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(vendor_cli.VERSION))
+
+    def test_a_second_start_reuses_the_337_copy_at_its_own_path(self):
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)
+        index(self.cfg, [entry(NEXT)])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(NEXT))
+        with mock.patch.object(vendor_cli, "_copy_verified", side_effect=AssertionError("must reuse")):
+            self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(NEXT))
+
+    def test_the_entry_must_name_its_versions_own_linux_folder(self):
+        # The right bytes in another platform's folder name are still not what code-server loads for this entry.
+        install(self.cfg, f"anthropic.claude-code-{vendor_cli.VERSION}-darwin-arm64")
+        index(self.cfg, [entry(vendor_cli.VERSION, f"anthropic.claude-code-{vendor_cli.VERSION}-darwin-arm64")])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [])
+
+    def test_an_index_one_byte_over_the_cap_is_not_read(self):
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)
+        body = json.dumps([entry(NEXT)])
+        with mock.patch.object(vendor_cli, "MAX_INDEX_BYTES", len(body) - 1):
+            index(self.cfg, body)
+            self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [], "over the cap: as without an index")
+        with mock.patch.object(vendor_cli, "MAX_INDEX_BYTES", len(body)):
+            self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(NEXT))
+
+    def test_hostile_index_shapes_never_raise_out_of_provision(self):
+        install(self.cfg, GALLERY)
+        official = {"identifier": {"id": "anthropic.claude-code"}}
+        for bad, expected in (
+                (json.dumps([{**official, "version": [], "relativeLocation": GALLERY}]), []),
+                (json.dumps([{**official, "version": {}, "relativeLocation": GALLERY}]), []),
+                (json.dumps([{**official, "version": vendor_cli.VERSION, "relativeLocation": [GALLERY]}]), []),
+                (json.dumps([{"identifier": {"id": {"a": 1}}, "version": vendor_cli.VERSION}]), []),
+                ("[" * 200000, self.bind(vendor_cli.VERSION)),       # unparseable: as without an index
+        ):
+            index(self.cfg, bad)
+            log = io.StringIO()
+            with contextlib.redirect_stderr(log):
+                self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), expected, bad[:80])
+            self.assertNotIn("not provisioned", log.getvalue(), "refused by the index checks, not by an exception")
+        with mock.patch.object(vendor_cli, "_active", side_effect=TypeError("unexpected")):
+            self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [])
 
     def test_symlinked_index_is_not_followed(self):
         install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)
