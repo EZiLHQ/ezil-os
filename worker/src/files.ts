@@ -975,9 +975,16 @@ export async function runFiles(exec: FilesExec, request: FilesRequest, roots: Fi
   let stdout: string;
   try {
     const result = await exec(plan.command, { env: plan.env, timeout: plan.timeout, origin: 'internal' });
+    // A timed-out command is killed, so its stdout carries no answer: 124 is
+    // `timeout`'s own SIGTERM and 137 the SIGKILL after it, which is how
+    // `repo-open` reads them too. Callers need the distinction — a timed-out
+    // `put` may or may not have written — so it is not an ordinary failure.
+    if (result.exitCode === 124 || result.exitCode === 137) return { ok: false, error: 'files_timeout' };
     stdout = result.exitCode === 0 ? result.stdout ?? '' : '';
-  } catch {
-    return { ok: false, error: 'files_failed' };
+  } catch (err) {
+    // The exec session can also abort instead of reporting a code.
+    const name = err instanceof Error ? err.name : '';
+    return { ok: false, error: name === 'TimeoutError' || name === 'AbortError' ? 'files_timeout' : 'files_failed' };
   }
   return parseFilesAnswer(request.op, stdout);
 }

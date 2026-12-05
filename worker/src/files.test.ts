@@ -392,6 +392,23 @@ describe('runFiles / filesWhenRunning — a stopped computer is never woken by a
     }
   });
 
+  it('a timed-out exec is files_timeout (504), never a plain failure — its result is unknown', async () => {
+    // `timeout` exits 124 (SIGTERM) or 137 (SIGKILL): the helper never answered,
+    // so a timed-out `put` may or may not have written, and the app says so.
+    for (const exitCode of [124, 137]) {
+      const exec: FilesExec = async () => ({ exitCode, stdout: 'ezil-files:{"ok":true,"path":"","entries":[],"total":0,"offset":0,"scanTruncated":false}' });
+      expect({ exitCode, answer: await runFiles(exec, listing, ROOTS) })
+        .toEqual({ exitCode, answer: { ok: false, error: 'files_timeout' } });
+    }
+    const aborted = Object.assign(new Error('exec session timed out'), { name: 'TimeoutError' });
+    expect(await runFiles((async () => { throw aborted; }) as FilesExec, listing, ROOTS))
+      .toEqual({ ok: false, error: 'files_timeout' });
+    // Anything else is still files_failed: only a timeout is distinguishable.
+    const gone = Object.assign(new Error('container went away'), { name: 'Error' });
+    expect(await runFiles((async () => { throw gone; }) as FilesExec, listing, ROOTS))
+      .toEqual({ ok: false, error: 'files_failed' });
+  });
+
   it('never returns stderr, which can name a path the caller was not allowed to see', async () => {
     const exec: FilesExec = async () => ({ exitCode: 0, stdout: 'ezil-files:{"ok":false,"error":"files_outside_root"}', stderr: '/etc/shadow denied' });
     const answer = await runFiles(exec, { op: 'stat', root: 'workspace', path: 'a', sha256: false }, ROOTS);
