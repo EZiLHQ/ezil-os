@@ -394,21 +394,42 @@ def op_get(request):
           'length': length, 'sha256': hashlib.sha256(data).hexdigest(),
           'content': base64.b64encode(data).decode('ascii')})
 
-def put_guard():
-    """One writer at a time, ACROSS exec sessions.
+def mutation_guard():
+    """One MUTATION at a time, ACROSS exec sessions.
 
-    The existence rule and the size cap are read-then-write decisions: two
-    overlapping puts would each read the same "before" state, and the later
-    one would then truncate the first writer's file or push the total past the
-    cap. The lock file lives in the temp directory, never in a root, so it is
-    not a folder entry the app could show or the person could delete. Closing
-    the handle releases it, and so does the process exiting.
+    Every mutating op below is check-then-act: does the destination exist, is
+    the file over the cap, is this name free. Two overlapping requests would
+    each read the same "before" state, and the later one would then truncate the
+    first writer's file, push the total past the cap, or replace the file the
+    first move had just put there. Each call runs in its own session, so the
+    only place they can agree on an order is the filesystem: this lock file.
+    It lives in the temp directory, never in a root, so it is not a folder entry
+    the app could show or the person could delete. Closing the handle releases
+    it, and so does the process exiting.
     """
-    path = os.path.join(tempfile.gettempdir(), 'ezil-files-put.lock')
+    path = os.path.join(tempfile.gettempdir(), 'ezil-files-mutate.lock')
     try:
         return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     except OSError as exc:
         fail_errno(exc)
+
+def guard_hold(guard):
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+    except OSError:
+        # A filesystem without flock still gets the checks; refusing every
+        # mutation on it would be worse than the race this lock narrows.
+        pass
+
+def discard_partial(target):
+    """Remove what a FAILED cross-device copy left at the destination."""
+    try:
+        if os.path.isdir(target) and not os.path.islink(target):
+            shutil.rmtree(target, ignore_errors=True)
+        elif os.path.lexists(target):
+            os.unlink(target)
+    except OSError:
+        pass
 
 def op_put(request, content):
     rel, real, _base = resolve(needed(request, 'root'), needed(request, 'path'))
@@ -429,14 +450,9 @@ def op_put(request, content):
     if len(data) == 0 and mode == 'append':
         fail('files_invalid_request')
     limited = integer(request, 'maxFile', 0)
-    guard = put_guard()
+    guard = mutation_guard()
     try:
-        try:
-            fcntl.flock(guard, fcntl.LOCK_EX)
-        except OSError:
-            # A filesystem without flock still gets the checks below; refusing
-            # the write instead would break uploads on it.
-            pass
+        guard_hold(guard)
         if os.path.isdir(real):
             fail('files_is_a_directory')
         info = os.lstat(real) if os.path.lexists(real) else None
@@ -505,25 +521,39 @@ def op_move(request):
     # resolve() already proved both spellings land inside their roots.
     source = lexical(from_base, from_rel)
     target = lexical(to_base, to_rel)
-    if not os.path.lexists(source):
-        fail('files_not_found')
-    if os.path.lexists(target):
-        fail('files_exists')
-    if not os.path.islink(source) and os.path.isdir(source) and inside(os.path.realpath(source), target_real):
-        fail('files_invalid_request')
-    if not os.path.isdir(os.path.dirname(target)):
-        fail('files_parent_missing')
+    guard = mutation_guard()
     try:
-        os.rename(source, target)
-    except OSError as exc:
-        if exc.errno == errno.EXDEV:
-            try:
-                shutil.move(source, target)
-            except OSError as moved:
-                fail_errno(moved)
-        else:
-            fail_errno(exc)
-    emit({'ok': True, 'from': from_rel, 'to': to_rel})
+        guard_hold(guard)
+        if not os.path.lexists(source):
+            fail('files_not_found')
+        # Under the lock, this check and the rename that follows are one step:
+        # a second move cannot claim the same absent destination in between and
+        # be replaced by this one.
+        if os.path.lexists(target):
+            fail('files_exists')
+        if not os.path.islink(source) and os.path.isdir(source) and inside(os.path.realpath(source), target_real):
+            fail('files_invalid_request')
+        if not os.path.isdir(os.path.dirname(target)):
+            fail('files_parent_missing')
+        try:
+            os.rename(source, target)
+        except OSError as exc:
+            if exc.errno == errno.EXDEV:
+                try:
+                    shutil.move(source, target)
+                except OSError as moved:
+                    # A cross-device move copies first, so a failure part way
+                    # through can leave a HALF destination while the source is
+                    # still there. Remove what this call wrote: otherwise a retry
+                    # answers files_exists for a file nobody finished.
+                    if os.path.lexists(source):
+                        discard_partial(target)
+                    fail_errno(moved)
+            else:
+                fail_errno(exc)
+        emit({'ok': True, 'from': from_rel, 'to': to_rel})
+    finally:
+        os.close(guard)
 
 def op_delete(request):
     rel, _real, base = resolve(needed(request, 'root'), needed(request, 'path'))
