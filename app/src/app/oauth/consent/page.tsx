@@ -64,10 +64,12 @@ export default async function OAuthConsentPage({
 }: {
     searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-    // First, before any client is built: off, or a stage config that is not exact, means this page does not exist.
+    // Read the request first: it makes this page dynamic, so the runtime stage config below is read per request
+    // instead of being prerendered at build time (where it is unset) into a permanent static 404.
+    const params = await searchParams;
+    // Then, before any client is built: off, or a stage config that is not exact, means this page does not exist.
     const config = readConsentConfig();
     if (!config) notFound();
-    const params = await searchParams;
     const authorizationId = single(params.authorization_id);
 
     // A decision that came back refused (`./decision`) says why, without asking GoTrue again.

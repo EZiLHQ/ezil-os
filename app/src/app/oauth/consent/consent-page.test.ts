@@ -14,10 +14,14 @@ const h = vi.hoisted(() => ({
     decision: null as unknown,
     clients: 0,
     calls: [] as string[],
+    order: [] as string[],
 }));
 vi.mock('server-only', () => ({}));
 vi.mock('next/navigation', () => ({
-    notFound: () => { throw Object.assign(new Error('NEXT_NOT_FOUND'), { digest: 'NEXT_HTTP_ERROR_FALLBACK;404' }); },
+    notFound: () => {
+        h.order.push('notFound');
+        throw Object.assign(new Error('NEXT_NOT_FOUND'), { digest: 'NEXT_HTTP_ERROR_FALLBACK;404' });
+    },
     redirect: (url: string) => { throw Object.assign(new Error('NEXT_REDIRECT'), { url }); },
 }));
 vi.mock('@/utils/supabase/server', () => ({
@@ -72,7 +76,7 @@ beforeEach(() => {
     vi.stubEnv('EZIL_OAUTH_CONSENT_ENABLED', 'true');
     vi.stubEnv('EZIL_OAUTH_CONSENT_CLIENT_ID', DETAILS.client.id);
     vi.stubEnv('EZIL_OAUTH_CONSENT_REDIRECT_URI', CALLBACK);
-    h.user = ALICE; h.details = DETAILS; h.decision = null; h.clients = 0; h.calls = [];
+    h.user = ALICE; h.details = DETAILS; h.decision = null; h.clients = 0; h.calls = []; h.order = [];
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -140,6 +144,28 @@ describe('default off: fail closed', () => {
             expect(location(response)).toBeNull();
             expect(h.clients).toBe(0);
             expect(h.calls).toEqual([]);
+        });
+});
+
+describe('the page stays dynamic, so the runtime stage config decides', () => {
+    // `next build` prerenders a page that never reads the request, with the stage config unset at build time: a
+    // page that answered notFound() before awaiting searchParams shipped as a permanent static 404 (`○`), and
+    // setting the config at runtime could never turn it on. Next hands a prerender a searchParams promise whose
+    // `then` marks the route dynamic; a non-native thenable makes `await` look `then` up the same way.
+    it.each([['unset', undefined], ['false', 'false']])(
+        'with EZIL_OAUTH_CONSENT_ENABLED %s the request is read before the 404', async (_label, value) => {
+            vi.stubEnv('EZIL_OAUTH_CONSENT_ENABLED', value as string);
+            if (value === undefined) delete process.env.EZIL_OAUTH_CONSENT_ENABLED;
+            const searchParams = {
+                then(resolve: (params: Record<string, string>) => void) {
+                    h.order.push('searchParams');
+                    resolve({ authorization_id: ID });
+                },
+            } as unknown as Promise<Record<string, string>>;
+            const error = await ConsentPage({ searchParams }).then(() => null, (e: Error) => e);
+            expect(error?.message).toBe('NEXT_NOT_FOUND');
+            expect(h.order).toEqual(['searchParams', 'notFound']);
+            expect(h.clients).toBe(0);
         });
 });
 
