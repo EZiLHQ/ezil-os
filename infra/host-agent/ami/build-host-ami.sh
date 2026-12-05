@@ -64,8 +64,10 @@ install -m 0644 "$AGENT_SRC/security/seccomp.json" /etc/ezil-host/seccomp.json
 install -m 0644 "$AGENT_SRC/security/apparmor-ezil-desktop" /etc/apparmor.d/ezil-desktop
 apparmor_parser -r -W /etc/apparmor.d/ezil-desktop
 install -m 0644 "$AGENT_SRC"/systemd/* /etc/systemd/system/
-# iceMode relay: no inbound rule, so the streamed desktop needs the Worker's TURN relay config
-jq -n --arg u "$ENROLL_URL" '{enrollUrl: $u, networkMode: "veth-nat", iceMode: "relay"}' > /etc/ezil-host/agent.json
+# iceMode relay: no inbound rule, so the streamed desktop needs the Worker's TURN relay config.
+# claudePanel (panel_service.py defaults) only for the exact staging enroll URL; any other URL bakes
+# the same three keys as before. Opted in, the panel is still OFF until a live owner intent.
+jq -n --arg u "$ENROLL_URL" '{enrollUrl: $u, networkMode: "veth-nat", iceMode: "relay"} + (if $u == "https://os-staging.ezil.work/api/compute/aws/enroll" then {claudePanel: {}} else {} end)' > /etc/ezil-host/agent.json
 install -d -m 0700 /var/lib/ezil-host
 
 # 4. desktop image rootfs by digest -> lower; record lowerImageDigest
