@@ -785,18 +785,39 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'test/test_vendor_cli.py':(None,'100644 f8e533bba4cf8441ed283d6a941c7fb370064a0d'),
         'test/test_vendor_codex.py':(None,'100644 44f08ad81b4c25cafeef71757594e0c1a679dd0c'),
     }),
-    # Staging 1.0.66 f0e43b43 (cfe60584) to the AWS Code Browser host a22b9f61 (f4893788): the in-desktop Browser tool carried
-    # to an AWS desktop only through the signed route (agent.py, desktop.py, edge.py, test-edge.sh), its HTTPS CONNECT
-    # continuation, and their tests (Browser route driver and route, Code Browser, handshake). Eight paths.
-    ('cfe605848a4deca39dfa8c23044360c4bd78e760','f48937880a79389c731bd79fd41bd8954265c4d7',{
+    # Staging 1.0.66 f0e43b43 (cfe60584) to the combined native-provider host de4569e3 (ef7970ed): the AWS Code Browser
+    # host a22b9f61 (signed Browser route in agent.py/edge.py/test-edge.sh, its tests), plus the Claude panel managed lane
+    # 9753f706 with the panel race fix 6ab7467a (panel_* modules, ezil-panel.service in ezil-host.target, cli.py and
+    # desktop.py hooks, their tests). Replaces the never-deployed cfe60584 -> f4893788 candidate edge. 28 paths.
+    ('cfe605848a4deca39dfa8c23044360c4bd78e760','ef7970ed0effa724c59cc04819fa0af37df58aad',{
         'lib/ezil_host/agent.py':('100644 92a9d6173414b085aeb75719ffdef55c9d9ccd1b','100644 9ae36102cf24017f948602d807157baf8dd21722'),
-        'lib/ezil_host/desktop.py':('100644 8e0684c04cdd89a0ad669e1a4f84279e728979e7','100644 c2e39350be2790c8c1bd686baa38c55a84bee25d'),
-        'lib/ezil_host/edge.py':('100644 f0ca3251af86859f1f67b868baa25bb33a4f2f82','100644 b799ef7ccfb0cbfdafa62f0833ce2bcbd4e096a0'),
+        'lib/ezil_host/cli.py':('100644 23d82c44207b9741f346edcca06cf2928aed94fa','100644 0e119843fab43a6bcbb14dfa280f3df67fb201eb'),
+        'lib/ezil_host/desktop.py':('100644 8e0684c04cdd89a0ad669e1a4f84279e728979e7','100644 82d4a7d26d0683c865869672cfd9d6041b9df4f6'),
+        'lib/ezil_host/edge.py':('100644 f0ca3251af86859f1f67b868baa25bb33a4f2f82','100644 32093ff572e057573e584c6cc00c1b3b7a79999a'),
+        'lib/ezil_host/panel_channel.py':(None,'100644 ce27ae399d6406252acd5403669bb328d2d16cac'),
+        'lib/ezil_host/panel_forwarder.py':(None,'100644 97bdb303e61dfa74fe8de7b330b7d726868271b1'),
+        'lib/ezil_host/panel_intent.py':(None,'100644 390f62b7bc429eeeb4b87d557307e951ad9bdb46'),
+        'lib/ezil_host/panel_intent_store.py':(None,'100644 33e924e0a83d8061d350384a645be0d2536231ac'),
+        'lib/ezil_host/panel_launch.py':(None,'100644 bdb2b944ea1e5fc54e981876907dfb58c7e1b69c'),
+        'lib/ezil_host/panel_runtime.py':(None,'100644 f2e2934bbb69017117617257dbbef92750c32716'),
+        'lib/ezil_host/panel_service.py':(None,'100644 957973c568ad0733eeafb40581bdb2ba7053f084'),
+        'systemd/ezil-host.target':('100644 091dafe51689ecb92f8a0262f75b37e7b9248acf','100644 5358d8739496fa022d0bd160b1ad252677d52e8a'),
+        'systemd/ezil-panel.service':(None,'100644 3550d67d65afac9cdff773dafbf2f2ab8ae834aa'),
         'test/aws_browser_route_driver.ts':(None,'100644 945ac72d361152560012e52a8bcfe085d6962ec4'),
         'test/test-edge.sh':('100755 c962d3474fd0d5edd25620c5febe7e9ced9586d3','100755 d3e1bdc5e9fe60574a90f4cda327b55c5092652e'),
+        'test/test-units.sh':('100755 adedb61b4475977cb44fff69eb58add1c1faefa1','100755 f17f98835a2694f0d13d7fd2e9f1c69d97bdd57a'),
         'test/test_aws_browser_route.py':(None,'100644 1425dd0cdd3a0675fb04d12ff4a2d2fa41f4446d'),
         'test/test_code_browser.py':(None,'100644 a6dac0866e24e2e3234559f2cacc8c9c845140b3'),
         'test/test_code_browser_handshake.py':(None,'100644 712d10fbf5eb2b0350155b0ddab5897d119e6893'),
+        'test/test_panel_channel.py':(None,'100644 d9a4e83764730bf815cc21eaf4f3e07e3416c2eb'),
+        'test/test_panel_forwarder.py':(None,'100644 423ddaaa7c760730cdaf47ea2d44e164c907f3ad'),
+        'test/test_panel_intent.py':(None,'100644 c397579a5cd5a74ce84c6023d438464678a7661e'),
+        'test/test_panel_intent_store.py':(None,'100644 cd13da49b3e000caa2706a413b1b20568be40b25'),
+        'test/test_panel_launch.py':(None,'100644 bf4d69d6eaa125e0702c3ea081a631b1dcf3b76b'),
+        'test/test_panel_runtime.py':(None,'100644 21544adae95b018ab710d958394892e4c6dad12d'),
+        'test/test_panel_service.py':(None,'100644 035295eaa9a22199eebfaa698474a6e2c188e0fd'),
+        'test/test_standalone_git.py':('100644 f613fb8458a16418c23680492991c48a50252837','100644 66a1edb0199d81f50a008c194bc83790067620f9'),
+        'test/test_unit_restart_policy.py':('100644 877cde0cd82827b101f8e11bbf059561b273d5c2','100644 1f4ccf224fe24c1f56a5310e9fcd45ca7d6739af'),
     }),
 )
 
