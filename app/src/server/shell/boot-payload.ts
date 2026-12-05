@@ -41,6 +41,7 @@
  */
 
 import { readBillingConfig, stripeMode, type BillingConfig } from '@/server/billing/config';
+import { claudePanelModels, type ClaudePanelEnv } from '@/server/lib/compute/claude-panel-models';
 import type { NativeRuntime } from '../../../../native/src/contract';
 import { NO_SHELL_FEATURES, type ShellFeatures } from './features';
 import { FEEDBACK_LIMITS } from '@/server/feedback/types';
@@ -200,6 +201,14 @@ export const SHELL_API_ROUTES = {
      * `ComputerUpdateStatus` (`server/lib/compute/owner-image-update.ts`).
      */
     computerUpdate: '/api/shell/computer-update',
+    /**
+     * POST `{ computerId }` = "Open Claude Code with EZiL": one owner-attested start or renewal of the managed Claude
+     * Code panel on an AWS computer (`{ ok, operationId, notAfter }`). Same feature-detection contract as `restart`,
+     * and gated like `feedback`: published only while the panel models are configured (`claudePanelModels`), so the
+     * Code window draws no action at all otherwise. Present only while
+     * `src/app/api/shell/claude-panel-intent/route.ts` exists.
+     */
+    claudePanelIntent: '/api/shell/claude-panel-intent',
 } as const;
 
 export interface ShellBootUser {
@@ -380,10 +389,13 @@ export function toShellBootComputer(computer: ShellComputerRecord, isNew: boolea
 export function toShellDesktopState(
     provider: DesktopProviderInfo | null,
     features: ShellFeatures = NO_SHELL_FEATURES,
+    panelEnv: ClaudePanelEnv = process.env,
 ): ShellDesktopState {
-    // `feedback` is the one route gated per user: absent unless switched on.
+    // `feedback` is the one route gated per user: absent unless switched on. `claudePanelIntent` is absent unless the
+    // panel models are configured.
+    const panel = claudePanelModels(panelEnv) !== null;
     const endpoints = Object.fromEntries(Object.entries(SHELL_API_ROUTES)
-        .filter(([key]) => features.feedback || key !== 'feedback')) as Partial<typeof SHELL_API_ROUTES>;
+        .filter(([key]) => (features.feedback || key !== 'feedback') && (panel || key !== 'claudePanelIntent'))) as Partial<typeof SHELL_API_ROUTES>;
     return {
         provider: 'cloudflare-guacamole',
         // A provider lookup that FAILED is reported as not configured, never

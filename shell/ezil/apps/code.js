@@ -3,6 +3,7 @@ import { warm as warmComputer } from '../warm.js';
 import { ai_trace_collector } from '../ui/ai-traces.js';
 import { attachCodeAuthRecovery, resetOriginRecovery } from './code-auth-recovery.js';
 import { createGitAccessRenewal } from './code-git-access.js';
+import { CLAUDE_PANEL_HINT, CLAUDE_PANEL_LABEL, CLAUDE_PANEL_SHORT, CLAUDE_PANEL_SVG, createClaudePanelAction } from './code-claude-panel.js';
 import { selectRuntimeAdapter, watchNativeSurface, editorFailureCopy } from '../native-runtime.js';
 // code.js — EZiL-authored. Not Puter code.
 //
@@ -1504,6 +1505,58 @@ export async function openCodeWindow (ctx = {}) {
             git_access_notice = notice;
         },
     });
+    // "Open Claude Code with EZiL" (`./code-claude-panel.js`): the owner's deliberate start or renewal of the managed
+    // Claude Code panel, drawn only while the server publishes its route and only for a computer's editor. The head
+    // carries it while windowed; the drawer's tray carries it in full view (the head is hidden there).
+    const claude_panel_endpoint = nativeSurface ? null : desktop_state.endpoints?.claudePanelIntent;
+    let claude_panel_notice = null;
+    let claude_panel_notice_timer = null;
+    let el_claude_panel_btn = null;
+    const show_claude_panel_notice = (message) => {
+        clearTimeout(claude_panel_notice_timer);
+        claude_panel_notice?.remove(); claude_panel_notice = null;
+        if ( ! message || disposed ) return;
+        const notice = document.createElement('div');
+        notice.className = 'ezil-code-claude-panel-notice';
+        notice.dataset.tone = message.tone;
+        notice.setAttribute('role', message.tone === 'error' ? 'alert' : 'status');
+        const text = document.createElement('span');
+        text.className = 'ezil-code-claude-panel-notice-text';
+        text.textContent = message.text;
+        const dismiss = document.createElement('button');
+        dismiss.type = 'button';
+        dismiss.className = 'ezil-code-claude-panel-notice-dismiss';
+        dismiss.textContent = 'Dismiss';
+        dismiss.addEventListener('click', () => show_claude_panel_notice(null));
+        notice.append(text, dismiss);
+        el_body.appendChild(notice);
+        claude_panel_notice = notice;
+        if ( message.tone === 'on' ) claude_panel_notice_timer = setTimeout(() => show_claude_panel_notice(null), 30_000);
+    };
+    const claude_panel = typeof claude_panel_endpoint === 'string' && claude_panel_endpoint.startsWith('/api/shell/')
+        ? createClaudePanelAction({
+            endpoint: claude_panel_endpoint, computerId: computer.id, notice: show_claude_panel_notice,
+            busy: (on) => {
+                if ( ! el_claude_panel_btn ) return;
+                el_claude_panel_btn.disabled = on;
+                el_claude_panel_btn.setAttribute('aria-busy', String(on));
+                el_claude_panel_btn.textContent = on ? 'Starting…' : CLAUDE_PANEL_SHORT;
+            },
+        })
+        : null;
+    const el_window_head = claude_panel ? el_window.querySelector(':scope > .window-head') : null;
+    if ( el_window_head ) {
+        el_claude_panel_btn = document.createElement('button');
+        el_claude_panel_btn.type = 'button';
+        el_claude_panel_btn.className = 'ezil-code-claude-panel-btn';
+        el_claude_panel_btn.textContent = CLAUDE_PANEL_SHORT;
+        el_claude_panel_btn.setAttribute('aria-label', CLAUDE_PANEL_LABEL);
+        el_claude_panel_btn.title = `${CLAUDE_PANEL_LABEL}. ${CLAUDE_PANEL_HINT}`;
+        // A double-click on the head toggles the window's size; on this button it is two clicks, nothing else.
+        el_claude_panel_btn.addEventListener('dblclick', (e) => { e.stopPropagation(); });
+        el_claude_panel_btn.addEventListener('click', (e) => { e.stopPropagation(); void claude_panel.open(); });
+        el_window_head.appendChild(el_claude_panel_btn);
+    }
     // Back after an absence long enough for an idle-stop: re-check before the
     // stale frame is used (`../runtime-recheck.js`).
     //
@@ -1617,6 +1670,8 @@ export async function openCodeWindow (ctx = {}) {
                 full_view.minimise();
             } },
             { id: 'restore', label: 'Restore window', svg: RESTORE_SVG, onClick: () => { set_view('window', { remember: true }); } },
+            ...(claude_panel ? [{ id: 'claude-panel', label: CLAUDE_PANEL_LABEL, svg: CLAUDE_PANEL_SVG,
+                onClick: () => { void claude_panel.open(); } }] : []),
         ],
     });
 
@@ -1766,6 +1821,9 @@ export async function openCodeWindow (ctx = {}) {
         else void assignmentGate?.close();
         git_access?.dispose();
         git_access_notice?.remove(); git_access_notice = null;
+        claude_panel?.dispose();
+        clearTimeout(claude_panel_notice_timer);
+        claude_panel_notice?.remove(); claude_panel_notice = null;
         hide_state();
         restore_observer?.disconnect();
         clearTimeout(restore_timer);

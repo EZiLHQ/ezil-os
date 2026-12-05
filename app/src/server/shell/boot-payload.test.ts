@@ -302,6 +302,15 @@ describe('toShellDesktopState — never implies an observation it does not have'
         expect(state.hasHmacSecret).toBe(false);
     });
 
+    it('publishes "Open Claude Code with EZiL" only while both panel models are configured', () => {
+        const models = { EZIL_CLAUDE_PANEL_FOREGROUND_MODEL: 'claude-sonnet-5-5', EZIL_CLAUDE_PANEL_SMALL_MODEL: 'claude-haiku-5-5' };
+        expect(toShellDesktopState(null, undefined, models).endpoints.claudePanelIntent).toBe('/api/shell/claude-panel-intent');
+        for (const env of [{}, { ...models, EZIL_CLAUDE_PANEL_SMALL_MODEL: '' }, { ...models, EZIL_CLAUDE_PANEL_SMALL_MODEL: 'claude-sonnet-5-5' },
+            { ...models, EZIL_CLAUDE_PANEL_FOREGROUND_MODEL: 'gpt-x' }]) {
+            expect(toShellDesktopState(null, undefined, env).endpoints, JSON.stringify(env)).not.toHaveProperty('claudePanelIntent');
+        }
+    });
+
     it('publishes the endpoints the shell must call, and only those', () => {
         expect(toShellDesktopState(null).endpoints).toEqual({
             relayRefresh: '/api/shell/relay-refresh',
