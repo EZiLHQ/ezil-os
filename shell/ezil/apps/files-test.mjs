@@ -79,6 +79,18 @@ let stampDropped = false;
 let mtimeTick = 0;
 
 const settle = (ms = 12) => new Promise(resolve => setTimeout(resolve, ms));
+/**
+ * Wait for a condition instead of for a fixed number of milliseconds: a CI
+ * runner is slower than a laptop, and a test that only passes when a preview
+ * painted inside 60 ms is a test of the machine, not of the app.
+ */
+const until = async (predicate, ms = 2_000) => {
+    for (let waited = 0; waited <= ms; waited += 10) {
+        if (predicate()) return true;
+        await settle(10);
+    }
+    return predicate();
+};
 const encode = bytes => {
     let binary = '';
     for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
@@ -529,11 +541,12 @@ mtimeNanoSplit = false;
 
 // 8h. Closing the window revokes the preview blob it created.
 win.querySelector('.files-row[data-name="pic.png"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-await settle(60);
+// The blob exists only once the preview has painted: wait for THAT, not for a
+// duration, or a slow runner closes the window before there is anything to revoke.
+push('a PNG preview paints from its own chunked read', await until(() => !!win.querySelector('.files-preview-image')));
 const revokedBefore = revoked.length;
 window.$('.window[data-app="files"]').close();
-await settle(30);
-push('🔴 closing Files revokes the preview blob it created', revoked.length > revokedBefore, `${revoked.length} revoked`);
+push('🔴 closing Files revokes the preview blob it created', await until(() => revoked.length > revokedBefore), `${revoked.length - revokedBefore} revoked`);
 await window.ezil.registry.launch('files', client);
 await settle(50);
 win = window.document.querySelector('.window[data-app="files"]');
