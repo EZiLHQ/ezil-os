@@ -751,5 +751,107 @@ class DelegationEnvironmentTests(unittest.TestCase):
         self.assertEqual(rendered[DELEGATION_GATE], "enabled")
 
 
+class StagingPublicProfileTests(unittest.TestCase):
+    """The pinned staging public profile: off by default, staging only, identical-or-refused, exact migration and inverse."""
+
+    GATE = "EZIL_STAGING_PUBLIC_PROFILE"
+    MOVED = ("EZIL_DELEGATION_PUBLIC_JWKS", "EZIL_UNIVERSE_PRESENTER_JWKS")
+
+    def setUp(self):
+        profile = renderer.STAGING_PUBLIC_PROFILE
+        # Today's staging shape: both JWKS in the secret (the profile holds their exact bytes), consent on, no Claude pair.
+        self.v0 = {**{key: "synthetic-value-never-log-1234567890" for key in renderer.REQUIRED},
+                   DELEGATION_GATE: "enabled", "EZIL_DELEGATION_ISSUER": "https://connect-staging.ezil.work",
+                   "EZIL_DELEGATION_AUDIENCE": "https://os-staging.ezil.work",
+                   "EZIL_DELEGATION_PUBLIC_JWKS": profile["EZIL_DELEGATION_PUBLIC_JWKS"],
+                   "EZIL_DELEGATION_CLIENT_IDS": "synthetic-client-a",
+                   "EZIL_UNIVERSE_PRESENTER_JWKS": profile["EZIL_UNIVERSE_PRESENTER_JWKS"],
+                   "EZIL_UNIVERSE_ID_TOKEN_AUDIENCE": "synthetic-audience-1234",
+                   "EZIL_OAUTH_CONSENT_ENABLED": "true",
+                   "EZIL_OAUTH_CONSENT_CLIENT_ID": "6f1d3a52-9b0e-4c1d-8a7b-000000000001",
+                   "EZIL_OAUTH_CONSENT_REDIRECT_URI": "https://chat.ezil.work/auth/callback"}
+        self.production = {**{key: "synthetic-value-never-log-1234567890" for key in renderer.REQUIRED},
+                           "NEXT_PUBLIC_SUPABASE_URL": "https://db.ezil.work", "SUPABASE_DATABASE_URL": PRODUCTION_DB,
+                           "STRIPE_PUBLISHABLE_KEY": "pk_live_synthetic", "STRIPE_SECRET": "sk_live_synthetic"}
+
+    def rendered(self, values, environment="staging"):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary, contextlib.ExitStack() as stack:
+            if os.geteuid() != 0:
+                stack.enter_context(patch.object(renderer.os, "geteuid", return_value=0))
+                stack.enter_context(patch.object(renderer.os, "chown"))
+                stack.enter_context(patch.object(renderer.os, "fchown"))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            renderer.render(values, Path(temporary), environment)
+            return tuple((Path(temporary) / name).read_bytes() for name in ("app.env", "cron.env"))
+
+    def test_the_pin_covers_exactly_the_public_pair_and_both_public_jwks(self):
+        profile = renderer.STAGING_PUBLIC_PROFILE
+        self.assertEqual(set(profile), {*renderer.STAGING_CLAUDE_PANEL_MODELS, *self.MOVED})
+        self.assertEqual({k: profile[k] for k in renderer.STAGING_CLAUDE_PANEL_MODELS}, renderer.STAGING_CLAUDE_PANEL_MODELS)
+        for key in self.MOVED:
+            renderer.delegation_jwks(profile[key])  # public members only, on P-256
+        self.assertEqual(renderer.staging_public_profile_digest(), renderer.STAGING_PUBLIC_PROFILE_SHA256)
+        self.assertRegex(renderer.STAGING_PUBLIC_PROFILE_SHA256, r"^[0-9a-f]{64}$")
+
+    def test_off_by_default_nothing_is_synthesized(self):
+        self.assertEqual(renderer.validate(dict(self.v0), "staging"), self.v0)
+        app, _ = self.rendered(self.v0)
+        self.assertNotIn(b"EZIL_CLAUDE_PANEL", app)
+        self.assertNotIn(self.GATE.encode(), app)
+
+    def test_migration_renders_the_same_app_env_plus_only_the_claude_pair(self):
+        v1 = renderer.staging_public_profile_migrate(dict(self.v0))
+        self.assertEqual(set(v1), set(self.v0) - set(self.MOVED) | {self.GATE})
+        self.assertEqual(v1[self.GATE], "enabled")
+        before = dict(line.split("=", 1) for line in self.rendered(self.v0)[0].decode().splitlines())
+        after = dict(line.split("=", 1) for line in self.rendered(v1)[0].decode().splitlines())
+        self.assertEqual(after, {**before, **renderer.STAGING_CLAUDE_PANEL_MODELS})
+        self.assertEqual(self.rendered(v1)[1], self.rendered(self.v0)[1])
+        compact = lambda v: len(json.dumps(v, separators=(",", ":")).encode())
+        saved = sum(compact({k: self.v0[k]}) - 1 for k in self.MOVED)  # each moved pair and its comma
+        self.assertEqual(compact(v1) - compact(self.v0), len(f',"{self.GATE}":"enabled"') - saved)
+
+    def test_the_inverse_restores_the_exact_prior_secret(self):
+        v1 = renderer.staging_public_profile_migrate(dict(self.v0))
+        self.assertEqual(renderer.staging_public_profile_restore(v1), self.v0)
+        self.assertEqual(self.rendered(renderer.staging_public_profile_restore(v1)), self.rendered(self.v0))
+        with self.assertRaisesRegex(renderer.RenderError, "already enabled"):
+            renderer.staging_public_profile_migrate(v1)
+        with self.assertRaisesRegex(renderer.RenderError, "not enabled"):
+            renderer.staging_public_profile_restore(dict(self.v0))
+
+    def test_identical_secret_copies_pass_during_migration_and_different_ones_fail(self):
+        both = {**self.v0, self.GATE: "enabled"}
+        self.assertEqual(self.rendered(both), self.rendered(renderer.staging_public_profile_migrate(dict(self.v0))))
+        other = json.dumps({"keys": [P256_G]}, separators=(",", ":"))
+        for key in self.MOVED:
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(renderer.RenderError, "disagree"):
+                    renderer.validate({**both, key: other}, "staging")
+                with self.assertRaisesRegex(renderer.RenderError, "disagree"):
+                    renderer.staging_public_profile_migrate({**self.v0, key: other})
+        with self.assertRaisesRegex(renderer.RenderError, "disagree"):
+            renderer.validate({**both, "EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-sonnet-5-5"}, "staging")
+
+    def test_the_gate_is_exact_and_staging_only(self):
+        for value in ("true", "Enabled", "disabled", "", " enabled"):
+            with self.subTest(value=value), self.assertRaises(renderer.RenderError):
+                renderer.validate({**self.v0, self.GATE: value}, "staging")
+        with self.assertRaisesRegex(renderer.RenderError, "staging-only"):
+            renderer.validate({**self.production, self.GATE: "enabled"}, "production")
+
+    def test_a_profile_that_no_longer_matches_its_pin_is_refused(self):
+        changed = {**renderer.STAGING_PUBLIC_PROFILE, "EZIL_CLAUDE_PANEL_SMALL_MODEL": "claude-haiku-9-9"}
+        with patch.object(renderer, "STAGING_PUBLIC_PROFILE", changed), \
+                self.assertRaisesRegex(renderer.RenderError, "pin"):
+            renderer.validate({**self.v0, self.GATE: "enabled"}, "staging")
+
+    def test_production_output_is_byte_identical_without_the_profile_code(self):
+        with_profile = self.rendered(self.production, "production")
+        with patch.object(renderer, "with_staging_public_profile", lambda values, environment: values):
+            self.assertEqual(self.rendered(self.production, "production"), with_profile)
+        self.assertNotIn(b"EZIL_CLAUDE_PANEL", with_profile[0])
+
+
 if __name__ == "__main__":
     unittest.main()

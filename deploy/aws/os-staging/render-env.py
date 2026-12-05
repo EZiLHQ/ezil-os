@@ -4,6 +4,7 @@
 Usage: render-env.py [staging|production]; no argument means staging.
 """
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -87,6 +88,18 @@ STAGING_CLAUDE_PANEL_MODELS = {"EZIL_CLAUDE_PANEL_FOREGROUND_MODEL": "claude-son
 STAGING_OAUTH_CONSENT = ("EZIL_OAUTH_CONSENT_ENABLED", "EZIL_OAUTH_CONSENT_CLIENT_ID", "EZIL_OAUTH_CONSENT_REDIRECT_URI")
 CHAT_OAUTH_CALLBACK = "https://chat.ezil.work/auth/callback"
 OAUTH_CLIENT_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+# Staging public profile: public inputs this sealed renderer carries (deploy.sh's install-verified runtime tar) instead
+# of the app secret, which the AWS release registry has filled. Off unless the staging secret sets the gate to exactly
+# "enabled"; production refuses the gate. Public material only: both JWKS pass the same public-member checks as their
+# secret copies, and the Claude pair is the documented staging pair. A secret copy of one of these keys must be
+# byte-identical (the migration keeps both for a while); a different one is refused. The pin covers the exact bytes.
+STAGING_PUBLIC_PROFILE_GATE = "EZIL_STAGING_PUBLIC_PROFILE"
+STAGING_PUBLIC_PROFILE = {
+    **STAGING_CLAUDE_PANEL_MODELS,
+    "EZIL_DELEGATION_PUBLIC_JWKS": "{\"keys\":[{\"alg\":\"ES256\",\"crv\":\"P-256\",\"kid\":\"stage-discovery-20261120-d0eaaea81ad76c2d\",\"kty\":\"EC\",\"use\":\"sig\",\"x\":\"EmupjZsh_lLszGBK9GoCcWXajcMXH0HLzJTU5X_JpiI\",\"y\":\"XcHuWBWSj8uTViJjNR8Jko0CllQpvPOcwLTMcLO9ei4\"}]}",
+    "EZIL_UNIVERSE_PRESENTER_JWKS": "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES256\",\"use\":\"sig\",\"kid\":\"universe-staging-profile-os-20261129\",\"x\":\"DPhALbL7Ekexf_96ajeGGCbCIBFuVcLcElpusUn4ZOo\",\"y\":\"qwSqg6VJhMM3BTijGDYmhsdi0SUWwlgYf8MUAb5QqRo\"}]}",
+}
+STAGING_PUBLIC_PROFILE_SHA256 = "8fb55090f40dc7aff07e22416287b827c0729b1e2215c37dce9f6a0eb2963988"
 BROWSER_LOCAL_CONTROL_PORTS = frozenset((3000, 3002, 4243, 8080, 8181, 8443, 9090, 9222, 9223))
 DELEGATION_PINS = ("EZIL_DELEGATION_ISSUER", "EZIL_DELEGATION_AUDIENCE",
                    "EZIL_DELEGATION_PUBLIC_JWKS", "EZIL_DELEGATION_CLIENT_IDS")
@@ -109,9 +122,52 @@ class RenderError(Exception):
     pass
 
 
+def staging_public_profile_digest(profile=None):
+    profile = STAGING_PUBLIC_PROFILE if profile is None else profile
+    return hashlib.sha256(json.dumps(profile, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def with_staging_public_profile(values, environment):
+    """The secret's values plus the pinned public profile when the staging gate is exactly "enabled"."""
+    if STAGING_PUBLIC_PROFILE_GATE not in values:
+        return values
+    if environment != "staging" or values[STAGING_PUBLIC_PROFILE_GATE] != "enabled":
+        raise RenderError("The public profile is staging-only and its gate must be exactly enabled")
+    if staging_public_profile_digest() != STAGING_PUBLIC_PROFILE_SHA256:
+        raise RenderError("The public profile does not match its pin")
+    if any(key in values and values[key] != value for key, value in STAGING_PUBLIC_PROFILE.items()):
+        raise RenderError("The secret and the public profile disagree")
+    return {**STAGING_PUBLIC_PROFILE, **{k: v for k, v in values.items() if k != STAGING_PUBLIC_PROFILE_GATE}}
+
+
+def staging_public_profile_migrate(values):
+    """The staging secret's next value: the profile's JWKS leave it (only if byte-identical) and the gate turns on."""
+    if STAGING_PUBLIC_PROFILE_GATE in values:
+        raise RenderError("The public profile is already enabled")
+    moved = [key for key in STAGING_PUBLIC_PROFILE if key in values]
+    if any(values[key] != STAGING_PUBLIC_PROFILE[key] for key in moved):
+        raise RenderError("The secret and the public profile disagree")
+    result = {k: v for k, v in values.items() if k not in STAGING_PUBLIC_PROFILE}
+    result[STAGING_PUBLIC_PROFILE_GATE] = "enabled"
+    validate(result, "staging")
+    return result
+
+
+def staging_public_profile_restore(values, keys=("EZIL_DELEGATION_PUBLIC_JWKS", "EZIL_UNIVERSE_PRESENTER_JWKS")):
+    """The inverse: the gate leaves and the named profile keys return with the profile's exact bytes."""
+    if values.get(STAGING_PUBLIC_PROFILE_GATE) != "enabled":
+        raise RenderError("The public profile is not enabled")
+    validate(values, "staging")
+    result = {k: v for k, v in values.items() if k != STAGING_PUBLIC_PROFILE_GATE}
+    result.update({key: STAGING_PUBLIC_PROFILE[key] for key in keys})
+    validate(result, "staging")
+    return result
+
+
 def validate(values, environment="staging"):
     if not isinstance(values, dict):
         raise RenderError("Expected a JSON object")
+    values = with_staging_public_profile(values, environment)
     staging_keys = frozenset((
         STAGING_BROWSER_OBSERVE, STAGING_BROWSER_OPEN, STAGING_BROWSER_CONTROL, STAGING_BROWSER_ORIGINS,
         STAGING_PREVIEW_TOKEN_V2, STAGING_ONBOARDING, STAGING_MCP_AUTH0_CLIENT,
