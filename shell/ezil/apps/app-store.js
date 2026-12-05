@@ -196,6 +196,14 @@ export async function openAppStoreWindow (ctx = {}) {
             if (res?.ok === true && typeof res.info?.provider === 'string') provider = res.info.provider;
         } catch { /* an unreadable record is not a refusal */ }
         if (closed) return;
+        // 🔴 THE SERVER'S VERDICT WINS. This read is asynchronous and can land
+        // AFTER a refusal has already been recorded — CI caught exactly that
+        // (`systemDelay` in the browser suite reproduces it): a computer whose
+        // record still said `cloudflare` had already refused the install, and
+        // this line reset the state to 'supported', putting Install back on a
+        // computer that had just said no. A refusal is the server's own answer
+        // about this computer; the record is only a prediction of it.
+        if (support.get(id) === 'refused') return;
         support.set(id, provider === null ? 'unknown' : REFUSED_PROVIDERS.has(provider) ? 'refused' : 'supported');
         render();
     }

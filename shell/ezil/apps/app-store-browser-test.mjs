@@ -30,7 +30,7 @@ async function check (name, run) {
     catch (error) { failed++; console.error(`FAIL ${name}: ${error.message}`); }
 }
 
-async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width = 1280, mobile = false, configured = true, checkpointWarning = false, installed = false, statusUnavailable = false, location = '/os', provider = 'cloudflare', computers = [], providers = {}, manifestName = 'Sketch' } = {}) {
+async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width = 1280, mobile = false, configured = true, checkpointWarning = false, installed = false, statusUnavailable = false, location = '/os', provider = 'cloudflare', computers = [], providers = {}, manifestName = 'Sketch', systemDelay = 0 } = {}) {
     const page = await browser.newPage({
         viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile,
         ...(mobile ? { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1' } : {}),
@@ -67,6 +67,10 @@ async function boot ({ apps = [{ id: 'desktop' }], name = 'Test computer', width
                 return ok(route, server.records);
             case '/api/shell/system': {
                 const provider = providerOf(url.searchParams.get('computerId'));
+                // A real `computer.systemInfo` read takes time, and a refusal
+                // can land while it is in flight — `systemDelay` reproduces
+                // that ordering deterministically.
+                if (systemDelay) await new Promise(resolve => setTimeout(resolve, systemDelay));
                 if (!provider) return route.fulfill({ status: 404, json: { ok: false, code: 'NOT_FOUND' } });
                 return route.fulfill({ json: { ok: true, info: { provider } } });
             }
@@ -359,6 +363,28 @@ try {
             await store.getByRole('button', { name: 'Open Sketch', exact: true }).waitFor();
             assert.deepEqual(requests.filter(request => request.path === '/api/trpc/apps.install').map(request => request.body.computerId),
                 ['store-test-computer', 'other-computer']);
+        } finally { await page.close(); }
+    });
+    await check('a provider probe that lands AFTER a refusal cannot re-enable Install', async () => {
+        // 🔴 CI caught this ordering, and it is a race, not a path: the probe
+        // for this computer is still in flight when the install is refused, so
+        // it resolves afterwards and used to overwrite the server's verdict
+        // with the record's "cloudflare" — the store went back to offering
+        // Install on a computer that had just refused it. The fixture's record
+        // deliberately says `cloudflare` so the two answers disagree.
+        const { page, store, server } = await boot({ systemDelay: 600 });
+        try {
+            server.error = 'apps_unsupported_provider';
+            await page.locator('.taskbar-item[data-app="app-store"]').click();
+            await store.getByRole('button', { name: 'Details for Sketch' }).click();
+            await store.getByRole('button', { name: 'Install Sketch', exact: true }).click();
+            await store.locator('.ezil-store-status').filter({ hasText: 'apps_unsupported_provider' }).waitFor();
+            await store.getByRole('button', { name: 'Installation unavailable for Sketch', exact: true }).waitFor();
+            await page.waitForTimeout(900); // past the 600ms probe
+            const install = store.getByRole('button', { name: 'Installation unavailable for Sketch', exact: true });
+            assert.equal(await install.count(), 1);
+            assert.equal(await install.isDisabled(), true);
+            assert.equal((await store.innerText()).includes('Available to install'), false);
         } finally { await page.close(); }
     });
     await check('a publisher link prefills the Unreviewed form and waits for Install', async () => {
