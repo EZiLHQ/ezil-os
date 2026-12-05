@@ -4,8 +4,9 @@
  *   signed v2 POST /sandbox/<name>/files/<op>   (worker/src/files.ts)
  *
  * The browser never talks to the Worker. Each `/api/shell/files/*` route
- * authenticates with `createTRPCContext` → `appRouter.createCaller`, and the
- * procedure resolves the computer FROM THE CALLER (`pickDefaultComputer` over
+ * authenticates with `createTRPCContext` → `filesRouter.createCaller` (the
+ * procedure is not on public `appRouter`, so the capped routes are the only way
+ * in), and the procedure resolves the computer FROM THE CALLER (`pickDefaultComputer` over
  * `liveComputersOf(ctx.user.id)`) — the request carries no computer id, no
  * sandbox name and no bucket prefix, so there is nothing for a caller to
  * substitute. This module then:

@@ -45,8 +45,8 @@ The full shape is documented as a JSDoc `@typedef` at `registry.js:260-282`:
 | `owns_boot_trace` | `boolean?` | `open()` returning does *not* mean the boot is over — this app finishes its own trace later, at its real terminal state. See "The boot-trace contract" below. |
 | `open` | `(ctx: object) => Promise<HTMLElement\|null>` | Builds the window and returns it, or `null` if nothing opened. |
 
-The `desktop`, `settings`, `preview`, `code`, and `app-store` entries are
-worked examples. `secure-browser` is additionally available in native mode.
+The `desktop`, `settings`, `preview`, `code`, `files`, and `app-store`
+entries are worked examples. `secure-browser` is additionally available in native mode.
 The App Store receives the resolved descriptors and a registry launch
 callback; it does not import the registry back into itself.
 

@@ -62,6 +62,7 @@ import { openDesktopWindow } from './desktop-window.js';
 import { openPreviewWindow } from './preview.js';
 import { openCodeWindow } from './code.js';
 import { openAppStoreWindow } from './app-store.js';
+import { openFilesWindow } from './files.js';
 import { openSecureBrowser } from './native.js';
 import { isNative } from '../native-runtime.js';
 import session from '../session.js';
@@ -261,6 +262,22 @@ const CODE_ICON = appIcon('ezg-code', '#a274f5', '#5b2ec4',
     + '<path d="M26.6 13.6 21.4 34.4" stroke-width="3"/>'
     + '</g>');
 
+/**
+ * Files — a manila folder, on a green tile. Green because it is the one app
+ * about the user's own content rather than a workspace tool (teal, violet,
+ * amber, blue are taken), and the folder glyph is the one shape that cannot be
+ * mistaken for any of the others at 30px.
+ *
+ * The glyph is drawn OPEN with a page inside, not as a closed folder: the
+ * closed folder is exactly the shape `window.icons`' `app.svg` already had, and
+ * the header above explains why borrowing that one is not an option here.
+ */
+const FILES_ICON = appIcon('ezg-files', '#5fd6a0', '#1f7a54',
+    `<g fill="none" stroke="${GLYPH}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">`
+    + '<path d="M10 34V17a2 2 0 0 1 2-2h7l3.6 4H36a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H12a2 2 0 0 1-2-2Z"/>'
+    + '<path d="M17 24h12M17 29h8"/>'
+    + '</g>');
+
 const APP_STORE_ICON = appIcon('ezg-app-store', '#658ff6', '#3555b4',
     `<g fill="none" stroke="${GLYPH}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">`
     + '<path d="M12 18h24l2 21H10l2-21Z"/><path d="M18 19v-5a6 6 0 0 1 12 0v5"/>'
@@ -365,6 +382,33 @@ export const APPS = [
             reopenCode: () => { void launch('code', gestureContext(launchContext(ctx))); },
             openBilling: request => launch('settings', { ...gestureContext(launchContext(ctx)), initialTab: 'billing',
                 billingRecovery: billing_recovery_context(request) }),
+        }),
+    },
+    {
+        id: 'files',
+        name: 'Files',
+        icon: FILES_ICON,
+        // Pinned: looking at your own files is a first-class thing to do, not a
+        // hidden utility. The Start menu lists every resolved app regardless.
+        pinned: true,
+        single_instance: true,
+        // Shell-local: the window is this bundle's own DOM. The server it talks
+        // to (the signed Worker route) either answers or refuses with a code
+        // this window shows, so there is no capability the host list could
+        // withhold without leaving a dead icon (`settings`' own reasoning).
+        shell_local: true,
+        // `open()` returns when the window exists; the FIRST listing is still in
+        // flight. The window ends its own trace at that listing's terminal state
+        // (see files.js's "Boot trace" note).
+        owns_boot_trace: true,
+        open: ctx => openFilesWindow({
+            ...ctx,
+            // Handing a folder to Code goes THROUGH the Code window that owns it,
+            // with `launchContext` resolving the current computer at click time —
+            // the same seam the App Store uses for its own launches. Importing the
+            // registry from inside files.js would be a cycle.
+            openFolderInCode: folder => launch('code', { ...gestureContext(launchContext(ctx)), folder }),
+            startComputer: () => launch('desktop', gestureContext(launchContext(ctx))),
         }),
     },
     {

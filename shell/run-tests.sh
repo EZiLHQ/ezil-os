@@ -353,6 +353,7 @@ PORTABLE_SUITES=(
     "shell/ezil/apps/code-auth-recovery-browser-test.mjs"
     "shell/ezil/launcher-toggle-browser-test.mjs"
     "shell/ezil/apps/app-store-browser-test.mjs"
+    "shell/ezil/apps/files-browser-test.mjs"
     "shell/ezil/apps/os-chrome-browser-test.mjs"
     "shell/ezil/apps/mobile-browser-test.mjs"
     "shell/ezil/ui/Settings/stacking-browser-test.mjs"

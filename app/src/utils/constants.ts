@@ -27,7 +27,7 @@ export const Routes = {
  * (`shell/ezil/app-link.js` `ALIASES`). Anything else is a 404. A test reads
  * both shell files and fails if this list drifts from them.
  */
-export const SHELL_APP_IDS = ['secure-browser', 'desktop', 'code', 'app-store', 'settings', 'preview'] as const;
+export const SHELL_APP_IDS = ['secure-browser', 'desktop', 'code', 'files', 'app-store', 'settings', 'preview'] as const;
 export const SHELL_APP_ALIASES = { browser: 'desktop' } as const;
 
 export function isShellAppId(id: unknown): id is string {

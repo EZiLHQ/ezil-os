@@ -20,7 +20,8 @@ contract, it says so.
 
 The canonical URL of an open app is **`/app/<appId>`**, where `appId` is a
 shell registry id (`APPS` in `shell/ezil/apps/registry.js`):
-`desktop`, `code`, `settings`, `app-store`, `preview`, `secure-browser`.
+`desktop`, `code`, `files`, `settings`, `app-store`, `preview`,
+`secure-browser`.
 The one exception is the Browser: its registry id is `desktop`, and its URL
 is **`/app/browser`** (§9). `/app/desktop` is a legacy spelling of the same
 app. There is no `launcher` app in the registry today.
@@ -653,6 +654,7 @@ from the URL alone, with no click:
 | `/app/desktop`, `/app/browser` | the Browser, no view | `desktop-window.js` `start_boot()` on open → `session.openDesktop` → `cancellableWake` → `ensure()`: **starts or wakes the computer** |
 | `/app/preview` | Preview (shell-local, so it resolves on the web) | `preview.js` `start_boot()` → `session.previewUrl` → `cancellableWake` → `ensure()`: **starts the computer** |
 | `/app/settings`, `/app/app-store` | that window | nothing on the computer (Settings → Billing only reads) |
+| `/app/files` | Files, on that folder | one `list`; a stopped computer shows its own state and is never started |
 | `/app/secure-browser` (web) | nothing (native-only) | nothing |
 | `/os` | nothing (login opens nothing, W3) | nothing |
 
