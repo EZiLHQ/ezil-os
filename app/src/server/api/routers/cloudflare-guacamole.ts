@@ -77,7 +77,7 @@ import {
     fitScreenRequest,
     surfacePreviewErrorAsValue,
 } from '@/server/lib/cloudflare-guacamole-provider';
-import { controlTargetFor, type ControlTarget } from '@/server/lib/compute/aws-control-auth';
+import { controlTarget } from '@/server/lib/compute/control-target';
 import { failureFields, failureReason, FailureDiagnosticsError, isCorrelationId } from '@/server/lib/failure-diagnostics';
 import { stampTrace } from '@/server/lib/trace-context';
 import { awsPreviewRefusal, awsPreviewTunnelLost, prepareAwsPoolSession, requestAwsPreview, waitForAwsPreviewPlacement, type AwsPreviewResult } from '@/server/lib/compute/aws-preview';
@@ -117,21 +117,6 @@ async function assertOwnedComputer(
             if (err instanceof PlacementOwnerError) throw new TRPCError({ code: 'NOT_FOUND', message: 'Computer not found' });
             throw err;
         }
-    }
-}
-
-/**
- * The control target (sandbox name + Worker auth) for an owned computer's screen, focus or
- * relay call: v2 `aws-ec2` claims for an AWS placement, so the Worker refuses rather than
- * waking a Cloudflare sandbox when its tunnel is gone; the legacy v1 path otherwise. A
- * placement owned by someone else looks absent (NOT_FOUND), as in `routeComputer`.
- */
-async function controlTarget(db: typeof import('@/server/db').db, userId: string, computerId: string): Promise<ControlTarget> {
-    try {
-        return await controlTargetFor(db as unknown as PlacementExecutor, { userId, computerId });
-    } catch (err) {
-        if (err instanceof PlacementOwnerError) throw new TRPCError({ code: 'NOT_FOUND', message: 'Computer not found' });
-        throw err;
     }
 }
 
