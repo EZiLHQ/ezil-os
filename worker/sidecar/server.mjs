@@ -62,6 +62,11 @@ const CDP_URL = process.env.EZIL_CDP_URL ?? `http://127.0.0.1:${CDP_PORT}`;
 const MAX_BODY_BYTES = 256 * 1024;
 const BROWSER_OPEN_BODY_BYTES = 4096;
 const BOOT_CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
+const APP_BINDING = /^[0-9a-f]{64}$/;
+// The app's lane of the one session service: its calls cross the Worker (8 s) and the AWS host edge (9 s), so each
+// one is bounded inside them, and it holds at most one session and 64 request records beside Code's own.
+const APP_TIMEOUT_MS = 6_000;
+const APP_LANE = { maxSessions: 1, maxRecords: 64, opMs: 6_000, launchSlackMs: 1_500, navigateSlackMs: 1_500 };
 
 function validBrowserOpenAuthorization (header, capability) {
     if (typeof capability !== 'string' || !BOOT_CAPABILITY.test(capability)
@@ -77,13 +82,19 @@ export const ROUTES = Object.keys(VERBS);
 export function createSidecarServer (surface, {
     observe = createMcpObservation(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
     browserOpen = createMcpBrowserOpen(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
-    browserSession = createMcpBrowserSession(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
+    // One session service for Code and the EZiL Browser app, each in its own lane.
+    browserSession = createMcpBrowserSession(surface, {
+        allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS, lanes: { app: APP_LANE },
+    }),
     // Code's session tools are off unless this desktop was started with them on; `browser_open_url` is unaffected.
     codeBrowserSessions = process.env.EZIL_CODE_BROWSER_SESSIONS === 'on',
     workerBrowserOpenToken = process.env.EZIL_WORKER_BROWSER_MCP_TOKEN,
     workerBrowserControl = process.env.EZIL_WORKER_BROWSER_CONTROL === 'on',
     profileBuilderOpen = (process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS ?? '').split(/[\s,]+/u).includes(UNIVERSE_STAGING_ORIGIN),
     codeBrowserOpenToken = process.env.EZIL_CODE_BROWSER_MCP_TOKEN,
+    // The EZiL Browser app's tools reach the same open and session services as Code, on the app lane. They are served
+    // only where this desktop serves disposable sessions at all.
+    appBrowserTools = process.env.EZIL_CODE_BROWSER_SESSIONS === 'on',
 } = {}) {
     const codeBinding = typeof codeBrowserOpenToken === 'string' && BOOT_CAPABILITY.test(codeBrowserOpenToken)
         ? createHash('sha256').update('EZIL-CODE-BROWSER-OPEN/1\0').update(codeBrowserOpenToken).digest('hex')
@@ -178,6 +189,10 @@ export function createSidecarServer (surface, {
             try {
                 const raw = await readBody(req, 4096);
                 const input = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw));
+                // Before every other kind: an app tool body never reaches the fixed read below, which has no capability check.
+                if (input !== null && typeof input === 'object' && Object.hasOwn(input, 'browserTool')) {
+                    return await handleAppBrowserTool(req, res, input);
+                }
                 modern = input !== null && typeof input === 'object' && Object.hasOwn(input, 'action');
                 profile = modern && input.action?.kind === 'open_profile_builder';
                 publicWeb = modern && PUBLIC_WEB_ACTIONS.includes(input.action?.kind);
@@ -281,6 +296,41 @@ export function createSidecarServer (surface, {
         }
     }
 
+    /**
+     * The EZiL Browser app's tools (`ezil-browser-tools/1`), relayed on the observe channel by the Worker and the AWS
+     * host edge: exactly `{binding, browserTool: {operation, requestId, ...fields}}`. The OS derives the binding from the
+     * signed EZiL ID subject and login session, the owner, the computer and its live placement; this side requires the
+     * Worker capability and never takes a binding from inside the tool. 200 and 401 are the only statuses, as the edge
+     * relays no others.
+     */
+    async function handleAppBrowserTool (req, res, input) {
+        const fail = (status, error, stage) => respond(res, status, browserOpenFailure(null, error, stage), 'browser-open');
+        if (!appBrowserTools || !validBrowserOpenAuthorization(req.headers.authorization, workerBrowserOpenToken)) {
+            return fail(401, 'browser_unavailable', 'authorization');
+        }
+        const keys = Object.keys(input);
+        const tool = input.browserTool;
+        if (keys.length !== 2 || !keys.includes('binding') || typeof input.binding !== 'string' || !APP_BINDING.test(input.binding)
+            || !tool || typeof tool !== 'object' || Array.isArray(tool) || Object.hasOwn(tool, 'binding')
+            || (Object.hasOwn(tool, 'timeoutMs') && !(Number.isInteger(tool.timeoutMs) && tool.timeoutMs <= APP_TIMEOUT_MS))) {
+            return fail(200, 'invalid_request', 'request');
+        }
+        const { operation, ...fields } = tool;
+        const value = { ...fields, binding: input.binding };
+        const cancel = new AbortController();
+        const disconnect = () => cancel.abort();
+        res.once('close', disconnect);
+        try {
+            let result;
+            if (operation === 'open_url') result = await browserOpen(value, cancel.signal);
+            else if (BROWSER_SESSION_OPERATIONS.includes(operation)) result = await browserSession(operation, value, cancel.signal, 'app');
+            else return fail(200, 'invalid_request', 'request');
+            if (!res.destroyed) return respond(res, 200, result, 'browser-open');
+        } finally {
+            res.off('close', disconnect);
+        }
+    }
+
     /** Code's disposable Browser session: the Code open-url gate, one fixed operation per path. */
     async function handleBrowserSession (req, res, method, path) {
         const fail = (status, error, stage) => respond(res, status, browserOpenFailure(null, error, stage), 'browser-open');
@@ -307,7 +357,7 @@ export function createSidecarServer (surface, {
             }
             // Discovery: the Code adapter lists the session tools only when this answers.
             if (operation === 'status') return respond(res, 200, { ok: true, enabled: true }, 'browser-open');
-            const result = await browserSession(operation, { ...input, binding: codeBinding }, disconnect.signal);
+            const result = await browserSession(operation, { ...input, binding: codeBinding }, disconnect.signal, 'code');
             if (!res.destroyed) return respond(res, 200, result, 'browser-open');
         } catch (error) {
             if (!res.destroyed) return fail(error?.httpStatus ?? 400, 'invalid_request', 'request');

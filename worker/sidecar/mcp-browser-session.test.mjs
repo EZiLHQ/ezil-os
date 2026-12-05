@@ -14,8 +14,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createMcpBrowserOpen } from './mcp-browser-open.mjs';
-import { browserSessionInput, CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
+import { BROWSER_SESSION_FIELDS, browserSessionInput, CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
+import { OBSERVE_PATH } from './mcp-observation.mjs';
 import { createSidecarServer } from './server.mjs';
+import { BROWSER_SESSION_FIELDS as CONTRACT_FIELDS, BROWSER_TOOLS_CONTRACT_VERSION } from '../../app/src/server/browser-tools/contract.js';
 
 const binding = 'a'.repeat(64);
 const sessionId = 'A'.repeat(22);
@@ -64,6 +66,93 @@ test('never launches to the desktop\'s native OpenCode relay port, and a list na
         }
     }
     assert.equal(connected, 0);
+});
+
+test('the sidecar\'s operation fields are the shared ezil-browser-tools/1 contract\'s, plus requestId', () => {
+    assert.equal(BROWSER_TOOLS_CONTRACT_VERSION, 'ezil-browser-tools/1');
+    assert.deepEqual(Object.keys(BROWSER_SESSION_FIELDS).sort(), Object.keys(CONTRACT_FIELDS).sort());
+    for (const [operation, fields] of Object.entries(CONTRACT_FIELDS)) {
+        assert.deepEqual([...BROWSER_SESSION_FIELDS[operation]].sort(), ['requestId', ...fields].sort(), operation);
+    }
+});
+
+/** One sidecar for a test: listening on loopback, closed with its connections. */
+async function sidecar (surface, options) {
+    const server = createSidecarServer(surface, options);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return {
+        endpoint: 'http://127.0.0.1:' + server.address().port,
+        close: () => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); },
+    };
+}
+
+const workerToken = 'a'.repeat(43);
+const codeToken = 'b'.repeat(43);
+/** What the AWS host edge sends: the relayed body on the observe path with this boot's Worker capability. */
+const appTool = (endpoint, body, token = workerToken) => fetch(endpoint + OBSERVE_PATH, {
+    method: 'POST', headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+});
+
+test('the app\'s browser tools reach Code\'s own session service on the observe channel, only with the Worker capability and exact keys', async () => {
+    const seen = [];
+    const options = {
+        workerBrowserOpenToken: workerToken, codeBrowserOpenToken: codeToken, codeBrowserSessions: true, appBrowserTools: true,
+        observe: () => { throw Error('unexpected fixed read or action'); },
+        browserOpen: async input => { seen.push(['open_url', input]); return { ok: true, runId: input.requestId }; },
+        browserSession: async (operation, input, signal, lane) => { seen.push([operation, input, lane]); return { ok: true, runId: input.requestId }; },
+    };
+    const on = await sidecar({}, options);
+    const off = await sidecar({}, { ...options, appBrowserTools: false });
+    const requestId = randomUUID();
+    const launch = { operation: 'launch', requestId, url: 'http://127.0.0.1:47621/a.html', timeoutMs: 6000 };
+    try {
+        const refused = [];
+        for (const [server, body, token] of [
+            [on, { binding, browserTool: launch }, null],
+            [on, { binding, browserTool: { operation: 'snapshot', requestId, sessionId } }, null],
+            [on, { binding, browserTool: launch }, codeToken],
+            [off, { binding, browserTool: launch }, workerToken],
+        ]) {
+            const response = await appTool(server.endpoint, body, token);
+            refused.push([response.status, (await response.json()).error]);
+        }
+        assert.deepEqual(refused, Array(4).fill([401, 'browser_unavailable']));
+        for (const body of [
+            { binding, browserTool: launch, action: { kind: 'read_public_page' } },
+            { binding, browserTool: launch, extra: 1 },
+            { browserTool: launch },
+            { binding: 'A'.repeat(64), browserTool: launch },
+            { binding, browserTool: { ...launch, binding } },
+            { binding, browserTool: { ...launch, timeoutMs: 6001 } },
+            { binding, browserTool: { ...launch, operation: 'attach' } },
+            { binding, browserTool: [launch] },
+        ]) {
+            const response = await appTool(on.endpoint, body);
+            assert.deepEqual([response.status, (await response.json()).error], [200, 'invalid_request'], JSON.stringify(body));
+        }
+        assert.equal(seen.length, 0);
+
+        const launched = await appTool(on.endpoint, { binding, browserTool: launch });
+        assert.deepEqual([launched.status, await launched.json()], [200, { ok: true, runId: requestId }]);
+        const opened = await appTool(on.endpoint, { binding, browserTool: { operation: 'open_url', requestId, url: launch.url, timeoutMs: 3000 } });
+        assert.equal(opened.status, 200);
+        // Code's loopback route reaches the same service, on its own lane with its boot-derived binding.
+        const code = await fetch(on.endpoint + CODE_BROWSER_SESSION_PATH + '/snapshot', { method: 'POST',
+            headers: { authorization: 'Bearer ' + codeToken, 'content-type': 'application/json' }, body: JSON.stringify({ requestId, sessionId }) });
+        assert.equal(code.status, 200);
+        assert.deepEqual(seen.slice(0, 2), [
+            ['launch', { requestId, url: launch.url, timeoutMs: 6000, binding }, 'app'],
+            ['open_url', { requestId, url: launch.url, timeoutMs: 3000, binding }],
+        ]);
+        assert.deepEqual([seen[2][0], seen[2][2]], ['snapshot', 'code']);
+        assert.match(seen[2][1].binding, /^[0-9a-f]{64}$/);
+        assert.notEqual(seen[2][1].binding, binding);
+    } finally {
+        await on.close();
+        await off.close();
+    }
 });
 
 /** A stand-in Chrome for the request-record guard, which reads no page content: launch and navigate reach a fake page. */
@@ -412,6 +501,78 @@ chromeTest('real Chromium: a recorded snapshot or click is never replayed from a
             assert.equal(replayed.elements ?? replayed.title ?? replayed.pageUrl, undefined, operation);
         }
         assert.equal(session.active(), 0);
+        assert.equal(browser.contexts().length, 1);
+    } finally {
+        await cleanup.run();
+    }
+});
+
+chromeTest('real Chromium: Code and the app share one session service, each reaching only its own sessions', { timeout: 90_000 }, async () => {
+    const cleanup = teardown();
+    try {
+        const fixture = await listen((req, res) => {
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<title>WS2 fixture A</title><button type="button" onclick="document.title=\'WS2 fixture A done\'">Mark done</button>');
+        }, cleanup);
+        const { browser, surface } = await openChrome(cleanup);
+        let clock = Date.now();
+        const service = createMcpBrowserSession(surface, {
+            allowedOrigins: fixture.origin, now: () => clock, idleMs: 60_000,
+            lanes: { app: { maxSessions: 1, maxRecords: 64, opMs: 6_000, launchSlackMs: 1_500, navigateSlackMs: 1_500 } },
+        });
+        cleanup.add(() => service.closeAll());
+        const server = await sidecar(surface, {
+            workerBrowserOpenToken: workerToken, codeBrowserOpenToken: codeToken, codeBrowserSessions: true, appBrowserTools: true,
+            browserSession: service, browserOpen: createMcpBrowserOpen(surface, { allowedOrigins: fixture.origin }),
+        });
+        cleanup.add(() => server.close());
+        const code = async (operation, fields, requestId = randomUUID()) => (await fetch(server.endpoint + CODE_BROWSER_SESSION_PATH + '/' + operation, {
+            method: 'POST', headers: { authorization: 'Bearer ' + codeToken, 'content-type': 'application/json' },
+            body: JSON.stringify({ requestId, ...fields }) })).json();
+        const app = async (operation, fields, appBinding = binding, requestId = randomUUID()) =>
+            (await appTool(server.endpoint, { binding: appBinding, browserTool: { operation, requestId, ...fields } })).json();
+        const url = fixture.origin + '/a.html';
+
+        // Code holds its two sessions; the app's lane still launches on the same service and Chrome.
+        const codeA = await code('launch', { url, timeoutMs: 10_000 });
+        const codeB = await code('launch', { url, timeoutMs: 10_000 });
+        assert.equal(codeA.ok && codeB.ok, true, JSON.stringify([codeA, codeB]));
+        const launchId = randomUUID();
+        const launched = await app('launch', { url, timeoutMs: 6000 }, binding, launchId);
+        assert.equal(launched.ok, true, JSON.stringify(launched));
+        assert.deepEqual([service.active(), service.active('code'), service.active('app'), browser.contexts().length], [3, 2, 1, 4]);
+        const snapshotId = randomUUID();
+        const snapshot = await app('snapshot', { sessionId: launched.sessionId }, binding, snapshotId);
+        assert.deepEqual(snapshot.elements.map(({ kind, label }) => [kind, label]), [['button', 'Mark done']]);
+        const clicked = await app('click', { sessionId: launched.sessionId, ref: snapshot.elements[0].ref });
+        assert.deepEqual([clicked.ok, clicked.title], [true, 'WS2 fixture A done'], JSON.stringify(clicked));
+        assert.equal((await app('snapshot', { sessionId: launched.sessionId })).title, 'WS2 fixture A done');
+
+        // Each entry reaches only its own targets, whatever binding it presents.
+        const codeBinding = createHash('sha256').update('EZIL-CODE-BROWSER-OPEN/1\0').update(codeToken).digest('hex');
+        const stale = result => [result.ok, result.error, result.stage];
+        assert.deepEqual(stale(await code('snapshot', { sessionId: launched.sessionId })), [false, 'browser_session_stale', 'authorization']);
+        assert.deepEqual(stale(await app('snapshot', { sessionId: codeA.sessionId }, codeBinding)), [false, 'browser_session_stale', 'authorization']);
+        assert.deepEqual(stale(await app('snapshot', { sessionId: launched.sessionId }, 'c'.repeat(64))), [false, 'browser_session_stale', 'authorization']);
+        assert.deepEqual(stale(await app('close', { sessionId: codeA.sessionId }, codeBinding)), [false, 'browser_session_stale', 'authorization']);
+        // Lane caps: neither entry can take the other's capacity.
+        assert.equal((await app('launch', { url, timeoutMs: 6000 })).error, 'browser_busy');
+        assert.equal((await code('launch', { url, timeoutMs: 10_000 })).error, 'browser_busy');
+        assert.deepEqual(await app('snapshot', { sessionId: launched.sessionId }, binding, snapshotId), snapshot);
+        assert.equal((await app('snapshot', { sessionId: launched.sessionId }, 'c'.repeat(64), snapshotId)).error, 'request_conflict');
+
+        // Expiry: a recorded result is never replayed from an expired session, on either entry.
+        assert.deepEqual(await app('launch', { url, timeoutMs: 6000 }, binding, launchId), launched);
+        clock += 60_001;
+        assert.deepEqual(stale(await app('launch', { url, timeoutMs: 6000 }, binding, launchId)), [false, 'browser_session_stale', 'authorization']);
+        assert.deepEqual([service.active(), browser.contexts().length], [0, 1]);
+
+        // A recorded Close stays idempotent.
+        const again = await app('launch', { url, timeoutMs: 6000 });
+        const closeId = randomUUID();
+        const closed = await app('close', { sessionId: again.sessionId }, binding, closeId);
+        assert.deepEqual(closed, { ok: true, runId: closeId, sessionId: again.sessionId, closed: true });
+        assert.deepEqual(await app('close', { sessionId: again.sessionId }, binding, closeId), closed);
         assert.equal(browser.contexts().length, 1);
     } finally {
         await cleanup.run();

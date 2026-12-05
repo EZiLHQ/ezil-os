@@ -70,14 +70,26 @@ function within (promise, ms) {
 
 const cleanTitle = value => String(value ?? '').slice(0, 256).replace(/[\u0000-\u001f\u007f-\u009f‪-‮⁦-⁩]/g, '');
 
+/** The exact fields of each operation, `binding` excepted: the shared contract's body fields plus `requestId`. */
+export const BROWSER_SESSION_FIELDS = FIELDS;
+
+/**
+ * One session registry serves every entry point. Each entry is a lane (`code`: Code's loopback route; others as
+ * configured, e.g. the EZiL Browser app's observe channel) with its own session and request-record caps and its own
+ * operation bounds, so one entry can't take the other's capacity, and a lane only ever reaches sessions it launched.
+ */
 export function createMcpBrowserSession (surface, {
     allowedOrigins = '', now = Date.now, idleMs = IDLE_MS, lifetimeMs = LIFETIME_MS, opMs = OP_MS,
+    maxSessions = MAX_SESSIONS, launchSlackMs = LAUNCH_SLACK_MS, navigateSlackMs = NAVIGATE_SLACK_MS, lanes: extraLanes = {},
 } = {}) {
     const origins = browserOpenOrigins(allowedOrigins);
     const sessions = new Map();
     const runs = new Map();
+    const lanes = new Map([['code', { maxSessions, opMs, launchSlackMs, navigateSlackMs, maxRecords: MAX_RECORDS }]]);
+    for (const [name, limits] of Object.entries(extraLanes)) lanes.set(name, { ...lanes.get('code'), ...limits });
+    const launching = new Map();
     let sweeper = null;
-    let launching = 0;
+    const held = (lane, map) => [...map.values()].filter(entry => entry.lane === lane).length;
 
     const approved = value => {
         const url = destination(value);
@@ -185,32 +197,35 @@ export function createMcpBrowserSession (surface, {
         }
     }
 
-    async function launch (input, signal) {
+    async function launch (input, signal, lane) {
         const target = approved(input.url);
         if (!target) return browserOpenFailure(input.requestId, 'destination_denied', 'destination');
+        const limits = lanes.get(lane);
         // Reserved before the first await and released on every path, so concurrent launches can't exceed capacity.
-        if (sessions.size + launching >= MAX_SESSIONS) return browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true);
-        launching += 1;
+        if (held(lane, sessions) + (launching.get(lane) ?? 0) >= limits.maxSessions) {
+            return browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true);
+        }
+        launching.set(lane, (launching.get(lane) ?? 0) + 1);
         const state = { abandoned: false };
         let timer;
         try {
             return await Promise.race([
-                start(input, target, signal, state),
+                start(input, target, signal, state, lane),
                 new Promise(resolve => {
                     timer = setTimeout(() => {
                         state.abandoned = true;
                         resolve(browserOpenFailure(input.requestId, 'navigation_timeout', 'attach', true));
-                    }, input.timeoutMs + LAUNCH_SLACK_MS);
+                    }, input.timeoutMs + limits.launchSlackMs);
                 }),
             ]);
         } finally {
             clearTimeout(timer);
-            launching -= 1;
+            launching.set(lane, launching.get(lane) - 1);
         }
     }
 
     /** The launch itself. Once `state.abandoned`, whatever it created is removed instead of kept. */
-    async function start (input, target, signal, state) {
+    async function start (input, target, signal, state, lane) {
         const live = () => { if (state.abandoned) throw new Error('abandoned'); };
         let browser;
         let proxy;
@@ -229,7 +244,7 @@ export function createMcpBrowserSession (surface, {
             live();
             const time = now();
             const session = {
-                id: randomBytes(16).toString('base64url'), binding: input.binding, origin: target.origin,
+                id: randomBytes(16).toString('base64url'), binding: input.binding, lane, origin: target.origin,
                 browser, proxy, context, page, refs: null, created: time, touched: time, busy: true, released: null,
             };
             // A page can't open an unmanaged window; the session's own window closing ends the session.
@@ -306,12 +321,12 @@ export function createMcpBrowserSession (surface, {
         return { ok: true, runId, sessionId: session.id, pageUrl: final.origin + final.pathname, title: cleanTitle(await page.title()) };
     }
 
-    async function perform (operation, input, signal) {
-        if (operation === 'launch') return launch(input, signal);
+    async function perform (operation, input, signal, lane) {
+        if (operation === 'launch') return launch(input, signal, lane);
         await sweep();
         const session = sessions.get(input.sessionId);
-        // Another binding's session is indistinguishable from an ended or unknown one.
-        if (!session || session.binding !== input.binding) {
+        // Another binding's or another lane's session is indistinguishable from an ended or unknown one.
+        if (!session || session.binding !== input.binding || session.lane !== lane) {
             return browserOpenFailure(input.requestId, 'browser_session_stale', 'authorization');
         }
         const failed = () => browserOpenFailure(input.requestId, session.page.isClosed() ? 'target_closed' : 'connection_lost', 'runtime');
@@ -321,7 +336,8 @@ export function createMcpBrowserSession (surface, {
         session.busy = true;
         let timer;
         try {
-            const bound = operation === 'navigate' ? input.timeoutMs + NAVIGATE_SLACK_MS : opMs;
+            const limits = lanes.get(lane);
+            const bound = operation === 'navigate' ? input.timeoutMs + limits.navigateSlackMs : limits.opMs;
             const result = await Promise.race([
                 act(operation, input, session, signal).catch(failed),
                 new Promise(resolve => { timer = setTimeout(() => resolve(null), bound); }),
@@ -342,43 +358,44 @@ export function createMcpBrowserSession (surface, {
      * an expired, closed, window-closed or released session is never handed out again. A recorded Close stays
      * idempotent, and a recorded failure carries no page data.
      */
-    async function replay (operation, input, result) {
+    async function replay (operation, input, result, lane) {
         if (result.ok !== true || operation === 'close') return result;
         await sweep();
         const session = sessions.get(result.sessionId);
-        return session && session.binding === input.binding
+        return session && session.binding === input.binding && session.lane === lane
             ? result : browserOpenFailure(input.requestId, 'browser_session_stale', 'authorization');
     }
 
-    async function browserSession (operation, value, signal) {
+    async function browserSession (operation, value, signal, lane = 'code') {
         const input = browserSessionInput(operation, value);
         const runId = typeof value?.requestId === 'string' && UUID.test(value.requestId) ? value.requestId : null;
-        if (!input) return browserOpenFailure(runId, 'invalid_request', 'request');
+        const limits = lanes.get(lane);
+        if (!input || !limits) return browserOpenFailure(runId, 'invalid_request', 'request');
         forget();
         const fingerprint = createHash('sha256').update(JSON.stringify([operation, ...Object.entries(input).sort()])).digest('hex');
         const previous = runs.get(runId);
         if (previous) {
-            if (previous.fingerprint !== fingerprint) return browserOpenFailure(runId, 'request_conflict', 'request');
+            if (previous.fingerprint !== fingerprint || previous.lane !== lane) return browserOpenFailure(runId, 'request_conflict', 'request');
             if (!previous.result) return browserOpenFailure(runId, 'request_pending', 'request', true);
-            return replay(operation, input, previous.result);
+            return replay(operation, input, previous.result, lane);
         }
-        if (runs.size >= MAX_RECORDS) {
+        if (held(lane, runs) >= limits.maxRecords) {
             // Close is never refused for want of a request record: the owner can always end its session.
-            if (operation === 'close') return perform(operation, input, signal);
+            if (operation === 'close') return perform(operation, input, signal, lane);
             return browserOpenFailure(runId, 'browser_unavailable', 'runtime', true);
         }
-        const run = { fingerprint, expires: Infinity, result: null };
+        const run = { fingerprint, lane, expires: Infinity, result: null };
         runs.set(runId, run);
         try {
-            run.result = await perform(operation, input, signal);
+            run.result = await perform(operation, input, signal, lane);
             return run.result;
         } finally {
             run.expires = now() + RECORD_MS;
         }
     }
 
-    browserSession.active = () => sessions.size;
-    browserSession.launching = () => launching;
+    browserSession.active = lane => (lane === undefined ? sessions.size : held(lane, sessions));
+    browserSession.launching = () => [...launching.values()].reduce((sum, count) => sum + count, 0);
     browserSession.closeAll = () => Promise.all([...sessions.values()].map(release));
     return browserSession;
 }
