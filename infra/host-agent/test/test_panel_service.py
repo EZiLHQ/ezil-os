@@ -288,6 +288,91 @@ class OnOff(Base):
         self.assertFalse(os.path.exists(self.socket_path()))
 
 
+def leave_stale_socket(path):
+    """What a SIGKILLed or OOM-killed panel step leaves: a bound socket nobody listens on."""
+    os.makedirs(os.path.dirname(path), mode=0o711, exist_ok=True)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.bind(path)
+    s.close()
+
+
+class UncleanStop(Base):
+    def test_a_leftover_socket_traps_the_guest_until_an_off_tick_removes_it(self):
+        leave_stale_socket(self.socket_path())
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with self.assertRaises(ConnectionRefusedError):      # the wrapper's relay: "not reachable"
+            c.connect(self.socket_path())
+        c.close()
+        self.assertFalse(self.svc.tick())                      # no intent: OFF
+        self.assertFalse(os.path.lexists(self.socket_path()))
+        self.assertTrue(os.path.isdir(os.path.dirname(self.socket_path())))   # the bind source stays
+
+    def test_off_after_on_leaves_no_socket_even_if_one_reappears(self):
+        self.deliver(self.intent(notAfter=self.now + 60_000))
+        self.assertTrue(self.svc.tick())
+        self.now += 60_000
+        self.assertFalse(self.svc.tick())
+        leave_stale_socket(self.socket_path())
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(os.path.lexists(self.socket_path()))
+
+    def test_only_a_socket_is_ever_removed(self):
+        path = self.socket_path()
+        os.makedirs(os.path.dirname(path), mode=0o711)
+        with open(path, "w") as f:
+            f.write("not a socket")
+        with self.assertRaises(Refused) as e:
+            self.svc.tick()
+        self.assertEqual(e.exception.code, "panel_socket_path_taken")
+        self.assertTrue(os.path.isfile(path))
+        os.unlink(path)
+        os.symlink(os.path.join(self.d, "elsewhere"), path)
+        with self.assertRaises(Refused):
+            self.svc.tick()
+        self.assertTrue(os.path.islink(path))
+
+    def runc(self, listing, rc=0):
+        calls = []
+
+        def run(_cfg, *args, **_kw):
+            calls.append(args)
+            out = listing if args[:1] == ("list",) else ""
+            return subprocess.CompletedProcess(args, rc if args[:1] == ("list",) else 0, out, "")
+        return calls, run
+
+    def test_serve_clears_a_stale_socket_and_reaps_leftover_launches_at_startup(self):
+        self.cfg.update(claudePanel={})
+        leave_stale_socket(self.socket_path())
+        bundles = os.path.join(self.cfg.runDir, "panel-runtime")
+        for name in ("0123456789ab", "keep-me"):
+            os.makedirs(os.path.join(bundles, name))
+        listing = json.dumps([{"id": "ezil-panel-0123456789ab"}, {"id": "ezil-desktop"}, {"id": "ezil-panel-XYZ"},
+                              {"id": "ezil-panel-0123456789abc"}, "junk"])
+        calls, run = self.runc(listing)
+        stop = threading.Event()
+        stop.set()
+        from ezil_host import edge
+        with mock.patch.object(edge, "load_key", return_value=KEY), \
+                mock.patch.object(panel_runtime, "netns_up", return_value="/unused"), \
+                mock.patch.object(panel_runtime, "netns_down") as down, \
+                mock.patch.object(desktop, "runc", side_effect=run):
+            self.assertEqual(panel_service.serve(self.cfg, LEASE, stop, boot_id=BOOT, launcher=self.launcher), "panel stopped")
+        self.assertFalse(os.path.lexists(self.socket_path()))
+        self.assertEqual(calls, [("list", "--format", "json"), ("kill", "ezil-panel-0123456789ab", "KILL"),
+                                 ("delete", "--force", "ezil-panel-0123456789ab")])
+        self.assertEqual(sorted(os.listdir(bundles)), ["keep-me"])
+        down.assert_called_once()
+        self.assertIn("startup: cleared a stale socket or 1 leftover launch(es)", self.stderr.getvalue())
+
+    def test_reap_is_a_no_op_without_leftovers_or_a_readable_listing(self):
+        for listing, rc in (("null", 0), ("[]", 0), ("not json", 0), ('{"id": "ezil-panel-0123456789ab"}', 0),
+                            (json.dumps([{"id": "ezil-panel-0123456789ab"}]), 1)):
+            with self.subTest(listing=listing, rc=rc):
+                calls, run = self.runc(listing, rc)
+                self.assertEqual(panel_runtime.reap_stale(self.cfg, runc=run), [])
+                self.assertEqual(calls, [("list", "--format", "json")])
+
+
 class Reads(unittest.TestCase):
     def test_settings_are_opt_in_and_strict(self):
         self.assertIsNone(panel_service.settings(config.Config({})))

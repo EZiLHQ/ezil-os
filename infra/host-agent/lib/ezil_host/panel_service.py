@@ -26,10 +26,19 @@ runs in panel_runtime. A different operation or proxy origin restarts both. OFF 
 server first, so the socket leaves the guest, then the forwarder. The proxy token is read from
 the desktop config whenever a fresh one is there (else the one last seen this boot) for every
 request, and never logged, metered or written anywhere.
+
+OFF also means no socket after an unclean stop. A SIGKILL or OOM kill of this step skips the
+OFF path and leaves panel.sock in the guest's directory with nothing listening. The wrapper
+relays to any socket it sees, so the guest would get "not reachable" instead of its own CLI.
+So at startup (serve) a leftover socket is unlinked and the launches' leftover runc containers
+and bundles are reaped (panel_runtime.reap_stale), and every tick that ends OFF unlinks the
+socket again. Only a socket is ever removed; the directory stays, because it is the bind source
+already mounted into the running desktop.
 """
 import json
 import os
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -101,6 +110,19 @@ def container_namespaces(cfg):
         return None
 
 
+def clear_stale_socket(path):
+    """True when a leftover socket at `path` was unlinked, False when there is none. Anything
+    else at that path is Refused and left alone (PanelServer.start's rule). Never the directory."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        raise Refused("panel_socket_path_taken")
+    os.unlink(path)
+    return True
+
+
 def _log(msg):
     print(f"panel: {msg}", file=sys.stderr, flush=True)
 
@@ -161,7 +183,13 @@ class PanelService:
                 self._off("changed" if key else "off")
             if want is not None and self.active is None:
                 self._on(*want, key)
+            if self.active is None:
+                self.clear_socket()
             return self.active is not None
+
+    def clear_socket(self):
+        """OFF: no socket in the guest's directory, even one an unclean stop left behind."""
+        return clear_stale_socket(self.socket_path())
 
     def stop(self):
         with self._lock:
@@ -233,6 +261,13 @@ def serve(cfg, lease, stop, *, boot_id=None, launcher=None, root=None):
                                           memory_mib=conf["memoryMiB"], pids_limit=conf["pidsLimit"])
     svc = PanelService(cfg, lease, conf, key=edgemod.load_key(cfg),
                        boot_id=boot_id or panel_intent_store.current_boot_id(), launcher=launcher, netns_path=netns)
+    # An unclean stop skipped the OFF path: no stale socket, container or bundle survives it.
+    try:
+        reaped = panel_runtime.reap_stale(cfg)
+        if svc.clear_socket() or reaped:
+            _log(f"startup: cleared a stale socket or {len(reaped)} leftover launch(es)")
+    except (Refused, OSError, subprocess.SubprocessError) as e:
+        _log(f"startup cleanup refused: {getattr(e, 'code', type(e).__name__)}")
     try:
         while True:
             try:

@@ -11,8 +11,9 @@ is its own runc throwaway container, built like desktop.build_export_spec:
       /run/ezil-panel/cli  = the host-verified official CLI copy (vendor_cli.store_dir:
                              host root volume, root 0755, pinned digest), ro,nosuid,nodev;
       /run/ezil-panel/home = the panel's HOME and CLAUDE_CONFIG_DIR, a host directory
-                             (stateDir/claude-panel/<computer>/g<gen>) that is never bound into
-                             the desktop, rw,nosuid,nodev,noexec;
+                             (stateDir/claude-panel/<computer>/g<gen>/home, home_dir: RETAINED
+                             panel history, see there) that is never bound into the desktop,
+                             rw,nosuid,nodev,noexec;
   * /tmp a bounded tmpfs; /etc/hosts and /etc/hostname from the desktop's gen_dir, read-only;
   * network: the panel's own namespace (PANEL_NETNS), loopback only. The host creates the
     forwarder's listener INSIDE it (listen_in_netns), so 127.0.0.1:<port> there is the
@@ -57,7 +58,22 @@ MAX_CWD = 4096
 
 def home_dir(cfg, computer_id, generation):
     """The panel's HOME on the host root volume: per computer and generation, never the data
-    volume and never bound into the desktop."""
+    volume and never bound into the desktop.
+
+    Retained panel history. Every managed launch for this computer and generation shares this
+    one directory, across launches, owner intents (operations) and host boots. The official
+    CLI keeps there what it keeps in any HOME: its conversation transcripts (prompts, replies
+    and tool output, which can quote workspace files), the session files a `--resume <id>`
+    reads, and its settings and state files. So:
+      * a later managed launch on this computer can resume an earlier session by its id;
+      * it is not the guest's own ~/.claude: the personal route (the user's own CLI in the
+        desktop) neither sees nor writes it, and the managed CLI never sees the guest's;
+      * it is not on the data volume, so a workspace export, snapshot or move does not carry
+        it, and a new generation starts with an empty one;
+      * nothing in this agent removes it: not an intent's expiry, a desktop stop or restart,
+        or a generation change (unlike vendor_cli's copies, which _drop_others prunes). It
+        goes only with the host root volume. A retention limit or owner-requested purge is
+        not built (docs/MANAGED-CLAUDE-PANEL-PLAN.md: owner sign-off, history on the host)."""
     vendor_cli.store_dir(cfg, computer_id, generation)          # same id/generation checks
     return os.path.join(cfg.stateDir, "claude-panel", computer_id, f"g{generation}", "home")
 
@@ -263,6 +279,43 @@ def launcher(cfg, lease, *, root, netns, memory_mib=DEFAULT_MEMORY_MIB, pids_lim
             raise
         return RuntimeProcess(cfg, container_id, bundle, p)
     return launch
+
+
+BUNDLE_RE = re.compile(r"[0-9a-f]{12}")
+
+
+def reap_stale(cfg, runc=None):
+    """After an unclean stop of the panel step (SIGKILL, OOM): end what its launches left.
+    Each launch runs in its own systemd cgroup (cgroupsPath "-panel-<id>"), so the service's
+    death does not end it: kill and delete every leftover ezil-panel-<12 hex> container (never
+    the desktop, ezil-desktop), then remove leftover bundles in runDir/panel-runtime. Run once
+    at startup, before anything is launched. Returns the container ids reaped."""
+    runc = runc or desktop.runc
+    r = runc(cfg, "list", "--format", "json", capture_output=True, text=True, timeout=30)
+    ids = []
+    if r.returncode == 0:
+        try:
+            doc = json.loads(r.stdout or "null") or []
+        except ValueError:
+            doc = []
+        ids = [c["id"] for c in (doc if isinstance(doc, list) else [])
+               if isinstance(c, dict) and isinstance(c.get("id"), str) and CONTAINER_ID_RE.fullmatch(c["id"])]
+    for cid in ids:
+        for args in (("kill", cid, "KILL"), ("delete", "--force", cid)):
+            try:
+                runc(cfg, *args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            except (OSError, subprocess.SubprocessError):
+                pass
+    bundles = os.path.join(cfg.runDir, "panel-runtime")
+    try:
+        names = os.listdir(bundles)
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        path = os.path.join(bundles, name)
+        if BUNDLE_RE.fullmatch(name) and os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path, ignore_errors=True)
+    return ids
 
 
 def production_root(cfg):
