@@ -4,11 +4,11 @@ import { LOGIN_RETURN_COOKIE, LOGIN_RETURN_COOKIE_OPTIONS } from '@/app/login/re
 import {
     AUTH0_COOKIE, AUTH0_COOKIE_OPTIONS, Auth0Error, auth0Enabled, exchangeCode, readTransaction, SILENT_LOGIN_FALLBACK_ERRORS, verifyIdToken,
 } from '@/server/auth/auth0';
-import { bridgeAuth0Identity, refuseSilentAccountSwitch } from '@/server/auth/bridge';
+import { bridgeAuth0Identity, bridgeExistingAuth0Identity, refuseSilentAccountSwitch } from '@/server/auth/bridge';
 import { retainProjectIdentity } from '@/server/auth/retained-identity';
 import { isWorkAuthCallback, settleWorkAuth } from '@/server/auth/work-auth';
 import { embeddedWorkReturn, workAccountNotice } from '@/utils/assignment-work-auth';
-import { Routes, safeReturnUrl } from '@/utils/constants';
+import { isOAuthConsentReturn, Routes, safeReturnUrl } from '@/utils/constants';
 import { ownedPublicOrigin } from '@/utils/forwarded';
 import { createClient } from '@/utils/supabase/server';
 
@@ -60,7 +60,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
                         ? new Auth0Error(workAccountNotice) : error;
                 }
             }
-            await bridgeAuth0Identity(identity);
+            // Headed for `/oauth/consent` (an app asking): an existing linked account only, before anything could be
+            // created or enrolled. Every other sign-in takes the ordinary bridge, unchanged.
+            if (isOAuthConsentReturn(returnUrl)) await bridgeExistingAuth0Identity(identity);
+            else await bridgeAuth0Identity(identity);
             // After the bridge, so the token is bound to the session it just minted. Additive: a failure here never
             // fails the OS sign-in; opening a project then asks for a refresh (IDENTITY_REFRESH_REQUIRED).
             try { await retainProjectIdentity(token); } catch { console.warn('[auth0] identity not retained'); }

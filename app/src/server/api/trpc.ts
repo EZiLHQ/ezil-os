@@ -22,6 +22,7 @@ import { createClient } from '@/utils/supabase/server';
 import { notePoolPresence } from '@/server/lib/compute/pool-presence';
 
 import { userFromBearer } from './bearer-auth';
+import { cookieSessionUser } from './oauth-client-token';
 import {
     authenticateDelegation, delegatedReadsEnabled, delegationBinding, delegationConfig, isDelegationHeader,
     type DelegatedAccount, type DelegatedCall, type DelegationRejection,
@@ -148,6 +149,10 @@ async function delegatedContext(headers: Headers, request: TrpcDelegationRequest
  * which are transports that resolve through `appRouter.createCaller` — reads
  * `ctx.user` and nothing else, so the credentials converge on ONE `user`
  * here and there is no bearer-specific authorization anywhere.
+ *
+ * Neither the bearer nor the cookie may carry an app's OAuth token (a
+ * `client_id` claim, issued after `/oauth/consent`): both resolve such a token
+ * to no user (`oauth-client-token.ts`).
  */
 export const createTRPCContext = async (opts: { headers: Headers; delegationRequest?: TrpcDelegationRequest }): Promise<TRPCContext> => {
     if (isDelegationHeader(opts.headers.get('authorization'))) return delegatedContext(opts.headers, opts.delegationRequest);
@@ -157,7 +162,7 @@ export const createTRPCContext = async (opts: { headers: Headers; delegationRequ
 
     const user =
         bearerUser === undefined
-            ? (await supabase.auth.getUser()).data.user
+            ? await cookieSessionUser(supabase)
             : bearerUser;
 
     // Elastic warm pool: a signed-in browser request (the /os page and every shell route build this context) says the

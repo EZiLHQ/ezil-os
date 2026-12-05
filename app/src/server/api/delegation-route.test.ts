@@ -35,12 +35,21 @@ vi.mock('@/server/db', async () => {
 const gotrue = vi.hoisted(() => ({ createUser: vi.fn() }));
 vi.mock('@/server/auth/supabase-admin', () => ({ createAdminClient: () => ({ auth: { admin: gotrue } }) }));
 
+/**
+ * Supabase session tokens as the real context sees them: JWT-shaped, with no `client_id` claim. The OS API refuses
+ * any other credential, on the bearer and on the cookie session, before asking Supabase Auth (`oauth-client-token.ts`).
+ */
+const sessionToken = (sub: string) =>
+    `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({ sub })).toString('base64url')}.sig`;
+const GOOD_BEARER = sessionToken('bearer-user');
+const COOKIE_SESSION = sessionToken('cookie-user');
 const createClient = vi.fn(async () => ({
     auth: {
         getUser: async (jwt?: string) => jwt === undefined
             ? { data: { user: fixture.cookieUser.current }, error: null }
-            : fixture.bearerUser.current && jwt === 'good-bearer' ? { data: { user: fixture.bearerUser.current }, error: null }
+            : fixture.bearerUser.current && jwt === GOOD_BEARER ? { data: { user: fixture.bearerUser.current }, error: null }
                 : { data: { user: null }, error: { message: 'invalid' } },
+        getSession: async () => ({ data: { session: fixture.cookieUser.current ? { access_token: COOKIE_SESSION } : null } }),
     },
 }));
 vi.mock('@/utils/supabase/server', () => ({ createClient }));
@@ -366,7 +375,7 @@ describe.skipIf(!fixture.url)('delegated computer reads through the real /api/tr
         expect(cookie.status).toBe(200);
         fixture.cookieUser.current = null;
         fixture.bearerUser.current = { id: stranger };
-        const bearer = await route.GET(new Request(readUrl('computer.list'), { headers: { authorization: 'Bearer good-bearer' } }));
+        const bearer = await route.GET(new Request(readUrl('computer.list'), { headers: { authorization: `Bearer ${GOOD_BEARER}` } }));
         expect(((await bearer.json()) as { result: { data: { json: { id: string }[] } } }).result.data.json.map(c => c.id)).toEqual([foreign]);
         fixture.cookieUser.current = { id: owner };
         expect((await route.GET(new Request(readUrl('computer.list'), { headers: { authorization: 'Bearer bad' } }))).status).toBe(401);

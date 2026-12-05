@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 
+import { bearerToken, hasOAuthClientClaim } from '@/server/api/oauth-client-token';
 import { assignmentEmbedFramePolicy } from '@/utils/assignment-work-auth';
 import { ownedPublicOrigin } from '@/utils/forwarded';
 import { isCrossOriginWrite, isDocumentNavigation } from '@/utils/request-origin';
@@ -22,6 +23,14 @@ export async function proxy(request: NextRequest) {
                   headers: { 'content-type': 'text/plain; charset=utf-8' },
               })
             : NextResponse.json({ error: 'cross_origin_request_refused' }, { status: 403 });
+    }
+    // An app's OAuth token (`client_id`, issued after `/oauth/consent`) is never an OS credential, on any route or
+    // page (`server/api/oauth-client-token.ts`). Only a readable JWT with the claim is refused here: other routes'
+    // own bearers (shared secrets, HMAC values) pass through to their own checks. The cookie half is in
+    // `updateSession`.
+    const bearer = bearerToken(request.headers.get('authorization'));
+    if (bearer !== null && hasOAuthClientClaim(bearer)) {
+        return NextResponse.json({ error: 'oauth_client_token_refused' }, { status: 401, headers: { 'Cache-Control': 'no-store' } });
     }
     const response = await updateSession(request);
     // The staged Universe assignment workspace frames its own assignment's Code, and nothing else gains a policy here.

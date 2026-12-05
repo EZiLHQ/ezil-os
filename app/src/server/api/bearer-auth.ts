@@ -13,6 +13,8 @@
  */
 import type { User } from '@supabase/supabase-js';
 
+import { isOAuthClientToken } from './oauth-client-token';
+
 /**
  * The slice of a Supabase client this needs. Narrow on purpose: it makes the
  * unit under test stubbable without mocking a module.
@@ -56,6 +58,11 @@ export const userFromBearer = async (
 
     const token = match[1]!.trim();
     if (!token) return null;
+
+    // An app's OAuth token (`client_id`) is a credential for that app, not
+    // for the OS API (`oauth-client-token.ts`). Refused before the network
+    // call, and as `null`: offered, and not good here.
+    if (isOAuthClientToken(token)) return null;
 
     // Validated against the auth server, never decoded locally: an unverified
     // JWT payload is user input, not an identity.
