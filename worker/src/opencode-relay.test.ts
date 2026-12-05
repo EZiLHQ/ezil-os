@@ -56,7 +56,8 @@ describe('openCodeCatalog: the managed per-caller EZiL catalog', () => {
         expect(models['gpt-astra'].provider.npm).toBe('@ai-sdk/openai');
         expect(models['claude-sonnet-5.5'].name).toBe('Claude Sonnet 5.5');
         expect(models['gemini-3.8-flash'].limit).toEqual({ context: 208_192, input: 200_000, output: 8_192 });
-        expect(models['gpt-astra'].limit.output).toBe(16_384);
+        // Responses bodies are capped at 256 KiB: at five bytes a token, OpenCode compacts before reaching it.
+        expect(models['gpt-astra'].limit).toEqual({ context: 52_428 + 16_384, input: 52_428, output: 16_384 });
         expect(models['gpt-astra']).toMatchObject({ tool_call: true, attachment: false, modalities: { input: ['text'], output: ['text'] } });
         for (const model of Object.values(models) as any[]) {
             expect(Object.values(PROTOCOL_NPM)).toContain(model.provider.npm);
@@ -65,6 +66,15 @@ describe('openCodeCatalog: the managed per-caller EZiL catalog', () => {
         expect(config.$schema).toBe('https://opencode.ai/config.json');
         expect(Object.keys(config).sort()).toEqual(['$schema', 'model', 'provider']);
         expect(config.model).toBe('ezil/claude-sonnet-5.5');
+    });
+
+    it('lowers input limits to a smaller transport byte cap the catalog states, never above the relay\'s own', () => {
+        const transport = { contract: 'ezil.gateway.transport.v1', max_request_bytes: { '/v1/messages': 500_000, '/v1/responses': 10_000_000 } };
+        const models = openCodeCatalog({ ...CATALOG, transport }, undefined).provider.ezil.models;
+        expect(models['gemini-3.8-flash'].limit.input).toBe(100_000);
+        expect(models['gpt-astra'].limit.input).toBe(52_428);
+        const unknown = openCodeCatalog({ ...CATALOG, transport: { ...transport, contract: 'other' } }, undefined).provider.ezil.models;
+        expect(unknown['gemini-3.8-flash'].limit.input).toBe(200_000);
     });
 
     it('keeps only the models the plan includes and defaults to one of them', () => {
@@ -291,7 +301,7 @@ describe('relay transport', () => {
                 return res.end('{"id":"msg_1","type":"message"}');
             }
             res.writeHead(200, { 'content-type': 'text/event-stream' });
-            const terminal = mode === 'responses-finished' ? 'response.completed' : 'message_stop';
+            const terminal = mode === 'responses-finished' ? 'response.completed' : mode === 'responses-incomplete' ? 'response.incomplete' : 'message_stop';
             res.write('event: content_block_delta\ndata: {"text":"hi"}\n\nevent: ' + terminal.slice(0, 5));
             res.end(terminal.slice(5) + '\ndata: {"type":"' + terminal + '"}\n\n');
         } });
@@ -303,18 +313,22 @@ describe('relay transport', () => {
         await f.inference('/v1/responses', '{"model":"gpt-astra"}');
         await f.inference('/v1/responses', '{"model":"gpt-astra"}');
         expect(keyOf(3)).not.toBe(keyOf(2));
+        mode = 'responses-incomplete'; // cut at its output cap: complete, not a failure to retry
+        await f.inference('/v1/responses', '{"model":"gpt-astra","n":0}');
+        await f.inference('/v1/responses', '{"model":"gpt-astra","n":0}');
+        expect(keyOf(5)).not.toBe(keyOf(4));
         mode = 'json';
         await f.inference('/v1/messages', '{"model":"gemini-3.8-flash"}');
         await f.inference('/v1/messages', '{"model":"gemini-3.8-flash"}');
-        expect(keyOf(5)).not.toBe(keyOf(4));
+        expect(keyOf(7)).not.toBe(keyOf(6));
         mode = 'refused';
         await f.inference('/v1/messages', '{"model":"gemini-3.8-flash","n":1}');
         await f.inference('/v1/messages', '{"model":"gemini-3.8-flash","n":1}');
-        expect(keyOf(7)).toBe(keyOf(6));
+        expect(keyOf(9)).toBe(keyOf(8));
         mode = 'cut';
         await f.inference('/v1/messages', '{"model":"gemini-3.8-flash","n":2}').catch(() => undefined);
         await f.inference('/v1/messages', '{"model":"gemini-3.8-flash","n":2}').catch(() => undefined);
-        expect(keyOf(9)).toBe(keyOf(8));
+        expect(keyOf(11)).toBe(keyOf(10));
     });
 
     it('keeps a valid client key and replaces a reserved one', async () => {

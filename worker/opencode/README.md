@@ -110,6 +110,16 @@ proxy's own messages are kept.
   an isolation boundary against code running in this computer. A web page in
   the desktop browser cannot use it.
 - **Images are not sent.** Models are listed for text input only.
-- **The managed default overrides project config.** A `model` in a project's
-  `opencode.json` is replaced by the managed default; one in the person's
-  global config is respected.
+- **The managed default wins at each start.** OpenCode's TUI checks the
+  configured `model` before the person's recent picks, so every new OpenCode
+  start opens on the EZiL default, even after another model was picked in an
+  earlier session. Switching within a session works as usual. A `model` in a
+  project's `opencode.json` is also replaced. One in the person's global
+  config (`~/.config/opencode/`) is respected, and the managed default is then
+  left out.
+- **Responses bodies are capped at 256 KiB** by the proxy. Responses rows'
+  input limits are lowered to that cap at five bytes per token, so OpenCode
+  compacts before reaching it. A body over the cap gets a 413, which OpenCode
+  reads as a context overflow. A single message larger than the cap cannot fit:
+  OpenCode stops with "Request body is too large for EZiL AI." and nothing is
+  sent.

@@ -63,8 +63,8 @@ const ROUTES = new Map([
 ]);
 // Browsers send Fetch Metadata to loopback; Node's fetch sends Sec-Fetch-Mode alone, so that one is not a marker.
 const BROWSER_MARKERS = ['origin', 'referer', 'cookie', 'sec-fetch-site', 'sec-fetch-dest'];
-/** The event that ends a complete streamed reply on each route. */
-const TERMINAL_EVENTS = { '/messages': 'message_stop', '/responses': 'response.completed' };
+/** The events that end a complete streamed reply on each route (a Responses reply cut at its output cap is complete). */
+const TERMINAL_EVENTS = { '/messages': ['message_stop'], '/responses': ['response.completed', 'response.incomplete'] };
 const FORWARDED_HEADERS = ['content-type', 'accept', 'anthropic-version'];
 const RESPONSE_HEADERS = ['content-type', 'cache-control', 'retry-after', 'x-accel-buffering', 'x-ezil-request-id',
     'x-ezil-trace-id', 'traceparent', 'x-ezil-hold-micro', INCLUDED_MODELS_HEADER];
@@ -90,6 +90,23 @@ const MESSAGES = {
 
 const record = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
+const PROTOCOL_ROUTE = { 'anthropic-messages': '/v1/messages', 'openai-responses': '/v1/responses' };
+/**
+ * OpenCode budgets input in tokens; the proxy caps request bodies in bytes (Responses: 256 KiB). A conservative five
+ * bytes per token makes OpenCode compact before a body reaches the cap. A body over the cap is refused here with 413,
+ * which OpenCode 1.19.0 reads as a context overflow (provider/error.ts) and compacts.
+ */
+const BYTES_PER_TOKEN = 5;
+
+/** The route's request byte cap: the relay's own, lowered by the catalog's transport caps when it states them. */
+function requestBytes (catalog, protocol) {
+    const path = PROTOCOL_ROUTE[protocol];
+    const hard = ROUTES.get(`POST ${path}`).limit;
+    const transport = catalog.transport;
+    const caps = record(transport) && transport.contract === 'ezil.gateway.transport.v1' && record(transport.max_request_bytes)
+        ? transport.max_request_bytes : {};
+    return positive(caps[path]) ? Math.min(hard, caps[path]) : hard;
+}
 
 /** `$EZIL_AI_BASE_URL` without a trailing slash: https, or http to the loopback host (tests); else null. */
 export function upstreamBase (raw) {
@@ -143,7 +160,8 @@ export function userModelConfigured (configDir) {
  * pausedCatalogRow, withCatalogDefault): a row is listed when it is enabled, `available` for this caller (or unavailable
  * only for an active global pause), its first protocol is Messages or Responses, it says it streams (the CLI always
  * streams), and the owner's plan includes it. Every row names its own SDK package, so no row can fall back to
- * OpenCode's openai-compatible default (/chat/completions). Output limits use the extension's 16–16,384 clamp.
+ * OpenCode's openai-compatible default (/chat/completions). Output limits use the extension's 16–16,384 clamp; input
+ * limits are the row's, lowered to fit the route's request byte cap (BYTES_PER_TOKEN).
  * The Gateway's default_model (or else the first listed tool-calling row) becomes `model` unless the person's own
  * global config names one.
  */
@@ -166,13 +184,14 @@ export function openCodeCatalog (catalog, included, { userModel = false } = {}) 
         if (included && !included.includes(row.id)) continue;
         const name = typeof row.name === 'string' && DISPLAY_NAME.test(row.name.trim()) ? row.name.trim() : row.id;
         const output = Math.max(16, Math.min(16_384, row.max_output_tokens));
+        const input = Math.min(row.max_input_tokens, Math.floor(requestBytes(catalog, protocol) / BYTES_PER_TOKEN));
         models[row.id] = {
             name,
             provider: { npm: PROTOCOL_NPM[protocol] },
             tool_call: capabilities.tool_calling === true,
             attachment: false,
             modalities: { input: ['text'], output: ['text'] },
-            limit: { context: row.max_input_tokens + output, input: row.max_input_tokens, output },
+            limit: { context: input + output, input, output },
         };
         if (!pausedOnly) available.push(row.id);
     }
@@ -416,7 +435,7 @@ export function startRelay ({
                     for await (const chunk of upstream.body) {
                         if (!ended) {
                             const text = tail + Buffer.from(chunk).toString('latin1');
-                            ended = text.includes(terminal);
+                            ended = terminal.some(event => text.includes(event));
                             tail = text.slice(-64);
                         }
                         if (!response.write(chunk)) await new Promise(resolve => response.once('drain', resolve));
