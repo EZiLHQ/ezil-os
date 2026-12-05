@@ -251,6 +251,7 @@ jobs:
                    shell/ezil/apps/code-test.mjs \
                    shell/ezil/apps/code-git-access-test.mjs \
                    shell/ezil/apps/code-claude-panel-test.mjs \
+                   shell/ezil/apps/browser-tools-test.mjs \
                    shell/ezil/apps/code-auth-recovery-test.mjs \
                    shell/ezil/apps/code-return-check-test.mjs \
                    shell/ezil/apps/code-folder-test.mjs \

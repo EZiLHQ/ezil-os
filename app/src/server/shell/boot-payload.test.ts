@@ -311,6 +311,20 @@ describe('toShellDesktopState — never implies an observation it does not have'
         }
     });
 
+    it('publishes the Browser tools only while the staging switch, Worker, secret, Universe origin and computer list are set', () => {
+        const on = {
+            EZIL_SHELL_BROWSER_TOOLS: 'enabled', EZIL_SHELL_BROWSER_TOOLS_COMPUTERS: '22222222-2222-4222-8222-222222222222',
+            EZIL_BROWSER_TEST_ALLOWED_ORIGINS: 'https://universe-staging.ezil.work',
+            CLOUDFLARE_GUACAMOLE_WORKER_URL: 'https://api-desktop-staging.ezil.work', CLOUDFLARE_GUACAMOLE_HMAC_SECRET: 'secret',
+        };
+        expect(toShellDesktopState(null, undefined, on).endpoints.browserTools).toBe('/api/shell/browser-tools');
+        for (const env of [{}, { ...on, EZIL_SHELL_BROWSER_TOOLS: 'disabled' }, { ...on, EZIL_SHELL_BROWSER_TOOLS_COMPUTERS: '' },
+            { ...on, CLOUDFLARE_GUACAMOLE_WORKER_URL: 'https://api-desktop.ezil.work' }, { ...on, CLOUDFLARE_GUACAMOLE_HMAC_SECRET: '' },
+            { ...on, EZIL_BROWSER_TEST_ALLOWED_ORIGINS: 'https://example.test' }]) {
+            expect(toShellDesktopState(null, undefined, env).endpoints, JSON.stringify(env)).not.toHaveProperty('browserTools');
+        }
+    });
+
     it('publishes the endpoints the shell must call, and only those', () => {
         expect(toShellDesktopState(null).endpoints).toEqual({
             relayRefresh: '/api/shell/relay-refresh',

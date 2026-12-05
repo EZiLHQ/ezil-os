@@ -79,6 +79,11 @@ STAGING_UNIVERSE_PROFILE = "EZIL_UNIVERSE_PROFILE_TOOLS"
 STAGING_UNIVERSE_PRESENTER_JWKS = "EZIL_UNIVERSE_PRESENTER_JWKS"
 STAGING_UNIVERSE_ID_AUDIENCE = "EZIL_UNIVERSE_ID_TOKEN_AUDIENCE"
 STAGING_PREVIEW_TOKEN_V2 = "EZIL_PREVIEW_TOKEN_V2"
+# The EZiL Browser app's tools (app/src/server/browser-tools/gate.ts): staging only, off by default, and then only for
+# the listed computers, on the staging Worker with Universe staging approved. The receiver treats anything else as off.
+STAGING_SHELL_BROWSER_TOOLS = "EZIL_SHELL_BROWSER_TOOLS"
+STAGING_SHELL_BROWSER_TOOLS_COMPUTERS = "EZIL_SHELL_BROWSER_TOOLS_COMPUTERS"
+COMPUTER_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # "Open Claude Code with EZiL" (app/src/server/lib/compute/claude-panel-models.ts): staging only, off unless both
 # are set, and then exactly the documented staging pair, which the stage Worker's PANEL_INTENT_*_MODELS must offer.
 STAGING_CLAUDE_PANEL_MODELS = {"EZIL_CLAUDE_PANEL_FOREGROUND_MODEL": "claude-sonnet-5-5",
@@ -173,6 +178,7 @@ def validate(values, environment="staging"):
         STAGING_PREVIEW_TOKEN_V2, STAGING_ONBOARDING, STAGING_MCP_AUTH0_CLIENT,
         STAGING_UNIVERSE_PROFILE, STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE,
         ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS, *STAGING_CLAUDE_PANEL_MODELS, *STAGING_OAUTH_CONSENT,
+        STAGING_SHELL_BROWSER_TOOLS, STAGING_SHELL_BROWSER_TOOLS_COMPUTERS,
     ))
     allowed = REQUIRED | OPTIONAL | (staging_keys if environment == "staging" else frozenset())
     if any(key not in allowed and not REGIONAL.fullmatch(key) for key in values):
@@ -270,6 +276,21 @@ def validate(values, environment="staging"):
         entries = [value for value in re.split(r"[\s,]+", origins or "") if value]
         if not entries or len(entries) > 20 or any(not browser_test_origin(entry) for entry in entries):
             raise RenderError("Browser navigation requires a bounded list of approved project origins")
+    tools = values.get(STAGING_SHELL_BROWSER_TOOLS)
+    if tools not in (None, "enabled", "disabled"):
+        raise RenderError("Browser tools must be exactly enabled or disabled")
+    computers = values.get(STAGING_SHELL_BROWSER_TOOLS_COMPUTERS)
+    if computers is not None:
+        entries = computers.split(",")
+        if len(entries) > 10 or len(set(entries)) != len(entries) or any(not COMPUTER_ID.fullmatch(entry) for entry in entries):
+            raise RenderError("Browser tools computers must be at most 10 distinct lowercase computer IDs")
+    if tools == "enabled" and (
+        computers is None
+        or values.get("CLOUDFLARE_GUACAMOLE_WORKER_URL", "").removesuffix("/") != "https://api-desktop-staging.ezil.work"
+        or not values.get("CLOUDFLARE_GUACAMOLE_HMAC_SECRET")
+        or "https://universe-staging.ezil.work" not in re.split(r"[\s,]+", origins or "")
+    ):
+        raise RenderError("Browser tools require the listed computers, the stage Worker and the Universe staging origin")
     if environment == "production":
         validate_production(values)
     elif any(marker in value for value in values.values() for marker in PRODUCTION_MARKERS):

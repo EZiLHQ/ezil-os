@@ -41,4 +41,11 @@ describe('proxy framing for the embedded assignment Code entry', () => {
         expect(response.status).toBe(403);
         expect(mocks.updateSession).not.toHaveBeenCalled();
     });
+    it('refuses a cross-origin write to the Browser tools route before the session is touched', async () => {
+        const response = await proxy(new NextRequest('https://os-staging.ezil.work/api/shell/browser-tools', { method: 'POST',
+            headers: { 'sec-fetch-site': 'cross-site', origin: 'https://example.org', host: 'os-staging.ezil.work', 'content-type': 'application/json' },
+            body: JSON.stringify({ computerId: id, method: 'tools/list' }) }));
+        expect(response.status).toBe(403);
+        expect(mocks.updateSession).not.toHaveBeenCalled();
+    });
 });

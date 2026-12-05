@@ -112,6 +112,7 @@ import {
 } from './desktop-screen.js';
 import UIWindow from '../../src/UI/UIWindow.js';
 import { isCurrentViewerMessage, viewerFramesAdvance } from './viewer-evidence.js';
+import { BROWSER_TOOLS_LABEL, BROWSER_TOOLS_SVG, createBrowserTools, mountBrowserToolsPanel } from './browser-tools.js';
 
 const PHASE = 'ezil-os:desktop';
 
@@ -2389,6 +2390,26 @@ export async function openDesktopWindow (ctx = {}) {
             });
         }
     }
+    // Browser tools (`./browser-tools.js`): the shared Browser tools on this computer, drawn only while the server
+    // publishes their route. The head carries the button while windowed; the drawer's tray carries it in full view.
+    const browser_tools_endpoint = session.payload()?.desktopState?.endpoints?.browserTools;
+    let browser_tools = typeof browser_tools_endpoint === 'string' && browser_tools_endpoint.startsWith('/api/shell/') && computer?.id
+        ? mountBrowserToolsPanel(el_body, createBrowserTools({ endpoint: browser_tools_endpoint, computerId: computer.id }))
+        : null;
+    if ( browser_tools ) {
+        drawer_actions.push({ id: 'browser-tools', label: BROWSER_TOOLS_LABEL, svg: BROWSER_TOOLS_SVG, onClick: () => browser_tools?.toggle() });
+        const el_window_head = el_window.querySelector(':scope > .window-head');
+        if ( el_window_head ) {
+            const el_tools_btn = document.createElement('button');
+            el_tools_btn.type = 'button';
+            el_tools_btn.className = 'ezil-browser-tools-btn';
+            el_tools_btn.textContent = BROWSER_TOOLS_LABEL;
+            // A double-click on the head toggles the window's size; on this button it is two clicks, nothing else.
+            el_tools_btn.addEventListener('dblclick', (e) => { e.stopPropagation(); });
+            el_tools_btn.addEventListener('click', (e) => { e.stopPropagation(); browser_tools?.toggle(); });
+            el_window_head.appendChild(el_tools_btn);
+        }
+    }
     const drawer = attach_app_drawer(el_window, {
         title,
         icon: ctx.icon,
@@ -2513,6 +2534,9 @@ export async function openDesktopWindow (ctx = {}) {
     const dispose = () => {
         spinner.dispose();
         disposed = true;
+        // Ends a Browser tools session the panel still holds, with its own handle, in the background.
+        void browser_tools?.dispose();
+        browser_tools = null;
         transition_watch?.stop();
         window.removeEventListener('ezil:desktop-restarted', on_desktop_restarted);
         window.removeEventListener(TRANSITION_EVENT, on_transition);

@@ -16,7 +16,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createMcpBrowserOpen } from './mcp-browser-open.mjs';
 import { BROWSER_SESSION_FIELDS, browserSessionInput, CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
 import { OBSERVE_PATH } from './mcp-observation.mjs';
-import { createSidecarServer } from './server.mjs';
+import { APP_BROWSER_LANE, createSidecarServer } from './server.mjs';
 import { BROWSER_SESSION_FIELDS as CONTRACT_FIELDS, BROWSER_TOOLS_CONTRACT_VERSION } from '../../app/src/server/browser-tools/contract.js';
 
 const binding = 'a'.repeat(64);
@@ -518,7 +518,7 @@ chromeTest('real Chromium: Code and the app share one session service, each reac
         let clock = Date.now();
         const service = createMcpBrowserSession(surface, {
             allowedOrigins: fixture.origin, now: () => clock, idleMs: 60_000,
-            lanes: { app: { maxSessions: 1, maxRecords: 64, opMs: 6_000, launchSlackMs: 1_500, navigateSlackMs: 1_500 } },
+            lanes: { app: APP_BROWSER_LANE },
         });
         cleanup.add(() => service.closeAll());
         const server = await sidecar(surface, {

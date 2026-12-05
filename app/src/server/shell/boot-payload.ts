@@ -42,6 +42,7 @@
 
 import { readBillingConfig, stripeMode, type BillingConfig } from '@/server/billing/config';
 import { claudePanelModels, type ClaudePanelEnv } from '@/server/lib/compute/claude-panel-models';
+import { shellBrowserToolsEnabled } from '@/server/browser-tools/gate';
 import type { NativeRuntime } from '../../../../native/src/contract';
 import { NO_SHELL_FEATURES, type ShellFeatures } from './features';
 import { FEEDBACK_LIMITS } from '@/server/feedback/types';
@@ -209,6 +210,13 @@ export const SHELL_API_ROUTES = {
      * `src/app/api/shell/claude-panel-intent/route.ts` exists.
      */
     claudePanelIntent: '/api/shell/claude-panel-intent',
+    /**
+     * POST `{ computerId, method: 'tools/list' }` or `{ computerId, method: 'tools/call', requestId, name, arguments }`:
+     * the shared `ezil-browser-tools/1` Browser tools on the owner's running AWS computer (`{ contract, tools }` or
+     * `{ result }`). Gated like `claudePanelIntent`: published only while `shellBrowserToolsEnabled`, so the Browser window
+     * draws no tools control otherwise. Present only while `src/app/api/shell/browser-tools/route.ts` exists.
+     */
+    browserTools: '/api/shell/browser-tools',
 } as const;
 
 export interface ShellBootUser {
@@ -392,10 +400,12 @@ export function toShellDesktopState(
     panelEnv: ClaudePanelEnv = process.env,
 ): ShellDesktopState {
     // `feedback` is the one route gated per user: absent unless switched on. `claudePanelIntent` is absent unless the
-    // panel models are configured.
+    // panel models are configured, and `browserTools` unless the staging Browser tools are switched on.
     const panel = claudePanelModels(panelEnv) !== null;
+    const tools = shellBrowserToolsEnabled(panelEnv);
     const endpoints = Object.fromEntries(Object.entries(SHELL_API_ROUTES)
-        .filter(([key]) => (features.feedback || key !== 'feedback') && (panel || key !== 'claudePanelIntent'))) as Partial<typeof SHELL_API_ROUTES>;
+        .filter(([key]) => (features.feedback || key !== 'feedback') && (panel || key !== 'claudePanelIntent')
+            && (tools || key !== 'browserTools'))) as Partial<typeof SHELL_API_ROUTES>;
     return {
         provider: 'cloudflare-guacamole',
         // A provider lookup that FAILED is reported as not configured, never

@@ -712,6 +712,29 @@ class DelegationEnvironmentTests(unittest.TestCase):
         for refused in ("https://fixture.example/path", "https://127.0.0.1:9223", "http://localhost:4173", "http://127.0.0.1:9223", ","):
             self.refused({**stage, **gate, renderer.STAGING_BROWSER_ORIGINS: refused}, "staging")
 
+    def test_browser_tools_are_staging_only_listed_computers_on_the_stage_worker_and_universe_staging(self):
+        computer = "22222222-2222-4222-8222-222222222222"
+        gate = {renderer.STAGING_SHELL_BROWSER_TOOLS: "enabled", renderer.STAGING_SHELL_BROWSER_TOOLS_COMPUTERS: computer}
+        stage = {
+            "CLOUDFLARE_GUACAMOLE_WORKER_URL": "https://api-desktop-staging.ezil.work",
+            "CLOUDFLARE_GUACAMOLE_HMAC_SECRET": "synthetic-worker-key",
+            renderer.STAGING_BROWSER_ORIGINS: "https://universe-staging.ezil.work",
+        }
+        self.assertEqual(renderer.validate({**self.staging, **stage, **gate}, "staging"), {**self.staging, **stage, **gate})
+        renderer.validate({**self.staging, **stage, renderer.STAGING_SHELL_BROWSER_TOOLS: "disabled"}, "staging")
+        self.refused({**stage, **gate}, "production")
+        for value in ("true", "1", "Enabled"):
+            self.refused({**stage, **gate, renderer.STAGING_SHELL_BROWSER_TOOLS: value}, "staging")
+        for listed in ("ABCDEF22-2222-4222-8222-222222222222", computer + "," + computer, computer + ",", "not-a-computer",
+                       ",".join(f"{n:08x}-2222-4222-8222-222222222222" for n in range(11))):
+            self.refused({**stage, **gate, renderer.STAGING_SHELL_BROWSER_TOOLS_COMPUTERS: listed}, "staging")
+        self.refused({**stage, renderer.STAGING_SHELL_BROWSER_TOOLS: "enabled"}, "staging")
+        self.refused({**stage, **gate, "CLOUDFLARE_GUACAMOLE_WORKER_URL": "https://api-desktop.ezil.work"}, "staging")
+        if "CLOUDFLARE_GUACAMOLE_HMAC_SECRET" not in renderer.REQUIRED:
+            without_secret = {k: v for k, v in stage.items() if k != "CLOUDFLARE_GUACAMOLE_HMAC_SECRET"}
+            self.refused({**without_secret, **gate}, "staging")
+        self.refused({**stage, **gate, renderer.STAGING_BROWSER_ORIGINS: "https://fixture.example"}, "staging")
+
     def test_browser_and_editor_each_require_an_explicit_staging_switch(self):
         stage = {**self.staging, **delegation(EZIL_DELEGATION_ISSUER="https://connect-staging.ezil.work",
                                               EZIL_DELEGATION_AUDIENCE="https://os-staging.ezil.work")}

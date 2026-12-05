@@ -66,7 +66,7 @@ const APP_BINDING = /^[0-9a-f]{64}$/;
 // The app's lane of the one session service: its calls cross the Worker (8 s) and the AWS host edge (9 s), so each
 // one is bounded inside them, and it holds at most one session and 64 request records beside Code's own.
 const APP_TIMEOUT_MS = 6_000;
-const APP_LANE = { maxSessions: 1, maxRecords: 64, opMs: 6_000, launchSlackMs: 1_500, navigateSlackMs: 1_500 };
+export const APP_BROWSER_LANE = Object.freeze({ maxSessions: 1, maxRecords: 64, opMs: 6_000, launchSlackMs: 1_500, navigateSlackMs: 1_500 });
 
 function validBrowserOpenAuthorization (header, capability) {
     if (typeof capability !== 'string' || !BOOT_CAPABILITY.test(capability)
@@ -84,7 +84,7 @@ export function createSidecarServer (surface, {
     browserOpen = createMcpBrowserOpen(surface, { allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS }),
     // One session service for Code and the EZiL Browser app, each in its own lane.
     browserSession = createMcpBrowserSession(surface, {
-        allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS, lanes: { app: APP_LANE },
+        allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS, lanes: { app: APP_BROWSER_LANE },
     }),
     // Code's session tools are off unless this desktop was started with them on; `browser_open_url` is unaffected.
     codeBrowserSessions = process.env.EZIL_CODE_BROWSER_SESSIONS === 'on',

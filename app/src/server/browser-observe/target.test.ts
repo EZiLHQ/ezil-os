@@ -9,7 +9,7 @@ const dialect = new PgDialect();
 const holder = vi.hoisted(() => ({ db: null as unknown as { execute(q: SQL): Promise<unknown> } }));
 vi.mock('@/server/db', () => ({ db: { execute: (q: SQL) => holder.db.execute(q) } }));
 
-import { resolveCloudflareBrowserTarget, resolveProfileBrowserTarget } from './target';
+import { resolveCloudflareBrowserTarget, resolveProfileBrowserTarget, resolveShellBrowserToolsTarget } from './target';
 import { PROFILE_BROWSER_ORIGIN } from './contract';
 
 const computerId = '11111111-1111-4111-8111-111111111111';
@@ -127,6 +127,44 @@ describe('first-party AWS browser target resolver', () => {
         ['failed enrollment', { last_error: 'enroll_tunnel_failed' }], ['pending enrollment', { enroll_nonce_hash: 'pending' }],
     ])('refuses %s', async (_label, change) => {
         install({ placements: [aws(change)] });
+        expect(await resolve()).toBeNull();
+    });
+});
+
+describe('EZiL Browser app tools target resolver', () => {
+    const expires = new Date(Date.now() + 3600_000);
+    const aws = (over: Record<string, unknown> = {}) => row({ provider: 'aws-ec2', workspace_store: 'ebs', state: 'RUNNING',
+        generation: 4, lease_epoch: 9, instance_id: 'i-11111111111111111', volume_id: 'vol-22222222222222222',
+        fence_token: '44444444-4444-4444-8444-444444444444', lease_until: expires, ...over });
+    const login = { issuer: 'https://id.ezil.work/', subject: 'auth0|owner', sessionId: 'login-a' };
+    const resolve = (signed = login, userId = owner) => resolveShellBrowserToolsTarget(userId, computerId, signed);
+
+    it('binds the signed login, owner, computer and live AWS placement, distinct from the Profile binding', async () => {
+        install({ placements: [aws()] });
+        const target = await resolve();
+        expect(target).toEqual({ sandboxId: deriveGuacamoleSandboxId(owner, computerId),
+            binding: expect.stringMatching(/^[0-9a-f]{64}$/), aws: { generation: 4, leaseEpoch: 9 } });
+        expect(target!.binding).not.toBe((await resolveProfileBrowserTarget({ userId: owner, clientId: PROFILE_BROWSER_ORIGIN }, computerId))!.binding);
+        for (const other of [{ ...login, sessionId: 'login-b' }, { ...login, subject: 'auth0|other' }, { ...login, issuer: 'https://other/' }]) {
+            expect((await resolve(other))!.binding).not.toBe(target!.binding);
+        }
+        for (const change of [{ generation: 5 }, { lease_epoch: 10 }, { instance_id: 'i-33333333333333333' }, { tunnel_id: 'different-tunnel' }]) {
+            install({ placements: [aws(change)] });
+            expect((await resolve())!.binding).not.toBe(target!.binding);
+        }
+    });
+
+    it.each([
+        ['a Cloudflare placement (no fallback)', row({ state: 'RUNNING' })], ['a stopped AWS computer', aws({ state: 'STOPPED' })],
+        ['an expired lease', aws({ lease_until: new Date(0) })], ['a foreign owner', aws({ owner_user_id: stranger })],
+        ['an unfinished lifecycle', aws({ lifecycle_job_id: '55555555-5555-4555-8555-555555555555' })],
+    ])('refuses %s', async (_label, placement) => {
+        install({ placements: [placement] });
+        expect(await resolve()).toBeNull();
+    });
+
+    it('refuses a computer the caller does not own now', async () => {
+        install({ placements: [aws()] }, false);
         expect(await resolve()).toBeNull();
     });
 });
