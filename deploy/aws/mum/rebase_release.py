@@ -790,8 +790,10 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
     # 9753f706 with the panel race fix 6ab7467a (panel_* modules, ezil-panel.service in ezil-host.target, cli.py and
     # desktop.py hooks, their tests), plus 0668faa9 + cdffaca0: build-host-ami.sh bakes claudePanel {} only for the exact
     # staging enroll URL (its test, run by test-units.sh). Replaces the never-deployed cfe60584 -> f4893788 and
-    # cfe60584 -> ef7970ed candidate edges. 30 paths, to host tree 90ad652e.
-    ('cfe605848a4deca39dfa8c23044360c4bd78e760','90ad652ec8d530b66ce55d010450aac632f983c9',{
+    # cfe60584 -> ef7970ed candidate edges. Plus 7b7e52ff: vendor_cli.py also accepts the user's own official
+    # Claude Code 2.1.337 install (compiled digest, the profile index's active entry, its own bind path), and its
+    # test. Replaces the never-promoted cfe60584 -> 90ad652e edge. 32 paths, to host tree a8bdbbfe.
+    ('cfe605848a4deca39dfa8c23044360c4bd78e760','a8bdbbfedde285dbf8efd3298f5b4b075f746078',{
         'ami/build-host-ami.sh':('100755 622d6aed163e4540b91b89dc171d7255c81fecca','100755 709131c432a279477852eb5f4568bdbea6fd4560'),
         'lib/ezil_host/agent.py':('100644 92a9d6173414b085aeb75719ffdef55c9d9ccd1b','100644 9ae36102cf24017f948602d807157baf8dd21722'),
         'lib/ezil_host/cli.py':('100644 23d82c44207b9741f346edcca06cf2928aed94fa','100644 0e119843fab43a6bcbb14dfa280f3df67fb201eb'),
@@ -804,6 +806,7 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'lib/ezil_host/panel_launch.py':(None,'100644 bdb2b944ea1e5fc54e981876907dfb58c7e1b69c'),
         'lib/ezil_host/panel_runtime.py':(None,'100644 f2e2934bbb69017117617257dbbef92750c32716'),
         'lib/ezil_host/panel_service.py':(None,'100644 957973c568ad0733eeafb40581bdb2ba7053f084'),
+        'lib/ezil_host/vendor_cli.py':('100644 7970415f7f1b6bb1f67e45b1c41faf274ff14d3b','100644 c05bfed2604c0546796e348f20c7a84883548658'),
         'systemd/ezil-host.target':('100644 091dafe51689ecb92f8a0262f75b37e7b9248acf','100644 5358d8739496fa022d0bd160b1ad252677d52e8a'),
         'systemd/ezil-panel.service':(None,'100644 3550d67d65afac9cdff773dafbf2f2ab8ae834aa'),
         'test/aws_browser_route_driver.ts':(None,'100644 945ac72d361152560012e52a8bcfe085d6962ec4'),
@@ -822,6 +825,7 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'test/test_panel_service.py':(None,'100644 035295eaa9a22199eebfaa698474a6e2c188e0fd'),
         'test/test_standalone_git.py':('100644 f613fb8458a16418c23680492991c48a50252837','100644 66a1edb0199d81f50a008c194bc83790067620f9'),
         'test/test_unit_restart_policy.py':('100644 877cde0cd82827b101f8e11bbf059561b273d5c2','100644 1f4ccf224fe24c1f56a5310e9fcd45ca7d6739af'),
+        'test/test_vendor_cli.py':('100644 f8e533bba4cf8441ed283d6a941c7fb370064a0d','100644 fa3688a422e5dd1b7f95e8594c434a4abcc7f011'),
     }),
 )
 
