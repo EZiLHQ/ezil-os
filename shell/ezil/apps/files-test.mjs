@@ -74,6 +74,8 @@ const delays = { list: 0, stat: 0, get: 0 };
 let mtimeSplit = false;
 /** When true, `mtime` stays put and only `mtimeNs` moves: a SAME-second rewrite. */
 let mtimeNanoSplit = false;
+/** When true, only the first `get` of a read carries `mtimeNs` — a dropped stamp. */
+let stampDropped = false;
 let mtimeTick = 0;
 
 const settle = (ms = 12) => new Promise(resolve => setTimeout(resolve, ms));
@@ -117,12 +119,14 @@ function seed() {
     add('workspace', 'docs', 'q1.md', { kind: 'file', size: 5, mtime: MTIME });
     add('workspace', 'docs', 'notes.bin', { kind: 'file', size: 5, mtime: MTIME });
     add('workspace', 'docs', 'pic.png', { kind: 'file', size: 4, mtime: MTIME });
+    add('workspace', 'docs', 'blank.txt', { kind: 'file', size: 0, mtime: MTIME });
     add('home', '', 'todo.txt', { kind: 'file', size: 4, mtime: MTIME });
     blobs.set(key('workspace', 'hello.txt'), utf8('hello world'));
     blobs.set(key('workspace', '.env'), utf8('A=1\n'));
     blobs.set(key('workspace', 'docs/q1.md'), utf8('# q1\n'));
     blobs.set(key('workspace', 'docs/notes.bin'), utf8('plain'));
     blobs.set(key('workspace', 'docs/pic.png'), utf8('PNG!'));
+    blobs.set(key('workspace', 'docs/blank.txt'), new Uint8Array(0));
     blobs.set(key('home', 'todo.txt'), utf8('todo'));
 }
 seed();
@@ -173,11 +177,12 @@ window.fetch = async (url, opts = {}) => {
         const slice = bytes.subarray(body.offset, Math.min(body.offset + body.length, bytes.length));
         if (mtimeSplit || mtimeNanoSplit) mtimeTick += 1;
         const mtime = MTIME + (mtimeSplit ? mtimeTick : 0);
+        const carryStamp = !(stampDropped && body.offset > 0);
         // The Worker's version stamp, built as DIGITS on purpose: `mtime * 1e9`
         // is past 2^53, so adding a nanosecond to the float would lose it — the
         // exact reason the Worker sends a string and not a number.
         const mtimeNs = `${mtime}${String(mtimeNanoSplit ? mtimeTick : 0).padStart(9, '0')}`;
-        return json({ ok: true, path: body.path, size: bytes.length, mtime, mtimeNs, offset: body.offset, length: slice.length, sha256: await hex(slice), content: encode(slice) });
+        return json({ ok: true, path: body.path, size: bytes.length, mtime, ...(carryStamp ? { mtimeNs } : {}), offset: body.offset, length: slice.length, sha256: await hex(slice), content: encode(slice) });
     }
     if (op === 'put') {
         const k = key(body.root, body.path);
@@ -546,6 +551,51 @@ await settle(160);
 delays.stat = 0;
 push('🔴 a preview that lands after a navigate is discarded',
     win.querySelector('.files-preview')?.hidden === true && !win.querySelector('.files-preview-image'));
+
+// 8j. The listing's ZERO is still one question: a file that was empty when the
+//     folder was listed and has grown since is refused, not downloaded empty.
+win.querySelector('.files-row[data-name="docs"]').dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true }));
+await settle(50);
+win.querySelector('.files-row[data-name="blank.txt"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await settle(40);
+// The row said 0 bytes; the file has content now.
+blobs.set(key('workspace', 'docs/blank.txt'), utf8('not empty'));
+const blankDownload = [...win.querySelectorAll('.files-preview .files-actions button')].find(node => node.textContent === 'Download');
+blankDownload.click();
+await settle(60);
+push('🔴 a file that grew from ZERO since the listing is refused, not downloaded empty',
+    /changed/i.test(win.querySelector('.files-status').textContent), win.querySelector('.files-status').textContent);
+
+// 8k. A version stamp that disappears mid-read cannot silently weaken the check.
+win.querySelector('.files-row[data-name="upload.bin"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await settle(50);
+stampDropped = true;
+const stampDownload = [...win.querySelectorAll('.files-preview .files-actions button')].find(node => node.textContent === 'Download');
+stampDownload.click();
+await settle(90);
+push('🔴 a later chunk without the nanosecond stamp is refused, not compared on seconds',
+    /changed/i.test(win.querySelector('.files-status').textContent), win.querySelector('.files-status').textContent);
+stampDropped = false;
+
+// 8l. A second dialog cancels the first instead of orphaning its operation.
+const deletesBefore = calls.filter(call => call.op === 'delete').length;
+const dialogRow = win.querySelector('.files-row[data-name="pic.png"]');
+dialogRow.dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
+await settle(30);
+dialogRow.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+await settle(20);
+// Files stays interactive behind the panel, so a second action opens its own.
+win.querySelector('[data-action="mkdir"]').click();
+await settle(20);
+push('🔴 a second dialog replaces the first, cancelling the prompt it held',
+    win.querySelector('.files-dialog .files-dialog-title')?.textContent === 'New folder',
+    win.querySelector('.files-dialog')?.textContent?.slice(0, 40));
+win.querySelectorAll('.files-dialog .files-actions button')[0].click();
+await settle(30);
+push('🔴 the replaced delete prompt never fires against the row it named',
+    calls.filter(call => call.op === 'delete').length === deletesBefore);
+win.querySelector('.files-crumb[data-crumb=""]').click();
+await settle(40);
 
 // ═══════════════════════════════════════════════════════════════════════════
 // 9. A file above the cap is refused BEFORE any put (never a half upload).

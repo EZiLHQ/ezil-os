@@ -731,17 +731,23 @@ export async function openFilesWindow (ctx = {}) {
         const parts = [];
         let offset = 0;
         let version = null;
-        while (offset < size) {
-            const length = Math.min(CHUNK_BYTES, size - offset);
-            const answer = await api('get', { root, path, offset, length });
+        // A listing's zero is still ONE question — the empty read. Without it a
+        // file that grew since the listing would download as zero bytes, with no
+        // request made and no size to compare against.
+        while (offset < size || version === null) {
+            const want = Math.min(CHUNK_BYTES, Math.max(size - offset, 1));
+            const answer = await api('get', { root, path, offset, length: want });
             if (!answer.ok) return { ok: false, code: answer.code };
             if (answer.answer.size !== size) return { ok: false, code: 'files_changed' };
-            if (answer.answer.length !== length) return { ok: false, code: 'files_changed' };
+            // The Worker clamps a read to the end of the file: an empty file
+            // answers length 0 to a one-byte request, and that is the only
+            // length a zero-byte read may come back with.
+            if (answer.answer.length !== Math.min(want, size - offset)) return { ok: false, code: 'files_changed' };
             const stamp = answer.answer.mtimeNs ?? answer.answer.mtime;
             if (version === null) version = stamp;
             else if (stamp !== version) return { ok: false, code: 'files_changed' };
             parts.push(fromBase64(answer.answer.content));
-            offset += length;
+            offset += answer.answer.length;
         }
         const bytes = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
         let at = 0;
@@ -777,6 +783,11 @@ export async function openFilesWindow (ctx = {}) {
     }
 
     function openDialog ({ title, body, fields = [], confirm, danger = false }) {
+        // One dialog at a time. Files stays interactive behind the panel, so a
+        // second action would otherwise overwrite the only resolver: the first
+        // operation would wait forever with its prompt silently gone. Replacing
+        // the panel CANCELS what it held, exactly as Escape would.
+        if (dialog_close) closeDialog(null);
         return new Promise(resolve => {
             el_dialog.innerHTML = '';
             el_dialog.hidden = false;
