@@ -204,6 +204,37 @@ then remove this host's units, env files and optional Caddy volumes. S9b removes
 the staging instance, IP, DNS and dedicated IAM/network resources. Retire only
 the staging secret/artifacts when no rollback is needed; preserve PREVIEW data.
 
+### OAuth consent keys (staging only): enable and roll back in this order
+
+`render-env.py` accepts three staging-only keys for `/oauth/consent`
+(`app/src/server/auth/oauth-consent.ts`). They are all-or-nothing, and production
+refuses them:
+- `EZIL_OAUTH_CONSENT_ENABLED`: exactly `true`.
+- `EZIL_OAUTH_CONSENT_CLIENT_ID`: the Chat OAuth client ID, as a canonical lower-case UUID.
+- `EZIL_OAUTH_CONSENT_REDIRECT_URI`: exactly `https://chat.ezil.work/auth/callback`.
+
+Without them, the page and its decision route answer 404.
+
+A tag built before this allowlist ships a `render-env.py` that refuses these keys
+("Unknown key refused"). Install renders only *after* it has stopped the timers.
+Before that, it reads the secret only for the release-registry guard, never to
+check key names. So installing such a tag while the keys are in the secret fails
+with the timers left stopped. This applies to the rollback
+tag `stage-472-own-window-76e11d71-r2-20261204` and to any other lane's tag cut
+without this change. The order below is the only guard:
+
+- **Enable:**
+  1. Install a build carrying this allowlist, with the keys absent. Consent stays off.
+  2. Add the three keys to the secret.
+  3. Reinstall the same tag. `install TAG` re-renders `app.env`.
+- **Roll back** (to the r2 tag, or any tag without the allowlist):
+  1. Remove the three keys from the secret first.
+  2. Then run `install stage-472-own-window-76e11d71-r2-20261204`, or the other tag.
+- **Consent only, off:** remove the three keys, then reinstall the current tag.
+
+While the keys are in the secret, every staging install must use a tag that
+carries the allowlist.
+
 ## Production (`OS_ENV=production`)
 
 Export `OS_ENV=production` for every command. Production never reads the

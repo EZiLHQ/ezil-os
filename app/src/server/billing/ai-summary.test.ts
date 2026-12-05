@@ -112,6 +112,14 @@ function gateway(balance: unknown, overrides: Record<string, unknown> = {}) {
     return vi.fn<typeof fetch>(async url => Response.json(bodies[new URL(String(url)).pathname]));
 }
 
+/**
+ * A Supabase session token as the real context sees one: JWT-shaped, with no `client_id` claim. The OS API refuses
+ * any other credential before asking Supabase Auth (`server/api/oauth-client-token.ts`), so a plain literal here
+ * would test that refusal instead of the user isolation below.
+ */
+const sessionToken = (sub: string) =>
+    `${Buffer.from('{"alg":"HS256"}').toString('base64url')}.${Buffer.from(JSON.stringify({ sub })).toString('base64url')}.sig`;
+
 describe('authenticated C6 AI read procedures', () => {
     async function caller(headers = new Headers()) {
         const f = fixture();
@@ -119,16 +127,17 @@ describe('authenticated C6 AI read procedures', () => {
         return { ...f, caller: createBillingRouter(() => f.deps).createCaller(ctx) };
     }
     it('isolates users through the actual Supabase context and never enqueues credits on either read', async () => {
-        auth.getUser.mockImplementation(async token => ({ data: { user: { id: token === 'alice-token' ? 'alice' : 'bob' } }, error: null }));
+        const tokens = { alice: sessionToken('alice'), bob: sessionToken('bob') };
+        auth.getUser.mockImplementation(async token => ({ data: { user: { id: token === tokens.alice ? 'alice' : 'bob' } }, error: null }));
         const fetcher = vi.fn<typeof fetch>(async (url, options) => {
             const token = new Headers(options?.headers).get('authorization');
             return Response.json(String(url).includes('/usage?') ? { object: 'list', data: [{ created_at: '2026-10-26T01:00:00Z',
-                status: 'settled', hold_micro: 0, cost_micro: token === 'Bearer alice-token' ? '1' : '999999', uncollected_micro: 0 }] }
-                : { counters: { pending: token === 'Bearer alice-token' ? 1 : 2 } });
+                status: 'settled', hold_micro: 0, cost_micro: token === `Bearer ${tokens.alice}` ? '1' : '999999', uncollected_micro: 0 }] }
+                : { counters: { pending: token === `Bearer ${tokens.alice}` ? 1 : 2 } });
         });
         vi.stubGlobal('fetch', fetcher);
         for (const [name, cost, pending] of [['alice', '1', 1], ['bob', '999999', 2]] as const) {
-            const f = await caller(new Headers({ authorization: `Bearer ${name}-token` }));
+            const f = await caller(new Headers({ authorization: `Bearer ${tokens[name]}` }));
             expect(await f.caller.aiUsage({ limit: 1 })).toMatchObject({ recentUsage: { rows: [{ chargedMicro: cost }] } });
             expect(await f.caller.aiLimits()).toMatchObject({ limits: { counters: { pending } } });
             expect(f.store.enqueueOutbox).not.toHaveBeenCalled();
@@ -140,12 +149,14 @@ describe('authenticated C6 AI read procedures', () => {
         }
     });
     it('uses only the matching cookie session credential and refuses a mismatched session', async () => {
+        const cookies = { alice: sessionToken('alice'), bob: sessionToken('bob') };
         auth.getUser.mockResolvedValue({ data: { user: { id: 'alice' } }, error: null });
-        auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'alice' }, access_token: 'alice-cookie' } }, error: null });
+        auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'alice' }, access_token: cookies.alice } }, error: null });
         const fetcher = gateway({ credits: 1 }); vi.stubGlobal('fetch', fetcher);
         const f = await caller(); expect((await f.caller.aiUsage()).state).toBe('available');
-        expect(new Headers(fetcher.mock.calls[0][1]?.headers).get('authorization')).toBe('Bearer alice-cookie');
-        auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'bob' }, access_token: 'bob-cookie' } }, error: null });
+        expect(new Headers(fetcher.mock.calls[0][1]?.headers).get('authorization')).toBe(`Bearer ${cookies.alice}`);
+        // A well-formed session token for another user: refused for the user mismatch, not for its shape.
+        auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'bob' }, access_token: cookies.bob } }, error: null });
         expect(await f.caller.aiLimits()).toEqual({ state: 'unavailable', limits: null });
         expect(fetcher).toHaveBeenCalledOnce();
     });

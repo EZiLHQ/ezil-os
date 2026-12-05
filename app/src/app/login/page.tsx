@@ -34,6 +34,9 @@ function noticeFor(error: string | string[] | undefined): string | null {
     if (error === 'account_conflict') return 'This email is already linked to a different EZiL ID. Contact contact@ezil.work.';
     if (error === 'auth0_disabled') return UNAVAILABLE;
     if (error === workAccountNotice) return 'This assignment needs the EZiL ID you use on Universe. Sign in with that account to continue.';
+    if (error === 'consent_account_required') {
+        return 'Apps can only use an EZiL OS account that already exists. Sign in to EZiL OS on its own first, then try the app again.';
+    }
     return 'We could not sign you in. Please try again.';
 }
 

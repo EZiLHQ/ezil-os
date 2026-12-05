@@ -3,9 +3,82 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
 import {
-    Routes, SHELL_APP_ALIASES, SHELL_APP_IDS, computerViewerRoute, getReturnUrlQueryParam, isShellAppId, returnUrlFor, safeReturnUrl,
-    shellAppRoute,
+    OAUTH_CONSENT_PATH, Routes, SHELL_APP_ALIASES, SHELL_APP_IDS, computerViewerRoute, getReturnUrlQueryParam, isAuthorizationId,
+    isOAuthConsentReturn, isShellAppId, oauthConsentRoute, returnUrlFor, safeReturnUrl, shellAppRoute,
 } from './constants';
+
+/**
+ * The OAuth consent page as a sign-in return (`isOAuthConsentReturn`): the one return whose query is matched
+ * exactly, because `authorization_id` is all that page reads and auth-js puts it into an Auth URL unencoded.
+ */
+describe('safeReturnUrl — the OAuth consent page, exactly', () => {
+    const ID = 'AbC123_-xyz';
+    const CONSENT = `/oauth/consent?authorization_id=${ID}`;
+
+    it('keeps the exact consent URL byte for byte', () => {
+        expect(OAUTH_CONSENT_PATH).toBe('/oauth/consent');
+        expect(oauthConsentRoute(ID)).toBe(CONSENT);
+        expect(safeReturnUrl(CONSENT)).toBe(CONSENT);
+        expect(safeReturnUrl(`/oauth/consent?authorization_id=${'a'.repeat(128)}`)).toBe(`/oauth/consent?authorization_id=${'a'.repeat(128)}`);
+    });
+
+    it('survives the sign-in round trip (`/login` → `/auth/auth0/login` → callback narrow it twice)', () => {
+        const carried = new URLSearchParams(getReturnUrlQueryParam(CONSENT)).get('returnUrl');
+        expect(safeReturnUrl(carried)).toBe(CONSENT);
+        expect(safeReturnUrl(safeReturnUrl(carried))).toBe(CONSENT);
+    });
+
+    it.each([
+        ['the bare path', '/oauth/consent'],
+        ['an empty id', '/oauth/consent?authorization_id='],
+        ['a trailing slash', `/oauth/consent/?authorization_id=${ID}`],
+        ['an extra parameter after', `${CONSENT}&returnUrl=https://evil.example`],
+        ['an extra parameter before', `/oauth/consent?x=1&authorization_id=${ID}`],
+        ['a repeated id', `${CONSENT}&authorization_id=other`],
+        ['a hash', `${CONSENT}#frag`],
+        ['an empty hash', `${CONSENT}#`],
+        ['a traversal id', '/oauth/consent?authorization_id=../user'],
+        ['an encoded traversal id', '/oauth/consent?authorization_id=%2e%2e%2fuser'],
+        ['an encoded id', `/oauth/consent?authorization_id=${ID}%2F`],
+        ['a slash in the id', `/oauth/consent?authorization_id=${ID}/consent`],
+        ['a dot in the id', '/oauth/consent?authorization_id=a.b'],
+        ['an overlong id', `/oauth/consent?authorization_id=${'a'.repeat(129)}`],
+        ['another case', `/OAuth/consent?authorization_id=${ID}`],
+        ['the decision route', `/oauth/consent/decision?authorization_id=${ID}`],
+        ['a dot segment', `/oauth/../oauth/consent?authorization_id=${ID}`],
+        ['an encoded separator', `/oauth%2fconsent?authorization_id=${ID}`],
+        ['another key', `/oauth/consent?authorization_ID=${ID}`],
+    ])('refuses %s (lands on /computers, like any rejected path)', (_label, url) => {
+        expect(isOAuthConsentReturn(url)).toBe(false);
+        expect(safeReturnUrl(url), url).toBe(Routes.COMPUTERS);
+    });
+
+    it.each([
+        ['an absolute URL', `https://evil.example${CONSENT}`],
+        ['protocol-relative', `//evil.example${CONSENT}`],
+        ['a backslash', `/\\evil.example${CONSENT}`],
+        ['a backslash in the id', `/oauth/consent?authorization_id=a\\b`],
+        ['a tab before', `\t${CONSENT}`],
+        ['a newline in the id', `/oauth/consent?authorization_id=${ID}\nLocation: https://evil.example`],
+        ['a space in the id', `/oauth/consent?authorization_id=${ID} x`],
+        ['javascript', `javascript:${CONSENT}`],
+    ])('refuses %s as a hostile shape', (_label, url) => {
+        expect(safeReturnUrl(url), JSON.stringify(url)).toBe(Routes.COMPUTERS);
+    });
+
+    it('a repeated returnUrl counts by its first value only', () => {
+        expect(safeReturnUrl([CONSENT, 'https://evil.example'])).toBe(CONSENT);
+        expect(safeReturnUrl(['https://evil.example', CONSENT])).toBe(Routes.COMPUTERS);
+    });
+
+    it('validates authorization ids strictly and builds no route for a bad one', () => {
+        expect(isAuthorizationId(ID)).toBe(true);
+        for (const value of ['', '../x', 'a/b', 'a.b', 'a%2f', 'a b', 'a'.repeat(129), null, undefined, 42, [ID]]) {
+            expect(isAuthorizationId(value), JSON.stringify(value)).toBe(false);
+        }
+        expect(() => oauthConsentRoute('../user')).toThrow();
+    });
+});
 
 /**
  * `returnUrl` is attacker-controlled: it is a query parameter on a link that

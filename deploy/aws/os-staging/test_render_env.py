@@ -47,6 +47,25 @@ class RenderEnvTests(unittest.TestCase):
         self.assertIn("EZIL_AWS_RETAINED_REBASE_APPROVAL", renderer.OPTIONAL)
         self.assertEqual(renderer.validate({**self.values, **cohort}), {**self.values, **cohort})
 
+    def test_oauth_consent_is_staging_only_and_exact(self):
+        consent = {"EZIL_OAUTH_CONSENT_ENABLED": "true",
+                   "EZIL_OAUTH_CONSENT_CLIENT_ID": "812c5e0b-5628-45eb-854f-a7b1c8556a24",
+                   "EZIL_OAUTH_CONSENT_REDIRECT_URI": "https://chat.ezil.work/auth/callback"}
+        self.assertEqual(renderer.validate({**self.values, **consent}, "staging"), {**self.values, **consent})
+        with self.assertRaisesRegex(renderer.RenderError, "Unknown key refused"):
+            renderer.validate({**self.values, **consent}, "production")
+        for key, bad in (("EZIL_OAUTH_CONSENT_ENABLED", "1"), ("EZIL_OAUTH_CONSENT_ENABLED", "false"),
+                         ("EZIL_OAUTH_CONSENT_CLIENT_ID", "812C5E0B-5628-45EB-854F-A7B1C8556A24"),
+                         ("EZIL_OAUTH_CONSENT_CLIENT_ID", "not-a-uuid"),
+                         ("EZIL_OAUTH_CONSENT_REDIRECT_URI", "https://chat.ezil.work/auth/callback/"),
+                         ("EZIL_OAUTH_CONSENT_REDIRECT_URI", "https://evil.example/auth/callback")):
+            with self.subTest(key=key, bad=bad), self.assertRaisesRegex(renderer.RenderError, "OAuth consent"):
+                renderer.validate({**self.values, **consent, key: bad}, "staging")
+        for key in consent:
+            partial = {k: v for k, v in consent.items() if k != key}
+            with self.subTest(missing=key), self.assertRaisesRegex(renderer.RenderError, "OAuth consent"):
+                renderer.validate({**self.values, **partial}, "staging")
+
     def test_universe_project_repo_origin_is_optional(self):
         # Opening a Universe project in Code (app/src/server/works/project-repo.ts): off unless set.
         universe = {"UNIVERSE_PROJECT_REPO_ORIGIN": "https://universe-staging.example.invalid"}
