@@ -2,6 +2,9 @@ import { repoOpenRemotesFor, REPO_OPEN_NESTED_DIR, type RepoOpenExec, type RepoO
 import { ASSIGNMENT_PRELOAD_B64 } from './repo-open-runtime.generated';
 
 export const ASSIGNMENT_PRELOAD_PORT = 5679;
+/** The OpenCode relay (worker/opencode/ezil-opencode-relay.mjs RELAY_PORT): loopback only, never forwarded. */
+export const OPENCODE_RELAY_PORT = 47631;
+const RESERVED_FORWARD_PORTS: ReadonlySet<number> = new Set([ASSIGNMENT_PRELOAD_PORT, OPENCODE_RELAY_PORT]);
 export const ASSIGNMENT_PRELOAD_TIMEOUT_MS = 2_000;
 
 const HEX = /^[a-f0-9]{64}$/;
@@ -88,15 +91,15 @@ export async function notifyAssignmentPreload(
   }
 }
 
-/** Never send a reserved preload port host or a code-server path to their proxy. */
+/** Never send a reserved port (the preload or the OpenCode relay) host or a code-server path to their proxy. */
 export function isAssignmentPreloadForward(url: URL, codeHost: boolean): boolean {
   const port = url.hostname.split('.')[0]?.match(/^(?:aws-)?(\d+)-/);
-  if (port && Number(port[1]) === ASSIGNMENT_PRELOAD_PORT) return true;
+  if (port && RESERVED_FORWARD_PORTS.has(Number(port[1]))) return true;
   if (!codeHost) return false;
   try {
     const path = decodeURIComponent(url.pathname).replace(/\\/g, '/');
     const match = /^\/(?:preview(?:-ws)?\/+)?(?:absproxy|proxy)\/+(\d+)(?:\/|$)/.exec(path);
-    return !!match && Number(match[1]) === ASSIGNMENT_PRELOAD_PORT;
+    return !!match && RESERVED_FORWARD_PORTS.has(Number(match[1]));
   } catch {
     return false;
   }

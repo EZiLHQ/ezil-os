@@ -1,8 +1,9 @@
 /** Static image contract: opencode must be baked in, outside user save quotas. */
 import { describe, expect, it } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // Join Docker continuations so a cache cleanup in a later layer cannot pass.
@@ -84,5 +85,101 @@ describe('OpenCode editor extension image', () => {
         expect(instructions[install]).toContain(`mv /tmp/opencode-extension/extension ${builtIn}`);
         expect(instructions[install]).toContain(`mv /tmp/opencode.LICENSE ${builtIn}/LICENSE.txt`);
         expect(instructions[install]).toContain('sha256sum --check --strict');
+    });
+
+    it('ships the unmodified upstream launcher: the extension carries no provider configuration', () => {
+        const extension = execFileSync('unzip', ['-p', archive, 'extension/dist/extension.js'], { encoding: 'utf8' });
+        expect(extension).toContain('env:{OPENCODE_CALLER:"vscode"}');
+        expect(extension).toContain('t.sendText("opencode")');
+        expect(extension).not.toMatch(/EZIL_|ANTHROPIC_|OPENAI_|OPENCODE_CONFIG|baseURL|apiKey/);
+    });
+});
+
+describe('OpenCode managed EZiL provider and relay image wiring', () => {
+    const managedSource = readFileSync(join(import.meta.dir, '..', 'opencode', 'managed', 'opencode.json'), 'utf8');
+    const managed = JSON.parse(managedSource);
+    const relaySource = readFileSync(join(import.meta.dir, '..', 'opencode', 'ezil-opencode-relay.mjs'), 'utf8');
+    const constant = (name: string) => new RegExp(`export const ${name} = (.+);`).exec(relaySource)?.[1];
+    const relayPath = '/usr/local/lib/ezil/opencode/ezil-opencode-relay.mjs';
+    const wiring = () => {
+        const copyRelay = instructions.indexOf(`COPY opencode/ezil-opencode-relay.mjs ${relayPath}`);
+        const copyManaged = instructions.indexOf('COPY opencode/managed/opencode.json /etc/opencode/opencode.json');
+        const run = instructions.findIndex(line => /^RUN\s/.test(line) && line.includes('/etc/opencode/opencode.jsonc'));
+        return { copyRelay, copyManaged, run };
+    };
+
+    it('declares only the ezil provider, on the relay, with an explicit Messages package and no file or env reference', () => {
+        expect(Object.keys(managed)).toEqual(['$schema', 'provider']);
+        expect(managed.$schema).toBe('https://opencode.ai/config.json');
+        expect(Object.keys(managed.provider)).toEqual(['ezil']);
+        const ezil = managed.provider.ezil;
+        expect(ezil.name).toBe('EZiL');
+        expect(ezil.npm).toBe('@ai-sdk/anthropic');
+        expect(ezil.models).toBeUndefined();
+        const keyFile = constant('RELAY_KEY_FILE')?.replaceAll("'", '');
+        expect(keyFile).toBe('/run/ezil/opencode/relay-key');
+        // A non-secret placeholder the relay refuses; it keeps a person's own ANTHROPIC_API_KEY / OPENAI_API_KEY out of
+        // these requests until the relay's catalog replaces it with the key file.
+        expect(ezil.options).toEqual({ baseURL: `http://${constant('RELAY_HOST')?.replaceAll("'", '')}:${constant('RELAY_PORT')}/v1`,
+            apiKey: 'ezil-relay-not-ready' });
+        // OpenCode substitutes {file:...} and {env:...} anywhere in the text, and refuses to start on a missing file: the
+        // static file references neither, so OpenCode starts before (or without) the relay key.
+        expect(managedSource).not.toContain('{file:');
+        expect(managedSource).not.toContain('{env:');
+        expect(managedSource).not.toContain(keyFile!);
+        expect(managedSource).not.toMatch(/token|EZIL_AI|\.ezil|\/home\/|~\//i);
+        for (const key of ['model', 'small_model', 'disabled_providers', 'enabled_providers']) expect(Object.hasOwn(managed, key)).toBe(false);
+    });
+
+    it('installs the relay and managed config in the final stage, before the image manifest', () => {
+        const { copyRelay, copyManaged, run } = wiring();
+        const extension = instructions.findIndex(line => /^RUN echo 'ddec815/.test(line));
+        const manifest = instructions.findIndex(line => /^RUN python3 .*\/ezil-image-manifest\.py\b/.test(line));
+        expect(copyRelay).toBeGreaterThan(extension);
+        expect(copyManaged).toBeGreaterThan(copyRelay);
+        expect(run).toBeGreaterThan(copyManaged);
+        expect(manifest).toBeGreaterThan(run);
+        expect(instructions[run]).toContain(`node --check ${relayPath}`);
+        expect(instructions[run]).toContain("unexpected managed OpenCode config");
+        // The build refuses any credential reference in the static file: the placeholder only, no {file:}, no {env:}.
+        expect(instructions[run]).toContain("p.options.apiKey!=='ezil-relay-not-ready'");
+        expect(instructions[run]).toContain("Object.keys(p.options).join()!=='baseURL,apiKey'");
+        expect(instructions[run]).toContain('/\\{(env|file):/.test(raw)');
+    });
+
+    it('build check accepts the shipped managed config and refuses any other file or env reference', () => {
+        const { run } = wiring();
+        const check = /node -e "(.+)"$/.exec(instructions[run]!)?.[1]?.replaceAll('\\$', '$');
+        expect(check).toBeDefined();
+        const verify = (source: string) => spawnSync('node', ['-e', check!.replaceAll("'/etc/opencode/opencode.json'", 'process.argv[1]'), '--', source],
+            { encoding: 'utf8', env: { PATH: process.env.PATH } });
+        const root = mkdtempSync(join(tmpdir(), 'opencode-managed-'));
+        try {
+            const write = (name: string, value: string) => { const path = join(root, name); writeFileSync(path, value); return path; };
+            expect(verify(write('shipped.json', managedSource)).status).toBe(0);
+            const variants = [
+                // The relay key file itself: a missing key would stop OpenCode from starting at all.
+                managedSource.replace('ezil-relay-not-ready', '{file:/run/ezil/opencode/relay-key}'),
+                managedSource.replace('ezil-relay-not-ready', '{file:/root/.ezil-token}'),
+                managedSource.replace('ezil-relay-not-ready', '{env:EZIL_AI_PROXY_TOKEN}'),
+                managedSource.replace('ezil-relay-not-ready', 'ezil-computer-relay'),
+                managedSource.replace('"name": "EZiL"', '"name": "{file:/run/ezil/opencode/relay-key}"'),
+                managedSource.replace('"name": "EZiL"', '"name": "{env:HOME}"'),
+                managedSource.replace('"baseURL"', '"headers": {"x": "{file:/etc/shadow}"}, "baseURL"'),
+            ];
+            variants.forEach((source, index) => {
+                expect(source).not.toBe(managedSource);
+                expect(verify(write(`variant-${index}.json`, source)).status).not.toBe(0);
+            });
+        } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+
+    it('links the managed catalog to the file the relay writes, and starts the relay the image installs', () => {
+        const { run } = wiring();
+        expect(constant('CATALOG_FILE')).toBe("'/run/ezil/opencode/catalog.jsonc'");
+        expect(instructions[run]).toContain('ln -s /run/ezil/opencode/catalog.jsonc /etc/opencode/opencode.jsonc');
+        const editorState = readFileSync(join(import.meta.dir, '..', 'scripts', 'editor-state.sh'), 'utf8');
+        expect(editorState).toContain(`EZIL_OPENCODE_RELAY="\${EZIL_OPENCODE_RELAY:-${relayPath}}"`);
+        expect(editorState).toContain('node "$EZIL_OPENCODE_RELAY" --start </dev/null >/dev/null 2>&1 8>&- 9>&-');
     });
 });

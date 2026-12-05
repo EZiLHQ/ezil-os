@@ -303,6 +303,17 @@ embeddings.vscode-cdn.net
 EZIL_BLOCKED_AI_HOSTS
 }
 
+# OpenCode runs in an integrated terminal, which never carries the AI variables (the
+# Machine seed above). The image's relay (worker/opencode/) holds them instead and is
+# the only way OpenCode reaches EZiL AI. Restarted on every prepare so it always holds
+# this boot's proxy token. The lock (fd 8) and start-neko's boot mutex (fd 9) are closed
+# for it: an inherited lock fd would outlive this prepare and block the next one.
+EZIL_OPENCODE_RELAY="${EZIL_OPENCODE_RELAY:-/usr/local/lib/ezil/opencode/ezil-opencode-relay.mjs}"
+ezil_opencode_relay_start() {
+  [ -f "$EZIL_OPENCODE_RELAY" ] || return 0
+  node "$EZIL_OPENCODE_RELAY" --start </dev/null >/dev/null 2>&1 8>&- 9>&-
+}
+
 # User Git never stages editor state or conversations. Two rules, both written before
 # every launch and at every capture (30 s and each checkpoint), because the running editor
 # recreates .ezil/chat itself after `git clean -x`/`-X` or a replaced workspace removed
@@ -425,6 +436,7 @@ ezil_editor_prepare() (
   seed_codeserver_machine_settings "$user_data" "${EZIL_EDITOR_STATE_DIR:-$workspace/.ezil}/private-code-opt-outs.json" || exit 1
   seed_codeserver_chat_models "$user_data" || exit 1
   seed_blocked_ai_hosts || true
+  ezil_opencode_relay_start || true
   ezil_editor_drop_copilot_session_index "$user_data" || true
   # Within the same runtime, relaunches preserve the current editor state.
   if [ -f "$user_data/.ezil-state-ready" ]; then

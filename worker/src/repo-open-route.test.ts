@@ -332,6 +332,13 @@ describe('staging assignment repo-open preload', () => {
       'https://8443-guac-user1-comp1-code.ezil.org/proxy/5679/',
       'https://8443-guac-user1-comp1-code.ezil.org/preview/absproxy/%35%36%37%39/',
       'https://aws-8443-guac-user1-comp1-aws.ezil.org/preview/proxy/5679/',
+      // The OpenCode relay (worker/opencode/ezil-opencode-relay.mjs) is loopback only as well.
+      'https://47631-guac-user1-comp1-code.ezil.org/',
+      'https://aws-47631-guac-user1-comp1-aws.ezil.org/',
+      'https://8443-guac-user1-comp1-code.ezil.org/proxy/47631/v1/messages',
+      'https://8443-guac-user1-comp1-code.ezil.org/absproxy/47631/v1/models',
+      'https://8443-guac-user1-comp1-code.ezil.org/preview/absproxy/%34%37%36%33%31/',
+      'https://aws-8443-guac-user1-comp1-aws.ezil.org/preview/proxy//47631/',
     ]) {
       for (const upgrade of [false, true]) {
         const res = await worker.fetch(new Request(target, { headers: upgrade ? { upgrade: 'websocket' } : {} }), env(binding));
