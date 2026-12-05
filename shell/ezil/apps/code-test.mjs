@@ -135,6 +135,8 @@ const untag = (u) => (typeof u === 'string' ? u.replace(MINT_TAG, '') : u);
 let guacRunning = true;
 /** `computer.progress` (tRPC) for the transition watch, only while section 7j sets it; otherwise unstubbed (500), as before. */
 let progressAnswer = null;
+/** Section 5b-claude: `[payload, status]` for the "Open Claude Code with EZiL" route; null = a delivered intent. */
+let claudePanelAnswer = null;
 
 window.fetch = async (url, opts = {}) => {
     const u = String(url);
@@ -187,6 +189,10 @@ window.fetch = async (url, opts = {}) => {
 
     if ( progressAnswer && u.startsWith('/api/trpc/computer.progress') ) {
         return json({ result: { data: { json: progressAnswer } } });
+    }
+
+    if ( ENDPOINTS.claudePanelIntent && u === ENDPOINTS.claudePanelIntent ) {
+        return claudePanelAnswer ? json(...claudePanelAnswer) : json({ ok: true, operationId: 'op-1', notAfter: Date.now() + 1_800_000 });
     }
 
     return json({ error: { code: 'STUB', message: 'not stubbed' } }, 500);
@@ -627,6 +633,62 @@ await settle(4);
         activity().length === before + 1, `${activity().length - before} beat(s)`);
     delete ENDPOINTS.activity;
     focused = true;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 5b-claude. "Open Claude Code with EZiL" (apps/code-claude-panel.js): drawn
+//     only while the server publishes `claudePanelIntent`; the head carries it
+//     windowed and the drawer's tray in full view; one click is one POST of
+//     the computer only; the answer is a notice; nothing runs by itself.
+// ═══════════════════════════════════════════════════════════════════════════
+{
+    const panelCalls = () => calls.filter(c => c.url === '/api/shell/claude-panel-intent');
+    await ezil.registry.launch('code', { payload: PAYLOAD, computer: COMPUTER, desktopState: PAYLOAD.desktopState });
+    await settle(20);
+    push('without a published claudePanelIntent the Code window draws no Claude Code with EZiL action',
+        ! q('.window[data-app="code"] .ezil-code-claude-panel-btn')
+        && ! q('.window[data-app="code"] .dashboard-app-drawer-claude-panel'));
+    await window.$(q('.window[data-app="code"]')).close();
+    await settle(6);
+
+    ENDPOINTS.claudePanelIntent = '/api/shell/claude-panel-intent';
+    await ezil.registry.launch('code', { payload: PAYLOAD, computer: COMPUTER, desktopState: PAYLOAD.desktopState });
+    await settle(20);
+    const win = q('.window[data-app="code"]');
+    const btn = win?.querySelector(':scope > .window-head > .ezil-code-claude-panel-btn');
+    const tray = win?.querySelector('.dashboard-app-drawer-claude-panel');
+    push('the windowed head carries a labelled "Claude Code with EZiL" button, outside the drag handle',
+        !! btn && btn.textContent === 'Claude Code with EZiL' && btn.getAttribute('aria-label') === 'Open Claude Code with EZiL'
+        && ! btn.closest('.window-head-draggable') && /own Claude sign-in is not used or changed/.test(btn.title));
+    push('the full-view tray carries the same action', !! tray && tray.getAttribute('aria-label') === 'Open Claude Code with EZiL');
+    await settle(10);
+    push('nothing is requested until the owner clicks', panelCalls().length === 0, `${panelCalls().length}`);
+    click(btn);
+    await settle(6);
+    push('one click is one POST of exactly this computer',
+        panelCalls().length === 1 && panelCalls()[0].method === 'POST'
+        && JSON.stringify(panelCalls()[0].body) === JSON.stringify({ computerId: COMPUTER.id }), JSON.stringify(panelCalls()));
+    const on = win.querySelector('.ezil-code-claude-panel-notice');
+    push('the answer is a status notice naming when it ends and how to renew',
+        !! on && on.dataset.tone === 'on' && on.getAttribute('role') === 'status'
+        && /is on until .+ choose Open Claude Code with EZiL again/.test(on.textContent), on?.textContent);
+    push('the head button is idle again after the answer', btn.disabled === false && btn.textContent === 'Claude Code with EZiL');
+    click(on.querySelector('.ezil-code-claude-panel-notice-dismiss'));
+    push('Dismiss removes the notice', ! win.querySelector('.ezil-code-claude-panel-notice'));
+    claudePanelAnswer = [{ error: { code: 'claude_panel_unsupported', message: 'server words' } }, 409];
+    click(tray);
+    await settle(6);
+    const refused = win.querySelector('.ezil-code-claude-panel-notice');
+    push('a refusal from the tray action is an alert with the shell\'s own sentence, never the server\'s text',
+        panelCalls().length === 2 && refused?.dataset.tone === 'error' && refused.getAttribute('role') === 'alert'
+        && /not available on this computer/.test(refused.textContent) && ! /server words/.test(refused.textContent), refused?.textContent);
+    await settle(10);
+    push('a refusal is never retried by itself', panelCalls().length === 2, `${panelCalls().length}`);
+    await window.$(win).close();
+    await settle(6);
+    push('closing the window removes its notice', ! q('.ezil-code-claude-panel-notice'));
+    delete ENDPOINTS.claudePanelIntent;
+    claudePanelAnswer = null;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
