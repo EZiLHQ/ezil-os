@@ -5,21 +5,24 @@
  * callers it refuses, its error envelopes, and its start from ezil_editor_prepare with the terminal scrub intact.
  */
 import { afterEach, describe, expect, it } from 'bun:test';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, request, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isAssignmentPreloadForward, OPENCODE_RELAY_PORT } from './assignment-preload';
 // @ts-expect-error -- plain ESM module shipped as-is into the image
 import * as relayModule from '../opencode/ezil-opencode-relay.mjs';
 
 const {
-    CATALOG_CONTRACT, IDEMPOTENCY_TTL_MS, PROTOCOL_NPM, adaptError, idempotencyKeys, openCodeCatalog, parseIncludedModels,
-    startRelay, userModelConfigured,
+    CATALOG_CONTRACT, IDEMPOTENCY_TTL_MS, INPUT_FRAMING, PROTOCOL_NPM, RELAY_PORT, adaptError, ensureRelayKey, idempotencyKeys,
+    openCodeCatalog, parseIncludedModels, relayKeyPresented, sseTerminal, startRelay, userModelConfigured,
 } = relayModule as any;
 
 const worker = join(import.meta.dir, '..');
+const relayScript = join(worker, 'opencode', 'ezil-opencode-relay.mjs');
 const TOKEN = 'a1'.repeat(32);
+const RELAY_KEY = 'c3'.repeat(32);
 const NONCE = 'nonce-7f3c9b1e';
 
 function row(id: string, protocol: string, extra: Record<string, unknown> = {}) {
@@ -55,9 +58,11 @@ describe('openCodeCatalog: the managed per-caller EZiL catalog', () => {
         expect(models['gemini-3.8-flash'].provider.npm).toBe('@ai-sdk/anthropic');
         expect(models['gpt-astra'].provider.npm).toBe('@ai-sdk/openai');
         expect(models['claude-sonnet-5.5'].name).toBe('Claude Sonnet 5.5');
-        expect(models['gemini-3.8-flash'].limit).toEqual({ context: 208_192, input: 200_000, output: 8_192 });
-        // Responses bodies are capped at 256 KiB: at five bytes a token, OpenCode compacts before reaching it.
-        expect(models['gpt-astra'].limit).toEqual({ context: 52_428 + 16_384, input: 52_428, output: 16_384 });
+        // The Gateway's max_input_tokens bounds body bytes (plus Messages framing), not tokens: at five bytes a token,
+        // a 200,000 bound is 39,788 OpenCode tokens on Messages, not 200,000 (which would send ~1 MB and get a 413).
+        expect(models['gemini-3.8-flash'].limit).toEqual({ context: 39_788 + 8_192, input: 39_788, output: 8_192 });
+        // Responses has no framing allowance; its 256 KiB route cap is above this row's bound.
+        expect(models['gpt-astra'].limit).toEqual({ context: 40_000 + 16_384, input: 40_000, output: 16_384 });
         expect(models['gpt-astra']).toMatchObject({ tool_call: true, attachment: false, modalities: { input: ['text'], output: ['text'] } });
         for (const model of Object.values(models) as any[]) {
             expect(Object.values(PROTOCOL_NPM)).toContain(model.provider.npm);
@@ -68,13 +73,28 @@ describe('openCodeCatalog: the managed per-caller EZiL catalog', () => {
         expect(config.model).toBe('ezil/claude-sonnet-5.5');
     });
 
-    it('lowers input limits to a smaller transport byte cap the catalog states, never above the relay\'s own', () => {
-        const transport = { contract: 'ezil.gateway.transport.v1', max_request_bytes: { '/v1/messages': 500_000, '/v1/responses': 10_000_000 } };
+    it('budgets input from the smaller byte bound: the row\'s, or a transport cap the catalog states, never above the relay\'s own', () => {
+        const transport = { contract: 'ezil.gateway.transport.v1', max_request_bytes: { '/v1/messages': 100_000, '/v1/responses': 10_000_000 } };
         const models = openCodeCatalog({ ...CATALOG, transport }, undefined).provider.ezil.models;
-        expect(models['gemini-3.8-flash'].limit.input).toBe(100_000);
-        expect(models['gpt-astra'].limit.input).toBe(52_428);
+        expect(models['gemini-3.8-flash'].limit.input).toBe(20_000); // the transport cap is smaller
+        expect(models['gpt-astra'].limit.input).toBe(40_000); // 10 MB never relaxes the relay's 256 KiB; the row is smaller still
+        const wide = { ...transport, max_request_bytes: { '/v1/messages': 500_000, '/v1/responses': 10_000_000 } };
+        expect(openCodeCatalog({ ...CATALOG, transport: wide }, undefined).provider.ezil.models['gemini-3.8-flash'].limit.input).toBe(39_788);
         const unknown = openCodeCatalog({ ...CATALOG, transport: { ...transport, contract: 'other' } }, undefined).provider.ezil.models;
-        expect(unknown['gemini-3.8-flash'].limit.input).toBe(200_000);
+        expect(unknown['gemini-3.8-flash'].limit.input).toBe(39_788);
+        const big = openCodeCatalog({ ...CATALOG, data: [row('big', 'openai-responses', { max_input_tokens: 1_000_000 })] }, undefined);
+        expect(big.provider.ezil.models.big.limit.input).toBe(Math.floor(262_144 / 5));
+    });
+
+    it('lists no row whose byte bound leaves no room once Messages framing is taken out', () => {
+        const tiny = [row('tiny-messages', 'anthropic-messages', { max_input_tokens: INPUT_FRAMING + 4 }),
+            row('tiny-responses', 'openai-responses', { max_input_tokens: INPUT_FRAMING + 4 })];
+        expect(Object.keys(openCodeCatalog({ ...CATALOG, data: tiny }, undefined).provider.ezil.models)).toEqual(['tiny-responses']);
+    });
+
+    it('uses the EZiL Models extension\'s Messages framing allowance', () => {
+        const source = readFileSync(join(worker, '..', 'extensions', 'ezil-models', 'src', 'gateway-messages.ts'), 'utf8');
+        expect(Number(/export const INPUT_FRAMING = (\d+);/.exec(source)?.[1])).toBe(INPUT_FRAMING);
     });
 
     it('keeps only the models the plan includes and defaults to one of them', () => {
@@ -173,6 +193,95 @@ describe('idempotencyKeys: one key per turn', () => {
     });
 });
 
+describe('sseTerminal: end of a streamed reply, by SSE event', () => {
+    const feed = (names: string[], ...chunks: string[]) => {
+        const terminal = sseTerminal(names);
+        return chunks.map(chunk => terminal.push(Buffer.from(chunk))).at(-1);
+    };
+    const delta = (text: string) => `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', delta: { type: 'text_delta', text } })}\n\n`;
+
+    it('ignores the event names inside model text, even text that looks like a whole SSE frame', () => {
+        expect(feed(['message_stop'], delta('say "message_stop" now'))).toBe(false);
+        expect(feed(['message_stop'], delta('event: message_stop\n\ndata: {"type":"message_stop"}\n\n'))).toBe(false);
+        expect(feed(['response.completed'], 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"response.completed"}\n\n')).toBe(false);
+        expect(feed(['message_stop'], ': message_stop\n\n')).toBe(false); // a comment
+    });
+
+    it('ends on the terminal event, split anywhere and with any line ending', () => {
+        const frame = 'event: message_stop\ndata: {"type":"message_stop"}\n\n';
+        expect(feed(['message_stop'], frame)).toBe(true);
+        for (let cut = 1; cut < frame.length; cut++) expect(feed(['message_stop'], frame.slice(0, cut), frame.slice(cut))).toBe(true);
+        expect(feed(['message_stop'], frame.replaceAll('\n', '\r\n'))).toBe(true);
+        expect(feed(['message_stop'], 'event: message_stop\r', '\ndata: {}\r', '\n\r', '\n')).toBe(true);
+        expect(feed(['message_stop'], frame.replaceAll('\n', '\r'))).toBe(true);
+        expect(feed(['message_stop'], 'event:message_stop\ndata:{}\n\n')).toBe(true);
+    });
+
+    it('reads a data-only frame\'s top-level type, as the extension does, and needs the blank line', () => {
+        expect(feed(['response.completed'], 'data: {"type":"response.completed","response":{}}\n\n')).toBe(true);
+        expect(feed(['response.completed'], 'data: {"type":"response.output_text.delta","delta":"{\\"type\\":\\"response.completed\\"}"}\n\n')).toBe(false);
+        expect(feed(['message_stop'], 'event: message_stop\ndata: {"type":"message_stop"}\n')).toBe(false); // cut before the frame ended
+        expect(feed(['message_stop'], 'event: message_stop\n\n')).toBe(false); // no data: never dispatched
+        expect(feed(['message_stop'], 'event: ping\ndata: {"type":"message_stop"}\n\n')).toBe(false); // the event field wins
+    });
+});
+
+describe('relay key', () => {
+    it('accepts the key in Authorization: Bearer or x-api-key, and every one sent must match', () => {
+        const key = Buffer.from(new Bun.CryptoHasher('sha256').update(RELAY_KEY).digest());
+        expect(relayKeyPresented({ authorization: `Bearer ${RELAY_KEY}` }, key)).toBe(true);
+        expect(relayKeyPresented({ 'x-api-key': RELAY_KEY }, key)).toBe(true);
+        expect(relayKeyPresented({ authorization: `Bearer ${RELAY_KEY}`, 'x-api-key': RELAY_KEY }, key)).toBe(true);
+        expect(relayKeyPresented({}, key)).toBe(false);
+        expect(relayKeyPresented({ authorization: RELAY_KEY }, key)).toBe(false);
+        expect(relayKeyPresented({ authorization: `Bearer ${RELAY_KEY}`, 'x-api-key': 'ezil-computer-relay' }, key)).toBe(false);
+        expect(relayKeyPresented({ 'x-api-key': RELAY_KEY.slice(1) }, key)).toBe(false);
+        expect(relayKeyPresented({ 'x-api-key': RELAY_KEY }, null)).toBe(false);
+    });
+
+    it('writes a random 64-hex key without a newline, 0600 in a 0700 directory, and keeps a valid one', () => {
+        const root = mkdtempSync(join(tmpdir(), 'opencode-key-'));
+        try {
+            const file = join(root, 'run', 'ezil', 'opencode', 'relay-key');
+            const key = ensureRelayKey(file);
+            expect(key).toMatch(/^[0-9a-f]{64}$/);
+            expect(readFileSync(file, 'utf8')).toBe(key);
+            expect(statSync(file).mode & 0o777).toBe(0o600);
+            expect(statSync(join(root, 'run', 'ezil', 'opencode')).mode & 0o777).toBe(0o700);
+            expect(ensureRelayKey(file)).toBe(key);
+            expect(ensureRelayKey(join(root, 'other', 'relay-key'))).not.toBe(key);
+        } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+
+    it('replaces a key that is malformed, too open or a link, and tightens or refuses its directory', () => {
+        const root = mkdtempSync(join(tmpdir(), 'opencode-key-'));
+        try {
+            const dir = join(root, 'opencode');
+            const file = join(dir, 'relay-key');
+            mkdirSync(dir, { mode: 0o755 });
+            chmodSync(dir, 0o755);
+            writeFileSync(file, `${RELAY_KEY}\n`, { mode: 0o600 });
+            const first = ensureRelayKey(file);
+            expect(first).not.toBe(RELAY_KEY);
+            expect(statSync(dir).mode & 0o777).toBe(0o700);
+            chmodSync(file, 0o644);
+            const second = ensureRelayKey(file);
+            expect(second).not.toBe(first);
+            rmSync(file);
+            writeFileSync(join(root, 'elsewhere'), RELAY_KEY, { mode: 0o600 });
+            symlinkSync(join(root, 'elsewhere'), file);
+            expect(ensureRelayKey(file)).not.toBe(RELAY_KEY);
+            expect(readFileSync(join(root, 'elsewhere'), 'utf8')).toBe(RELAY_KEY);
+            const shared = join(root, 'shared');
+            mkdirSync(shared);
+            chmodSync(shared, 0o777);
+            expect(() => ensureRelayKey(join(shared, 'relay-key'))).toThrow();
+            expect(statSync(shared).mode & 0o7777).toBe(0o777); // a shared directory such as /tmp is never changed
+            expect(existsSync(join(shared, 'relay-key'))).toBe(false);
+        } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+});
+
 type Seen = { method: string; url: string; headers: IncomingMessage['headers']; body: string };
 type Handler = (seen: Seen, res: ServerResponse) => void;
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -189,8 +298,8 @@ function catalogResponse(res: ServerResponse, included?: string) {
 }
 
 /** A mock code-host proxy (`$EZIL_AI_BASE_URL` = /ai/v1) and the relay in front of it. */
-async function fixture({ handler, env, models = (_seen: Seen, res: ServerResponse) => catalogResponse(res, 'gemini-3.8-flash,gpt-astra') }:
-    { handler?: Handler; env?: Record<string, string | undefined>; models?: Handler } = {}) {
+async function fixture({ handler, env, relayKey = RELAY_KEY, models = (_seen: Seen, res: ServerResponse) => catalogResponse(res, 'gemini-3.8-flash,gpt-astra') }:
+    { handler?: Handler; env?: Record<string, string | undefined>; relayKey?: string; models?: Handler } = {}) {
     const root = mkdtempSync(join(tmpdir(), 'opencode-relay-'));
     const seen: Seen[] = [];
     const upstream = createServer((req, res) => {
@@ -210,7 +319,7 @@ async function fixture({ handler, env, models = (_seen: Seen, res: ServerRespons
     const logs: unknown[] = [];
     let clock = 1_000_000;
     const relay = startRelay({
-        env: env ?? { EZIL_AI_BASE_URL: `http://127.0.0.1:${upstreamPort}/ai/v1`, EZIL_AI_PROXY_TOKEN: TOKEN },
+        env: env ?? { EZIL_AI_BASE_URL: `http://127.0.0.1:${upstreamPort}/ai/v1`, EZIL_AI_PROXY_TOKEN: TOKEN }, relayKey,
         port: 0, catalogFile: join(root, 'run', 'catalog.jsonc'), configDir: join(root, 'config'),
         log: (line: unknown) => logs.push(line), now: () => clock,
     });
@@ -223,9 +332,11 @@ async function fixture({ handler, env, models = (_seen: Seen, res: ServerRespons
         rmSync(root, { recursive: true, force: true });
     });
     const port: number = relay.state.port;
-    const call = (method: string, path: string, { headers = {}, body }: { headers?: Record<string, string>; body?: string | Buffer } = {}) =>
+    // Every call presents the relay key as OpenCode's @ai-sdk/openai does, unless `key: false`.
+    const call = (method: string, path: string, { headers = {}, body, key = true }: { headers?: Record<string, string>; body?: string | Buffer; key?: boolean } = {}) =>
         new Promise<{ status: number; headers: IncomingMessage['headers']; body: string }>((resolve, reject) => {
-            const req = request({ host: '127.0.0.1', port, method, path, headers: { host: `127.0.0.1:${port}`, ...headers } }, res => {
+            const sent = { host: `127.0.0.1:${port}`, ...(key ? { authorization: `Bearer ${RELAY_KEY}` } : {}), ...headers };
+            const req = request({ host: '127.0.0.1', port, method, path, headers: sent }, res => {
                 const chunks: Buffer[] = [];
                 res.on('data', chunk => chunks.push(chunk));
                 res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
@@ -233,9 +344,9 @@ async function fixture({ handler, env, models = (_seen: Seen, res: ServerRespons
             req.on('error', reject);
             req.end(body);
         });
-    const inference = (path: string, body = '{"model":"gemini-3.8-flash","stream":true}', headers: Record<string, string> = {}) =>
-        call('POST', path, { body, headers: { 'content-type': 'application/json', authorization: 'Bearer ezil-computer-relay',
-            'x-api-key': 'ezil-computer-relay', 'anthropic-version': '2023-06-01', ...headers } });
+    const inference = (path: string, body = '{"model":"gemini-3.8-flash","stream":true}', headers: Record<string, string> = {}, key = true) =>
+        call('POST', path, { body, key, headers: { 'content-type': 'application/json', ...(key ? { 'x-api-key': RELAY_KEY } : {}),
+            'anthropic-version': '2023-06-01', ...headers } });
     return { root, relay, seen, logs, call, inference, port, catalogFile: join(root, 'run', 'catalog.jsonc'),
         tick: (ms: number) => { clock += ms; }, posts: () => seen.filter(entry => entry.method === 'POST') };
 }
@@ -253,6 +364,7 @@ describe('relay transport', () => {
         expect(sent!.url).toBe('/ai/v1/messages');
         expect(sent!.headers.authorization).toBe(`Bearer ${TOKEN}`);
         expect(sent!.headers['x-api-key']).toBeUndefined();
+        expect(JSON.stringify(f.seen)).not.toContain(RELAY_KEY);
         expect(sent!.headers['anthropic-version']).toBe('2023-06-01');
         expect(sent!.headers['anthropic-beta']).toBe('fine-grained-tool-streaming-2025-05-14');
         expect(sent!.headers['idempotency-key']).toMatch(/^ezil-oc-[0-9a-f-]{36}$/);
@@ -329,6 +441,58 @@ describe('relay transport', () => {
         await f.inference('/v1/messages', '{"model":"gemini-3.8-flash","n":2}').catch(() => undefined);
         await f.inference('/v1/messages', '{"model":"gemini-3.8-flash","n":2}').catch(() => undefined);
         expect(keyOf(11)).toBe(keyOf(10));
+    });
+
+    it('keeps the turn open when "message_stop" is only model text in a reply that ends without its terminal event', async () => {
+        const f = await fixture({ handler: (_seen, res) => {
+            res.writeHead(200, { 'content-type': 'text/event-stream' });
+            res.write('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"message_stop event: message_stop\\n\\n"}}\n\n');
+            res.end('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"type\\":\\"message_stop"}}\n\n');
+        } });
+        await f.inference('/v1/messages');
+        await f.inference('/v1/messages');
+        const keys = f.posts().map(entry => entry.headers['idempotency-key']);
+        expect(keys).toHaveLength(2);
+        expect(keys[1]).toBe(keys[0]); // the retry is the same turn: never a second charge
+        expect(f.logs.filter((line: any) => line.event === 'opencode_relay' && line.outcome === 'complete' && line.finished === false)).toHaveLength(2);
+    });
+
+    it('keeps the key after a 409 replay, so a retry is answered "already processed" again and never charged', async () => {
+        const f = await fixture({ handler: (_seen, res) => {
+            res.writeHead(409, { 'content-type': 'application/json', 'x-ezil-request-id': 'req_replay' });
+            res.end(JSON.stringify({ error: { code: 'idempotency_replay', request_id: 'req_replay' } }));
+        } });
+        const first = await f.inference('/v1/messages');
+        const second = await f.inference('/v1/messages');
+        expect([first.status, second.status]).toEqual([409, 409]);
+        expect(JSON.parse(second.body).error.message).toContain('already processed');
+        const keys = f.posts().map(entry => entry.headers['idempotency-key']);
+        expect(keys[1]).toBe(keys[0]);
+    });
+
+    it('answers 401 without the relay key, or with a wrong one, before any route, and contacts nothing', async () => {
+        const f = await fixture();
+        const reads = f.seen.length;
+        for (const headers of [{}, { authorization: 'Bearer ezil-computer-relay' }, { 'x-api-key': 'ezil-computer-relay' },
+            { authorization: `Bearer ${TOKEN}` }, { authorization: RELAY_KEY }, { 'x-api-key': RELAY_KEY, authorization: 'Bearer wrong' }]) {
+            for (const [method, path] of [['POST', '/v1/messages'], ['POST', '/v1/responses'], ['GET', '/v1/models'], ['POST', '/v1/chat/completions']]) {
+                const reply = await f.call(method!, path!, { key: false, headers: { 'content-type': 'application/json', ...headers },
+                    body: method === 'POST' ? '{"model":"gemini-3.8-flash","stream":true}' : undefined });
+                expect(reply.status).toBe(401);
+                expect(JSON.parse(reply.body).error).toMatchObject({ code: 'relay_unauthorized', source: 'ezil-opencode-relay' });
+                expect(reply.body).not.toContain(TOKEN);
+            }
+        }
+        expect(f.seen.length).toBe(reads);
+        expect(JSON.stringify(f.logs)).not.toContain(RELAY_KEY);
+        expect((await f.inference('/v1/messages', undefined, { 'x-api-key': RELAY_KEY }, false)).status).toBe(200);
+        expect((await f.call('GET', '/v1/models')).status).toBe(200);
+    });
+
+    it('answers 401 to everyone when started without a valid relay key', async () => {
+        const f = await fixture({ relayKey: 'short' });
+        expect((await f.inference('/v1/messages', undefined, { 'x-api-key': 'short', authorization: 'Bearer short' }, false)).status).toBe(401);
+        expect(f.posts()).toHaveLength(0);
     });
 
     it('keeps a valid client key and replaces a reserved one', async () => {
@@ -412,12 +576,13 @@ describe('relay without a credential', () => {
             const catalogFile = join(root, 'catalog.jsonc');
             writeFileSync(catalogFile, '{"stale":true}');
             let calls = 0;
-            const relay = startRelay({ env, port: 0, catalogFile, configDir: root, log: () => {},
+            const relay = startRelay({ env, relayKey: RELAY_KEY, port: 0, catalogFile, configDir: root, log: () => {},
                 fetchImpl: async () => { calls++; throw new Error('must not be called'); } });
             try {
                 await relay.ready;
                 const port = relay.state.port;
-                const reply = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+                const reply = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: 'POST',
+                    headers: { 'content-type': 'application/json', 'x-api-key': RELAY_KEY }, body: '{}' });
                 expect(reply.status).toBe(503);
                 const parsed = await reply.json() as any;
                 expect(parsed).toMatchObject({ type: 'error', error: { type: 'os_ai_unavailable', code: 'os_ai_unavailable', source: 'ezil-opencode-relay' } });
@@ -465,6 +630,74 @@ describe('relay catalog file', () => {
         await f.relay.refreshCatalog();
         expect(readFileSync(f.catalogFile, 'utf8')).toBe(before);
         expect(f.relay.state.catalog).toBe('verified');
+    });
+});
+
+describe('relay --start: the detached relay holds no credential in its environment or argv', () => {
+    it('writes the key first, hands key and token over stdin, and serves only with the key', async () => {
+        const root = mkdtempSync(join(tmpdir(), 'opencode-start-'));
+        const upstreamSeen: IncomingMessage['headers'][] = [];
+        const upstream = createServer((req, res) => {
+            upstreamSeen.push(req.headers);
+            req.resume();
+            req.on('end', () => catalogResponse(res, 'gemini-3.8-flash'));
+        });
+        const upstreamPort = await listen(upstream);
+        const probe = createServer();
+        const port = await listen(probe);
+        await new Promise<void>(resolve => probe.close(() => resolve()));
+        const keyFile = join(root, 'run', 'opencode', 'relay-key');
+        const pidFile = join(root, 'run', 'opencode', 'relay.pid');
+        let pid = 0;
+        try {
+            const started = spawn('node', [relayScript, '--start'], { stdio: ['ignore', 'ignore', 'ignore'], env: {
+                PATH: process.env.PATH, HOME: root, EZIL_AI_BASE_URL: `http://127.0.0.1:${upstreamPort}/ai/v1`, EZIL_AI_PROXY_TOKEN: TOKEN,
+                EZIL_EDITOR_BRIDGE_TOKEN: 'b2'.repeat(32), EZIL_OPENCODE_RELAY_KEY_FILE: keyFile, EZIL_OPENCODE_RELAY_PID_FILE: pidFile,
+                EZIL_OPENCODE_RELAY_LOG: join(root, 'relay.log'), EZIL_OPENCODE_RELAY_PORT: String(port),
+                EZIL_OPENCODE_CATALOG_FILE: join(root, 'run', 'opencode', 'catalog.jsonc'),
+            } });
+            expect(await new Promise(resolve => started.on('exit', resolve))).toBe(0);
+            const key = readFileSync(keyFile, 'utf8');
+            expect(key).toMatch(/^[0-9a-f]{64}$/);
+            expect(statSync(keyFile).mode & 0o777).toBe(0o600);
+            pid = Number(readFileSync(pidFile, 'utf8').trim());
+            const environ = readFileSync(`/proc/${pid}/environ`, 'latin1');
+            const cmdline = readFileSync(`/proc/${pid}/cmdline`, 'latin1');
+            expect(environ).toContain('EZIL_AI_BASE_URL=');
+            for (const secret of [TOKEN, key, 'b2'.repeat(32), 'EZIL_AI_PROXY_TOKEN', 'EZIL_EDITOR_BRIDGE_TOKEN']) {
+                expect(environ).not.toContain(secret);
+                expect(cmdline).not.toContain(secret);
+            }
+            const ask = async (headers: Record<string, string>) => {
+                for (let attempt = 0; ; attempt++) {
+                    try { return await fetch(`http://127.0.0.1:${port}/v1/models`, { headers }); } catch (error) {
+                        if (attempt > 50) throw error;
+                        await Bun.sleep(100);
+                    }
+                }
+            };
+            expect((await ask({})).status).toBe(401);
+            expect((await ask({ authorization: `Bearer ${key}` })).status).toBe(200);
+            expect(upstreamSeen.length).toBeGreaterThan(0);
+            expect(upstreamSeen.every(headers => headers.authorization === `Bearer ${TOKEN}`)).toBe(true);
+            expect(readFileSync(join(root, 'relay.log'), 'utf8')).not.toContain(key);
+        } finally {
+            if (pid) try { process.kill(pid, 'SIGTERM'); } catch { /* gone */ }
+            upstream.closeAllConnections();
+            await new Promise<void>(resolve => upstream.close(() => resolve()));
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('the Worker never forwards the relay port', () => {
+    it('blocks 47631 on code-server /proxy and /absproxy and on port hosts', () => {
+        expect(OPENCODE_RELAY_PORT).toBe(RELAY_PORT);
+        for (const target of ['https://8443-guac-u-c-code.ezil.org/proxy/47631/v1/messages', 'https://8443-guac-u-c-code.ezil.org/absproxy/47631/',
+            'https://8443-guac-u-c-code.ezil.org/preview-ws/proxy/%34%37%36%33%31/', 'https://47631-guac-u-c-code.ezil.org/']) {
+            expect(isAssignmentPreloadForward(new URL(target), true)).toBe(true);
+        }
+        expect(isAssignmentPreloadForward(new URL('https://8443-guac-u-c-code.ezil.org/proxy/47632/'), true)).toBe(false);
     });
 });
 

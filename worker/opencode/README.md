@@ -24,23 +24,36 @@ cannot authenticate to the computer's EZiL AI proxy itself. Two image parts
 connect it without giving the terminal a credential:
 
 - **`ezil-opencode-relay.mjs`** at `/usr/local/lib/ezil/opencode/`. The editor
-  launcher's `ezil_editor_prepare` restarts it on every prepare, so it inherits
-  that boot's proxy token, which it keeps in memory. It listens on
-  `127.0.0.1:47631` and forwards exactly `GET /v1/models`, `POST /v1/messages`
-  and `POST /v1/responses` to `$EZIL_AI_BASE_URL`. It adds
+  launcher's `ezil_editor_prepare` restarts it on every prepare with `--start`.
+  `--start` first writes the relay key (below), then starts the detached relay
+  and hands it the key and that boot's proxy token over its stdin pipe, which
+  it then closes. The relay keeps both in memory only. Neither is in its
+  environment (`/proc/<pid>/environ`) or argv. It listens on `127.0.0.1:47631`
+  and forwards exactly `GET /v1/models`, `POST /v1/messages` and
+  `POST /v1/responses` to `$EZIL_AI_BASE_URL`. It adds
   `Authorization: Bearer <proxy token>` and an `Idempotency-Key`, and drops the
   client's own `Authorization` and `x-api-key`. Every other path, including
   `/v1/chat/completions`, is a local 404. It serves only loopback callers that
-  name it as their Host and send no browser marker (`Origin`, `Referer`,
-  `Cookie`, `Sec-Fetch-Site`, `Sec-Fetch-Dest`).
+  name it as their Host, send no browser marker (`Origin`, `Referer`,
+  `Cookie`, `Sec-Fetch-Site`, `Sec-Fetch-Dest`) and present the relay key as
+  `Authorization: Bearer` or `x-api-key`. A missing or wrong key gets 401
+  `relay_unauthorized` before any route is matched, and nothing is sent.
+- **The relay key** at `/run/ezil/opencode/relay-key`: 32 random bytes as 64
+  hex characters with no newline, mode 0600, in a 0700 directory. It is not
+  the proxy token and is never forwarded. A valid key already there (a regular
+  0600 file of this user) is kept for the rest of the runtime, so an OpenCode
+  started earlier, which read it once at its start, keeps working when the
+  editor relaunches. Anything else is replaced with a new key.
 - **OpenCode's managed config scope** at `/etc/opencode`, which OpenCode 1.19.0
   merges last on Linux (`packages/opencode/src/config/config.ts`, managed dir):
   - `opencode.json` declares the `ezil` provider: name `EZiL`, the relay's
-    `baseURL`, a non-secret placeholder `apiKey` (both pinned SDKs refuse to
-    start without one, and it keeps a person's own `ANTHROPIC_API_KEY` or
-    `OPENAI_API_KEY` out of these requests), and `@ai-sdk/anthropic` as the
-    fallback package. Without that fallback a model would default to the
-    openai-compatible package, which uses `/chat/completions`.
+    `baseURL`, `apiKey` `{file:/run/ezil/opencode/relay-key}` (both pinned
+    SDKs refuse to start without one, and it keeps a person's own
+    `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` out of these requests), and
+    `@ai-sdk/anthropic` as the fallback package. Without that fallback a model
+    would default to the openai-compatible package, which uses
+    `/chat/completions`. That file reference is the only one the image build
+    and tests allow: no other `{file:}` and no `{env:}`.
   - `opencode.jsonc` links to `/run/ezil/opencode/catalog.jsonc`, which the
     relay writes after each verified catalog read.
 
@@ -88,7 +101,13 @@ turn:
 - The same route and bytes reuse the key of an attempt that has not finished,
   provided they are sent again within 5 minutes of its last send. "Not finished"
   covers an attempt that is in flight, was refused or failed, or was cut off
-  before its terminal event (`message_stop` or `response.completed`).
+  before its terminal event (`message_stop`, `response.completed` or
+  `response.incomplete`). Terminal events are read as SSE frames: the frame's
+  `event:` field, or else its data's top-level JSON `type`, once the frame's
+  blank line arrives. Model text that contains those words never ends a turn.
+- A 409 `idempotency_replay` does not end the turn either. A retry of the same
+  bytes is answered "already processed" again, never with a new key, so it is
+  never charged twice. A new message starts a new turn.
 - An automatic retry after the Gateway admitted a request is answered "already
   processed" instead of being charged twice.
 - A refusal before admission leaves the key unused, so a retry after it runs
@@ -106,9 +125,17 @@ proxy's own messages are kept.
   per start. On AWS the computer's credential arrives after the desktop opens,
   so an OpenCode started in the first seconds shows no EZiL models until it is
   restarted.
-- **Same-user code can reach the relay.** Like the proxy token itself, it is not
-  an isolation boundary against code running in this computer. A web page in
-  the desktop browser cannot use it.
+- **Same-user code can reach the relay.** The desktop runs as root, so any
+  process in it can read the relay key or the relay's memory. Like the proxy
+  token itself, the key is not an isolation boundary against code running in
+  this computer. It stops callers that can reach loopback but cannot read the
+  file: a web page in the desktop browser, and loopback forwarders such as
+  code-server's `/proxy/47631`. The Worker also refuses `/proxy` and
+  `/absproxy` to 47631, and 47631 port hosts.
+- **OpenCode does not start without the key file.** OpenCode 1.19.0 refuses a
+  config whose `{file:}` is missing. `--start` writes the key before anything
+  else, with or without a proxy credential, and `ezil_editor_prepare` runs it
+  on every prepare.
 - **Images are not sent.** Models are listed for text input only.
 - **The managed default wins at each start.** OpenCode's TUI checks the
   configured `model` before the person's recent picks, so every new OpenCode
@@ -117,9 +144,11 @@ proxy's own messages are kept.
   project's `opencode.json` is also replaced. One in the person's global
   config (`~/.config/opencode/`) is respected, and the managed default is then
   left out.
-- **Responses bodies are capped at 256 KiB** by the proxy. Responses rows'
-  input limits are lowered to that cap at five bytes per token, so OpenCode
-  compacts before reaching it. A body over the cap gets a 413, which OpenCode
+- **Input limits are byte bounds.** The Gateway's `max_input_tokens` bounds a
+  body's UTF-8 JSON bytes plus a 1,056-byte framing allowance on Messages (as
+  the EZiL Models extension reads it), and the proxy caps Responses bodies at
+  256 KiB. Each row's OpenCode input limit is the smaller bound at five bytes
+  per token, so OpenCode compacts before reaching it. A body over the cap gets a 413, which OpenCode
   reads as a context overflow. A single message larger than the cap cannot fit:
   OpenCode stops with "Request body is too large for EZiL AI." and nothing is
   sent.

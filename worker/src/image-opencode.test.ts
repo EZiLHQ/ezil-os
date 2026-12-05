@@ -1,8 +1,9 @@
 /** Static image contract: opencode must be baked in, outside user save quotas. */
 import { describe, expect, it } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 // Join Docker continuations so a cache cleanup in a later layer cannot pass.
@@ -107,7 +108,7 @@ describe('OpenCode managed EZiL provider and relay image wiring', () => {
         return { copyRelay, copyManaged, run };
     };
 
-    it('declares only the ezil provider, on the relay, with an explicit Messages package and no credential reference', () => {
+    it('declares only the ezil provider, on the relay, with an explicit Messages package and only the relay key file referenced', () => {
         expect(Object.keys(managed)).toEqual(['$schema', 'provider']);
         expect(managed.$schema).toBe('https://opencode.ai/config.json');
         expect(Object.keys(managed.provider)).toEqual(['ezil']);
@@ -115,9 +116,14 @@ describe('OpenCode managed EZiL provider and relay image wiring', () => {
         expect(ezil.name).toBe('EZiL');
         expect(ezil.npm).toBe('@ai-sdk/anthropic');
         expect(ezil.models).toBeUndefined();
+        const keyFile = constant('RELAY_KEY_FILE')?.replaceAll("'", '');
+        expect(keyFile).toBe('/run/ezil/opencode/relay-key');
         expect(ezil.options).toEqual({ baseURL: `http://${constant('RELAY_HOST')?.replaceAll("'", '')}:${constant('RELAY_PORT')}/v1`,
-            apiKey: 'ezil-computer-relay' });
-        expect(managedSource).not.toMatch(/\{(env|file):/);
+            apiKey: `{file:${keyFile}}` });
+        // OpenCode substitutes {file:...} and {env:...} anywhere in the text: the relay key is the one reference allowed.
+        expect(managedSource.split('{file:')).toHaveLength(2);
+        expect(managedSource).not.toContain('{env:');
+        expect(managedSource).not.toMatch(/token|EZIL_AI|\.ezil|\/home\/|~\//i);
         for (const key of ['model', 'small_model', 'disabled_providers', 'enabled_providers']) expect(Object.hasOwn(managed, key)).toBe(false);
     });
 
@@ -131,6 +137,37 @@ describe('OpenCode managed EZiL provider and relay image wiring', () => {
         expect(manifest).toBeGreaterThan(run);
         expect(instructions[run]).toContain(`node --check ${relayPath}`);
         expect(instructions[run]).toContain("unexpected managed OpenCode config");
+        // The build refuses any other credential reference: exactly the relay key file, one {file:}, no {env:}.
+        expect(instructions[run]).toContain("p.options.apiKey!=='{file:/run/ezil/opencode/relay-key}'");
+        expect(instructions[run]).toContain("Object.keys(p.options).join()!=='baseURL,apiKey'");
+        expect(instructions[run]).toContain("raw.split('{file:').length!==2");
+        expect(instructions[run]).toContain('/\\{env:/.test(raw)');
+        expect(instructions[run]).not.toContain('/\\{(env|file):/.test(raw)');
+    });
+
+    it('build check accepts the shipped managed config and refuses any other file or env reference', () => {
+        const { run } = wiring();
+        const check = /node -e "(.+)"$/.exec(instructions[run]!)?.[1]?.replaceAll('\\$', '$');
+        expect(check).toBeDefined();
+        const verify = (source: string) => spawnSync('node', ['-e', check!.replaceAll("'/etc/opencode/opencode.json'", 'process.argv[1]'), '--', source],
+            { encoding: 'utf8', env: { PATH: process.env.PATH } });
+        const root = mkdtempSync(join(tmpdir(), 'opencode-managed-'));
+        try {
+            const write = (name: string, value: string) => { const path = join(root, name); writeFileSync(path, value); return path; };
+            expect(verify(write('shipped.json', managedSource)).status).toBe(0);
+            const variants = [
+                managedSource.replace('{file:/run/ezil/opencode/relay-key}', '{file:/root/.ezil-token}'),
+                managedSource.replace('{file:/run/ezil/opencode/relay-key}', '{env:EZIL_AI_PROXY_TOKEN}'),
+                managedSource.replace('{file:/run/ezil/opencode/relay-key}', 'ezil-computer-relay'),
+                managedSource.replace('"name": "EZiL"', '"name": "{file:/run/ezil/opencode/relay-key}"'),
+                managedSource.replace('"name": "EZiL"', '"name": "{env:HOME}"'),
+                managedSource.replace('"baseURL"', '"headers": {"x": "{file:/etc/shadow}"}, "baseURL"'),
+            ];
+            variants.forEach((source, index) => {
+                expect(source).not.toBe(managedSource);
+                expect(verify(write(`variant-${index}.json`, source)).status).not.toBe(0);
+            });
+        } finally { rmSync(root, { recursive: true, force: true }); }
     });
 
     it('links the managed catalog to the file the relay writes, and starts the relay the image installs', () => {

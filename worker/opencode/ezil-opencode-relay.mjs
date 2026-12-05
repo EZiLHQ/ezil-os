@@ -11,8 +11,14 @@
  *   POST /v1/responses  -> $EZIL_AI_BASE_URL/responses   (OpenAI Responses: @ai-sdk/openai)
  *
  * Everything else, /v1/chat/completions included, is a local 404. Only loopback callers that name this relay as their
- * Host and carry no browser marker (Origin, Referer, Cookie, Sec-Fetch-Site, Sec-Fetch-Dest) are served, so a web page
- * in the desktop's browser cannot use it. The client's own Authorization and x-api-key (the CLI's placeholder) are dropped.
+ * Host, carry no browser marker (Origin, Referer, Cookie, Sec-Fetch-Site, Sec-Fetch-Dest) and present this runtime's
+ * relay key are served: a web page in the desktop's browser, or a loopback forwarder such as code-server's /proxy, gets
+ * 403 or 401. The key is random, lives in RELAY_KEY_FILE (0600, directory 0700), and is what the managed OpenCode config
+ * sends as its apiKey (`{file:...}`); the client's Authorization and x-api-key carry it and are never forwarded.
+ *
+ * `--start` writes the key before anything else, so OpenCode (which refuses to start on a missing `{file:}`) can always
+ * read it, then hands the key and the proxy token to the detached `--serve` process over its stdin pipe. Neither is
+ * ever in that long-lived process's environment (/proc/<pid>/environ) or argv.
  *
  * The Gateway refuses an inference POST without an Idempotency-Key and answers a repeat of the same key and bytes with
  * 409 idempotency_replay, never a second charge (Gateway docs/OS-INTEGRATION-CONTRACT.md §6). The CLI sends no key and
@@ -27,8 +33,8 @@
  * request ids; never tokens, keys or bodies.
  */
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { chmodSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -39,6 +45,8 @@ export const RELAY_PORT = 47631;
 export const PROVIDER_ID = 'ezil';
 export const CATALOG_FILE = '/run/ezil/opencode/catalog.jsonc';
 export const PID_FILE = '/run/ezil/opencode/relay.pid';
+/** The relay key the managed OpenCode config reads as `{file:...}`; nothing else ever reads it. */
+export const RELAY_KEY_FILE = '/run/ezil/opencode/relay-key';
 export const LOG_FILE = '/tmp/ezil-opencode-relay.log';
 /** The Gateway catalog contract whose per-row availability, capabilities and names are read (ezil-models gateway.ts). */
 export const CATALOG_CONTRACT = 'ezil.gateway.models.v1';
@@ -54,6 +62,11 @@ const CATALOG_TIMEOUT_MS = 5_000;
 const MAX_IN_FLIGHT = 8;
 const MAX_KEYS = 512;
 const MAX_ERROR_BYTES = 64 * 1024;
+const MAX_SECRETS_BYTES = 16 * 1024;
+/** A data line kept for a data-only SSE frame's `type`; the extension's own SSE reader caps an event at 4 MiB. */
+const MAX_SSE_LINE = 4 * 1024 * 1024;
+/** Never passed to the detached relay's environment; the token arrives over its stdin instead. */
+const SECRET_ENV = ['EZIL_AI_PROXY_TOKEN', 'EZIL_EDITOR_BRIDGE_TOKEN', 'EZIL_PROFILE_EDITOR_BOOT_TOKEN', 'EZIL_CODE_BROWSER_MCP_TOKEN'];
 
 /** Request bodies above the Worker proxy's own caps (worker/src/ai-proxy.ts AI_PROXY_BODY_LIMITS) never leave. */
 const ROUTES = new Map([
@@ -73,6 +86,7 @@ const CATALOG_REFUSALS = new Set(['killswitch', 'model_disabled', 'model_not_fou
     'no_entitlement', 'model_not_allowed', 'os_model_not_included']);
 const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{8,200}$/;
 const TOKEN = /^[A-Za-z0-9._~+/=-]{16,8192}$/;
+const RELAY_KEY = /^[0-9a-f]{64}$/;
 const CATALOG_ALIAS = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 // eslint-disable-next-line no-control-regex
 const DISPLAY_NAME = /^[^\u0000-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]{1,64}$/u;
@@ -80,6 +94,7 @@ const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MESSAGES = {
     not_found: 'EZiL AI serves only /v1/messages, /v1/responses and /v1/models here (no /v1/chat/completions).',
     os_ai_unavailable: 'EZiL AI is not connected on this computer. Restart the computer from EZiL OS to connect it.',
+    relay_unauthorized: 'This EZiL AI relay serves only OpenCode on this computer. Restart OpenCode to read the current relay key.',
     relay_busy: 'Too many EZiL AI requests are in flight on this computer. Try again in a moment.',
     body_too_large: 'Request body is too large for EZiL AI.',
     idempotency_replay: 'EZiL AI already processed this exact request; nothing new was sent or charged. Send a new message to continue.',
@@ -92,11 +107,14 @@ const record = (value) => typeof value === 'object' && value !== null && !Array.
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const PROTOCOL_ROUTE = { 'anthropic-messages': '/v1/messages', 'openai-responses': '/v1/responses' };
 /**
- * OpenCode budgets input in tokens; the proxy caps request bodies in bytes (Responses: 256 KiB). A conservative five
- * bytes per token makes OpenCode compact before a body reaches the cap. A body over the cap is refused here with 413,
- * which OpenCode 1.19.0 reads as a context overflow (provider/error.ts) and compacts.
+ * OpenCode budgets input in tokens, but both caps a body meets are in bytes: the proxy's per-route body cap (Responses:
+ * 256 KiB) and the Gateway's per-model `max_input_tokens`, which despite its name bounds the body's UTF-8 JSON bytes plus
+ * a fixed framing allowance on Messages (ezil-models gateway.ts 413 path, gateway-messages.ts INPUT_FRAMING). A
+ * conservative five bytes per token makes OpenCode compact before a body reaches the smaller of the two. A body over the
+ * route cap is refused here with 413, which OpenCode 1.19.0 reads as a context overflow (provider/error.ts) and compacts.
  */
 const BYTES_PER_TOKEN = 5;
+export const INPUT_FRAMING = 1056;
 
 /** The route's request byte cap: the relay's own, lowered by the catalog's transport caps when it states them. */
 function requestBytes (catalog, protocol) {
@@ -161,7 +179,8 @@ export function userModelConfigured (configDir) {
  * only for an active global pause), its first protocol is Messages or Responses, it says it streams (the CLI always
  * streams), and the owner's plan includes it. Every row names its own SDK package, so no row can fall back to
  * OpenCode's openai-compatible default (/chat/completions). Output limits use the extension's 16–16,384 clamp; input
- * limits are the row's, lowered to fit the route's request byte cap (BYTES_PER_TOKEN).
+ * limits are the smaller byte bound (the row's `max_input_tokens` less Messages framing, or the route's request byte
+ * cap) at BYTES_PER_TOKEN, and a row whose bound leaves no room is not listed.
  * The Gateway's default_model (or else the first listed tool-calling row) becomes `model` unless the person's own
  * global config names one.
  */
@@ -182,9 +201,11 @@ export function openCodeCatalog (catalog, included, { userModel = false } = {}) 
         const capabilities = record(row.capabilities) ? row.capabilities : {};
         if (capabilities.streaming !== true) continue;
         if (included && !included.includes(row.id)) continue;
+        const framing = protocol === 'anthropic-messages' ? INPUT_FRAMING : 0;
+        const input = Math.floor(Math.min(row.max_input_tokens - framing, requestBytes(catalog, protocol)) / BYTES_PER_TOKEN);
+        if (input < 1) continue;
         const name = typeof row.name === 'string' && DISPLAY_NAME.test(row.name.trim()) ? row.name.trim() : row.id;
         const output = Math.max(16, Math.min(16_384, row.max_output_tokens));
-        const input = Math.min(row.max_input_tokens, Math.floor(requestBytes(catalog, protocol) / BYTES_PER_TOKEN));
         models[row.id] = {
             name,
             provider: { npm: PROTOCOL_NPM[protocol] },
@@ -260,6 +281,109 @@ export function idempotencyKeys ({ now = Date.now, ttlMs = IDEMPOTENCY_TTL_MS, m
     };
 }
 
+/**
+ * Whether a streamed reply reached one of `names` as a whole SSE event: a frame ended by its blank line (LF, CRLF or CR
+ * line ends, split anywhere across chunks) whose `event:` field, or else its data's top-level JSON `type`, is the name,
+ * read as the extension's Responses reader does (gateway-responses.ts). Text inside a delta is never an event, and an
+ * unterminated frame at the end of the stream does not count. Only the current line is held, up to MAX_SSE_LINE.
+ */
+export function sseTerminal (names, { maxLine = MAX_SSE_LINE } = {}) {
+    let line = '', overflow = false, skipLf = false, ended = false;
+    let event, data = '', hasData = false, dataLost = false;
+    const dispatch = () => {
+        let type = event;
+        if (type === undefined && hasData && !dataLost) {
+            try { const raw = JSON.parse(data); if (record(raw) && typeof raw.type === 'string') type = raw.type; } catch { /* not JSON */ }
+        }
+        if (hasData && names.includes(type)) ended = true;
+        event = undefined; data = ''; hasData = false; dataLost = false;
+    };
+    const field = () => {
+        if (line === '' && !overflow) return dispatch();
+        if (line.startsWith(':')) return;
+        const colon = line.indexOf(':');
+        const name = colon < 0 ? line : line.slice(0, colon);
+        const value = colon < 0 ? '' : line.slice(colon + 1).replace(/^ /, '');
+        if (name === 'event') event = overflow ? '' : value;
+        else if (name === 'data') {
+            if (hasData) data += '\n';
+            hasData = true;
+            if (overflow || event !== undefined || data.length + value.length > maxLine) { dataLost = true; data = ''; } else data += value;
+        }
+    };
+    const append = text => {
+        if (overflow || !text) return;
+        line += text;
+        if (line.length > maxLine) { line = line.slice(0, 64); overflow = true; }
+    };
+    return {
+        push (chunk) {
+            if (ended) return true;
+            const text = Buffer.from(chunk).toString('latin1');
+            let start = 0;
+            for (let i = 0; i < text.length && !ended; i++) {
+                const c = text.charCodeAt(i);
+                if (skipLf) { skipLf = false; if (c === 10) { start = i + 1; continue; } }
+                if (c !== 10 && c !== 13) continue;
+                append(text.slice(start, i));
+                field();
+                line = ''; overflow = false; skipLf = c === 13; start = i + 1;
+            }
+            if (!ended) append(text.slice(start));
+            return ended;
+        },
+    };
+}
+
+const digest = value => createHash('sha256').update(String(value)).digest();
+
+/** Whether the request carries `keyDigest`'s key: at least one of Authorization: Bearer and x-api-key, and every one sent equal. */
+export function relayKeyPresented (headers, keyDigest) {
+    if (!keyDigest) return false;
+    const sent = [];
+    if (headers.authorization !== undefined) sent.push(/^Bearer (\S+)$/.exec(String(headers.authorization))?.[1] ?? '');
+    if (headers['x-api-key'] !== undefined) sent.push(typeof headers['x-api-key'] === 'string' ? headers['x-api-key'] : '');
+    // Digests are equal-length, so the comparison takes the same time for any presented value.
+    return sent.length > 0 && sent.map(value => timingSafeEqual(digest(value), keyDigest)).every(Boolean);
+}
+
+/**
+ * A directory only this user can enter: created 0700, tightened to 0700 if it exists. A link, another user's directory
+ * or a shared one (sticky or world-writable, such as /tmp) is refused rather than changed.
+ */
+function privateDir (dir) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory() || (stat.mode & 0o1002) !== 0 || (typeof process.getuid === 'function' && stat.uid !== process.getuid())) {
+        throw Object.assign(new Error('relay directory is not a private directory'), { code: 'relay_dir_unsafe' });
+    }
+    if ((stat.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+}
+
+/**
+ * This runtime's relay key, written to `file` (0600, no newline) before the relay starts. A valid key already there (a
+ * regular 0600 file of this user, 64 hex characters) is kept, so an OpenCode started earlier in this runtime, which read
+ * it once at its start, keeps working when the editor relaunches; anything else is replaced with a new random key.
+ */
+export function ensureRelayKey (file = RELAY_KEY_FILE) {
+    privateDir(dirname(file));
+    try {
+        const stat = lstatSync(file);
+        const mine = typeof process.getuid !== 'function' || stat.uid === process.getuid();
+        if (stat.isFile() && mine && (stat.mode & 0o777) === 0o600) {
+            const existing = readFileSync(file, 'utf8');
+            if (RELAY_KEY.test(existing)) return existing;
+        }
+    } catch { /* no key yet */ }
+    const key = randomBytes(32).toString('hex');
+    const temporary = `${file}.${process.pid}.tmp`;
+    try {
+        writeFileSync(temporary, key, { mode: 0o600, flag: 'wx' });
+        renameSync(temporary, file);
+    } finally { rmSync(temporary, { force: true }); }
+    return key;
+}
+
 /** The whole body, or null past `limit`; an oversized body is still read to its end (and dropped) before the reply. */
 async function readLimited (incoming, limit) {
     const chunks = [];
@@ -273,16 +397,18 @@ async function readLimited (incoming, limit) {
 
 /**
  * Start the relay. `env` holds EZIL_AI_BASE_URL and EZIL_AI_PROXY_TOKEN; without both (or with malformed values) every
- * inference answers 503 os_ai_unavailable locally, nothing is sent, and no catalog is written.
+ * inference answers 503 os_ai_unavailable locally, nothing is sent, and no catalog is written. `relayKey` is the key
+ * every caller must present; without a valid one every request answers 401.
  */
 export function startRelay ({
-    env = process.env, host = RELAY_HOST, port = RELAY_PORT, catalogFile = CATALOG_FILE, fetchImpl = globalThis.fetch,
+    env = process.env, relayKey, host = RELAY_HOST, port = RELAY_PORT, catalogFile = CATALOG_FILE, fetchImpl = globalThis.fetch,
     configDir = join(env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'opencode'), now = Date.now,
     log = line => process.stderr.write(JSON.stringify(line) + '\n'), keys = idempotencyKeys({ now }),
 } = {}) {
     const base = upstreamBase(env.EZIL_AI_BASE_URL);
     const token = TOKEN.test(String(env.EZIL_AI_PROXY_TOKEN ?? '')) ? String(env.EZIL_AI_PROXY_TOKEN) : null;
     const configured = base !== null && token !== null;
+    const keyDigest = RELAY_KEY.test(String(relayKey ?? '')) ? digest(relayKey) : null;
     const started = now();
     let inFlight = 0;
     let closed = false;
@@ -298,7 +424,7 @@ export function startRelay ({
     }
 
     function writeCatalog (config) {
-        mkdirSync(dirname(catalogFile), { recursive: true, mode: 0o755 });
+        mkdirSync(dirname(catalogFile), { recursive: true, mode: 0o700 });
         const temporary = `${catalogFile}.${process.pid}.tmp`;
         try {
             writeFileSync(temporary, JSON.stringify(config, null, 2) + '\n', { mode: 0o644 });
@@ -367,6 +493,10 @@ export function startRelay ({
             done(403, { code: 'relay_browser_refused' });
             return reply(response, 403, 'relay_browser_refused', 'Web pages cannot use this computer\'s EZiL AI relay.');
         }
+        if (!relayKeyPresented(incoming.headers, keyDigest)) {
+            done(401, { code: 'relay_unauthorized' });
+            return reply(response, 401, 'relay_unauthorized');
+        }
         if (!route) {
             const status = incoming.method === 'OPTIONS' ? 405 : 404;
             done(status, { code: 'not_found' });
@@ -427,17 +557,13 @@ export function startRelay ({
                 return response.end(envelope);
             }
             response.writeHead(upstream.status, out);
-            // A streamed reply is finished only by its route's terminal event; a JSON reply by its last byte.
-            const terminal = /text\/event-stream/i.test(out['content-type'] ?? '') ? TERMINAL_EVENTS[route.upstream] : undefined;
-            let outcome = 'complete', tail = '', ended = terminal === undefined;
+            // A streamed reply is finished only by its route's terminal SSE event; a JSON reply by its last byte.
+            const terminal = /text\/event-stream/i.test(out['content-type'] ?? '') ? sseTerminal(TERMINAL_EVENTS[route.upstream]) : undefined;
+            let outcome = 'complete', ended = terminal === undefined;
             try {
                 if (upstream.body) {
                     for await (const chunk of upstream.body) {
-                        if (!ended) {
-                            const text = tail + Buffer.from(chunk).toString('latin1');
-                            ended = terminal.some(event => text.includes(event));
-                            tail = text.slice(-64);
-                        }
+                        if (!ended) ended = terminal.push(chunk);
                         if (!response.write(chunk)) await new Promise(resolve => response.once('drain', resolve));
                     }
                 }
@@ -480,26 +606,51 @@ export function startRelay ({
     };
 }
 
-/** `--start`: replace this boot's relay with a detached one that inherits the launcher's environment. */
+/**
+ * `--start`: write this runtime's relay key first, then replace this boot's relay with a detached one. The child gets the
+ * launcher's environment without any credential; the key and the proxy token go over its stdin pipe, which is then closed.
+ */
 function startDetached (script) {
+    const relayKey = ensureRelayKey(process.env.EZIL_OPENCODE_RELAY_KEY_FILE || RELAY_KEY_FILE);
     const pidFile = process.env.EZIL_OPENCODE_RELAY_PID_FILE || PID_FILE;
-    mkdirSync(dirname(pidFile), { recursive: true, mode: 0o755 });
+    mkdirSync(dirname(pidFile), { recursive: true, mode: 0o700 });
     try {
         const old = readFileSync(pidFile, 'utf8').trim();
         if (/^[0-9]+$/.test(old) && readFileSync(`/proc/${old}/cmdline`, 'utf8').split('\0').includes(script)) process.kill(Number(old), 'SIGTERM');
     } catch { /* no earlier relay, or it is already gone */ }
     const logFd = openSync(process.env.EZIL_OPENCODE_RELAY_LOG || LOG_FILE, 'a', 0o600);
-    const child = spawn(process.execPath, [script, '--serve'], { detached: true, stdio: ['ignore', logFd, logFd], env: process.env });
+    const env = { ...process.env };
+    for (const name of SECRET_ENV) delete env[name];
+    const child = spawn(process.execPath, [script, '--serve'], { detached: true, stdio: ['pipe', logFd, logFd], env });
+    child.stdin.on('error', () => { /* the relay exited first; it logs why */ });
+    child.stdin.end(JSON.stringify({ relay_key: relayKey, proxy_token: process.env.EZIL_AI_PROXY_TOKEN ?? '' }));
     writeFileSync(pidFile, `${child.pid}\n`, { mode: 0o644 });
     child.unref();
 }
 
-function serve () {
-    const env = { ...process.env };
-    // Nothing is ever spawned from here; the credential stays in this process's memory only.
-    for (const name of ['EZIL_AI_PROXY_TOKEN', 'EZIL_EDITOR_BRIDGE_TOKEN', 'EZIL_PROFILE_EDITOR_BOOT_TOKEN', 'EZIL_CODE_BROWSER_MCP_TOKEN']) delete process.env[name];
+/** The `--start` handoff from stdin (bounded, read once, then closed); nothing from the environment. */
+async function readHandoff () {
+    const chunks = [];
+    let total = 0;
+    try {
+        for await (const chunk of process.stdin) {
+            total += chunk.length;
+            if (total > MAX_SECRETS_BYTES) return {};
+            chunks.push(chunk);
+        }
+        const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        return record(value) ? value : {};
+    } catch { return {}; } finally { process.stdin.destroy(); }
+}
+
+async function serve () {
+    const handoff = await readHandoff();
+    // Only a relay started some other way could have inherited these; none is ever read from the environment.
+    for (const name of SECRET_ENV) delete process.env[name];
+    const env = { ...process.env, EZIL_AI_PROXY_TOKEN: typeof handoff.proxy_token === 'string' ? handoff.proxy_token : '' };
     const relay = startRelay({
         env,
+        relayKey: handoff.relay_key,
         port: Number(env.EZIL_OPENCODE_RELAY_PORT) || RELAY_PORT,
         catalogFile: env.EZIL_OPENCODE_CATALOG_FILE || CATALOG_FILE,
     });
@@ -513,6 +664,6 @@ function serve () {
 const script = fileURLToPath(import.meta.url);
 if (process.argv[1] === script) {
     if (process.argv[2] === '--start') startDetached(script);
-    else if (process.argv[2] === '--serve') serve();
+    else if (process.argv[2] === '--serve') void serve();
     else { process.stderr.write('usage: ezil-opencode-relay.mjs --start|--serve\n'); process.exit(2); }
 }
