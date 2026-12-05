@@ -99,11 +99,11 @@ function primaryAction (app, blocked = false) {
         ${busy || label === 'Unavailable' ? 'disabled' : ''} aria-label="${label === 'Unavailable' ? `Installation unavailable for ${name}` : `${label} ${name}`}">${label}</button>`;
 }
 
-function card (app, blocked = false) {
+function card (app, blocked = false, stranded = false) {
     return `<article class="ezil-store-card" data-catalog-app="${html_encode(app.id)}">
         <div class="ezil-store-card-heading">${icon(app)}<div><h3>${html_encode(app.name)}</h3><span class="ezil-store-category">${app.category}</span></div>${badge(app)}</div>
-        <p>${html_encode(app.summary)}${app.state === 'failed' ? `<br>Failed · ${html_encode(appErrorMessage(app.error || 'Installation failed.'))}` : ''}${blocked ? '<br>Can’t be installed on this computer.' : ''}</p>
-        <div class="ezil-store-card-actions"><button type="button" class="ezil-store-details" data-action="details" data-id="${html_encode(app.id)}" aria-label="Details for ${html_encode(app.name)}">Details ${ARROW}</button>${primaryAction(app, blocked)}</div>
+        <p>${html_encode(app.summary)}${app.state === 'failed' ? `<br>Failed · ${html_encode(appErrorMessage(app.error || 'Installation failed.'))}` : ''}${stranded ? '<br>Can’t run on this computer.' : blocked ? '<br>Can’t be installed on this computer.' : ''}</p>
+        <div class="ezil-store-card-actions"><button type="button" class="ezil-store-details" data-action="details" data-id="${html_encode(app.id)}" aria-label="Details for ${html_encode(app.name)}">Details ${ARROW}</button>${stranded ? '' : primaryAction(app, blocked)}</div>
     </article>`;
 }
 
@@ -179,12 +179,23 @@ export async function openAppStoreWindow (ctx = {}) {
     // provider this shell has never seen all leave Install live, so the
     // server's own answer — never this file's guess — is what refuses.
     const refusedHere = () => support.get(computer()?.id) === 'refused';
-    // Withdrawn is the offer to INSTALL, nothing else: an app already on this
-    // computer still opens, and one mid-operation still reports progress. A
-    // computer can move providers (`session.js`'s migration path), so records
-    // outlive the provider that could have written them.
+    // TWO DIFFERENT STATES, and conflating them put dead buttons on screen:
+    //
+    // `blocked`   — nothing is INSTALLED here (no record, or a record whose
+    //               attempt failed), so the offer to install is withdrawn:
+    //               disabled, with the reason and the computer chooser beside
+    //               it. A `failed` record is not this — nothing of it runs
+    //               here, and a reinstall is exactly what is refused.
+    // `stranded`  — the app IS installed here, on a computer that now refuses
+    //               app work (it moved provider — `session.js`'s migration
+    //               path). BOTH `open` and `uninstall` route through the
+    //               Worker (`app/src/server/apps/installations.ts`), so
+    //               neither can succeed; offering them drew buttons that could
+    //               only error. Offering neither is the honest state until a
+    //               server-side discard exists (tracked separately).
     const blocked = app => !app.included && refusedHere()
         && !['installed', 'installing', 'removing'].includes(app.state);
+    const stranded = app => !app.included && app.state === 'installed' && refusedHere();
 
     async function probeSupport () {
         const id = computer()?.id;
@@ -296,11 +307,13 @@ export async function openAppStoreWindow (ctx = {}) {
         if (app) {
             const needsSetup = app.computer && ctx.desktopState?.configured !== true && ctx.desktopState?.provider !== 'native-macos';
             const unavailable = blocked(app);
+            const isStranded = stranded(app);
             content.innerHTML = `<button type="button" class="ezil-store-back" data-action="back">← Back to ${state.view === 'yours' ? 'your apps' : 'Discover'}</button>
                 <div class="ezil-store-detail-heading">${icon(app)}<div>${badge(app)}<h1 tabindex="-1">${html_encode(app.name)}</h1><p>${html_encode(app.summary)}</p></div></div>
-                <div class="ezil-store-detail-action">${primaryAction(app, unavailable)}
-                    ${['installed', 'failed'].includes(app.state) ? `<button class="ezil-store-details" type="button" data-id="${html_encode(app.id)}" data-action="uninstall" aria-label="Uninstall ${html_encode(app.name)}">Uninstall</button>` : ''}
-                    <span>${app.included ? 'Included with EZiL-OS' : unavailable ? 'Not available on this computer' : html_encode(app.state || 'Available to install')}</span></div>
+                <div class="ezil-store-detail-action">${isStranded ? '' : primaryAction(app, unavailable)}
+                    ${!isStranded && ['installed', 'failed'].includes(app.state) ? `<button class="ezil-store-details" type="button" data-id="${html_encode(app.id)}" data-action="uninstall" aria-label="Uninstall ${html_encode(app.name)}">Uninstall</button>` : ''}
+                    <span>${app.included ? 'Included with EZiL-OS' : unavailable || isStranded ? 'Not available on this computer' : html_encode(app.state || 'Available to install')}</span></div>
+                ${isStranded ? `<div class="ezil-store-notice ezil-store-incompatible"><p>${html_encode(app.name)} was installed on a different kind of computer and can’t run on ${html_encode(name)}. It can’t be opened or removed from here.</p></div>` : ''}
                 ${unavailable ? `<div class="ezil-store-notice ezil-store-incompatible"><p>App installations aren’t available on ${html_encode(name)}. Choose a computer that can install ${html_encode(app.name)}.</p>
                     ${state.chooser ? renderChooser() : '<button type="button" class="ezil-store-details" data-action="choose-computer">Choose a computer</button>'}</div>` : ''}
                 ${app.error ? `<p class="ezil-store-notice">Failed · ${html_encode(appErrorMessage(app.error))}</p>` : ''}
@@ -322,7 +335,7 @@ export async function openAppStoreWindow (ctx = {}) {
                     <button type="submit" class="ezil-store-open" ${pending.has('url') || !canChangeApps || refusedHere() ? 'disabled' : ''}>${pending.has('url') ? 'Installing…' : 'Install from URL'}</button>${refusedHere() ? `<p>App installations aren’t available on ${html_encode(name)}. Choose a computer that can install apps first.</p>` : ''}</form></details>` : ''}
                 <div class="ezil-store-categories" role="group" aria-label="App categories">${categories.map(category => `<button type="button" data-category="${category}" aria-pressed="${category === state.category}">${category}</button>`).join('')}</div>
                 <div class="ezil-store-section-heading"><h2>${query ? 'Search results' : state.view === 'yours' ? 'Your library' : 'Explore apps'}</h2><span role="status">${apps.length} ${apps.length === 1 ? 'app' : 'apps'}</span></div>
-                ${apps.length ? `<div class="ezil-store-grid">${apps.map(app => card(app, blocked(app))).join('')}</div>` : `<div class="ezil-store-empty">${SEARCH}<h2>No apps found</h2><p>Try a different search or category.</p><button type="button" class="ezil-store-open" data-action="reset">Clear filters</button></div>`}`;
+                ${apps.length ? `<div class="ezil-store-grid">${apps.map(app => card(app, blocked(app), stranded(app))).join('')}</div>` : `<div class="ezil-store-empty">${SEARCH}<h2>No apps found</h2><p>Try a different search or category.</p><button type="button" class="ezil-store-open" data-action="reset">Clear filters</button></div>`}`;
         }
         content.querySelectorAll('[data-action="open"],[data-action="install"],[data-action="uninstall"]').forEach(button => {
             if (!canChangeApps && button.dataset.id.startsWith('installed-')) button.disabled = true;

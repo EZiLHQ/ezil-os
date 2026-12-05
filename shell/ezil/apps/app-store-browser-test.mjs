@@ -387,6 +387,29 @@ try {
             assert.equal((await store.innerText()).includes('Available to install'), false);
         } finally { await page.close(); }
     });
+    await check('a record on a computer that now refuses app work offers neither Open nor Uninstall', async () => {
+        // A computer that moves Cloudflare -> AWS keeps its install records, and
+        // BOTH `open` and `uninstall` route through the Worker, which refuses an
+        // AWS target — so the store used to draw two buttons that could only
+        // error, with no way to clear the record.
+        const { page, store, requests } = await boot({ installed: true, provider: 'aws-ec2' });
+        try {
+            await page.locator('.taskbar-item[data-app="app-store"]').click();
+            await store.getByRole('button', { name: 'Your apps 5', exact: true }).click();
+            const card = store.locator('[data-catalog-app="installed-sketch"]');
+            await card.waitFor();
+            assert.match(await card.innerText(), /Can’t run on this computer/);
+            assert.equal(await card.getByRole('button', { name: 'Open Sketch', exact: true }).count(), 0);
+            assert.equal(await card.getByRole('button', { name: 'Uninstall Sketch' }).count(), 0);
+            await store.getByRole('button', { name: 'Details for Sketch' }).click();
+            assert.equal(await store.getByRole('button', { name: 'Open Sketch', exact: true }).count(), 0);
+            assert.equal(await store.getByRole('button', { name: 'Uninstall Sketch' }).count(), 0);
+            assert.match(await store.innerText(), /can’t run on Test computer/);
+            assert.match(await store.innerText(), /can’t be opened or removed from here/);
+            assert.equal(await store.getByRole('button', { name: 'Install Sketch', exact: true }).count(), 0);
+            assert.equal(requests.some(request => ['/api/trpc/apps.open', '/api/trpc/apps.uninstall'].includes(request.path)), false);
+        } finally { await page.close(); }
+    });
     await check('a publisher link prefills the Unreviewed form and waits for Install', async () => {
         const url = 'https://publisher.example/releases/1.0.0/ezil-app.json';
         const { page, store, requests } = await boot({ location: `/app/app-store?manifest=${encodeURIComponent(url)}` });
