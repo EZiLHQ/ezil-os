@@ -299,6 +299,12 @@ describe('parseFilesAnswer — the container\'s stdout is untrusted', () => {
     expect(parseFilesAnswer('stat', withDigest)).toEqual({ ok: true, op: 'stat', path: 'a', kind: 'file', size: 3, mtime: 7, mode: 420, symlink: false, sha256: SHA });
     const without = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', kind: 'dir', size: 0, mtime: 7, mode: 493, symlink: false });
     expect(parseFilesAnswer('stat', without)).toEqual({ ok: true, op: 'stat', path: 'a', kind: 'dir', size: 0, mtime: 7, mode: 493, symlink: false });
+    // A link is `kind: symlink` with size 0, exactly as the listing reports it.
+    const link = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', kind: 'symlink', size: 0, mtime: 7, mode: 511, symlink: true });
+    expect(parseFilesAnswer('stat', link)).toEqual({ ok: true, op: 'stat', path: 'a', kind: 'symlink', size: 0, mtime: 7, mode: 511, symlink: true });
+    // …and a kind the helper may not invent is refused, not passed on.
+    const device = 'ezil-files:' + JSON.stringify({ ok: true, path: 'a', kind: 'device', size: 0, mtime: 7, mode: 0, symlink: false });
+    expect(parseFilesAnswer('stat', device)).toEqual({ ok: false, error: 'files_failed' });
   });
 });
 

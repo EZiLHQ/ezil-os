@@ -34,7 +34,9 @@
  *   list   {root, path, offset?, limit?, sort?, direction?, showHidden?, filter?}
  *          → {ok, path, entries, total, offset, scanTruncated}
  *   stat   {root, path, sha256?}
- *          → {ok, path, kind, size, mtime, mode, symlink, sha256?}
+ *          → {ok, path, kind, size, mtime, mode, symlink, sha256?}   kind is
+ *            `symlink` (size 0) for a link, as `list` reports it; `sha256` is
+ *            only a regular file's
  *   get    {root, path, offset, length}
  *          → {ok, path, size, mtime, offset, length, sha256, content:<base64>}
  *   put    {root, path, mode:'create'|'append', content:<base64>, sha256:<hex>}
@@ -329,11 +331,18 @@ def op_list(request):
           'offset': offset, 'scanTruncated': truncated, 'roots': roots})
 
 def op_stat(request):
-    rel, real, _base = resolve(needed(request, 'root'), needed(request, 'path'))
-    info = os.lstat(real)
-    answer = {'ok': True, 'path': rel, 'kind': kind_of(info.st_mode), 'size': int(info.st_size),
+    rel, real, base = resolve(needed(request, 'root'), needed(request, 'path'))
+    # Describe the entry the caller NAMED, not what a link points at: an in-root
+    # symlink is kind=symlink with size 0 here, exactly as a listing reports it,
+    # and the symlink field is therefore always truthful. resolve() above still
+    # proves the target is inside the root before anything else is read.
+    target = lexical(base, rel)
+    info = os.lstat(target)
+    link = stat.S_ISLNK(info.st_mode)
+    answer = {'ok': True, 'path': rel, 'kind': 'symlink' if link else kind_of(info.st_mode),
+              'size': 0 if link else int(info.st_size),
               'mtime': int(info.st_mtime), 'mode': int(stat.S_IMODE(info.st_mode)),
-              'symlink': os.path.islink(real)}
+              'symlink': link}
     if bool(request.get('sha256', False)) and stat.S_ISREG(info.st_mode):
         # The cap covers EVERY read of a file, a digest included: hashing a
         # multi-gigabyte file would otherwise hold the exec session to its
@@ -380,7 +389,11 @@ def op_put(request, content):
         fail('files_is_a_directory')
     info = os.lstat(real) if os.path.lexists(real) else None
     size = int(info.st_size) if info is not None else 0
-    if mode == 'append' and (info is None or not stat.S_ISREG(info.st_mode)):
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        # A FIFO would block the write until its timeout, and a device node would
+        # receive the uploaded bytes instead of a regular file being created.
+        fail('files_not_a_file')
+    if mode == 'append' and info is None:
         fail('files_not_found')
     try:
         data = base64.b64decode(content, validate=True)
@@ -560,7 +573,7 @@ export interface FilesListAnswer {
   roots: { workspace?: string; home?: string };
 }
 export interface FilesStatAnswer {
-  ok: true; op: 'stat'; path: string; kind: 'file' | 'dir' | 'other'; size: number; mtime: number; mode: number; symlink: boolean; sha256?: string;
+  ok: true; op: 'stat'; path: string; kind: 'file' | 'dir' | 'symlink' | 'other'; size: number; mtime: number; mode: number; symlink: boolean; sha256?: string;
 }
 export interface FilesGetAnswer {
   ok: true; op: 'get'; path: string; size: number; mtime: number; offset: number; length: number; sha256: string; content: string;
@@ -856,7 +869,7 @@ export function parseFilesAnswer(op: FilesOp, stdout: string): FilesAnswer {
       return { ok: true, op: 'list', path, entries, total: raw.total, offset: raw.offset, scanTruncated: raw.scanTruncated, roots };
     }
     case 'stat': {
-      if (path === null || (raw.kind !== 'file' && raw.kind !== 'dir' && raw.kind !== 'other')
+      if (path === null || (raw.kind !== 'file' && raw.kind !== 'dir' && raw.kind !== 'symlink' && raw.kind !== 'other')
         || !isCount(raw.size) || !isCount(raw.mtime) || !isCount(raw.mode) || typeof raw.symlink !== 'boolean') return failed;
       if (raw.sha256 !== undefined && (typeof raw.sha256 !== 'string' || !SHA256_HEX.test(raw.sha256))) return failed;
       return {

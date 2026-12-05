@@ -211,6 +211,18 @@ describe('put: create then append, each chunk proven by its digest', () => {
     rmSync(join(roots.workspace, 'full.bin'));
   });
 
+  it('🔴 refuses an existing FIFO as a create or append target, instead of opening it', async () => {
+    const fifo = join(roots.workspace, 'pipe');
+    expect(Bun.spawnSync(['mkfifo', fifo]).exitCode).toBe(0);
+    // A create on a FIFO would block the write until the exec timeout, and an
+    // append would do the same; both are refused before `os.open`.
+    expect(await run({ op: 'put', root: 'workspace', path: 'pipe', mode: 'create', content: b64(utf8('x')), sha256: sha(utf8('x')) }))
+      .toEqual({ ok: false, error: 'files_not_a_file' });
+    expect(await run({ op: 'put', root: 'workspace', path: 'pipe', mode: 'append', content: b64(utf8('x')), sha256: sha(utf8('x')) }))
+      .toEqual({ ok: false, error: 'files_not_a_file' });
+    expect(lstatSync(fifo).isFIFO()).toBe(true);
+  });
+
   it('cannot be used to write through the root: an empty path is refused', async () => {
     expect(await run({ op: 'put', root: 'workspace', path: '', mode: 'create', content: b64(utf8('x')), sha256: sha(utf8('x')) }))
       .toEqual({ ok: false, error: 'files_invalid_request' });
@@ -344,6 +356,20 @@ describe('confinement: the helper refuses every escape, whatever the spelling', 
     const missing: FilesRoots = { workspace: roots.workspace, home: join(base, 'not-mounted') };
     expect(await runFiles(exec, { op: 'list', root: 'home', path: '', offset: 0, limit: 10, sort: 'name', direction: 'asc', showHidden: false, filter: '' }, missing))
       .toEqual({ ok: false, error: 'files_root_unavailable' });
+  });
+});
+
+describe('stat: the entry the caller named, never what a link points at', () => {
+  it('🔴 reports an in-root symlink as a link — kind symlink, size 0 — as `list` does', async () => {
+    const answer = await run({ op: 'stat', root: 'workspace', path: 'inside.txt', sha256: true });
+    expect(answer).toMatchObject({ ok: true, path: 'inside.txt', kind: 'symlink', size: 0, symlink: true });
+    // A digest is a REGULAR file's, and a link is not one: it is not invented.
+    expect(answer.ok && 'sha256' in answer).toBe(false);
+  });
+
+  it('a regular file still reports its own kind, size and digest', async () => {
+    const answer = await run({ op: 'stat', root: 'workspace', path: 'hello.txt', sha256: true });
+    expect(answer).toMatchObject({ ok: true, kind: 'file', size: 11, symlink: false, sha256: sha(utf8('hello world')) });
   });
 });
 
