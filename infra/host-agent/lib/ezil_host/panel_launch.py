@@ -189,6 +189,13 @@ def build_env(session):
     }
 
 
+def is_probe(guest_argv):
+    """True only for one of the recorded probes, token for token (build_command runs those as
+    they are). panel_channel charges a probe to the intent's separate probe budget; anything
+    else, a session included, is charged to its launches."""
+    return isinstance(guest_argv, (list, tuple)) and tuple(guest_argv) in PROBES
+
+
 def build_command(guest_argv, session):
     """(argv, env) the host runs for this guest request, or raise Refused."""
     if not isinstance(session, PanelSession):
@@ -199,7 +206,7 @@ def build_command(guest_argv, session):
         if not (isinstance(a, str) and 0 < len(a) <= MAX_ARG_CHARS) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in a):
             raise Refused("panel_bad_argv")
     args = tuple(guest_argv)
-    if args in PROBES:
+    if is_probe(args):
         return [session.cli, *args], build_env(session)
     flags = _session_flags(args)
     _validate_session(flags, session)

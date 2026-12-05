@@ -22,10 +22,32 @@ route and its consent stay the user's.
 
 ON, for one intent operation: the forwarder listens on 127.0.0.1:<forwarderPort> inside the
 panel netns, the PanelServer serves the per-boot socket for that operation, and every launch
-runs in panel_runtime. A different operation or proxy origin restarts both. OFF closes the
-server first, so the socket leaves the guest, then the forwarder. The proxy token is read from
-the desktop config whenever a fresh one is there (else the one last seen this boot) for every
-request, and never logged, metered or written anywhere.
+runs in panel_runtime. The proxy token is read from the desktop config whenever a fresh one is
+there (else the one last seen this boot) for every request, and never logged, metered or
+written anywhere.
+
+Consent stays bounded: launches, turns and renewal each need the owner's current intent.
+  * Budgets: an intent whose session launches or probe launches are used up (IntentGate.
+    remaining) counts as OFF for new launches, like an expired one. A live socket that refused
+    every launch would trap the user between the managed and the personal route.
+  * Drain, not kill: when the route goes OFF while the desktop runs (the intent expired, was
+    used up or no longer verifies), the server stops accepting first, so the socket leaves the
+    guest and new launches get the user's own CLI. Running sessions are not killed: while the
+    intent still authorizes them (a used-up one inside its window) their turns go on. Once it
+    does not, the forwarder admits no new request (the panel shows the inline EZiL line,
+    panel_forwarder.INLINE_REFUSALS), but a stream already admitted finishes. The sessions are
+    then kept, idle and unable to reach a model, for RENEW_WINDOW_MS, and ended after it once
+    nothing is in flight (at most IN_FLIGHT_MAX_MS later). They also end when their CLIs all
+    exit. A stopped desktop ends everything at once.
+  * Renewal is a deliberate owner action: another "Open Claude Code with EZiL" in EZiL OS
+    issues a NEW operation. Nothing renews by itself. For the same proxy origin and models,
+    the running server and forwarder are rebound to the new operation in place (PanelServer.
+    rebind, Forwarder.rebind): running sessions continue under it, later launches count
+    against its fresh budget, and a draining panel serves the socket again. Different models
+    or origin restart both (the forwarder's port is bound once in the netns).
+  * Remaining gate: the store keeps one current intent and the service reads it every
+    intervalSeconds, so for up to one interval after a renewal is stored, requests and launches
+    of the old operation are refused (inline). Nothing is consumed by that refusal.
 
 OFF also means no socket after an unclean stop. A SIGKILL or OOM kill of this step skips the
 OFF path and leaves panel.sock in the guest's directory with nothing listening. The wrapper
@@ -49,6 +71,12 @@ from .fsops import Refused
 # The forwarder refuses a credential within 5 s of its expiry; the per-boot proxy token has none
 # of its own, so each request gets a rolling minute.
 ROUTE_GRANT_MS = 60_000
+# Draining sessions whose intent no longer authorizes them wait this long for a deliberate
+# renewal (no model call is possible meanwhile), then end once nothing is in flight...
+RENEW_WINDOW_MS = 600_000
+# ...or at most this much later if an admitted stream is still running (the forwarder's read
+# timeout bounds an idle one).
+IN_FLIGHT_MAX_MS = 300_000
 
 DEFAULTS = {"forwarderPort": 8787, "maxTokens": 128000, "memoryMiB": panel_runtime.DEFAULT_MEMORY_MIB,
             "pidsLimit": panel_runtime.DEFAULT_PIDS, "intervalSeconds": 5}
@@ -166,26 +194,45 @@ class PanelService:
         return self._route_seen
 
     def desired(self):
-        """(intent, proxy origin) when every ON condition holds, else None."""
+        """(intent, proxy origin) when every ON condition holds and the intent can still admit
+        a panel open (session and probe launches left), else None."""
         intent = self.gate.current()
-        if intent is None:
+        if intent is None or 0 in self.gate.remaining(intent):
             return None
         route = self.current_route()
         if route is None or not self.cli_ready() or self.namespaces() is None:
             return None
         return intent, route[0]
 
+    @staticmethod
+    def _key(want):
+        """What a renewal keeps: the proxy origin and the two models (not the operation)."""
+        intent, origin = want
+        return origin, intent["models"]["foreground"], intent["models"]["small"]
+
     def tick(self):
+        """True while the socket is served (ON for new launches)."""
         with self._lock:
             want = self.desired()
-            key = (want[0]["operationId"], want[1]) if want else None
-            if self.active is not None and self.active["key"] != key:
-                self._off("changed" if key else "off")
+            a = self.active
+            if a is not None:
+                if want is not None and a["key"] == self._key(want):
+                    if a["operationId"] != want[0]["operationId"]:
+                        self._rebind(want[0])
+                    if not a["server"].accepting:
+                        a["server"].start()
+                        self.log(f"accepting again operation={a['operationId']}")
+                elif want is not None:
+                    self._off("changed")
+                elif self.namespaces() is None:
+                    self._off("desktop_stopped")
+                else:
+                    self._drain()
             if want is not None and self.active is None:
-                self._on(*want, key)
-            if self.active is None:
+                self._on(*want)
+            if self.active is None or not self.active["server"].accepting:
                 self.clear_socket()
-            return self.active is not None
+            return self.active is not None and self.active["server"].accepting
 
     def clear_socket(self):
         """OFF: no socket in the guest's directory, even one an unclean stop left behind."""
@@ -200,7 +247,7 @@ class PanelService:
         route = self.current_route()
         return None if route is None else (route[1], self.clock_ms() + ROUTE_GRANT_MS)
 
-    def _on(self, intent, origin, key):
+    def _on(self, intent, origin):
         b = self.binding
         models = (intent["models"]["foreground"], intent["models"]["small"])
         port = self.conf["forwarderPort"]
@@ -224,8 +271,36 @@ class PanelService:
         except Exception:
             self._shutdown_forwarder(forwarder, listener)
             raise
-        self.active = {"key": key, "server": server, "forwarder": forwarder, "listener": listener}
+        self.active = {"key": self._key((intent, origin)), "operationId": intent["operationId"], "server": server,
+                       "forwarder": forwarder, "listener": listener, "endedAt": None}
         self.log(f"on operation={intent['operationId']} notAfter={intent['notAfter']}")
+
+    def _rebind(self, intent):
+        """A deliberate renewal (a new operation for the same origin and models)."""
+        a, op = self.active, intent["operationId"]
+        a["server"].rebind(op)
+        a["forwarder"].rebind(op)
+        a["operationId"], a["endedAt"] = op, None
+        self.log(f"renewed operation={op} notAfter={intent['notAfter']}: running sessions continue")
+
+    def _drain(self):
+        """OFF for new launches while the desktop runs: see the module docstring."""
+        a, now = self.active, self.clock_ms()
+        if a["server"].accepting:
+            a["server"].stop_accepting()
+            self.log(f"draining operation={a['operationId']}: no new launches")
+        if a["server"].active == 0:
+            self._off("drained")
+            return
+        if a["forwarder"].is_authorized():
+            a["endedAt"] = None
+            return
+        if a["endedAt"] is None:
+            a["endedAt"] = now
+            self.log(f"intent ended operation={a['operationId']}: no new requests; sessions kept for renewal")
+        waited = now - a["endedAt"]
+        if waited >= RENEW_WINDOW_MS + IN_FLIGHT_MAX_MS or (waited >= RENEW_WINDOW_MS and not a["forwarder"].in_flight()):
+            self._off("not renewed")
 
     def namespaces_strict(self):
         ns = self.namespaces()

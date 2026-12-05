@@ -169,6 +169,35 @@ class Gate(unittest.TestCase):
         self.assertEqual(code(lambda: g.authorize(FG)), "panel_intent_expired")
         self.assertIsNone(g.current())
 
+    def test_probes_have_their_own_budget_and_sessions_keep_max_launches(self):
+        i = intent(maxLaunches=1)
+        g = gate((i, panel_intent.sign(KEY, i)))
+        self.assertEqual(g.remaining(i), (1, panel_intent.PROBE_LAUNCHES))
+        for _ in range(panel_intent.PROBE_LAUNCHES):
+            g.authorize(FG, probe=True)
+        self.assertEqual(code(lambda: g.authorize(FG, probe=True)), "panel_intent_probes_exhausted")
+        self.assertEqual(g.remaining(i), (1, 0))
+        g.authorize(FG)
+        self.assertEqual(code(lambda: g.authorize(FG)), "panel_intent_exhausted")
+        self.assertEqual(g.remaining(i), (0, 0))
+        self.assertLessEqual(panel_intent.PROBE_LAUNCHES, 32)      # bounded; never the session budget
+
+    def test_another_operation_is_refused_before_anything_is_consumed(self):
+        i = intent(maxLaunches=1)
+        g = gate((i, panel_intent.sign(KEY, i)))
+        for probe in (False, True):
+            self.assertEqual(code(lambda: g.authorize(FG, operation_id="44444444-2222-4333-8444-555555555555", probe=probe)),
+                             "panel_intent_other_operation")
+        self.assertEqual(g.remaining(i), (1, panel_intent.PROBE_LAUNCHES))
+        self.assertEqual(g.authorize(FG, operation_id=i["operationId"])["operationId"], i["operationId"])
+
+    def test_remaining_is_zero_when_the_count_cannot_be_read(self):
+        state = fresh_state()
+        with open(os.path.join(state, panel_intent.COUNTER_FILE), "wb") as f:
+            f.write(b"not json")
+        i = intent()
+        self.assertEqual(gate((i, panel_intent.sign(KEY, i)), state=state).remaining(i), (0, 0))
+
     def test_current_view_consumes_nothing_and_hides_invalid_intents(self):
         i = intent(maxLaunches=1)
         g = gate((i, panel_intent.sign(KEY, i)))
@@ -202,7 +231,8 @@ class CounterPersistence(unittest.TestCase):
 
     def test_unreadable_or_forged_counter_refuses(self):
         i = intent()
-        for content in (b"not json", b"[]", b'{"op": {"used": -1, "notAfter": 1}}', b'{"op": {"used": "0", "notAfter": 1}}'):
+        for content in (b"not json", b"[]", b'{"op": {"used": -1, "notAfter": 1}}', b'{"op": {"used": "0", "notAfter": 1}}',
+                        b'{"op": {"used": 0, "probes": -1, "notAfter": 1}}', b'{"op": {"used": 0, "probes": "1", "notAfter": 1}}'):
             state = fresh_state()
             with open(os.path.join(state, panel_intent.COUNTER_FILE), "wb") as f:
                 f.write(content)
@@ -212,6 +242,18 @@ class CounterPersistence(unittest.TestCase):
         os.symlink("/etc/passwd", os.path.join(state, panel_intent.COUNTER_FILE))
         self.assertEqual(code(lambda: gate((i, panel_intent.sign(KEY, i)), state=state).authorize(FG)),
                          "panel_intent_counter_unreadable")
+
+    def test_a_count_written_before_probe_budgets_still_counts(self):
+        state = fresh_state()
+        i = intent(maxLaunches=2)
+        with open(os.path.join(state, panel_intent.COUNTER_FILE), "w") as f:
+            f.write('{"%s": {"used": 1, "notAfter": %d}}' % (i["operationId"], i["notAfter"]))
+        g = gate((i, panel_intent.sign(KEY, i)), state=state)
+        self.assertEqual(g.remaining(i), (1, panel_intent.PROBE_LAUNCHES))
+        g.authorize(FG, probe=True)
+        g.authorize(FG)
+        self.assertEqual(code(lambda: g.authorize(FG)), "panel_intent_exhausted")
+        self.assertIn('"probes": 1', counters(state))
 
     def test_expired_operations_are_pruned_and_the_count_is_bounded(self):
         state = fresh_state()

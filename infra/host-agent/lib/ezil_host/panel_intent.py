@@ -88,6 +88,12 @@ def verify(intent, mac, key, binding, now_ms):
 
 COUNTER_FILE = "panel-launches.json"
 MAX_COUNTERS = 256
+# The two probes the extension runs before each session (panel_launch.PROBES, exact argv only:
+# auth status and the settings read; no prompt, no model call) have their own budget per
+# operation, so they never spend the owner's `maxLaunches`. A host constant, not an intent
+# field: it buys no model access, and pi1's signed form stays unchanged. 32 covers 16 panel
+# opens of two probes each; the intent's window and `maxLaunches` (sessions) are unchanged.
+PROBE_LAUNCHES = 32
 
 
 class IntentGate:
@@ -96,8 +102,9 @@ class IntentGate:
     `source()` returns (intent, mac) as delivered by the authenticated control path, or None;
     `key()` returns this epoch's control key; `binding` is the trusted lease + host boot.
     A new operationId starts a new launch count; an operation never gets more launches by
-    being delivered again. The counts live in `state_dir` (host root volume, never the data
-    volume) and are written durably BEFORE a launch is allowed, so an agent restart on the
+    being delivered again. Sessions count against the intent's `maxLaunches`, probes against
+    PROBE_LAUNCHES, separately. The counts live in `state_dir` (host root volume, never the
+    data volume) and are written durably BEFORE a launch is allowed, so an agent restart on the
     same boot does not reset them; an unreadable or unwritable count refuses."""
 
     def __init__(self, source, key, binding, clock, state_dir):
@@ -124,9 +131,10 @@ class IntentGate:
             counts = json.loads(raw)
         except ValueError:
             raise Refused("panel_intent_counter_unreadable")
+        # "probes" is absent from counts written before probes had their own budget: 0.
         if not (isinstance(counts, dict) and all(
                 isinstance(k, str) and isinstance(v, dict) and _int(v.get("used")) and _int(v.get("notAfter"))
-                for k, v in counts.items())):
+                and _int(v.get("probes", 0)) for k, v in counts.items())):
             raise Refused("panel_intent_counter_unreadable")
         return counts
 
@@ -138,33 +146,53 @@ class IntentGate:
         finally:
             os.close(dfd)
 
-    def authorize(self, model):
+    def authorize(self, model, operation_id=None, probe=False):
         """Consume one launch of the current intent for `model` (one of the intent's two);
-        return the intent. Refused without a valid intent, for any other model, when its
-        launches are used up, or when the count cannot be read or durably written."""
+        return the intent. A probe consumes one of the operation's PROBE_LAUNCHES instead of a
+        session launch. With `operation_id`, the current intent must be that operation, checked
+        BEFORE anything is consumed. Refused without a valid intent, for any other operation or
+        model, when that budget is used up, or when the count cannot be read or durably written."""
         delivered = self._source()
         if delivered is None:
             raise Refused("panel_not_authorized")
         intent, mac = delivered
         now = self._clock()
         intent = verify(intent, mac, self._key(), self._binding, now)
+        op = intent["operationId"]
+        if operation_id is not None and op != operation_id:
+            raise Refused("panel_intent_other_operation")
         if not (isinstance(model, str) and model in intent["models"].values()):
             raise Refused("panel_intent_model")
-        op = intent["operationId"]
+        field, cap = ("probes", PROBE_LAUNCHES) if probe else ("used", intent["maxLaunches"])
         with self._lock:
             try:
                 counts = self._load()
-                used = counts.get(op, {}).get("used", 0)
-                if used >= intent["maxLaunches"]:
-                    raise Refused("panel_intent_exhausted")
+                entry = {"used": 0, "probes": 0, **counts.get(op, {})}
+                if entry[field] >= cap:
+                    raise Refused("panel_intent_probes_exhausted" if probe else "panel_intent_exhausted")
                 counts = {k: v for k, v in counts.items() if v["notAfter"] > now or k == op}
-                counts[op] = {"used": used + 1, "notAfter": intent["notAfter"]}
+                counts[op] = {"used": entry["used"], "probes": entry["probes"], field: entry[field] + 1,
+                              "notAfter": intent["notAfter"]}
                 if len(counts) > MAX_COUNTERS:
                     raise Refused("panel_intent_counter_full")
                 self._store(counts)
             except OSError:
                 raise Refused("panel_intent_counter_unwritable")
         return intent
+
+    def remaining(self, intent):
+        """(session launches, probe launches) left for a verified `intent`; (0, 0) when the
+        count cannot be read. Either at 0 means no panel can open under it any more (each open
+        runs probes, then a session): panel_service then serves no socket, so the extension
+        runs the user's own CLI instead of refusing every launch."""
+        with self._lock:
+            try:
+                counts = self._load()
+            except (Refused, OSError):
+                return 0, 0
+        entry = counts.get(intent["operationId"], {})
+        return (max(0, intent["maxLaunches"] - entry.get("used", 0)),
+                max(0, PROBE_LAUNCHES - entry.get("probes", 0)))
 
     def current(self):
         """The current verified intent without consuming a launch, or None. Never authorization

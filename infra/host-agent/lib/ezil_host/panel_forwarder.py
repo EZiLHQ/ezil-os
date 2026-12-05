@@ -12,11 +12,14 @@ inside the runtime netns) and:
   * refuses before any upstream call: a body over 4 MiB (413, checked from Content-Length
     before reading; a request Transfer-Encoding is 400), JSON that does not parse (400), an
     anthropic-version other than 2023-06-01 (400), a model that is not exactly one of the
-    session's two (403), a max_tokens that is missing, not an int, or over the session cap
-    (400), a session whose owner intent is no longer valid (403 panel_not_authorized, asked
-    of `authorized()` on every request), a missing grant or one expiring within 5 s (503
+    session's two (model_not_allowed), a max_tokens that is missing, not an int, or over the
+    session cap (400), a session whose owner intent is no longer valid (panel_not_authorized,
+    asked of `authorized()` on every request), a missing grant or one expiring within 5 s (503
     panel_grant_unavailable), and a second concurrent request of the same call class (429
-    panel_busy);
+    panel_busy). model_not_allowed and panel_not_authorized are answered as a non-retryable
+    400 invalid_request_error with a fixed EZiL line (INLINE_REFUSALS), never 401/403: on any
+    401/403 the CLI reports authentication_failed and the official panel offers Anthropic
+    sign-in, the wrong remedy for an ended EZiL session or a model EZiL does not offer;
   * forwards the body bytes exactly as received, never rewritten, with a FRESH header set:
     content-type, anthropic-version, anthropic-beta filtered to the Worker's allow-list
     (dropped when empty), `Authorization: Bearer <grant>` and a generated
@@ -98,6 +101,14 @@ OS_PROXY_REFUSALS = {
                           "browser; it reconnects within a minute, then send your message again.",
     "os_proxy_unauthorized": "EZiL: this computer is not authorized to use EZiL AI. Restart the computer from EZiL OS.",
     "os_model_not_included": "EZiL: this model is not included in your EZiL plan.",
+}
+# The forwarder's own refusals that the panel must show in the conversation (status 400, same
+# form as the OS proxy's above). The record keeps the code as its outcome.
+INLINE_REFUSALS = {
+    "panel_not_authorized": "EZiL: your Claude Code with EZiL session has ended. In EZiL OS, open Code and choose "
+                            "Open Claude Code with EZiL to renew it, then send your message again.",
+    "model_not_allowed": "EZiL: this model is not offered in Claude Code with EZiL. Switch back to the default "
+                         "model and send your message again.",
 }
 
 
@@ -197,6 +208,20 @@ class Forwarder:
         except Exception:
             return False
 
+    def in_flight(self):
+        """True while an admitted upstream request holds a call-class slot (its stream is live)."""
+        return any(slot.locked() for slot in self.slots.values())
+
+    def rebind(self, operation_id):
+        """A deliberately renewed owner intent for the same computer, boot and models
+        (panel_service): later requests are authorized and metered under `operation_id`. The
+        session dict is updated in place because `authorized()` (panel_intent.
+        forwarder_authorization) reads the same dict on every request. A stream in flight is
+        not touched."""
+        if not (isinstance(operation_id, str) and operation_id):
+            raise ValueError("panel_forwarder: bad operation")
+        self.session["operationId"] = operation_id
+
     def serve_forever(self, sock):
         """Serve on the caller's listening socket: AF_UNIX, or TCP bound to 127.0.0.1."""
         if sock.family == socket.AF_INET:
@@ -287,7 +312,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         fw.record(self.rec)
 
     def _refuse(self, err):
-        body = json.dumps({"type": "error", "error": {"type": err.code}}).encode()
+        if err.code in INLINE_REFUSALS:
+            body = json.dumps({"type": "error", "error": {"type": "invalid_request_error",
+                                                          "message": INLINE_REFUSALS[err.code]}}).encode()
+        else:
+            body = json.dumps({"type": "error", "error": {"type": err.code}}).encode()
         try:
             self.send_response(err.status)
             self.send_header("content-type", "application/json")
@@ -295,6 +324,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.send_header(REQUEST_HEADER, self.rec["requestId"])
             if err.status == 429:
                 self.send_header("retry-after", "1")
+            if err.code in INLINE_REFUSALS:
+                self.send_header("x-should-retry", "false")
             self.send_header("connection", "close")
             self.end_headers()
             if self.command != "HEAD":
@@ -337,7 +368,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             raise _Refused(400, "invalid_json")
         model = doc.get("model")
         if not isinstance(model, str) or model not in fw.call_class:
-            raise _Refused(403, "model_not_allowed")
+            raise _Refused(400, "model_not_allowed")
         self.rec.update(model=model, callClass=fw.call_class[model])
         mt = doc.get("max_tokens")
         if type(mt) is not int or mt < 1 or mt > fw.max_tokens:
@@ -352,7 +383,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         try:
             body, path = self._gate()
             if not fw.is_authorized():
-                raise _Refused(403, "panel_not_authorized")
+                raise _Refused(400, "panel_not_authorized")
             token = fw.grant()
             if token is None:
                 raise _Refused(503, "panel_grant_unavailable")

@@ -22,8 +22,14 @@ Then, per OPEN, before anything runs:
      tools all pass it. Every launch also consumes one launch of a valid owner intent
      (panel_intent: MAC'd by the control plane under this epoch's control key, for one
      owner-attested operation) through the injected `intent_gate`, and that intent must be
-     for this session's computer, generation and boot and cover its models. No valid
-     intent is ERROR not_authorized, and nothing is launched.
+     this server's operation, for this session's computer, generation and boot, and cover
+     its models. A recorded probe (panel_launch.is_probe: exact argv, no prompt) consumes
+     one of the operation's separate probe launches, never a session launch. No valid
+     intent, or a used-up budget, is ERROR not_authorized, and nothing is launched.
+
+stop_accepting() closes the listener and unlinks the socket (it leaves the guest) while the
+running sessions go on; start() serves the socket again; close() does both and ends every
+session. rebind() moves later launches to a renewed operation (panel_service).
 
 Framing: `[u8 type][u32be length][payload]`, payload at most MAX_FRAME bytes.
   guest -> host: OPEN (JSON {"argv": [...]} or {"argv": [...], "cwd": "<the extension's
@@ -270,6 +276,9 @@ class PanelServer:
 
     # ── lifecycle ──────────────────────────────────────────────────────────────
     def start(self):
+        """Serve the socket (again, after stop_accepting)."""
+        if self._listener is not None:
+            return self
         d = os.path.dirname(self.path)
         os.makedirs(d, mode=0o711, exist_ok=True)
         try:
@@ -283,30 +292,49 @@ class PanelServer:
         s.bind(self.path)
         os.chmod(self.path, 0o666)
         s.listen(8)
+        self._stopping = False
         self._listener = s
-        self._thread = threading.Thread(target=self._accept_loop, name="panel-accept", daemon=True)
+        self._thread = threading.Thread(target=self._accept_loop, args=(s,), name="panel-accept", daemon=True)
         self._thread.start()
         return self
 
-    def close(self):
+    def stop_accepting(self):
+        """No new peer: close the listener and unlink the socket, so it leaves the guest. The
+        running sessions are not touched."""
         self._stopping = True
-        if self._listener is not None:
+        listener, self._listener = self._listener, None
+        if listener is not None:
             try:
-                self._listener.shutdown(socket.SHUT_RDWR)
+                listener.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            self._listener.close()
-        with self._lock:
-            active = list(self._active)
-        for session in active:
-            session.abort()
+            listener.close()
         try:
             if stat.S_ISSOCK(os.lstat(self.path).st_mode):
                 os.unlink(self.path)
         except FileNotFoundError:
             pass
-        if self._thread is not None:
-            self._thread.join(5)
+        thread, self._thread = self._thread, None
+        if thread is not None:
+            thread.join(5)
+
+    @property
+    def accepting(self):
+        return self._listener is not None
+
+    def close(self):
+        self.stop_accepting()
+        with self._lock:
+            active = list(self._active)
+        for session in active:
+            session.abort()
+
+    def rebind(self, operation_id):
+        """Authorize later launches against a renewed operation (same computer, boot and
+        models: panel_service checks). Running sessions are not touched."""
+        if not (isinstance(operation_id, str) and operation_id):
+            raise Refused("panel_bad_server")
+        self.operation_id = operation_id
 
     def __enter__(self):
         return self.start()
@@ -331,10 +359,10 @@ class PanelServer:
             return "stale"
         return None
 
-    def _accept_loop(self):
+    def _accept_loop(self, listener):
         while not self._stopping:
             try:
-                sock, _ = self._listener.accept()
+                sock, _ = listener.accept()
             except OSError:
                 return
             conn = _Conn(sock)
@@ -358,13 +386,14 @@ class PanelServer:
         with self._lock:
             self._active.discard(session)
 
-    def authorize_launch(self):
-        """Consume one launch of the current owner intent for the model this launch runs; True
-        only if that intent is this server's operation, computer, generation and boot, with
-        exactly this session's models. False otherwise (nothing is launched)."""
+    def authorize_launch(self, probe=False):
+        """Consume one launch (a probe: one probe launch) of the current owner intent for the
+        model this launch runs; True only if that intent is this server's operation, computer,
+        generation and boot, with exactly this session's models. The gate checks the operation
+        before it consumes anything. False otherwise (nothing is launched)."""
         s = self.session
         try:
-            intent = self.intent_gate.authorize(s.model or s.models[0])
+            intent = self.intent_gate.authorize(s.model or s.models[0], operation_id=self.operation_id, probe=probe)
         except Exception:  # noqa: BLE001 - Refused or anything else: not authorized
             return False
         try:
@@ -444,7 +473,7 @@ class _Session:
         except Refused:
             self.fail("refused")
             return
-        if not server.authorize_launch():
+        if not server.authorize_launch(probe=panel_launch.is_probe(argv)):
             self.fail("not_authorized")
             return
         try:

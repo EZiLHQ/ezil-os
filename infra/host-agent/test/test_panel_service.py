@@ -46,6 +46,20 @@ FG, SMALL = "claude-sonnet-5-5", "claude-haiku-5-5"
 PROXY_TOKEN = "9a" * 32
 NEW_TOKEN = "4c" * 32
 AUTH = ["auth", "status", "--json"]
+SESSION_ARGV = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
+                "--permission-prompt-tool=stdio", "--setting-sources=user", "--permission-mode=default"]
+# A probe prints and exits; a session prints and then waits on stdin, like the CLI's stream-json session.
+PROBE_CHILD = "import sys; sys.stdout.write('launched'); sys.exit(4)"
+SESSION_CHILD = "import sys; sys.stdout.write('session'); sys.stdout.flush(); sys.stdin.read()"
+
+
+def wait_for(cond, timeout=10):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
 
 
 def free_port():
@@ -61,6 +75,9 @@ class Proxy:
 
     def __init__(self):
         self.calls = []
+        # Cleared: a request is held after its body is read (an admitted stream still in flight).
+        self.hold, self.arrived = threading.Event(), threading.Event()
+        self.hold.set()
         proxy = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -72,6 +89,8 @@ class Proxy:
             def do_POST(self):
                 data = self.rfile.read(int(self.headers.get("content-length", "0")))
                 proxy.calls.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": data})
+                proxy.arrived.set()
+                proxy.hold.wait(10)
                 nonce = json.loads(data)["messages"][0]["content"].encode()
                 payload = b"event: content_block_delta\ndata: {\"text\":\"" + nonce + b"\"}\n\n"
                 self.send_response(200)
@@ -139,10 +158,24 @@ class Base(unittest.TestCase):
 
     def launcher(self, argv, env, session, cwd):
         self.launches.append((argv, env, session, cwd))
-        p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdout.write('launched'); sys.exit(4)"],
+        child = PROBE_CHILD if panel_launch.is_probe(argv[1:]) else SESSION_CHILD
+        p = subprocess.Popen([sys.executable, "-c", child],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={"PATH": "/usr/bin:/bin"})
         self.children.append(p)
         return p
+
+    def open_session(self):
+        """A running panel session: OPEN with the session argv, the connection left open."""
+        before = len(self.children)
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(10)
+        s.connect(self.socket_path())
+        self.addCleanup(s.close)
+        payload = json.dumps({"argv": SESSION_ARGV, "cwd": "/workspace"}).encode()
+        s.sendall(struct.pack(">BI", pc.OPEN, len(payload)) + payload)
+        self.assertTrue(wait_for(lambda: len(self.children) == before + 1))
+        self.assertEqual(s.recv(5, socket.MSG_PEEK)[:1], bytes([pc.STDOUT]))      # it runs (not ERROR)
+        return s, self.children[-1]
 
     def intent(self, op=OP1, **kw):
         it = {"v": 1, "operationId": op, "ownerUserId": OWNER, **BINDING, "models": {"foreground": FG, "small": SMALL},
@@ -223,7 +256,7 @@ class OnOff(Base):
     def test_other_models_never_reach_the_proxy(self):
         self.deliver(self.intent())
         self.svc.tick()
-        self.assertEqual(self.message(model="claude-opus-5-5")[0], 403)
+        self.assertEqual(self.message(model="claude-opus-5-5")[0], 400)     # inline, never 401/403
         self.assertEqual(self.proxy.calls, [])
 
     def test_off_until_a_route_was_seen_with_a_running_desktop_and_a_verified_cli(self):
@@ -267,25 +300,182 @@ class OnOff(Base):
         self.now += 60_000
         self.assertFalse(self.svc.tick())
         self.assertFalse(os.path.exists(self.socket_path()))
-        self.assertEqual(self.logs[-1], "off (off)")
+        self.assertEqual(self.logs[-1], "off (drained)")      # no session was running
+        self.assertIsNone(self.svc.active)
 
-    def test_a_newer_operation_restarts_and_the_old_forwarder_refuses_meanwhile(self):
+    def test_a_newer_operation_renews_in_place_and_the_old_binding_refuses_inline_meanwhile(self):
+        self.deliver(self.intent())
+        self.svc.tick()
+        first, forwarder = self.svc.active["server"], self.svc.active["forwarder"]
+        self.now += 1000
+        self.deliver(self.intent(op=OP2))
+        self.assertEqual(self.message()[0], 400)      # bound to OP1 until the next tick; inline, never 403
+        self.assertEqual(self.proxy.calls, [])
+        self.assertTrue(self.svc.tick())
+        self.assertIs(self.svc.active["server"], first)
+        self.assertIs(self.svc.active["forwarder"], forwarder)
+        self.assertEqual(first.operation_id, OP2)
+        self.assertEqual(self.message()[0], 200)
+
+    def test_other_models_restart_both(self):
         self.deliver(self.intent())
         self.svc.tick()
         first = self.svc.active["server"]
         self.now += 1000
-        self.deliver(self.intent(op=OP2))
-        self.assertEqual(self.message()[0], 403)      # bound to OP1, the current intent is OP2
-        self.assertEqual(self.proxy.calls, [])
+        self.deliver(self.intent(op=OP2, models={"foreground": FG, "small": "claude-haiku-5-6"}))
         self.assertTrue(self.svc.tick())
         self.assertIsNot(self.svc.active["server"], first)
         self.assertEqual(self.svc.active["server"].operation_id, OP2)
-        self.assertEqual(self.message()[0], 200)
+        self.assertIn("off (changed)", self.logs)
+        self.assertEqual(self.message(model="claude-haiku-5-6")[0], 200)
 
     def test_an_intent_signed_with_another_key_never_turns_it_on(self):
         self.deliver(self.intent(), key=OTHER_KEY)
         self.assertFalse(self.svc.tick())
         self.assertFalse(os.path.exists(self.socket_path()))
+
+
+class BoundedConsent(Base):
+    """QA finding 3: separate probe budget, no trap on a used-up intent, drain instead of kill,
+    deliberate in-place renewal."""
+
+    def ok_record(self, nonce_op):
+        self.assertTrue(wait_for(lambda: any(r["outcome"] == "ok" and r["operationId"] == nonce_op for r in self.records)))
+
+    def test_probes_never_spend_the_session_launch_and_a_used_up_intent_serves_no_socket(self):
+        self.deliver(self.intent(maxLaunches=1))
+        self.assertTrue(self.svc.tick())
+        for argv in (AUTH, list(panel_launch.SETTINGS_PROBE), AUTH):
+            self.assertEqual(self.probe(argv)[-1], (pc.EXIT, struct.pack(">i", 4)))
+        self.assertTrue(self.svc.tick())                       # three probes later the session launch is intact
+        s, child = self.open_session()
+        self.assertFalse(self.svc.tick())                      # used up: no socket, no trap
+        self.assertFalse(os.path.lexists(self.socket_path()))
+        self.assertTrue(any(line.startswith("draining operation=") for line in self.logs))
+        self.assertEqual(self.message(nonce="nonce-turn")[0], 200)   # the running session's turns go on
+        self.assertIsNone(child.poll())
+        s.close()                                              # the panel closes: its CLI ends
+        self.assertTrue(wait_for(lambda: self.svc.active["server"].active == 0))
+        self.assertFalse(self.svc.tick())
+        self.assertIsNone(self.svc.active)
+        self.assertEqual(self.logs[-1], "off (drained)")
+
+    def test_a_used_up_intent_keeps_running_turns_for_its_whole_window(self):
+        # Used up limits launches, not turns: no renewal-window clock runs while the intent authorizes.
+        self.deliver(self.intent(maxLaunches=1, notAfter=self.now + 3_000_000))
+        self.svc.tick()
+        s, child = self.open_session()
+        self.assertFalse(self.svc.tick())
+        self.now += panel_service.RENEW_WINDOW_MS + panel_service.IN_FLIGHT_MAX_MS + 60_000
+        self.assertFalse(self.svc.tick())
+        self.assertIsNone(child.poll())
+        self.assertEqual(self.message(nonce="nonce-late")[0], 200)
+        self.assertIsNone(self.svc.active["endedAt"])
+
+    def test_expiry_keeps_the_admitted_stream_refuses_new_turns_inline_and_ends_after_the_window(self):
+        self.deliver(self.intent(notAfter=self.now + 60_000))
+        self.assertTrue(self.svc.tick())
+        s, child = self.open_session()
+        self.proxy.hold.clear()
+        got = {}
+        t = threading.Thread(target=lambda: got.update(r=self.message(nonce="nonce-inflight")), daemon=True)
+        t.start()
+        self.assertTrue(self.proxy.arrived.wait(5))
+        self.assertTrue(self.svc.active["forwarder"].in_flight())
+        self.now += 60_000                                     # the intent ends mid-stream
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(os.path.lexists(self.socket_path()))
+        self.assertEqual(self.svc.active["server"].active, 1)  # the session is not killed
+        self.proxy.hold.set()
+        t.join(10)
+        self.assertEqual(got["r"][0], 200)
+        self.assertIn(b"nonce-inflight", got["r"][1])          # the admitted response arrives whole
+        status, out = self.message(nonce="nonce-after")
+        self.assertEqual(status, 400)                          # no new turn, shown in the conversation
+        self.assertIn("Open Claude Code with EZiL", json.loads(out)["error"]["message"])
+        self.assertEqual(len(self.proxy.calls), 1)
+        self.now += panel_service.RENEW_WINDOW_MS - 1
+        self.assertFalse(self.svc.tick())
+        self.assertIsNone(child.poll())                        # still waiting for a deliberate renewal
+        self.now += 1
+        self.assertFalse(self.svc.tick())
+        self.assertIsNone(self.svc.active)
+        self.assertTrue(wait_for(lambda: child.poll() is not None))
+        self.assertEqual(self.logs[-1], "off (not renewed)")
+
+    def test_a_stream_still_in_flight_at_the_window_end_gets_the_bounded_extra(self):
+        self.deliver(self.intent(notAfter=self.now + 60_000))
+        self.svc.tick()
+        self.open_session()
+        self.proxy.hold.clear()
+        threading.Thread(target=lambda: self.message(nonce="slow"), daemon=True).start()
+        self.assertTrue(self.proxy.arrived.wait(5))
+        self.now += 60_000
+        self.svc.tick()
+        self.now += panel_service.RENEW_WINDOW_MS
+        self.svc.tick()
+        self.assertIsNotNone(self.svc.active)                  # in flight: not cut at the window end
+        self.now += panel_service.IN_FLIGHT_MAX_MS
+        self.svc.tick()
+        self.assertIsNone(self.svc.active)                     # ...but bounded
+        self.proxy.hold.set()
+
+    def test_renewal_rebinds_in_place_the_session_continues_and_the_budget_is_fresh(self):
+        self.deliver(self.intent(maxLaunches=1))
+        self.svc.tick()
+        server, forwarder = self.svc.active["server"], self.svc.active["forwarder"]
+        s, child = self.open_session()
+        self.assertFalse(self.svc.tick())                      # used up: draining
+        self.now += 1000
+        self.deliver(self.intent(op=OP2, maxLaunches=1))       # the owner chose Open Claude Code with EZiL again
+        self.assertTrue(self.svc.tick())
+        self.assertIs(self.svc.active["server"], server)
+        self.assertIs(self.svc.active["forwarder"], forwarder)
+        self.assertEqual(server.operation_id, OP2)
+        self.assertTrue(os.path.exists(self.socket_path()))   # serving again
+        self.assertIsNone(child.poll())                        # the running CLI was never restarted
+        self.assertEqual(self.message(nonce="nonce-renewed")[0], 200)
+        self.ok_record(OP2)
+        self.assertEqual(self.probe()[-1], (pc.EXIT, struct.pack(">i", 4)))   # the new operation's budgets
+        self.assertTrue(any(line.startswith(f"renewed operation={OP2}") for line in self.logs))
+
+    def test_renewal_inside_the_window_after_expiry_resumes_the_same_session(self):
+        self.deliver(self.intent(notAfter=self.now + 60_000))
+        self.svc.tick()
+        s, child = self.open_session()
+        self.now += 60_000
+        self.assertFalse(self.svc.tick())
+        self.assertEqual(self.message()[0], 400)
+        self.now += 120_000
+        self.deliver(self.intent(op=OP2))
+        self.assertTrue(self.svc.tick())
+        self.assertIsNone(child.poll())
+        self.assertEqual(self.message(nonce="nonce-back")[0], 200)
+        self.ok_record(OP2)
+
+    def test_nothing_renews_by_itself(self):
+        self.deliver(self.intent(notAfter=self.now + 60_000))
+        self.svc.tick()
+        self.open_session()
+        self.now += 60_000
+        for _ in range(3):
+            self.assertFalse(self.svc.tick())
+            self.assertEqual(self.message()[0], 400)
+        with self.assertRaises(Refused) as e:                  # the same operation cannot be re-signed longer
+            self.deliver(self.intent())
+        self.assertEqual(e.exception.code, "panel_intent_replayed")
+        self.assertFalse(self.svc.tick())
+
+    def test_a_stopped_desktop_ends_a_draining_panel_at_once(self):
+        self.deliver(self.intent(maxLaunches=1))
+        self.svc.tick()
+        s, child = self.open_session()
+        self.assertFalse(self.svc.tick())
+        self.desktop_on = False
+        self.assertFalse(self.svc.tick())
+        self.assertIsNone(self.svc.active)
+        self.assertTrue(wait_for(lambda: child.poll() is not None))
+        self.assertEqual(self.logs[-1], "off (desktop_stopped)")
 
 
 def leave_stale_socket(path):

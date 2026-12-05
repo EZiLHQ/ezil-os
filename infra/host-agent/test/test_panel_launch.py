@@ -56,6 +56,14 @@ def session(**kw):
 
 
 class Shapes(unittest.TestCase):
+    def test_only_the_exact_recorded_probes_count_as_probes(self):
+        trust = panel_launch.TRUST_FLAG
+        for argv in (AUTH, SETTINGS, [trust, *AUTH], [trust, *SETTINGS], tuple(AUTH)):
+            self.assertTrue(panel_launch.is_probe(argv), argv)
+        for argv in (SESSION, SESSION + [trust], AUTH + ["--extra"], AUTH[::-1], [*AUTH, trust], AUTH[:2],
+                     ["auth", "status", "--json=1"], [], None, "auth status --json", [AUTH]):
+            self.assertFalse(panel_launch.is_probe(argv), argv)
+
     def test_each_recorded_probe_is_accepted_as_is_with_the_host_program(self):
         s = session()
         for shape in (SETTINGS, AUTH):

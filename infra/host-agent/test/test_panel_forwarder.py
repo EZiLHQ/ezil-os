@@ -319,11 +319,22 @@ class Refusals(Base):
                             and r["upstreamRequestId"] is None for r in recs))
         self.assertEqual(self.gw.calls, [])
 
-    def test_403_unlisted_model(self):
-        self.refused(403, "model_not_allowed", data=body("claude-opus-4-1"))
-        self.refused(403, "model_not_allowed", data=body(["claude-opus-5-5"]))
-        self.refused(403, "model_not_allowed", data=body("claude-opus-5-5 "))
-        self.assertEqual(self.wait_records(3)[0]["outcome"], "model_not_allowed")
+    def inline(self, code, **kw):
+        """A refusal the panel shows in the conversation: 400 invalid_request_error, never retried."""
+        got, headers, out = self.call(**kw)
+        self.assertEqual(got, 400)
+        self.assertEqual(headers.get("x-should-retry"), "false")
+        self.assertEqual(json.loads(out), {"type": "error", "error": {"type": "invalid_request_error",
+                                                                     "message": pf.INLINE_REFUSALS[code]}})
+        self.assertTrue(pf.INLINE_REFUSALS[code].startswith("EZiL: "))
+        self.assertEqual(self.upstream_messages(), [])
+
+    def test_unlisted_model_is_inline_400_never_401_or_403(self):
+        self.inline("model_not_allowed", data=body("claude-opus-4-1"))
+        self.inline("model_not_allowed", data=body(["claude-opus-5-5"]))
+        self.inline("model_not_allowed", data=body("claude-opus-5-5 "))
+        recs = self.wait_records(3)
+        self.assertEqual([(r["status"], r["outcome"]) for r in recs], [(400, "model_not_allowed")] * 3)
 
     def test_400_max_tokens_over_cap(self):
         self.refused(400, "max_tokens_over_cap", data=body(max_tokens=128001))
@@ -498,21 +509,38 @@ class Leak(Base):
 
 
 class Authorization(Base):
-    def test_no_valid_owner_intent_is_403_with_zero_upstream_calls(self):
+    def test_no_valid_owner_intent_is_an_inline_400_with_zero_upstream_calls(self):
+        # Never 401/403: the official panel would offer Anthropic sign-in for an ended EZiL session.
         self.authorized = False
-        got, _, out = self.call()
-        self.assertEqual((got, json.loads(out)["error"]["type"]), (403, "panel_not_authorized"))
+        got, headers, out = self.call()
+        self.assertEqual((got, headers.get("x-should-retry")), (400, "false"))
+        self.assertEqual(json.loads(out)["error"], {"type": "invalid_request_error",
+                                                    "message": pf.INLINE_REFUSALS["panel_not_authorized"]})
+        self.assertIn("Open Claude Code with EZiL", json.loads(out)["error"]["message"])
 
         def boom():
             raise RuntimeError("intent store unreadable")
         self.fw.authorized = boom
-        self.assertEqual(self.call()[0], 403)
+        self.assertEqual(self.call()[0], 400)
         self.fw.authorized = lambda: "yes"     # only exactly True authorizes
-        self.assertEqual(self.call()[0], 403)
+        self.assertEqual(self.call()[0], 400)
         self.assertEqual(self.upstream_messages(), [])
         recs = self.wait_records(3)
-        self.assertEqual([r["outcome"] for r in recs], ["panel_not_authorized"] * 3)
+        self.assertEqual([(r["status"], r["outcome"]) for r in recs], [(400, "panel_not_authorized")] * 3)
         self.assertTrue(all(r["operationId"] == SESSION["operationId"] for r in recs))
+
+    def test_rebind_moves_later_requests_to_the_renewed_operation(self):
+        renewed = "66666666-7777-4888-9999-aaaaaaaaaaaa"
+        # In place by design (the authorization closure shares the dict): restore the module's.
+        self.addCleanup(SESSION.__setitem__, "operationId", SESSION["operationId"])
+        self.assertFalse(self.fw.in_flight())
+        self.fw.rebind(renewed)
+        self.assertIs(self.fw.session, SESSION)
+        self.assertEqual(self.call()[0], 200)
+        self.assertEqual(self.wait_records(1)[0]["operationId"], renewed)
+        for bad in ("", None, 7):
+            with self.assertRaises(ValueError):
+                self.fw.rebind(bad)
 
 
 class Concurrency(Base):

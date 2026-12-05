@@ -87,8 +87,10 @@ class AllowGate:
     def __init__(self, sess):
         self.intent = {"operationId": OP, "computerId": sess.computerId, "generation": sess.generation,
                        "bootId": sess.bootId, "models": {"foreground": sess.models[0], "small": sess.models[-1]}}
+        self.calls = []
 
-    def authorize(self, model):
+    def authorize(self, model, operation_id=None, probe=False):
+        self.calls.append((operation_id, probe))
         return dict(self.intent)
 
 
@@ -524,6 +526,42 @@ class PeerGone(unittest.TestCase):
             self.assertEqual(f.read(), "keep")
 
 
+class Accepting(unittest.TestCase):
+    """stop_accepting(): the socket leaves the guest, a running session goes on; start() serves again."""
+
+    def test_stop_accepting_keeps_a_running_session_and_start_serves_again(self):
+        h = Harness(self)
+        s = h.connect()
+        send(s, pc.OPEN, open_frame(SESSION_ARGV))
+        self.assertTrue(wait_for(lambda: len(h.children) == 1 and h.server.active == 1))
+        h.server.stop_accepting()
+        self.assertFalse(h.server.accepting)
+        self.assertFalse(os.path.lexists(h.path))
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as late, self.assertRaises(OSError):
+            late.connect(h.path)
+        send(s, pc.STDIN, b"still here")
+        send(s, pc.STDIN_EOF)
+        fs = frames(s)
+        s.close()
+        self.assertEqual((stream(fs, pc.STDOUT), exit_of(fs)), (b"STILL HERE", 3))
+        self.assertIs(h.server.start(), h.server)
+        self.assertTrue(h.server.accepting)
+        with h.connect() as again:
+            send(again, pc.OPEN, open_frame(AUTH))
+            send(again, pc.STDIN_EOF)
+            self.assertEqual(exit_of(frames(again)), 3)
+
+    def test_close_ends_the_running_sessions(self):
+        h = Harness(self, mode="hang")
+        s = h.connect()
+        send(s, pc.OPEN, open_frame(SESSION_ARGV))
+        self.assertTrue(wait_for(lambda: len(h.children) == 1 and h.server.active == 1))
+        h.server.close()
+        self.assertTrue(wait_for(lambda: h.children[0].poll() is not None))
+        self.assertFalse(os.path.lexists(h.path))
+        s.close()
+
+
 class Intent(unittest.TestCase):
     """A container-local peer is not enough: every launch needs a valid owner intent for this
     server's operation, computer, generation and boot with exactly its models (real gate, real MACs)."""
@@ -549,11 +587,15 @@ class Intent(unittest.TestCase):
         i.update(over)
         self.delivered.append((i, panel_intent.sign(self.KEY, i)))
 
-    def launch(self, h):
+    def launch(self, h, argv=AUTH):
         with h.connect() as s:
-            send(s, pc.OPEN, open_frame(AUTH))
+            send(s, pc.OPEN, open_frame(argv))
             send(s, pc.STDIN_EOF)
             return frames(s)
+
+    def counts(self):
+        with open(os.path.join(self.state, panel_intent.COUNTER_FILE)) as f:
+            return json.load(f)[OP]
 
     def test_container_peer_without_any_intent_is_not_authorized_and_nothing_runs(self):
         h = Harness(self, sess=self.sess, gate=self.gate)
@@ -564,9 +606,43 @@ class Intent(unittest.TestCase):
         self.deliver()
         h = Harness(self, sess=self.sess, gate=self.gate)
         for _ in range(3):
-            self.assertEqual(exit_of(self.launch(h)), 3)
-        self.assertEqual(self.launch(h), [(pc.ERROR, b"not_authorized")])
+            self.assertEqual(exit_of(self.launch(h, SESSION_ARGV)), 3)
+        self.assertEqual(self.launch(h, SESSION_ARGV), [(pc.ERROR, b"not_authorized")])
         self.assertEqual(len(h.calls), 3)
+
+    def test_probes_have_their_own_bounded_budget_and_never_spend_session_launches(self):
+        self.deliver(maxLaunches=1)
+        h = Harness(self, sess=self.sess, gate=self.gate)
+        probes = (AUTH, ["--ignore-persisted-trust", *AUTH], list(panel_launch.SETTINGS_PROBE))
+        for n in range(panel_intent.PROBE_LAUNCHES):
+            self.assertEqual(exit_of(self.launch(h, probes[n % 3])), 3)
+        self.assertEqual(self.counts(), {"used": 0, "probes": panel_intent.PROBE_LAUNCHES, "notAfter": NOW_MS + 600_000})
+        self.assertEqual(self.launch(h, AUTH), [(pc.ERROR, b"not_authorized")])      # probes used up
+        self.assertEqual(exit_of(self.launch(h, SESSION_ARGV)), 3)                     # the session launch is intact
+        self.assertEqual(self.launch(h, SESSION_ARGV), [(pc.ERROR, b"not_authorized")])
+        self.assertEqual(self.counts()["used"], 1)
+        self.assertEqual(len(h.calls), panel_intent.PROBE_LAUNCHES + 1)
+
+    def test_a_probe_still_needs_this_servers_current_intent(self):
+        h = Harness(self, sess=self.sess, gate=self.gate)
+        self.assertEqual(self.launch(h, AUTH), [(pc.ERROR, b"not_authorized")])       # none delivered
+        self.deliver(operationId="44444444-2222-4333-8444-555555555555")
+        self.assertEqual(self.launch(h, AUTH), [(pc.ERROR, b"not_authorized")])       # another operation
+        self.deliver(notBefore=NOW_MS - 700_000, notAfter=NOW_MS - 100_000)
+        self.assertEqual(self.launch(h, AUTH), [(pc.ERROR, b"not_authorized")])       # expired
+        self.assertEqual(h.calls, [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, panel_intent.COUNTER_FILE)))   # nothing consumed
+
+    def test_the_gate_is_told_which_launches_are_probes(self):
+        gate = AllowGate(session())
+        h = Harness(self, gate=gate)
+        exit_of(self.launch(h, AUTH))
+        exit_of(self.launch(h, SESSION_ARGV))
+        exit_of(self.launch(h, AUTH + ["--extra"]))                                    # not a probe: refused before the gate
+        self.assertEqual(gate.calls, [(OP, True), (OP, False)])
+        h.server.rebind("44444444-2222-4333-8444-555555555555")
+        exit_of(self.launch(h, AUTH))
+        self.assertEqual(gate.calls[-1], ("44444444-2222-4333-8444-555555555555", True))
 
     def test_forged_other_operation_other_computer_or_other_models_never_launch(self):
         h = Harness(self, sess=self.sess, gate=self.gate)
