@@ -337,6 +337,19 @@ export function createMcpBrowserSession (surface, {
         }
     }
 
+    /**
+     * A recorded result is replayed only while the session it names is still live for the same binding: page data from
+     * an expired, closed, window-closed or released session is never handed out again. A recorded Close stays
+     * idempotent, and a recorded failure carries no page data.
+     */
+    async function replay (operation, input, result) {
+        if (result.ok !== true || operation === 'close') return result;
+        await sweep();
+        const session = sessions.get(result.sessionId);
+        return session && session.binding === input.binding
+            ? result : browserOpenFailure(input.requestId, 'browser_session_stale', 'authorization');
+    }
+
     async function browserSession (operation, value, signal) {
         const input = browserSessionInput(operation, value);
         const runId = typeof value?.requestId === 'string' && UUID.test(value.requestId) ? value.requestId : null;
@@ -346,7 +359,8 @@ export function createMcpBrowserSession (surface, {
         const previous = runs.get(runId);
         if (previous) {
             if (previous.fingerprint !== fingerprint) return browserOpenFailure(runId, 'request_conflict', 'request');
-            return previous.result ?? browserOpenFailure(runId, 'request_pending', 'request', true);
+            if (!previous.result) return browserOpenFailure(runId, 'request_pending', 'request', true);
+            return replay(operation, input, previous.result);
         }
         if (runs.size >= MAX_RECORDS) {
             // Close is never refused for want of a request record: the owner can always end its session.

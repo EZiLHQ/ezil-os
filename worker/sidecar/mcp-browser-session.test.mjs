@@ -66,6 +66,86 @@ test('never launches to the desktop\'s native OpenCode relay port, and a list na
     assert.equal(connected, 0);
 });
 
+/** A stand-in Chrome for the request-record guard, which reads no page content: launch and navigate reach a fake page. */
+function fakeSurface () {
+    const contexts = [];
+    const browser = {
+        on () {}, off () {}, contexts: () => contexts,
+        async newContext () {
+            let url = 'about:blank';
+            let closed = false;
+            const page = {
+                isClosed: () => closed, once () {}, url: () => url, title: async () => 'Fixture',
+                async goto (href) { url = href; return { status: () => 200 }; },
+            };
+            const context = {
+                on () {}, off () {}, newPage: async () => page,
+                newCDPSession: async () => ({
+                    on () {}, detach: async () => undefined,
+                    send: async method => (method === 'Page.getFrameTree' ? { frameTree: { frame: { id: 'main' } } } : {}),
+                }),
+                async close () { closed = true; contexts.splice(contexts.indexOf(context), 1); },
+            };
+            contexts.push(context);
+            return context;
+        },
+    };
+    return { surface: { connect: async () => browser }, browser };
+}
+
+test('a recorded result is replayed only while its session is live for the same binding; a recorded Close stays idempotent', async () => {
+    let clock = Date.now();
+    const { surface, browser } = fakeSurface();
+    // Records are kept 120 s; idle and lifetime here are shorter, so a replay lands after expiry with its record still held.
+    const session = createMcpBrowserSession(surface, {
+        allowedOrigins: 'http://127.0.0.1:47621', now: () => clock, idleMs: 60_000, lifetimeMs: 100_000,
+    });
+    const stale = result => [result.ok, result.error, result.stage, 'finalUrl' in result || 'title' in result];
+    const STALE = [false, 'browser_session_stale', 'authorization', false];
+    try {
+        const launchInput = { binding, requestId: randomUUID(), url: 'http://127.0.0.1:47621/a.html', timeoutMs: 1000 };
+        const launched = await session('launch', launchInput);
+        assert.equal(launched.ok, true, JSON.stringify(launched));
+        const navigateInput = { binding, requestId: randomUUID(), sessionId: launched.sessionId, url: 'http://127.0.0.1:47621/b.html', timeoutMs: 1000 };
+        const navigated = await session('navigate', navigateInput);
+        assert.equal(navigated.ok, true, JSON.stringify(navigated));
+        // Live, same binding: the record is replayed as is. Another binding reusing the request ID is a conflict.
+        assert.deepEqual(await session('launch', launchInput), launched);
+        assert.deepEqual(await session('navigate', navigateInput), navigated);
+        assert.equal((await session('navigate', { ...navigateInput, binding: 'b'.repeat(64) })).error, 'request_conflict');
+
+        // Idle expiry: neither record hands out the expired session's page data.
+        clock += 60_001;
+        assert.deepEqual(stale(await session('navigate', navigateInput)), STALE);
+        assert.deepEqual(stale(await session('launch', launchInput)), STALE);
+        assert.equal(session.active(), 0);
+        assert.equal(browser.contexts().length, 0);
+
+        // Lifetime expiry of a session kept busy (never idle).
+        const kept = await session('launch', { ...launchInput, requestId: randomUUID() });
+        const keptInput = { ...navigateInput, requestId: randomUUID(), sessionId: kept.sessionId };
+        assert.equal((await session('navigate', keptInput)).ok, true);
+        clock += 50_000;
+        assert.equal((await session('navigate', { ...keptInput, requestId: randomUUID() })).ok, true);
+        clock += 50_001;
+        assert.deepEqual(stale(await session('navigate', keptInput)), STALE);
+        assert.equal(session.active(), 0);
+
+        // A recorded Close is replayed unchanged, before and after its record's session would have expired.
+        const ended = await session('launch', { ...launchInput, requestId: randomUUID() });
+        const closeInput = { binding, requestId: randomUUID(), sessionId: ended.sessionId };
+        const closed = await session('close', closeInput);
+        assert.deepEqual(closed, { ok: true, runId: closeInput.requestId, sessionId: ended.sessionId, closed: true });
+        assert.deepEqual(await session('close', closeInput), closed);
+        clock += 60_001;
+        assert.deepEqual(await session('close', closeInput), closed);
+        assert.equal((await session('close', { ...closeInput, requestId: randomUUID() })).error, 'browser_session_stale');
+        assert.equal(browser.contexts().length, 0);
+    } finally {
+        await session.closeAll();
+    }
+});
+
 test('the sidecar gates every session operation on the Code capability, loopback and no Origin', async () => {
     const seen = [];
     const codeBrowserOpenToken = 'b'.repeat(43);
@@ -297,6 +377,42 @@ chromeTest('real Chromium: launch an isolated session, snapshot, click, refuse r
         assert.equal(refused.error, 'destination_denied', JSON.stringify(refused));
         assert.equal(browser.contexts().length, 1);
         assert.equal(elsewhere.hits, 0);
+    } finally {
+        await cleanup.run();
+    }
+});
+
+chromeTest('real Chromium: a recorded snapshot or click is never replayed from an expired session or to another binding', { timeout: 60_000 }, async () => {
+    const cleanup = teardown();
+    try {
+        const fixture = await listen((req, res) => {
+            res.writeHead(200, { 'content-type': 'text/html' });
+            res.end('<title>WS2 fixture A</title><button type="button" onclick="document.title=\'WS2 fixture A done\'">Mark done</button>');
+        }, cleanup);
+        const { browser, surface } = await openChrome(cleanup);
+        let clock = Date.now();
+        const session = createMcpBrowserSession(surface, { allowedOrigins: fixture.origin, now: () => clock, idleMs: 60_000 });
+        cleanup.add(() => session.closeAll());
+        const launched = await session('launch', { binding, requestId: randomUUID(), url: fixture.origin + '/a.html', timeoutMs: 10_000 });
+        assert.equal(launched.ok, true, JSON.stringify(launched));
+        const snapshotInput = { binding, requestId: randomUUID(), sessionId: launched.sessionId };
+        const snapshot = await session('snapshot', snapshotInput);
+        assert.deepEqual(snapshot.elements.map(({ kind, label }) => [kind, label]), [['button', 'Mark done']]);
+        const clickInput = { binding, requestId: randomUUID(), sessionId: launched.sessionId, ref: snapshot.elements[0].ref };
+        const clicked = await session('click', clickInput);
+        assert.equal(clicked.title, 'WS2 fixture A done', JSON.stringify(clicked));
+        assert.deepEqual(await session('snapshot', snapshotInput), snapshot);
+        assert.deepEqual(await session('click', clickInput), clicked);
+        assert.equal((await session('snapshot', { ...snapshotInput, binding: 'b'.repeat(64) })).error, 'request_conflict');
+
+        clock += 60_001;
+        for (const [operation, input] of [['snapshot', snapshotInput], ['click', clickInput]]) {
+            const replayed = await session(operation, input);
+            assert.deepEqual([replayed.ok, replayed.error, replayed.stage], [false, 'browser_session_stale', 'authorization'], operation);
+            assert.equal(replayed.elements ?? replayed.title ?? replayed.pageUrl, undefined, operation);
+        }
+        assert.equal(session.active(), 0);
+        assert.equal(browser.contexts().length, 1);
     } finally {
         await cleanup.run();
     }
