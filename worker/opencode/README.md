@@ -2,7 +2,9 @@
 
 The image installs the official `sst-dev.opencode` VSIX as a built-in Code
 extension. Its commands launch the separately pinned OpenCode CLI from
-`worker/Dockerfile`. The extension does not configure a model provider.
+`worker/Dockerfile`. The extension does not configure a model provider: it opens
+an integrated terminal with only `OPENCODE_CALLER=vscode` added and types
+`opencode`.
 
 - Upstream source: https://github.com/anomalyco/opencode/tree/v1.0.0/sdks/vscode
 - Official Open VSX distribution: https://open-vsx.org/extension/sst-dev/opencode/1.0.0
@@ -13,3 +15,101 @@ extension. Its commands launch the separately pinned OpenCode CLI from
 The VSIX is version 1.0.0; the CLI npm package is version 1.19.0. The built-in
 extension is outside the ephemeral user extension directory, so fresh and
 restored profiles see it without changing saved extension selections.
+
+## EZiL models in OpenCode
+
+Integrated terminals never carry `EZIL_AI_BASE_URL` or `EZIL_AI_PROXY_TOKEN`
+(the Machine settings in `worker/scripts/editor-state.sh` null them), so the CLI
+cannot authenticate to the computer's EZiL AI proxy itself. Two image parts
+connect it without giving the terminal a credential:
+
+- **`ezil-opencode-relay.mjs`** at `/usr/local/lib/ezil/opencode/`. The editor
+  launcher's `ezil_editor_prepare` restarts it on every prepare, so it inherits
+  that boot's proxy token, which it keeps in memory. It listens on
+  `127.0.0.1:47631` and forwards exactly `GET /v1/models`, `POST /v1/messages`
+  and `POST /v1/responses` to `$EZIL_AI_BASE_URL`. It adds
+  `Authorization: Bearer <proxy token>` and an `Idempotency-Key`, and drops the
+  client's own `Authorization` and `x-api-key`. Every other path, including
+  `/v1/chat/completions`, is a local 404. It serves only loopback callers that
+  name it as their Host and send no browser marker (`Origin`, `Referer`,
+  `Cookie`, `Sec-Fetch-Site`, `Sec-Fetch-Dest`).
+- **OpenCode's managed config scope** at `/etc/opencode`, which OpenCode 1.19.0
+  merges last on Linux (`packages/opencode/src/config/config.ts`, managed dir):
+  - `opencode.json` declares the `ezil` provider: name `EZiL`, the relay's
+    `baseURL`, a non-secret placeholder `apiKey` (both pinned SDKs refuse to
+    start without one, and it keeps a person's own `ANTHROPIC_API_KEY` or
+    `OPENAI_API_KEY` out of these requests), and `@ai-sdk/anthropic` as the
+    fallback package. Without that fallback a model would default to the
+    openai-compatible package, which uses `/chat/completions`.
+  - `opencode.jsonc` links to `/run/ezil/opencode/catalog.jsonc`, which the
+    relay writes after each verified catalog read.
+
+### The catalog
+
+The relay reads `/models` through the proxy when it starts. Until the first read
+succeeds it retries every 3 s for two minutes, then every 30 s. After a success
+it re-reads every 10 minutes, and soon after any catalog refusal
+(`os_model_not_included`, `model_not_found` and the like). A failed read keeps
+the last verified list. The relay writes no catalog while it has no proxy
+credential, and removes any it finds, so OpenCode shows no EZiL models rather
+than ones that cannot answer.
+
+The rules for which rows are listed are ported from the EZiL Models extension
+(`extensions/ezil-models/src/gateway.ts`). A row is listed when all of these
+hold:
+
+- the catalog uses the `ezil.gateway.models.v1` contract;
+- the row is enabled and `available` for this caller (or unavailable only
+  because of an active global pause);
+- its first protocol is `anthropic-messages` (package `@ai-sdk/anthropic`,
+  `POST /v1/messages`) or `openai-responses` (package `@ai-sdk/openai`, whose
+  1.19.0 `languageModel` is `POST /v1/responses`);
+- it says `streaming: true`, because the CLI always streams;
+- the owner's plan includes it (`x-ezil-os-included-models`).
+
+The Gateway's `default_model` becomes OpenCode's `model`, or else the first
+listed tool-calling row. This replaces the CLI's free upstream default, which
+the TUI otherwise takes from the first provider it loaded. The relay skips this
+when the person's own global config (`~/.config/opencode/`) names a `model`.
+
+Upstream providers, a person's own `opencode auth` logins and their own config
+are left as they are. The managed scope adds the EZiL group; it does not
+disable anything.
+
+### Retries and billing
+
+The Gateway requires an `Idempotency-Key` on Responses, and answers a repeated
+key with the same bytes with 409 `idempotency_replay`: nothing is sent and
+nothing is charged (Gateway `docs/OS-INTEGRATION-CONTRACT.md` §6). OpenCode
+sends no key, and it retries a failed turn (up to 5 times on 5xx, 429 and
+transport errors) with the same bytes. The relay therefore keeps one key per
+turn:
+
+- The same route and bytes reuse the key of an attempt that has not finished,
+  provided they are sent again within 5 minutes of its last send. "Not finished"
+  covers an attempt that is in flight, was refused or failed, or was cut off
+  before its terminal event (`message_stop` or `response.completed`).
+- An automatic retry after the Gateway admitted a request is answered "already
+  processed" instead of being charged twice.
+- A refusal before admission leaves the key unused, so a retry after it runs
+  normally.
+- A finished reply ends the turn. The same first prompt in a new session, which
+  OpenCode sends as identical bytes, then gets a new key.
+
+Refusals reach the CLI as `{"type":"error","error":{"type","code","message"}}`,
+which both pinned SDKs display. Gateway and proxy codes, request ids and the
+proxy's own messages are kept.
+
+### Limits
+
+- **Restart OpenCode to see a changed catalog.** OpenCode reads its config once
+  per start. On AWS the computer's credential arrives after the desktop opens,
+  so an OpenCode started in the first seconds shows no EZiL models until it is
+  restarted.
+- **Same-user code can reach the relay.** Like the proxy token itself, it is not
+  an isolation boundary against code running in this computer. A web page in
+  the desktop browser cannot use it.
+- **Images are not sent.** Models are listed for text input only.
+- **The managed default overrides project config.** A `model` in a project's
+  `opencode.json` is replaced by the managed default; one in the person's
+  global config is respected.
