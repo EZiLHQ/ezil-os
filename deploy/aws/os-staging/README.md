@@ -216,9 +216,10 @@ refuses them:
 Without them, the page and its decision route answer 404.
 
 A tag built before this allowlist ships a `render-env.py` that refuses these keys
-("Unknown key refused"). Install renders only *after* it has stopped the timers,
-and it does not pre-validate the secret. So installing such a tag while the keys
-are in the secret fails with the timers left stopped. This applies to the rollback
+("Unknown key refused"). Install renders only *after* it has stopped the timers.
+Before that, it reads the secret only for the release-registry guard, never to
+check key names. So installing such a tag while the keys are in the secret fails
+with the timers left stopped. This applies to the rollback
 tag `stage-472-own-window-76e11d71-r2-20261204` and to any other lane's tag cut
 without this change. The order below is the only guard:
 
