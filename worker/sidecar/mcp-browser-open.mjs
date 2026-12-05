@@ -7,7 +7,8 @@ export const BROWSER_OPEN_PATH = '/internal/mcp-browser-open-url';
 export const CODE_BROWSER_OPEN_PATH = '/internal/code/browser/open-url';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BINDING = /^[0-9a-f]{64}$/;
-const RESERVED_PORTS = new Set(['3000', '3002', '4243', '8080', '8181', '8443', '9090', '9222', '9223']);
+// 47631 is the desktop's native OpenCode relay: Browser never opens or relays to it.
+const RESERVED_PORTS = new Set(['3000', '3002', '4243', '8080', '8181', '8443', '9090', '9222', '9223', '47631']);
 const MAX_RECORDS = 128;
 const MAX_ACTIVE = 4;
 const RECORD_MS = 120_000;

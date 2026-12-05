@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createSidecarServer } from './server.mjs';
 import {
-    BROWSER_OPEN_PATH, CODE_BROWSER_OPEN_PATH, browserOpenOrigins, createMcpBrowserOpen,
+    BROWSER_OPEN_PATH, CODE_BROWSER_OPEN_PATH, browserOpenOrigins, createMcpBrowserOpen, destination,
 } from './mcp-browser-open.mjs';
 
 const requestId = '3a9dbafb-cc83-4ad9-afc1-2e104dc9d2a2';
@@ -16,10 +16,29 @@ test('accepts only canonical exact configured origins and denies mixed invalid s
         'https://test.example', 'http://127.0.0.1:47621',
     ]);
     for (const invalid of ['https://test.example/', 'https://test.example/path', 'https://127.0.0.1:9222',
-        'http://127.1:47621', 'http://127.0.0.1:3000', 'http://127.0.0.1:8181', 'http://127.0.0.1:9223']) {
+        'http://127.1:47621', 'http://127.0.0.1:3000', 'http://127.0.0.1:8181', 'http://127.0.0.1:9223',
+        'http://127.0.0.1:47631']) {
         assert.equal(browserOpenOrigins('https://test.example ' + invalid).size, 0, invalid);
     }
     assert.equal(browserOpenOrigins('https://test.example '.repeat(21)).size, 0);
+});
+
+test('never opens or relays to the desktop\'s native OpenCode relay port, even when it is configured', async () => {
+    assert.equal(destination('http://127.0.0.1:47631/'), null);
+    assert.equal(destination('http://127.0.0.1:47631/path?q=1'), null);
+    assert.equal(browserOpenOrigins('http://127.0.0.1:47631').size, 0);
+    assert.equal(browserOpenOrigins('https://test.example, http://127.0.0.1:47621 http://127.0.0.1:47631').size, 0);
+    let attached = 0;
+    const surface = { connect: () => { attached += 1; throw Error('unexpected'); } };
+    for (const options of [{ allowedOrigins: 'http://127.0.0.1:47631' }, { allowHttpOrigin: 'http://127.0.0.1:47631' },
+        { allowedOrigins: 'http://127.0.0.1:47621 http://127.0.0.1:47631' }]) {
+        const open = createMcpBrowserOpen(surface, options);
+        for (const url of ['http://127.0.0.1:47631/', 'http://127.0.0.1:47621/']) {
+            const result = await open({ ...input, url });
+            assert.deepEqual([result.error, result.stage], ['destination_denied', 'destination'], JSON.stringify([options, url]));
+        }
+    }
+    assert.equal(attached, 0);
 });
 
 test('dedupes exact run identity and rejects a different binding before CDP attachment', async () => {

@@ -52,6 +52,20 @@ test('refuses invalid input, unconfigured and malformed destinations before conn
     assert.equal(connected, 0);
 });
 
+test('never launches to the desktop\'s native OpenCode relay port, and a list naming it fails closed', async () => {
+    let connected = 0;
+    for (const allowedOrigins of ['http://127.0.0.1:47631', 'http://127.0.0.1:47621 http://127.0.0.1:47631', 'http://127.0.0.1:47621']) {
+        const session = createMcpBrowserSession({ connect: () => { connected += 1; throw Error('unexpected'); } }, { allowedOrigins });
+        const urls = ['http://127.0.0.1:47631/', 'http://127.0.0.1:47631/path?q=1'];
+        if (allowedOrigins.includes(':47631')) urls.push('http://127.0.0.1:47621/');
+        for (const url of urls) {
+            const result = await session('launch', { binding, requestId: randomUUID(), url, timeoutMs: 1000 });
+            assert.deepEqual([result.error, result.stage], ['destination_denied', 'destination'], JSON.stringify([allowedOrigins, url]));
+        }
+    }
+    assert.equal(connected, 0);
+});
+
 test('the sidecar gates every session operation on the Code capability, loopback and no Origin', async () => {
     const seen = [];
     const codeBrowserOpenToken = 'b'.repeat(43);
