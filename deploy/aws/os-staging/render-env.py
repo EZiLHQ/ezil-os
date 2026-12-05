@@ -78,6 +78,11 @@ STAGING_UNIVERSE_PROFILE = "EZIL_UNIVERSE_PROFILE_TOOLS"
 STAGING_UNIVERSE_PRESENTER_JWKS = "EZIL_UNIVERSE_PRESENTER_JWKS"
 STAGING_UNIVERSE_ID_AUDIENCE = "EZIL_UNIVERSE_ID_TOKEN_AUDIENCE"
 STAGING_PREVIEW_TOKEN_V2 = "EZIL_PREVIEW_TOKEN_V2"
+# OAuth consent for EZiL Chat (app/src/server/auth/oauth-consent.ts readConsentConfig): staging only, off by
+# default. The receiver treats anything but the exact triple as off, so the renderer refuses partial or loose values.
+STAGING_OAUTH_CONSENT = ("EZIL_OAUTH_CONSENT_ENABLED", "EZIL_OAUTH_CONSENT_CLIENT_ID", "EZIL_OAUTH_CONSENT_REDIRECT_URI")
+CHAT_OAUTH_CALLBACK = "https://chat.ezil.work/auth/callback"
+OAUTH_CLIENT_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 BROWSER_LOCAL_CONTROL_PORTS = frozenset((3000, 3002, 4243, 8080, 8181, 8443, 9090, 9222, 9223))
 DELEGATION_PINS = ("EZIL_DELEGATION_ISSUER", "EZIL_DELEGATION_AUDIENCE",
                    "EZIL_DELEGATION_PUBLIC_JWKS", "EZIL_DELEGATION_CLIENT_IDS")
@@ -107,7 +112,7 @@ def validate(values, environment="staging"):
         STAGING_BROWSER_OBSERVE, STAGING_BROWSER_OPEN, STAGING_BROWSER_CONTROL, STAGING_BROWSER_ORIGINS,
         STAGING_PREVIEW_TOKEN_V2, STAGING_ONBOARDING, STAGING_MCP_AUTH0_CLIENT,
         STAGING_UNIVERSE_PROFILE, STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE,
-        ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS,
+        ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS, *STAGING_OAUTH_CONSENT,
     ))
     allowed = REQUIRED | OPTIONAL | (staging_keys if environment == "staging" else frozenset())
     if any(key not in allowed and not REGIONAL.fullmatch(key) for key in values):
@@ -192,6 +197,11 @@ def validate(values, environment="staging"):
             raise RenderError("Universe ID token audience must be one Auth0 client ID")
         if STAGING_UNIVERSE_PRESENTER_JWKS in values:
             delegation_jwks(values[STAGING_UNIVERSE_PRESENTER_JWKS])
+    consent = [values.get(key) for key in STAGING_OAUTH_CONSENT]
+    if consent != [None, None, None] and (
+        consent[0] != "true" or not OAUTH_CLIENT_UUID.fullmatch(consent[1] or "") or consent[2] != CHAT_OAUTH_CALLBACK
+    ):
+        raise RenderError("OAuth consent requires enabled true, one canonical client UUID and the exact Chat callback")
     origins = values.get(STAGING_BROWSER_ORIGINS)
     if origins is not None or values.get(STAGING_BROWSER_OPEN) == "enabled":
         entries = [value for value in re.split(r"[\s,]+", origins or "") if value]
