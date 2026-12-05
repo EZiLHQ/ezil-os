@@ -116,15 +116,35 @@ describe('requestFiles: what it refuses before any network call', () => {
 
 describe('requestFiles: the worker\'s answer is untrusted', () => {
     it('answers files_failed for a 500, a non-JSON body, or a body above the response cap', async () => {
-        for (const response of [
-            new Response('upstream exploded', { status: 500 }),
-            new Response(JSON.stringify([1, 2, 3])),
-            new Response(JSON.stringify({ ok: true, padding: 'x'.repeat(FILES_RESPONSE_MAX_BYTES) })),
+        // A fresh Response per call, as a real fetch gives: cloning a body and
+        // reading only the clone stalls once the tee's unread branch fills.
+        for (const build of [
+            () => new Response('upstream exploded', { status: 500 }),
+            () => new Response(JSON.stringify([1, 2, 3])),
+            () => new Response(JSON.stringify({ ok: true, padding: 'x'.repeat(FILES_RESPONSE_MAX_BYTES) })),
         ]) {
-            const fetchMock = vi.fn(async () => response.clone());
+            const fetchMock = vi.fn(async () => build());
             const result = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never });
             expect(result).toEqual({ status: 502, answer: { ok: false, error: 'files_failed' } });
         }
+    });
+
+    it('🔴 stops reading an oversized answer at the cap instead of buffering it', async () => {
+        const encoder = new TextEncoder();
+        let produced = 0;
+        // No content-length, one 8 KiB piece per pull: the reader must cancel
+        // as soon as the running total passes 2 MiB, not read to the end.
+        const body = new ReadableStream<Uint8Array>({
+            pull(controller) {
+                if (produced === 600) { controller.close(); return; }
+                produced += 1;
+                controller.enqueue(encoder.encode('x'.repeat(8 * 1024)));
+            },
+        });
+        const fetchMock = vi.fn(async () => new Response(body, { status: 200 }));
+        const result = await requestFiles('https://worker.example', SECRET, cloudflareTarget, COMPUTER, 'list', { root: 'workspace', path: '' }, { fetch: fetchMock as never });
+        expect(result).toEqual({ status: 502, answer: { ok: false, error: 'files_failed' } });
+        expect(produced).toBeLessThan(600);
     });
 
     it('never forwards an error code it does not know', async () => {

@@ -16,8 +16,9 @@
  * - serialises the body ONCE and signs exactly those bytes — the Worker re-reads
  *   the same string, so a re-serialisation could not silently change it;
  * - bounds the request (`FILES_MAX_BODY_BYTES`, one chunk) and the answer
- *   (`FILES_RESPONSE_MAX_BYTES`), so a compromised or buggy container cannot
- *   stream an unbounded body through the OS server;
+ *   (`FILES_RESPONSE_MAX_BYTES`), reading both as a stream and cancelling at the
+ *   cap, so a compromised or buggy container cannot stream an unbounded body
+ *   through the OS server;
  * - accepts only the Worker's closed error set. Anything else — a provider body,
  *   a proxy error page, a code it does not know — becomes `files_failed`, never
  *   forwarded text.
@@ -122,6 +123,41 @@ function checkPutChunk(body: Record<string, unknown>): FilesErrorCode | null {
 }
 
 /**
+ * A response body as text, refusing to read past `max` bytes: the stream is
+ * cancelled the moment the running total passes it, so a Worker — or a proxy in
+ * front of it — cannot make the OS server buffer an unbounded answer. Returns
+ * null when the body is too large or cannot be read.
+ */
+async function readCappedBody(response: Response, max: number): Promise<string | null> {
+    if (!response.body) return '';
+    const reader = response.body.getReader();
+    const pieces: Uint8Array[] = [];
+    let total = 0;
+    try {
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > max) {
+                await reader.cancel().catch(() => {});
+                return null;
+            }
+            pieces.push(value);
+        }
+    } catch {
+        await reader.cancel().catch(() => {});
+        return null;
+    }
+    const bytes = new Uint8Array(total);
+    let at = 0;
+    for (const piece of pieces) {
+        bytes.set(piece, at);
+        at += piece.byteLength;
+    }
+    return new TextDecoder().decode(bytes);
+}
+
+/**
  * Forward one Files operation to the Worker for a computer this server has
  * ALREADY resolved and authorised. Never throws for a refusal: the caller gets
  * a status and the Worker's own `{ok:false,error}` so the route can return it
@@ -190,13 +226,8 @@ export async function requestFiles(
         console.warn('[files] worker transport failed', { op, timedOut });
         return filesRefusal(timedOut ? 'files_timeout' : 'files_failed', timedOut ? 504 : 502);
     }
-    let raw: string;
-    try {
-        raw = await response.text();
-    } catch {
-        return filesRefusal('files_failed', 502);
-    }
-    if (Buffer.byteLength(raw, 'utf8') > FILES_RESPONSE_MAX_BYTES) return filesRefusal('files_failed', 502);
+    const raw = await readCappedBody(response, FILES_RESPONSE_MAX_BYTES);
+    if (raw === null) return filesRefusal('files_failed', 502);
     let value: unknown;
     try {
         value = JSON.parse(raw);
