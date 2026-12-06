@@ -391,6 +391,14 @@ jobs:
             echo "── $t"
             node "$t"
           done
+      - name: Ensure FFmpeg for the video geometry tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg
+          fi
       - name: Shell real-browser suites (geometry — Linux only)
         if: runner.os == 'Linux'
         shell: bash
