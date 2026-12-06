@@ -339,6 +339,21 @@ RUN chown root:root /usr/local/lib/ezil/claude-process-wrapper \
   && grep -qx "pinned=/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude" /usr/local/lib/ezil/claude-process-wrapper \
   && test ! -e "/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude" \
   && command -v findmnt >/dev/null
+# The EZiL Claude Code setup skill (repository skills/ezil-provider-setup, release r3, byte for byte), its distinct
+# ezil-claude-code entry, and the desktop-start seed that keeps HOME copies current from them
+# (claude-code/ezil-skill-seed.mjs, run by editor-state.sh before code-server opens; the opened folder only on a
+# computer with EZIL_SKILL_SEED_WORKSPACE=on). Files only: the seed never runs the skill or contacts anything.
+# The pins here and in the seed must change together with a new release.
+COPY claude-code/skills/ /usr/local/lib/ezil/skills/
+COPY claude-code/ezil-skill-seed.mjs /usr/local/lib/ezil/ezil-skill-seed.mjs
+RUN chown -R root:root /usr/local/lib/ezil/skills /usr/local/lib/ezil/ezil-skill-seed.mjs \
+  && chmod -R u=rwX,go=rX /usr/local/lib/ezil/skills /usr/local/lib/ezil/ezil-skill-seed.mjs \
+  && printf '%s  %s\n' \
+    2f00eecfa599df5cc13f8cf0fcc6ef2ee17e4cf34e61725c3b513d9f9c6b3590 /usr/local/lib/ezil/skills/ezil-provider-setup/SKILL.md \
+    a1c38e8303899ff06f32579d6bd2c1b9f738645e90d8ce8b2dd65f9758cd1374 /usr/local/lib/ezil/skills/ezil-provider-setup/ezil-provider-setup.mjs \
+    77706383e1c1767f36136e4324e1fe204ce1c55e3e7f233f1c6a8a28e0b3920d /usr/local/lib/ezil/skills/ezil-claude-code/SKILL.md \
+    | sha256sum -c --quiet - \
+  && test "$(find /usr/local/lib/ezil/skills -type f | wc -l)" = 3
 
 # ── EZiL OS desktop assets + deterministic validators ────────────────────────
 # Explicit Openbox config (app-switch keybindings + root menu), the mandatory

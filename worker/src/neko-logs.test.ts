@@ -388,7 +388,7 @@ describe('neko-logs: the writers this route actually exposes are enumerated', ()
     const known = new Set([
       'log()', 'echo', 'if', 'Xvfb', 'openbox', 'setsid', '--capture.video.display',
       '_screen_has_pixels', '--install-extension', 'ezil_editor_restore_extensions',
-      'ezil_editor_pin_claude_code', 'setxkbmap', 'xset',
+      'ezil_editor_pin_claude_code', 'ezil_editor_seed_skills', 'setxkbmap', 'xset',
     ]);
     for (const w of writers) expect(known.has(w)).toBe(true);
   });

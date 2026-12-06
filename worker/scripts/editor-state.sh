@@ -115,6 +115,19 @@ process.exit(3);' "$extensions/extensions.json" "$version" "${also:-$version}" "
     --install-extension "anthropic.claude-code@$version" --force || true
 }
 
+# Keep the EZiL Claude Code setup skill current in HOME from the image's pinned copy (claude-code/ezil-skill-seed.mjs);
+# copies in the opened folder and its direct sub-folders only on a computer started with EZIL_SKILL_SEED_WORKSPACE=on.
+# Files only, at most 20 seconds, and never a reason for the desktop not to start: Code opens with what is there.
+ezil_editor_seed_skills() {
+  local workspace="$1" home="$2" seed=/usr/local/lib/ezil/ezil-skill-seed.mjs status=0
+  local args=(--home "$home")
+  [ -f "$seed" ] || return 0
+  [ "${EZIL_SKILL_SEED_WORKSPACE:-off}" != on ] || args+=(--workspace "$workspace")
+  timeout 20 node "$seed" "${args[@]}" || status=$?
+  [ "$status" = 0 ] || echo "editor-state: the EZiL skill seed did not finish (exit $status); Code starts with the copies already there"
+  return 0
+}
+
 seed_codeserver_machine_settings() {
   local dst="$1/Machine/settings.json" temporary
   mkdir -p "$(dirname "$dst")" || return 1

@@ -2002,6 +2002,9 @@ _ezil_restore_editor_state() {
 # Code extension in place when it is one of the wrapper's two versions, so auto-update stops there.
 # A local JSON edit only, never a download; the background restore below handles other versions.
 ezil_editor_pin_claude_code "$CODE_SERVER_EXTENSIONS_DIR" "$CODE_SERVER_BIN" "$CODE_SERVER_USER_DATA_DIR" pin >>"$LOG" 2>&1 || true
+# Also before code-server opens, so the assistant reads current skill files: bring the EZiL Claude Code setup skill
+# to the image's release (editor-state.sh). Bounded and fail-open; it never runs the skill.
+ezil_editor_seed_skills "$WORKSPACE_ROOT" "$HOME" >>"$LOG" 2>&1 || true
 
 if ! ezil_editor_prepare "$CODE_SERVER_USER_DATA_DIR" "$WORKSPACE_ROOT"; then
   log "ERROR: editor settings restoration failed; saved settings retained, retry opening the computer"
