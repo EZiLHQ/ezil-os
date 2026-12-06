@@ -1556,7 +1556,7 @@ await settle(4);
         const computersActive = (s) => !! s?.querySelector('.ezil-settings-pane[data-pane="computers"].active')
             && !! s?.querySelector('.ezil-settings-tab[data-tab="computers"].active');
         const tabParam = () => new window.URLSearchParams(window.location.search).get('tab');
-        const writes = (from) => calls.slice(from).filter(c => (c.method === 'POST' && c.url.startsWith('/api/trpc/'))
+        const writes = (from) => calls.slice(from).filter(c => (c.method === 'POST' && /^\/api\/(trpc\/|shell\/computer-update\b)/.test(c.url))
             || /\/api\/shell\/(start|stop|restart)\b/.test(c.url));
         const realOpen = window.open;
         let popups = 0;
@@ -1585,7 +1585,7 @@ await settle(4);
         push('8f\'\' …as a click\'s launch: one pushed /app/settings entry (tab=computers) in this same page, Code still open',
             window.location.origin === page && window.location.pathname === '/app/settings' && tabParam() === 'computers'
             && window.history.length === depth + 1 && !! codeWin(), `${window.location.href} ${window.history.length - depth}`);
-        push('8f\'\' 🔴 no new tab, no start/stop/restart and no tRPC write (no update, no computer.select)',
+        push('8f\'\' 🔴 no new tab, no update POST, no start/stop/restart and no tRPC write (no computer.select)',
             popups === 0 && writes(from).length === 0, `popups=${popups} ${JSON.stringify(writes(from).map(c => c.url))}`);
         click(s1.querySelector('.ezil-settings-tab[data-tab="account"]'));
         await settle(4);
