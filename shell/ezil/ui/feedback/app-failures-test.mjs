@@ -450,7 +450,10 @@ try {
                 const src = Object.getOwnPropertyDescriptor(window.HTMLIFrameElement.prototype, 'src');
                 Object.defineProperty(iframe, 'src', { get () { return src.get.call(this); }, set (value) {
                     src.set.call(this, value);
-                    this.contentWindow.postMessage = (data, origin) => hello.push({ iframe, data, origin });
+                    // The link bridge's own hello (code-link-routing.js) is not this suite's: record the feedback ones.
+                    this.contentWindow.postMessage = (data, origin) => {
+                        if (data?.type !== 'ezil.code.link.hello') hello.push({ iframe, data, origin });
+                    };
                 } });
                 return win;
             },
@@ -489,8 +492,8 @@ try {
             const trusted = win.ezilFeedbackAppContext;
             assert.equal(trusted.computerId, A); assert.ok(Object.isFrozen(trusted));
             assert.equal(trusted.traceId, codeTrace.id, 'the window registers its own launch trace');
-            // Feedback, operational AI traces and expired-auth recovery each own one listener per mint.
-            assert.equal(listeners.size, before + 3);
+            // Feedback, operational AI traces, expired-auth recovery and the link bridge each own one listener per mint.
+            assert.equal(listeners.size, before + 4);
             assert.equal(hello[0].origin, 'https://mint-one.test');
             const post = (h, record, overrides = {}) => window.dispatchEvent(new window.MessageEvent('message', {
                 source: h.iframe.contentWindow, origin: h.origin,
@@ -505,7 +508,7 @@ try {
             minted = 'https://mint-two.test/bootstrap';
             window.dispatchEvent(new window.CustomEvent('ezil:desktop-restarted', { detail: { computerId: A } }));
             await until(() => hello.length === 2);
-            assert.equal(listeners.size, before + 3, 'all old mint registrations removed');
+            assert.equal(listeners.size, before + 4, 'all old mint registrations removed');
             assert.equal(win.ezilFeedbackAppContext, trusted, 'one session per window across mints');
             assert.equal(win.ezilFeedbackAppContext.traceId, codeTrace.id, 'a remint keeps the window trace');
             assert.equal(hello[1].origin, 'https://mint-two.test');
