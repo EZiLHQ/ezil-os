@@ -276,8 +276,10 @@ production refuses them, and they need the three consent keys and
 - `EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS`: exactly two distinct
   `<lower-case uuid>=<lower-case email>` pairs, comma-separated, no spaces.
 
-Without them the route answers 404 (it also requires the public origin
-`https://os-staging.ezil.work`). Enable and roll back in the same order as the
+Without them the route answers 404. It also requires the public origin
+`https://os-staging.ezil.work` and an image built with that same
+`NEXT_PUBLIC_SUPABASE_URL`, since Next bakes the build-time value into the
+client the route signs in with. Enable and roll back in the same order as the
 consent keys: a tag without this allowlist refuses the two keys, so remove them
 from the secret before installing such a tag.
 

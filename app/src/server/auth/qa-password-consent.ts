@@ -5,7 +5,8 @@
  * 🔴 Default OFF. The route is a 404 unless all of this holds, read per request before anything else:
  *   - `EZIL_QA_PASSWORD_SIGNIN` is exactly `enabled`;
  *   - the consent config is exact (`readConsentConfig`);
- *   - `NEXT_PUBLIC_SUPABASE_URL` is exactly the pinned preview issuer;
+ *   - `NEXT_PUBLIC_SUPABASE_URL` is exactly the pinned preview issuer, both at runtime and as built into this image
+ *     (`@/env`, which Next inlines at build time and `createClient` really uses);
  *   - `EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS` is exactly two distinct `<lower-uuid>=<lower-email>` pairs
  *     (`readQaSignInConfig`);
  *   - the request's public origin is exactly os-staging (`isQaStageOrigin`).
@@ -17,8 +18,10 @@
  */
 import 'server-only';
 
+import { env as builtEnv } from '@/env';
 import { isAuthorizationId, oauthConsentRoute } from '@/utils/constants';
 import { ownedPublicOrigin } from '@/utils/forwarded';
+import type { createClient } from '@/utils/supabase/server';
 
 import { type ConsentConfig, readConsentConfig } from './oauth-consent';
 
@@ -33,11 +36,18 @@ const LOWER_EMAIL = /^[a-z0-9._%+-]{1,64}@[a-z0-9-]+(?:\.[a-z0-9-]+)+$/;
 export interface QaAccount { id: string; email: string }
 export interface QaSignInConfig { consent: ConsentConfig; accounts: readonly [QaAccount, QaAccount] }
 
-/** The QA sign-in config, or `null` (the route does not exist) when any part is missing or not exact. */
-export function readQaSignInConfig(env: Record<string, string | undefined> = process.env): QaSignInConfig | null {
+/**
+ * The QA sign-in config, or `null` (the route does not exist) when any part is missing or not exact. `builtIssuer` is
+ * the issuer `createClient` contacts: `@/env`'s `NEXT_PUBLIC_SUPABASE_URL`, inlined when the image was built. An image
+ * built for another issuer stays off even under the staging app.env, whose runtime value alone would pass.
+ */
+export function readQaSignInConfig(
+    env: Record<string, string | undefined> = process.env,
+    builtIssuer: string | undefined = builtEnv.NEXT_PUBLIC_SUPABASE_URL,
+): QaSignInConfig | null {
     if (env.EZIL_QA_PASSWORD_SIGNIN !== 'enabled') return null;
     const consent = readConsentConfig(env);
-    if (!consent || env.NEXT_PUBLIC_SUPABASE_URL !== QA_PREVIEW_ISSUER) return null;
+    if (!consent || env.NEXT_PUBLIC_SUPABASE_URL !== QA_PREVIEW_ISSUER || builtIssuer !== QA_PREVIEW_ISSUER) return null;
     const entries = (env.EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS ?? '').split(',');
     if (entries.length !== 2) return null;
     const accounts: QaAccount[] = [];
@@ -63,14 +73,11 @@ export function isQaRefusal(value: unknown): value is QaRefusal {
     return typeof value === 'string' && (QA_REFUSALS as readonly string[]).includes(value);
 }
 
-/** The slice of a Supabase server client this needs (stubbable without mocking a module). */
-export interface QaSignInClient {
-    auth: {
-        signInWithPassword(credentials: { email: string; password: string }): Promise<{ error: unknown }>;
-        getUser(): Promise<{ data: { user: { id: string; email?: string } | null }; error: unknown }>;
-        signOut(options: { scope: 'local' }): Promise<unknown>;
-    };
-}
+/**
+ * The SSR cookie client (`createClient`, as `login/actions.ts` uses), typed from it rather than restated, so this file
+ * names the password sign-in exactly once: the call in `qaSignIn`, which `entry-contract.test.ts` pins.
+ */
+export interface QaSignInClient { auth: Awaited<ReturnType<typeof createClient>>['auth'] }
 
 const WINDOW_MS = 15 * 60_000;
 const PER_ACCOUNT = 5;

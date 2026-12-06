@@ -13,8 +13,11 @@ const h = vi.hoisted(() => ({
     signOut: [] as unknown[],
     signInError: null as unknown,
     user: null as unknown,
+    /** `@/env`'s NEXT_PUBLIC_SUPABASE_URL: the issuer inlined into the image at build time. */
+    builtIssuer: 'https://13-203-99-168.sslip.io',
 }));
 vi.mock('server-only', () => ({}));
+vi.mock('@/env', () => ({ env: { get NEXT_PUBLIC_SUPABASE_URL() { return h.builtIssuer; } } }));
 vi.mock('@/utils/supabase/server', () => ({
     createClient: async () => {
         h.clients += 1;
@@ -30,7 +33,7 @@ vi.mock('@/utils/supabase/server', () => ({
 
 import { resetQaRateLimitForTests } from '@/server/auth/qa-password-consent';
 
-import { GET, POST } from './route';
+import { DELETE, GET, OPTIONS, PATCH, POST, PUT } from './route';
 
 const ID = 'AbC123_-xyz';
 const ALICE = { id: '0a1b2c3d-0000-4000-8000-00000000a11c', email: 'qa-alice@example.com' };
@@ -72,10 +75,30 @@ function expectClosed(response: Response) {
     expect(response.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
 }
 
+/** Every method this file answers besides GET and POST (HEAD is Next's GET), each with a body it must never read. */
+const OTHER_METHODS = { OPTIONS, PUT, PATCH, DELETE } as const;
+function otherRequest(method: string, headers: Record<string, string>): NextRequest {
+    return new NextRequest(LOOPBACK, {
+        method, headers: { 'content-type': 'application/x-www-form-urlencoded', origin: STAGE, 'sec-fetch-site': 'same-origin', ...headers },
+        body: new URLSearchParams([['authorization_id', ID], ['email', ALICE.email], ['password', 'x']]).toString(),
+    });
+}
+async function expectOtherMethodsNotFound(headers: Record<string, string> = PROXIED) {
+    for (const [method, handler] of Object.entries(OTHER_METHODS)) {
+        const request = otherRequest(method, headers);
+        const response = await handler(request);
+        expect(response.status, method).toBe(404);
+        expect(response.headers.get('allow'), method).toBeNull();
+        expectClosed(response);
+        expect(request.bodyUsed, method).toBe(false);
+    }
+}
+
 beforeEach(() => {
     for (const [name, value] of Object.entries(ENV)) vi.stubEnv(name, value);
     resetQaRateLimitForTests();
     h.clients = 0; h.signIn = []; h.signOut = []; h.signInError = null; h.user = ALICE;
+    h.builtIssuer = ENV.NEXT_PUBLIC_SUPABASE_URL;
 });
 afterEach(() => vi.unstubAllEnvs());
 
@@ -90,7 +113,9 @@ describe('off, or not exactly the stage: 404 before anything is read', () => {
         ['the production issuer', () => vi.stubEnv('NEXT_PUBLIC_SUPABASE_URL', 'https://db.ezil.work')],
         ['one account', () => vi.stubEnv('EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS', `${ALICE.id}=${ALICE.email}`)],
         ['three accounts', () => vi.stubEnv('EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS', `${ENV.EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS},0a1b2c3d-0000-4000-8000-0000000000c0=qa-carol@example.com`)],
-    ])('with %s, GET and POST are 404, the body is unread and no client is built', async (_label, change) => {
+        ['🔴 an image built for the production issuer (runtime env still exactly staging)', () => { h.builtIssuer = 'https://db.ezil.work'; }],
+        ['an image built for another preview issuer', () => { h.builtIssuer = 'https://13-203-99-169.sslip.io'; }],
+    ])('with %s, every method is 404, the body is unread and no client is built', async (_label, change) => {
         change();
         const page = await get(`?authorization_id=${ID}`);
         expect(page.status).toBe(404);
@@ -100,6 +125,7 @@ describe('off, or not exactly the stage: 404 before anything is read', () => {
         expect(response.status).toBe(404);
         expect(location(response)).toBeNull();
         expect(request.bodyUsed).toBe(false);
+        await expectOtherMethodsNotFound();
         expect(h.clients).toBe(0);
     });
 
@@ -109,13 +135,39 @@ describe('off, or not exactly the stage: 404 before anything is read', () => {
         ['another host', { ...PROXIED, 'x-forwarded-host': 'evil.example' }],
         ['plain http', { ...PROXIED, 'x-forwarded-proto': 'http' }],
         ['the loopback listener itself', { host: '127.0.0.1:3000' }],
-    ])('🔴 on %s, GET and POST are 404 with the stage config fully set', async (_label, headers) => {
+    ])('🔴 on %s, every method is 404 with the stage config fully set', async (_label, headers) => {
         expect((await get(`?authorization_id=${ID}`, headers as Record<string, string>)).status).toBe(404);
         const request = postRequest([['authorization_id', ID], ['email', ALICE.email], ['password', 'x']],
             { ...headers, 'sec-fetch-site': 'same-origin', origin: STAGE } as Record<string, string>);
         expect((await POST(request)).status).toBe(404);
         expect(request.bodyUsed).toBe(false);
+        await expectOtherMethodsNotFound(headers as Record<string, string>);
         expect(h.clients).toBe(0);
+    });
+});
+
+describe('on: methods other than GET and POST', () => {
+    it('OPTIONS is a bare 204 with Allow and no CORS headers', async () => {
+        const request = otherRequest('OPTIONS', { ...PROXIED, 'access-control-request-method': 'POST', origin: 'https://evil.example' });
+        const response = await OPTIONS(request);
+        expect(response.status).toBe(204);
+        expect(response.headers.get('allow')).toBe('GET, HEAD, OPTIONS, POST');
+        expect([...response.headers.keys()].filter(name => name.startsWith('access-control-'))).toEqual([]);
+        expectClosed(response);
+        expect(await response.text()).toBe('');
+        expect(request.bodyUsed).toBe(false);
+        expect(h.clients).toBe(0);
+    });
+
+    it.each(['PUT', 'PATCH', 'DELETE'] as const)('%s is 405 with Allow, reads no body and builds no client', async (method) => {
+        const request = otherRequest(method, PROXIED);
+        const response = await OTHER_METHODS[method](request);
+        expect(response.status).toBe(405);
+        expect(response.headers.get('allow')).toBe('GET, HEAD, OPTIONS, POST');
+        expectClosed(response);
+        expect(request.bodyUsed).toBe(false);
+        expect(h.clients).toBe(0);
+        expect(h.signIn).toEqual([]);
     });
 });
 
@@ -283,9 +335,10 @@ describe('POST: exactly the consent page on the stage origin, or back to the for
 });
 
 describe('exports', () => {
-    it('only GET and POST (plus the runtime flags): nothing else on this path', async () => {
+    it('every method Next routes except HEAD (which Next answers with GET), plus the runtime flags', async () => {
+        // A method left out would get Next's automatic answer (204 + Allow for OPTIONS, 405 otherwise), even when off.
         const route = await import('./route');
-        expect(Object.keys(route).sort()).toEqual(['GET', 'POST', 'dynamic', 'runtime']);
+        expect(Object.keys(route).sort()).toEqual(['DELETE', 'GET', 'OPTIONS', 'PATCH', 'POST', 'PUT', 'dynamic', 'runtime']);
         expect(route.dynamic).toBe('force-dynamic');
     });
 });

@@ -8,7 +8,10 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+/** The issuer built into the image (`@/env`, inlined by Next at build time): what `createClient` really contacts. */
+const built = vi.hoisted(() => ({ issuer: 'https://13-203-99-168.sslip.io' as string | undefined }));
 vi.mock('server-only', () => ({}));
+vi.mock('@/env', () => ({ env: { get NEXT_PUBLIC_SUPABASE_URL() { return built.issuer; } } }));
 
 import {
     isQaRefusal, isQaStageOrigin, QA_PREVIEW_ISSUER, QA_REFUSALS, QA_STAGE_ORIGIN, type QaSignInClient, type QaSignInConfig,
@@ -42,9 +45,10 @@ function stub(options: {
 } = {}): { client: () => Promise<QaSignInClient>; calls: Calls } {
     const calls: Calls = { clients: 0, signIn: [], getUser: 0, signOut: [] };
     const user = options.user === undefined ? ALICE : options.user;
-    const client: QaSignInClient = {
+    // Only the three methods qaSignIn uses; the type is the real SSR client's, so the stub is cast to it.
+    const client = {
         auth: {
-            signInWithPassword: async (credentials) => {
+            signInWithPassword: async (credentials: { email: string; password: string }) => {
                 calls.signIn.push(credentials);
                 if (options.throws === 'signIn') throw new Error('network: provider text');
                 return { error: options.signInError ?? null };
@@ -54,13 +58,13 @@ function stub(options: {
                 if (options.throws === 'getUser') throw new Error('network');
                 return options.userError ? { data: { user: null }, error: options.userError } : { data: { user }, error: null };
             },
-            signOut: async (scope) => {
+            signOut: async (scope: unknown) => {
                 calls.signOut.push(scope);
                 if (options.throws === 'signOut') throw new Error('network');
                 return { error: null };
             },
         },
-    };
+    } as unknown as QaSignInClient;
     return {
         calls,
         client: async () => {
@@ -76,7 +80,7 @@ const input = (overrides: Partial<QaSignInInput> = {}): QaSignInInput => ({
     now: T0, ...overrides,
 });
 
-beforeEach(() => resetQaRateLimitForTests());
+beforeEach(() => { resetQaRateLimitForTests(); built.issuer = QA_PREVIEW_ISSUER; });
 afterEach(() => vi.unstubAllEnvs());
 
 describe('readQaSignInConfig: default off, exact or nothing', () => {
@@ -93,6 +97,31 @@ describe('readQaSignInConfig: default off, exact or nothing', () => {
         expect(readQaSignInConfig()).not.toBeNull();
         vi.stubEnv('EZIL_QA_PASSWORD_SIGNIN', 'disabled');
         expect(readQaSignInConfig()).toBeNull();
+    });
+
+    it.each([
+        ['the production issuer', 'https://db.ezil.work'],
+        ['another preview issuer', 'https://13-203-99-169.sslip.io'],
+        ['the preview issuer with a trailing slash', 'https://13-203-99-168.sslip.io/'],
+        ['an empty value', ''],
+    ])('🔴 an image built with %s is off even when the runtime env is exactly the staging app.env', (_label, issuer) => {
+        // Injected directly, and through `@/env` (the default, as the route calls it).
+        expect(readQaSignInConfig(ENV, issuer)).toBeNull();
+        built.issuer = issuer;
+        expect(readQaSignInConfig(ENV)).toBeNull();
+        // Positive control: the same runtime env with the preview issuer built in is on, both ways.
+        expect(readQaSignInConfig(ENV, QA_PREVIEW_ISSUER)).not.toBeNull();
+        built.issuer = QA_PREVIEW_ISSUER;
+        expect(readQaSignInConfig(ENV)).not.toBeNull();
+    });
+
+    it('an image with no issuer built in (through @/env) is off', () => {
+        built.issuer = undefined;
+        expect(readQaSignInConfig(ENV)).toBeNull();
+    });
+
+    it('a runtime issuer that differs is off even when the preview issuer is built in', () => {
+        expect(readQaSignInConfig({ ...ENV, NEXT_PUBLIC_SUPABASE_URL: 'https://db.ezil.work' }, QA_PREVIEW_ISSUER)).toBeNull();
     });
 
     const without = (name: keyof typeof ENV) => Object.fromEntries(Object.entries(ENV).filter(([key]) => key !== name));

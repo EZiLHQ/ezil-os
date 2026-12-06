@@ -94,6 +94,34 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
     });
 }
 
+const ALLOW = 'GET, HEAD, OPTIONS, POST';
+
+/**
+ * Every other method Next routes. Off (or not the stage), the same 404 as GET and POST: Next's own answers for a
+ * method this file left out (an automatic 204 with `Allow` for OPTIONS, 405 for the rest) would show the route exists.
+ * On, OPTIONS is a bare 204 with `Allow` and no CORS headers, and PUT, PATCH and DELETE are 405. HEAD is Next's GET.
+ */
+function otherMethod(request: NextRequest, status: 204 | 405): NextResponse {
+    if (!gate(request)) return notFound();
+    return new NextResponse(null, { status, headers: { ...CLOSED, Allow: ALLOW } });
+}
+
+export async function OPTIONS(request: NextRequest): Promise<NextResponse> {
+    return otherMethod(request, 204);
+}
+
+export async function PUT(request: NextRequest): Promise<NextResponse> {
+    return otherMethod(request, 405);
+}
+
+export async function PATCH(request: NextRequest): Promise<NextResponse> {
+    return otherMethod(request, 405);
+}
+
+export async function DELETE(request: NextRequest): Promise<NextResponse> {
+    return otherMethod(request, 405);
+}
+
 /**
  * `POST /auth/qa/password` with `authorization_id`, `email` and `password`, each exactly once. A refusal returns to
  * the form for that id; with no usable id there is no form to return to, so it lands on `?error=` alone (a 404).
