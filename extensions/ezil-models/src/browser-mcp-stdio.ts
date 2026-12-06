@@ -129,7 +129,8 @@ function post(request: BrowserRequest, url: string, token: string, body: object,
  * on. A 404 (an older image, or sessions off) and every other definite answer that is not exactly this contract are
  * `null`: the `ezil-browser-tools/1` tools follow. A sidecar that isn't up yet is undefined and asked again.
  */
-async function playwrightLane(token: string, request: BrowserRequest, timeoutMs: number, signal: AbortSignal): Promise<string[] | null | undefined> {
+type PlaywrightLane = { capabilities: string[]; ordered: boolean };
+async function playwrightLane(token: string, request: BrowserRequest, timeoutMs: number, signal: AbortSignal): Promise<PlaywrightLane | null | undefined> {
     try {
         const response = await post(request, playwrightBase + 'status', token, { requestId: randomUUID() },
             AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]));
@@ -141,7 +142,8 @@ async function playwrightLane(token: string, request: BrowserRequest, timeoutMs:
             || !Array.isArray(capabilities) || capabilities.length > 16
             || !capabilities.every((name): name is string => typeof name === 'string')) return null;
         // Upstream's own opt-in names only: a newer one is not listed, and no name reaches a lookup it could subvert.
-        return capabilities.filter(name => Object.hasOwn(PLAYWRIGHT_MCP_OPT_IN, name));
+        // `ordered`: the sidecar takes each call's `seq` and refuses one sent before a close it has already seen.
+        return { capabilities: capabilities.filter(name => Object.hasOwn(PLAYWRIGHT_MCP_OPT_IN, name)), ordered: reply.ordered === true };
     } catch { return; }
 }
 
@@ -230,6 +232,10 @@ export function serveBrowserMcp(
     const queue: Queued[] = [];
     let running = false;
     let closingBrowser: Promise<PlaywrightToolResult> | undefined;
+    // Each call's place in this connection's sending order, sent where the sidecar is `ordered`: a call sent before a
+    // close and delivered after it (separate loopback requests can overtake) is refused there instead of reopening.
+    let ordered = false;
+    let sequence = 0;
     const closed = new AbortController();
     const lines = createInterface({ input: stdin, crlfDelay: Infinity });
     let initialized = false;
@@ -255,7 +261,8 @@ export function serveBrowserMcp(
                     const answer = await playwrightLane(token, request, bound(), closed.signal);
                     if (closed.signal.aborted) return;
                     if (answer !== undefined) {
-                        playwright = answer;
+                        playwright = answer && answer.capabilities;
+                        ordered = answer?.ordered === true;
                         laneKnown();
                     }
                 }
@@ -315,7 +322,8 @@ export function serveBrowserMcp(
         const requestId = randomUUID();
         try {
             // The timeout starts here, when the call is sent.
-            const response = await post(request, playwrightBase + 'call', token, { requestId, connectionId, name, arguments: args },
+            const order = ordered ? { seq: ++sequence } : {};
+            const response = await post(request, playwrightBase + 'call', token, { requestId, connectionId, ...order, name, arguments: args },
                 AbortSignal.any([signal, AbortSignal.timeout(relay.callTimeoutMs)]));
             if (!response.ok) return unavailable();
             return playwrightReceipt(await boundedJson(response, replyBytes), requestId) ?? unavailable();

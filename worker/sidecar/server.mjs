@@ -419,13 +419,42 @@ export function createSidecarServer (surface, {
         }
     }
 
+    /** At startup: the Playwright MCP lane's private scratch directory, with crashed sidecars' leftovers removed. */
+    server.prepare = async () => (typeof playwrightMcp?.prepare === 'function' ? playwrightMcp.prepare() : null);
+    /** On shutdown: the Playwright MCP lane's sessions end and their output goes with this process's scratch directory. */
+    server.shutdown = async () => { if (typeof playwrightMcp?.shutdown === 'function') await playwrightMcp.shutdown(); };
     return server;
+}
+
+/**
+ * The SIGTERM / SIGINT handler: stop taking connections, end the Playwright MCP lane's sessions (removing their output)
+ * and exit once both are done, or after `graceMs` whatever is left. A second signal waits for the first shutdown.
+ */
+export function shutdownOnSignal (server, { exit = code => process.exit(code), graceMs = 5000, log = console.log } = {}) {
+    let stopping = null;
+    return signal => (stopping ??= (async () => {
+        log(`[ezil-sidecar] ${signal} — closing`);
+        const timer = setTimeout(() => exit(0), graceMs);
+        timer.unref?.();
+        const closed = new Promise(resolve => server.close(() => resolve()));
+        server.closeIdleConnections?.();
+        await Promise.allSettled([Promise.resolve().then(() => server.shutdown?.()), closed]);
+        clearTimeout(timer);
+        exit(0);
+    })());
 }
 
 async function startServer () {
     const { BrowserSurface } = await import('./browser.mjs');
     const surface = new BrowserSurface(CDP_URL);
     const server = createSidecarServer(surface);
+    // Before listening: a crashed or restarted sidecar's session output is removed (its own directories only).
+    try {
+        const prepared = await server.prepare();
+        if (prepared?.removed?.length) console.log(`[ezil-sidecar] removed ${prepared.removed.length} stale Playwright MCP scratch directories`);
+    } catch (err) {
+        console.log(`[ezil-sidecar] Playwright MCP scratch not prepared: ${err.message}`);
+    }
     server.listen(PORT, HOST, () => {
         console.log(`[ezil-sidecar] listening on ${HOST}:${PORT}, CDP ${CDP_URL}`);
         console.log(`[ezil-sidecar] verbs: ${ROUTES.join(', ')}`);
@@ -446,13 +475,8 @@ async function startServer () {
         process.exit(1);
     });
 
-    for (const signal of ['SIGTERM', 'SIGINT']) {
-        process.on(signal, () => {
-            console.log(`[ezil-sidecar] ${signal} — closing`);
-            server.close(() => process.exit(0));
-            setTimeout(() => process.exit(0), 2000).unref();
-        });
-    }
+    const onSignal = shutdownOnSignal(server);
+    for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { void onSignal(signal); });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

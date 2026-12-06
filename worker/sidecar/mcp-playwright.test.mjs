@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,9 +25,9 @@ import {
     CODE_BROWSER_MCP_PATH, PLAYWRIGHT_MCP_CALL_MS, PLAYWRIGHT_MCP_CLOSE_TEXT, PLAYWRIGHT_MCP_CONTRACT_VERSION, PLAYWRIGHT_MCP_MATCHED,
     PLAYWRIGHT_MCP_MAX_WAIT_SECONDS, PLAYWRIGHT_MCP_NO_TABS_TEXT, PLAYWRIGHT_MCP_OMITTED, PLAYWRIGHT_MCP_OPT_IN, PLAYWRIGHT_MCP_PIN, PLAYWRIGHT_MCP_REFUSALS,
     PLAYWRIGHT_MCP_SCOPED, PLAYWRIGHT_MCP_STRIPPED, createMcpPlaywright, loadPlaywrightMcp, playwrightMcpCall,
-    playwrightMcpCapabilities, playwrightMcpServed, playwrightMcpUrl,
+    playwrightMcpCapabilities, playwrightMcpServed, playwrightMcpUrl, preparePlaywrightMcpScratch, processIdentity,
 } from './mcp-playwright.mjs';
-import { createSidecarServer } from './server.mjs';
+import { createSidecarServer, shutdownOnSignal } from './server.mjs';
 
 const binding = 'a'.repeat(64);
 const connectionId = 'C'.repeat(22);
@@ -210,9 +210,9 @@ test('a connection without a session gets upstream\'s own answers, and only an a
 test('status names the contract and the opted-in capabilities', async () => {
     const upstream = () => ({ createConnection () { throw Error('unexpected'); }, chromium: {} });
     assert.deepEqual(await createMcpPlaywright('http://127.0.0.1:9', { upstream })('status', {}),
-        { ok: true, enabled: true, contract: 'playwright-mcp/0.0.86+ezil.1', capabilities: [] });
+        { ok: true, enabled: true, contract: 'playwright-mcp/0.0.86+ezil.1', capabilities: [], ordered: true });
     assert.deepEqual(await createMcpPlaywright('http://127.0.0.1:9', { upstream, capabilities: 'vision' })('status', {}),
-        { ok: true, enabled: true, contract: 'playwright-mcp/0.0.86+ezil.1', capabilities: ['vision'] });
+        { ok: true, enabled: true, contract: 'playwright-mcp/0.0.86+ezil.1', capabilities: ['vision'], ordered: true });
     assert.deepEqual((await createMcpPlaywright('http://127.0.0.1:9', { upstream, capabilities: 'vision,pdf' })('status', {})).capabilities, []);
 });
 
@@ -419,6 +419,157 @@ test('the HTTP gate: served only with Code sessions on, loopback, no Origin and 
         assert.deepEqual(seen[2][1], { requestId, connectionId, binding: codeBinding });
     } finally {
         for (const server of [on, off, noCapability, laneOff, noService]) await server.close();
+    }
+});
+
+test('a call sent before a close that has already arrived never runs; calls sent after it run; release forgets the close', async () => {
+    const { counts, service } = unreachable();
+    const url = 'http://127.0.0.1:47621/';
+    const send = (name, args, seq, owner = connectionId) => service('call', {
+        binding, connectionId: owner, requestId: randomUUID(), name, arguments: args, ...(seq === undefined ? {} : { seq }) });
+    const CLOSED = errorResult(PLAYWRIGHT_MCP_REFUSALS.closed);
+    const CLOSE = { content: [{ type: 'text', text: PLAYWRIGHT_MCP_CLOSE_TEXT }] };
+    assert.deepEqual((await send('browser_close', {}, 5)).result, CLOSE);
+    // The navigate and snapshot this connection sent before that close arrive late: refused, nothing launched.
+    assert.deepEqual((await send('browser_navigate', { url }, 3)).result, CLOSED);
+    assert.deepEqual((await send('browser_snapshot', {}, 4)).result, CLOSED);
+    assert.equal(counts.loads, 0);
+    // An earlier close that arrives late has nothing left to do.
+    assert.deepEqual((await send('browser_close', {}, 2)).result, CLOSE);
+    // Calls sent after the close run: the approved navigate attempts its launch (upstream can't load here).
+    assert.equal((await send('browser_navigate', { url }, 6)).error, 'browser_unavailable');
+    assert.equal(counts.loads, 1);
+    // Another connection, and a caller that sends no seq, are not held to this connection's close.
+    assert.equal((await send('browser_navigate', { url }, 1, 'D'.repeat(22))).error, 'browser_unavailable');
+    assert.equal((await send('browser_navigate', { url })).error, 'browser_unavailable');
+    assert.equal(counts.loads, 3);
+    // The connection ending (release) forgets its close.
+    const requestId = randomUUID();
+    assert.deepEqual(await service('release', { binding, requestId, connectionId }), { ok: true, runId: requestId, released: true });
+    assert.equal((await send('browser_navigate', { url }, 1)).error, 'browser_unavailable');
+    for (const seq of [-1, 1.5, '3', null, 2 ** 53]) {
+        assert.equal((await send('browser_snapshot', {}, seq)).error, 'invalid_request', JSON.stringify(seq));
+    }
+});
+
+test('the scratch root is this user\'s 0700 directory; only gone or replaced sidecars\' directories are removed, at most a bounded number', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'ezil-scratch-test-'));
+    try {
+        const uid = process.getuid();
+        const root = join(base, `ezil-sidecar-playwright-mcp-${uid}`);
+        await mkdir(root, { mode: 0o755 });
+        const outside = join(base, 'outside');
+        await mkdir(outside);
+        await writeFile(join(outside, 'keep.txt'), 'x');
+        const residue = async name => {
+            await mkdir(join(root, name, 'ezil-playwright-mcp-x'), { recursive: true });
+            await writeFile(join(root, name, 'ezil-playwright-mcp-x', 'page.yml'), 'snapshot');
+        };
+        // 11: gone. 12: its PID now runs another process. 13: can't be told. 14: still running. 15: a link.
+        for (const name of ['11-5', '12-5', '13-5', '14-7']) await residue(name);
+        await symlink(outside, join(root, '15-1'));
+        await mkdir(join(root, 'notes'));
+        const known = new Map([[process.pid, `${process.pid}-100`], [11, null], [12, '12-999'], [13, undefined], [14, '14-7'], [15, null]]);
+        const identify = async pid => (known.has(pid) ? known.get(pid) : null);
+        const prepared = await preparePlaywrightMcpScratch({ base, uid, identify });
+        assert.deepEqual(prepared.removed, ['11-5', '12-5']);
+        assert.equal(prepared.dir, join(root, `${process.pid}-100`));
+        assert.deepEqual((await readdir(root)).sort(), [`${process.pid}-100`, '13-5', '14-7', '15-1', 'notes'].sort());
+        assert.equal((await stat(root)).mode & 0o777, 0o700);
+        assert.equal((await stat(prepared.dir)).mode & 0o777, 0o700);
+        assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'x', 'a link is never followed');
+        // Bounded: one start removes at most `maxStale`.
+        for (let i = 100; i < 110; i++) await residue(`${i}-1`);
+        assert.equal((await preparePlaywrightMcpScratch({ base, uid, identify, maxStale: 4 })).removed.length, 4);
+        // Fails closed on a root that is a link or another user's.
+        const linked = await mkdtemp(join(tmpdir(), 'ezil-scratch-link-'));
+        await symlink(outside, join(linked, `ezil-sidecar-playwright-mcp-${uid}`));
+        await assert.rejects(preparePlaywrightMcpScratch({ base: linked, uid, identify }));
+        await rm(linked, { recursive: true, force: true });
+        await assert.rejects(preparePlaywrightMcpScratch({ base, uid: uid + 1, identify: async () => null }), /not this user/);
+    } finally {
+        await rm(base, { recursive: true, force: true });
+    }
+});
+
+test('a process identity is its PID and start time; an exited process has none', async () => {
+    assert.match(await processIdentity(process.pid), new RegExp(`^${process.pid}-\\d+$`));
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    await once(child, 'exit');
+    await delay(50);
+    assert.equal(await processIdentity(child.pid), null);
+});
+
+test('the lane prepares its scratch directory once and removes it on shutdown; SIGTERM/SIGINT handling ends the lane, then exits', async () => {
+    const base = await mkdtemp(join(tmpdir(), 'ezil-scratch-lane-'));
+    try {
+        const service = createMcpPlaywright('http://127.0.0.1:9', { scratch: { base } });
+        const prepared = await service.prepare();
+        assert.ok(existsSync(prepared.dir));
+        assert.equal((await service.prepare()).dir, prepared.dir);
+        await service.shutdown();
+        assert.equal(existsSync(prepared.dir), false);
+        assert.ok(existsSync(join(base, `ezil-sidecar-playwright-mcp-${process.getuid()}`)));
+
+        // The handler: stops listening, ends the lane, exits 0 once; a second signal waits for the first.
+        const order = [];
+        const server = { close: done => { order.push('close'); done(); }, shutdown: async () => { await delay(30); order.push('shutdown'); } };
+        const exits = [];
+        const onSignal = shutdownOnSignal(server, { exit: code => exits.push(code), log: () => undefined });
+        const first = onSignal('SIGTERM');
+        assert.equal(onSignal('SIGINT'), first);
+        await first;
+        assert.deepEqual(order, ['close', 'shutdown']);
+        assert.deepEqual(exits, [0]);
+        // A shutdown that never ends is cut off by the grace bound.
+        const stuck = shutdownOnSignal({ close: done => done(), shutdown: () => new Promise(() => {}) }, { exit: code => exits.push(code), graceMs: 100, log: () => undefined });
+        void stuck('SIGINT');
+        await delay(200);
+        assert.deepEqual(exits, [0, 0]);
+    } finally {
+        await rm(base, { recursive: true, force: true });
+    }
+});
+
+// The real sidecar process (needs its installed dependencies, so node only): stale residue goes at startup, its own
+// scratch directory on SIGTERM and SIGINT, and a live process's directory stays.
+const SIDECAR_DEPS = NODE && existsSync(new URL('./node_modules/playwright-core/package.json', import.meta.url));
+(SIDECAR_DEPS ? test : test.skip)('the sidecar process removes crash residue at startup and its scratch directory on SIGTERM and SIGINT', { timeout: 60_000 }, async () => {
+    const base = await mkdtemp(join(tmpdir(), 'ezil-scratch-proc-'));
+    try {
+        const root = join(base, `ezil-sidecar-playwright-mcp-${process.getuid()}`);
+        const gone = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' });
+        await once(gone, 'exit');
+        const stale = join(root, `${gone.pid}-1`, 'ezil-playwright-mcp-crashed');
+        await mkdir(stale, { recursive: true });
+        await writeFile(join(stale, 'page.yml'), 'left by a crash');
+        const live = join(root, await processIdentity(process.pid));
+        await mkdir(live, { recursive: true });
+        for (const signal of ['SIGTERM', 'SIGINT']) {
+            const port = await new Promise(resolve => { const probe = createServer().listen(0, '127.0.0.1', () => { const { port: p } = probe.address(); probe.close(() => resolve(p)); }); });
+            const child = spawn(process.execPath, [new URL('./server.mjs', import.meta.url).pathname], {
+                stdio: 'ignore',
+                env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: base, EZIL_SIDECAR_HOST: '127.0.0.1', EZIL_SIDECAR_PORT: String(port), EZIL_CDP_URL: 'http://127.0.0.1:1' },
+            });
+            const exited = once(child, 'exit');
+            let own = null;
+            for (let i = 0; i < 100 && !(own && existsSync(join(root, own))); i++) { own = await processIdentity(child.pid); await delay(50); }
+            assert.ok(own && existsSync(join(root, own)), 'the sidecar prepared its scratch directory');
+            for (let i = 0; i < 50; i++) {
+                try { await fetch(`http://127.0.0.1:${port}/health`); break; } catch { await delay(50); }
+            }
+            assert.equal(existsSync(join(root, `${gone.pid}-1`)), false, 'crash residue removed at startup');
+            // An active session's output in its directory.
+            await mkdir(join(root, own, 'ezil-playwright-mcp-active'));
+            await writeFile(join(root, own, 'ezil-playwright-mcp-active', 'page.yml'), 'snapshot');
+            child.kill(signal);
+            const [code] = await Promise.race([exited, delay(10_000).then(() => [null])]);
+            assert.equal(code, 0, signal);
+            assert.equal(existsSync(join(root, own)), false, `${signal} removes the scratch directory`);
+            assert.ok(existsSync(live), 'a live process\'s directory stays');
+        }
+    } finally {
+        await rm(base, { recursive: true, force: true });
     }
 });
 
@@ -974,7 +1125,7 @@ chromeTest('real Chrome: over HTTP, the default wiring serves status, call and r
             const mcp = (operation, body) => post(CODE_BROWSER_MCP_PATH + '/' + operation, body);
             const url = site.origin + '/fixture';
 
-            assert.deepEqual(await mcp('status', {}), [200, { ok: true, enabled: true, contract: 'playwright-mcp/0.0.86+ezil.1', capabilities: ['vision'] }]);
+            assert.deepEqual(await mcp('status', {}), [200, { ok: true, enabled: true, contract: 'playwright-mcp/0.0.86+ezil.1', capabilities: ['vision'], ordered: true }]);
             const requestId = randomUUID();
             const [status, navigated] = await mcp('call', { requestId, connectionId, name: 'browser_navigate', arguments: { url } });
             assert.deepEqual([status, navigated.ok, navigated.runId], [200, true, requestId]);
@@ -1159,6 +1310,56 @@ chromeTest('real Chrome: the legacy verbs, the observation and tab-session reads
             assert.equal(service.connected(), false);
             assert.match(textOf(await call('browser_navigate', { url: site.origin + '/lane' })), /- Page Title: lane/);
             assert.equal(service.connected(), true);
+        } finally {
+            await cleanup.run();
+        }
+    });
+
+chromeTest('real Chrome: a navigate delivered after the close it preceded never reopens; a call after the close does; a signal ends sessions and their output',
+    { timeout: 120_000 }, async () => {
+        const cleanup = teardown();
+        try {
+            const site = await fixture(cleanup);
+            const { browser, surface } = await openChrome(cleanup);
+            const base = await mkdtemp(join(tmpdir(), 'ezil-mcp-scratch-'));
+            cleanup.add(() => rm(base, { recursive: true, force: true }));
+            const service = createMcpPlaywright(surface, { allowedOrigins: site.origin, scratch: { base } });
+            cleanup.add(() => service.closeAll());
+            const { dir } = await service.prepare();
+            let seq = 0;
+            const send = async (name, args, at = ++seq) => {
+                const requestId = randomUUID();
+                const reply = await service('call', { binding, connectionId, requestId, seq: at, name, arguments: args });
+                assert.equal(reply.runId, requestId);
+                return reply;
+            };
+            assert.match(textOf(await send('browser_navigate', { url: site.origin + '/fixture' })), /Page Title: Fixture/);
+            assert.equal(service.active(), 1);
+            assert.equal((await createdContexts(browser)).length, 1);
+            assert.equal((await sessionDirectories(dir)).length, 1);
+            // The connection sent a navigate (seq 2) and then a close (seq 3); the close's request arrives first.
+            const late = ++seq;
+            assert.equal((await send('browser_close', {})).ok, true);
+            assert.equal(service.active(), 0);
+            const refused = await send('browser_navigate', { url: site.origin + '/next?late=1' }, late);
+            assert.deepEqual(refused.result, errorResult(PLAYWRIGHT_MCP_REFUSALS.closed));
+            await delay(300);
+            assert.equal(service.active(), 0);
+            assert.deepEqual(await createdContexts(browser), [], 'the late navigate reopened a session');
+            assert.ok(!site.seen.some(entry => entry.path === '/next'), 'the late navigate loaded its page');
+            assert.deepEqual(await sessionDirectories(dir), []);
+            // A call sent after the close opens a session as usual.
+            assert.match(textOf(await send('browser_navigate', { url: site.origin + '/next' })), /Page Title: Next/);
+            assert.equal(service.active(), 1);
+            assert.equal((await sessionDirectories(dir)).length, 1);
+            // SIGTERM/SIGINT: the handler ends the session (its context and output) and the scratch directory, then exits.
+            const exits = [];
+            const server = createSidecarServer(surface, { playwrightMcp: service });
+            await shutdownOnSignal(server, { exit: code => exits.push(code), log: () => undefined })('SIGTERM');
+            assert.deepEqual(exits, [0]);
+            assert.equal(service.active(), 0);
+            assert.ok(await until(async () => (await createdContexts(browser)).length === 0));
+            assert.equal(existsSync(dir), false);
         } finally {
             await cleanup.run();
         }

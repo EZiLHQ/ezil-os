@@ -64,7 +64,7 @@ function sidecar(answer: Answer) {
     return { seen, request, routes: () => seen.map(entry => entry.route), calls: () => seen.filter(entry => entry.route === 'mcp/call') };
 }
 
-const lane = (capabilities: string[] = []) => Response.json({ ok: true, enabled: true, contract, capabilities });
+const lane = (capabilities: string[] = [], extra: object = {}) => Response.json({ ok: true, enabled: true, contract, capabilities, ...extra });
 const reply = (body: Record<string, unknown>, result: object) => Response.json({ ok: true, runId: body.requestId, result });
 const textResult = (text: string) => ({ content: [{ type: 'text', text }] });
 const unavailableText = { content: [{ type: 'text', text: '### Error\nEZiL Browser is unavailable.' }], isError: true };
@@ -118,10 +118,10 @@ async function until(condition: () => boolean, what: string) {
 
 /** A call the test answers by hand; `aborted` resolves when the server aborts its request. */
 type Held = { body: Record<string, unknown>; answer: (response: Response) => void; aborted: Promise<void>; signal: AbortSignal };
-function holding() {
+function holding(status: object = {}) {
     const held: Held[] = [];
     const stub = sidecar((route, body, init) => {
-        if (route === 'mcp/status') return lane();
+        if (route === 'mcp/status') return lane([], status);
         return new Promise<Response>(answer => {
             const aborted = Promise.withResolvers<void>();
             init.signal?.addEventListener('abort', () => { aborted.resolve(); answer(Response.error()); }, { once: true });
@@ -515,6 +515,48 @@ describe('Code Browser MCP, Playwright MCP catalog', () => {
             stub.held[3]!.answer(reply(stub.held[3]!.body, textResult('snapshot')));
             expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 4, result: textResult('snapshot') });
             await nothingPending(mcp, 12);
+        } finally { mcp.close(); }
+    });
+
+    test('an ordered sidecar gets each call\'s sending order: close is above the held call, calls after the close above it', async () => {
+        const stub = holding({ ordered: true });
+        const mcp = session(stub.request);
+        try {
+            await initialize(mcp);
+            mcp.call(3, 'browser_navigate', { url: 'http://127.0.0.1:3032/' }); // held in flight
+            mcp.call(4, 'browser_navigate', { url: 'http://127.0.0.1:3032/reopen' }); // queued: answered by the close
+            await until(() => stub.held.length === 1, 'the held call');
+            mcp.call(10, 'browser_close');
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 4, result: closedFirst });
+            await until(() => stub.held.length === 2, 'the close');
+            mcp.call(11, 'browser_navigate', { url: 'http://127.0.0.1:3032/after' }); // waits for the close
+            // The sidecar refuses the held call when it is delivered after the close (its seq is below the close's).
+            const held = stub.held[0]!;
+            held.answer(reply(held.body, { content: [{ type: 'text', text: '### Error\nbrowser_close ended this EZiL Browser session before the call ran.' }], isError: true }));
+            expect((await mcp.receive())).toEqual({ jsonrpc: '2.0', id: 3, result: closedFirst });
+            const close = stub.held[1]!;
+            close.answer(reply(close.body, textResult('### Result\nNo open tabs.')));
+            expect((await mcp.receive()).id).toBe(10);
+            await until(() => stub.held.length === 3, 'the call after the close');
+            stub.held[2]!.answer(reply(stub.held[2]!.body, textResult('navigated')));
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 11, result: textResult('navigated') });
+            expect(stub.held.map(entry => [entry.body.name, entry.body.seq])).toEqual([
+                ['browser_navigate', 1], ['browser_close', 2], ['browser_navigate', 3],
+            ]);
+            for (const entry of stub.held) expect(Object.keys(entry.body).sort()).toEqual(['arguments', 'connectionId', 'name', 'requestId', 'seq']);
+        } finally { mcp.close(); }
+    });
+
+    test('a sidecar that does not say ordered gets no seq', async () => {
+        const stub = sidecar(echo);
+        const mcp = session(stub.request);
+        try {
+            await initialize(mcp);
+            mcp.call(2, 'browser_snapshot', {});
+            expect((await mcp.receive()).result).toEqual(textResult('browser_snapshot'));
+            mcp.call(3, 'browser_close', {});
+            await mcp.receive();
+            for (const entry of stub.calls()) expect(Object.hasOwn(entry.body, 'seq')).toBe(false);
         } finally { mcp.close(); }
     });
 

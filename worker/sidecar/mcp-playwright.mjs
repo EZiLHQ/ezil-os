@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -157,6 +157,7 @@ const CLOSE_MS = 5_000;
 const RELEASE_MS = 2_000;
 const MAX_RESULT_BYTES = 4 * 1024 * 1024;
 const MAX_RECORDS = 1024;
+const MAX_CLOSED = 1024;
 const RECORD_MS = 120_000;
 const TIMED_OUT = Symbol('timed out');
 const ENDED = Symbol('ended');
@@ -174,7 +175,62 @@ export const PLAYWRIGHT_MCP_REFUSALS = Object.freeze({
     origin: 'This EZiL Browser session stays on the origin it opened. Call browser_close, then navigate to open another approved origin.',
     wait: `In EZiL Browser, browser_wait_for waits at most ${PLAYWRIGHT_MCP_MAX_WAIT_SECONDS} seconds.`,
     noTabs: NO_TABS,
+    closed: 'browser_close ended this EZiL Browser session before the call ran.',
 });
+
+// ── The lane's private scratch root ──────────────────────────────────────────────────────────────────────────────
+// `<tmpdir>/ezil-sidecar-playwright-mcp-<uid>` (0700, owned by this user) holds one directory per sidecar process,
+// named by that process's identity (`<pid>-<start time>`); the session output directories live inside it.
+const SCRATCH_ENTRY = /^\d{1,10}-\d{1,20}$/;
+const MAX_STALE = 64;
+
+/**
+ * A process's identity, `<pid>-<start time>` from /proc, which a reused PID does not share. Null once the process is
+ * gone; undefined where that can't be told (no /proc, another user's process).
+ */
+export async function processIdentity (pid) {
+    try {
+        const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
+        const start = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19];
+        return /^\d{1,20}$/.test(start ?? '') ? `${pid}-${start}` : undefined;
+    } catch {
+        try { process.kill(pid, 0); return undefined; } catch (error) { return error?.code === 'ESRCH' ? null : undefined; }
+    }
+}
+
+/**
+ * Prepares this sidecar's private scratch directory and removes, at most `maxStale` at a time, the directories that
+ * crashed or restarted sidecars left behind. Only entries named like an identity are considered, only a directory (never
+ * a link) is removed, and only when its process is gone or its PID now belongs to another process. A live process's
+ * directory, and anything that can't be told apart, stays. A root that is not this user's own directory fails closed.
+ */
+export async function preparePlaywrightMcpScratch ({
+    base = tmpdir(), uid = process.getuid?.(), identify = processIdentity, maxStale = MAX_STALE,
+} = {}) {
+    const root = join(base, `ezil-sidecar-playwright-mcp-${uid ?? 'user'}`);
+    await mkdir(root, { mode: 0o700 }).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+    const info = await lstat(root);
+    if (info.isSymbolicLink() || !info.isDirectory() || (uid !== undefined && info.uid !== uid)) throw new Error('scratch root is not this user\'s directory');
+    if ((info.mode & 0o777) !== 0o700) await chmod(root, 0o700);
+    const own = (await identify(process.pid)) ?? `${process.pid}-0`;
+    const removed = [];
+    const candidates = (await readdir(root)).filter(name => name !== own && SCRATCH_ENTRY.test(name)).sort().slice(0, maxStale);
+    for (const name of candidates) {
+        const live = await identify(Number(name.slice(0, name.indexOf('-'))));
+        if (live === undefined || live === name) continue;
+        const entry = join(root, name);
+        const stat = await lstat(entry).catch(() => null);
+        if (!stat || stat.isSymbolicLink() || !stat.isDirectory()) continue;
+        await rm(entry, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => undefined);
+        removed.push(name);
+    }
+    const dir = join(root, own);
+    await mkdir(dir, { mode: 0o700 }).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+    const mine = await lstat(dir);
+    if (mine.isSymbolicLink() || !mine.isDirectory() || (uid !== undefined && mine.uid !== uid)) throw new Error('scratch directory is not this user\'s');
+    if ((mine.mode & 0o777) !== 0o700) await chmod(dir, 0o700);
+    return { root, dir, removed };
+}
 
 function within (promise, ms) {
     let timeout;
@@ -309,7 +365,7 @@ const navigates = (name, args) => NAVIGATING.has(name) || (name === 'browser_tab
 export function createMcpPlaywright (surface, {
     allowedOrigins = '', capabilities = '', now = Date.now, idleMs = IDLE_MS, lifetimeMs = LIFETIME_MS,
     callMs = PLAYWRIGHT_MCP_CALL_MS, attachMs = ATTACH_MS, closeMs = CLOSE_MS, maxSessions = MAX_SESSIONS, maxPages = MAX_PAGES,
-    maxResultBytes = MAX_RESULT_BYTES, shared = () => 0, upstream = loadPlaywrightMcp, outputRoot = tmpdir(),
+    maxResultBytes = MAX_RESULT_BYTES, shared = () => 0, upstream = loadPlaywrightMcp, outputRoot = null, scratch = {},
 } = {}) {
     const origins = browserOpenOrigins(allowedOrigins ?? '');
     const caps = playwrightMcpCapabilities(capabilities);
@@ -317,6 +373,17 @@ export function createMcpPlaywright (surface, {
     const sessions = new Map();
     const launching = new Map();
     const records = new Map();
+    // Per connection key, the sequence number of its latest browser_close: a call the connection sent before that close
+    // (a lower `seq`) that only arrives now is refused, so it can't reopen what the close ended.
+    const closedAt = new Map();
+    // Where session output goes: a given directory (tests), or this process's own private scratch directory, prepared
+    // once (a failure is retried at the next launch).
+    let scratching = null;
+    const root = () => {
+        if (typeof outputRoot === 'string' && outputRoot) return Promise.resolve(outputRoot);
+        scratching ??= preparePlaywrightMcpScratch(scratch).catch(error => { scratching = null; throw error; });
+        return scratching.then(prepared => prepared.dir);
+    };
     let browser = null;
     let connecting = null;
     let sweeper = null;
@@ -440,7 +507,7 @@ export function createMcpPlaywright (surface, {
             if (!contextId) throw new Error('unnamed browser context');
             claimBrowserContext(contextId);
             live();
-            outputDir = await mkdtemp(join(outputRoot, 'ezil-playwright-mcp-'));
+            outputDir = await mkdtemp(join(await root(), 'ezil-playwright-mcp-'));
             live();
             const pinnedContext = context;
             server = await modules.createConnection({
@@ -568,6 +635,19 @@ export function createMcpPlaywright (surface, {
         if (checked.error) return reply(runId, errorResult(checked.error));
         const { name } = input;
         const args = checked.arguments;
+        const key = keyOf(input);
+        if (input.seq !== undefined) {
+            const closed = closedAt.get(key);
+            if (closed !== undefined && input.seq < closed) {
+                // Sent before a close that has already arrived: it never runs. An earlier close has nothing left to do.
+                return reply(runId, name === 'browser_close' ? textResult(PLAYWRIGHT_MCP_CLOSE_TEXT) : errorResult(PLAYWRIGHT_MCP_REFUSALS.closed));
+            }
+            if (name === 'browser_close') {
+                closedAt.delete(key);
+                closedAt.set(key, input.seq);
+                if (closedAt.size > MAX_CLOSED) closedAt.delete(closedAt.keys().next().value);
+            }
+        }
         if (name === 'browser_wait_for' && Number(args.time) > PLAYWRIGHT_MCP_MAX_WAIT_SECONDS) {
             return reply(runId, errorResult(PLAYWRIGHT_MCP_REFUSALS.wait));
         }
@@ -580,7 +660,6 @@ export function createMcpPlaywright (surface, {
             forwarded = { ...args, url };
         }
         sweep();
-        const key = keyOf(input);
         const starting = launching.get(key);
         if (starting) {
             if (name !== 'browser_close') return browserOpenFailure(runId, 'browser_busy', 'runtime', true);
@@ -608,20 +687,22 @@ export function createMcpPlaywright (surface, {
 
     function input (operation, value) {
         if (!plain(value)) return null;
-        const names = operation === 'call' ? ['requestId', 'connectionId', 'name', 'arguments'] : ['requestId', 'connectionId'];
+        const names = operation === 'call' ? ['requestId', 'connectionId', 'seq', 'name', 'arguments'] : ['requestId', 'connectionId'];
         const keys = Object.keys(value);
         if (!keys.every(key => key === 'binding' || names.includes(key))
             || typeof value.binding !== 'string' || !BINDING.test(value.binding)
             || typeof value.requestId !== 'string' || !UUID.test(value.requestId)
             || typeof value.connectionId !== 'string' || !CONNECTION.test(value.connectionId)) return null;
         if (operation === 'call' && (typeof value.name !== 'string' || value.name.length > 128)) return null;
+        // `seq`: the connection's own order of sending, from an adapter that read `ordered` in the status.
+        if (operation === 'call' && value.seq !== undefined && !(Number.isSafeInteger(value.seq) && value.seq >= 0)) return null;
         return value;
     }
 
     async function playwrightMcp (operation, value) {
         if (operation === 'status') {
             try { upstream(); } catch { return browserOpenFailure(null, 'browser_unavailable', 'runtime', true); }
-            return { ok: true, enabled: true, contract: PLAYWRIGHT_MCP_CONTRACT_VERSION, capabilities: [...caps] };
+            return { ok: true, enabled: true, contract: PLAYWRIGHT_MCP_CONTRACT_VERSION, capabilities: [...caps], ordered: true };
         }
         const runId = typeof value?.requestId === 'string' && UUID.test(value.requestId) ? value.requestId : null;
         const checked = PLAYWRIGHT_MCP_OPERATIONS.includes(operation) ? input(operation, value) : null;
@@ -630,6 +711,7 @@ export function createMcpPlaywright (surface, {
             // Code's stdio connection ended: whatever that connection holds or is launching ends. Idempotent.
             const starting = launching.get(keyOf(checked));
             if (starting) starting.cancelled = true;
+            closedAt.delete(keyOf(checked));
             const session = sessions.get(keyOf(checked));
             if (session) await release(session);
             return { ok: true, runId, released: true };
@@ -668,6 +750,14 @@ export function createMcpPlaywright (surface, {
     playwrightMcp.closeAll = async () => {
         for (const state of launching.values()) state.cancelled = true;
         await Promise.all([...sessions.values()].map(session => release(session)));
+    };
+    /** At startup: prepares the private scratch directory, removing what crashed or restarted sidecars left. */
+    playwrightMcp.prepare = () => (typeof outputRoot === 'string' && outputRoot ? Promise.resolve({ dir: outputRoot, removed: [] }) : root().then(() => scratching));
+    /** On shutdown: every session ends (its output goes), then this process's own scratch directory. */
+    playwrightMcp.shutdown = async () => {
+        await playwrightMcp.closeAll();
+        const prepared = scratching && await scratching.catch(() => null);
+        if (prepared) await rm(prepared.dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => undefined);
     };
     return playwrightMcp;
 }

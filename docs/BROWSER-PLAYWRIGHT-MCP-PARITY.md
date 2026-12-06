@@ -114,7 +114,13 @@ omitted.
   away. Code's two session slots are shared with the v1 session tools, and a full lane answers `browser_busy`. Each
   connection runs one call at a time. `browser_close` is a barrier: it goes past the queue, the calls still queued
   behind a running one are answered with an error and never sent (so a queued `browser_navigate` cannot reopen the
-  browser), and calls made after it wait until it settles.
+  browser), and calls made after it wait until it settles. Where the sidecar says `ordered` in its status, each call
+  carries its place in the connection's sending order (`seq`), and the sidecar refuses a call sent before a close it has
+  already seen, so a running call whose request is delivered after the close cannot reopen the session either.
+- **Output directories.** Session output lives in this sidecar process's own 0700 directory under
+  `<tmpdir>/ezil-sidecar-playwright-mcp-<uid>`, named by its PID and start time. SIGTERM and SIGINT end every session and
+  remove it. At startup the sidecar removes at most 64 such directories whose process is gone or whose PID now belongs to
+  another process. It never follows a link, and it leaves a live process's directory, or one it can't attribute, alone.
 - **Refs after `browser_close`.** EZiL's next session starts at `e1`; upstream keeps its context and prefixes later
   pages' refs with their frame (`f1e2`). Both are accepted by the tools that take refs.
 - **Stray rejections.** Upstream adds a process-wide `unhandledRejection` listener per backend and appends whatever it
