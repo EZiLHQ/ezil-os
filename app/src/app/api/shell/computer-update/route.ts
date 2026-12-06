@@ -15,6 +15,8 @@ import { isCrossOriginWrite } from '@/utils/request-origin';
  *                              PRE-STOP AUTHORITY CHECK. It has no side effect at all, and answers `available` +
  *                              `restartRequired: true` only when the computer is fully eligible; the Settings UI
  *                              stops the computer only on that affirmative answer. Any other state: nothing changes.
+ *   POST { computerId, join: true } — Settings' update watch: only advances this owner's automatic job already holding
+ *                              the computer (never starts one); with no such job it answers exactly as the GET.
  *
  * 200 `{ ok: true, computerId, provider, state, restartRequired, reason, percent, stage }`
  * (`ComputerUpdateStatus`, `server/lib/compute/owner-image-update.ts`). Ownership is `computer.get` first (another
@@ -43,7 +45,7 @@ function firstPartySettings(req: Request, { ctx }: Shell): boolean {
 }
 
 /** `computer.get` (NOT_FOUND for anyone else's computer, 400 for a malformed id) before any placement or job read. */
-async function status({ ctx, caller }: Shell, userId: string, computerId: string, request: boolean, firstParty: boolean): Promise<Response> {
+async function status({ ctx, caller }: Shell, userId: string, computerId: string, request: boolean | 'join', firstParty: boolean): Promise<Response> {
     await caller.computer.get({ id: computerId });
     const { ownerImageUpdate } = await import('@/server/lib/compute/owner-image-update');
     return shellJson(await ownerImageUpdate(ctx.db as unknown as PlacementDb, computerId, userId, request, firstParty));
@@ -72,8 +74,8 @@ export async function POST(req: Request) {
         } catch {
             return shellJson({ error: { code: 'BAD_REQUEST', message: 'Expected a JSON body.' } }, 400);
         }
-        const { computerId } = (body ?? {}) as { computerId?: unknown };
-        return await status(shell, shell.ctx.user.id, typeof computerId === 'string' ? computerId : '', true,
+        const { computerId, join } = (body ?? {}) as { computerId?: unknown; join?: unknown };
+        return await status(shell, shell.ctx.user.id, typeof computerId === 'string' ? computerId : '', join === true ? 'join' : true,
             firstPartySettings(req, shell));
     } catch (err) {
         return shellErrorResponse(err, 'POST /api/shell/computer-update');

@@ -85,6 +85,14 @@ describe('/api/shell/computer-update', () => {
         expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, true, undefined, false);
     });
 
+    it('a join POST (the update watch) never starts an update on an idle computer: it answers as the status read', async () => {
+        expect(await (await post({ computerId, join: true })).json()).toEqual({ ...status, state: 'available' });
+        expect(state.advance).not.toHaveBeenCalled();
+        // Only an exact `true` is a join: anything else is the ordinary start POST.
+        await post({ computerId, join: 'true' });
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, true, undefined, false);
+    });
+
     it('only the owner\'s own first-party staging Settings ask is first-party (the one a staging owner update permit can lift the pause for)', async () => {
         const staging = { 'sec-fetch-site': 'same-origin', origin: 'https://os-staging.ezil.work' };
         await post({ computerId }, staging);

@@ -232,7 +232,8 @@ if ( haveBundle ) {
         const json = (body, status = 200) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
         const pathname = new URL(u, 'https://ezil.local').pathname;
         if ( pathname === '/api/shell/computer-update' && call.method === 'GET' && getGate ) await getGate;
-        if ( pathname === '/api/shell/computer-update' ) return special(call.method === 'POST' ? postReplies.shift() ?? 'http500' : getReply, json);
+        // The watch's join POST (`join: true`) never starts anything: the server answers it as the current status.
+        if ( pathname === '/api/shell/computer-update' ) return special(call.method === 'POST' && ! call.body?.join ? postReplies.shift() ?? 'http500' : getReply, json);
         if ( u.includes('/api/trpc/computer.list') ) return json({ result: { data: { json: [me] } } });
         if ( u.includes('/api/trpc/billing.summary') ) return json({ result: { data: { json: premium() } } });
         if ( u.includes('/api/trpc/computer.progress') ) { const prog = progressOf(); call.stage = prog.stage ?? null; return json({ result: { data: { json: prog } } }); }
@@ -265,8 +266,11 @@ if ( haveBundle ) {
         await settle();
     };
     const since = n => calls.slice(n);
-    const posts = (from = 0) => since(from).filter(c => c.url === '/api/shell/computer-update' && c.method === 'POST');
-    const gets = (from = 0) => since(from).filter(c => c.url.startsWith('/api/shell/computer-update?') && c.method === 'GET');
+    // `posts`: the start/check POSTs a click sends. `gets`: every status read, the GETs and the watch's join POSTs.
+    const joins = (from = 0) => since(from).filter(c => c.url === '/api/shell/computer-update' && c.method === 'POST' && c.body?.join === true);
+    const posts = (from = 0) => since(from).filter(c => c.url === '/api/shell/computer-update' && c.method === 'POST' && ! c.body?.join);
+    const gets = (from = 0) => since(from).filter(c => (c.url.startsWith('/api/shell/computer-update?') && c.method === 'GET')
+        || joins().includes(c));
     const stops = (from = 0) => since(from).filter(c => c.url.endsWith('/api/shell/stop'));
     const AVAILABLE_RUNNING = answer('available', { restartRequired: true, reason: 'stop_required' });
 
@@ -467,6 +471,11 @@ if ( haveBundle ) {
     // 5. A closed window stops the watch.
     await settle(6);
     await check('setup: the watch is reading while the window is open', () => assert.ok(gets(from4).length >= 3, `${gets(from4).length} reads`));
+    await check('🔴 bundle: the watch reads by joining (POST { computerId, join: true }), so the server advances the running update; it never starts one', () => {
+        assert.ok(joins(from4).length >= 3, `${joins(from4).length} joins`);
+        assert.ok(joins(from4).every(c => JSON.stringify(c.body) === JSON.stringify({ computerId: 'c-1', join: true }) && c.credentials === 'same-origin'));
+        assert.equal(posts(from4).length, 1, 'still only the one start POST');
+    });
     window.$('.window[data-app="settings"]').close();
     await settle(6);
     const closedAt = gets().length;
