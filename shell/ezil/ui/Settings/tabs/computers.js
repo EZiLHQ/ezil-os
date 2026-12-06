@@ -1816,6 +1816,9 @@ async function load ($win) {
     if ( mainComputer() ) { updateCheck = 'checking'; if ( ! editingId ) render($win); }
     await Promise.all([readSummary().then(readUsage), refreshProgress($win), readUpdate()]);
     if ( mine !== generation ) return;
+    // A first read whose answer was dropped (the main computer changed meanwhile) claims nothing and never leaves the
+    // check in flight, which would also hold off the background reads (the watch, the lifecycle re-read).
+    if ( updateCheck === 'checking' ) updateCheck = update && updateGen === mine ? null : 'unknown';
     if ( ! editingId ) render($win); // the summary may have answered after progress painted
     if ( update?.state === 'updating' && updateGen === mine ) void watchUpdate($win);
     if ( ! queuedSwitch ) return;
