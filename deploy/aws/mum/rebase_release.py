@@ -834,6 +834,18 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'test/test_unit_restart_policy.py':('100644 877cde0cd82827b101f8e11bbf059561b273d5c2','100644 1f4ccf224fe24c1f56a5310e9fcd45ca7d6739af'),
         'test/test_vendor_cli.py':('100644 f8e533bba4cf8441ed283d6a941c7fb370064a0d','100644 7cb1d74e1cf21dd8a74865919592ae117e1df092'),
     }),
+    # Staging 1.0.70 c47db3b5 (a6cee47c) to the 1.0.71 Browser checkpoint 267c7caa (83b2f08b): the signed `open-url`
+    # agent op and edge route (a checked loopback dev link opened in the desktop's visible Chromium, aws-open-url.ts),
+    # its desktop exec, README and test_open_url.py in the normal host suite (test-units.sh). Lane 1 review
+    # r1071/HOST-EDGE-REVIEW-a6cee47c.md. 6 paths, to host tree 83b2f08b.
+    ('a6cee47ca90d0b9ae92716468f636b0d04b10241','83b2f08bbeb242e1aaf48472e93e57fe44cb8889',{
+        'README.md':('100644 ca1728be8a6bfb6dea9ae6846e6c47e568c5853e','100644 5dcc15123ccc128ee8da1342a44a3a0ff515eace'),
+        'lib/ezil_host/agent.py':('100644 9ae36102cf24017f948602d807157baf8dd21722','100644 2c8475e383512a9b7bf5a5e5b2d03cfb45653a5e'),
+        'lib/ezil_host/desktop.py':('100644 82d4a7d26d0683c865869672cfd9d6041b9df4f6','100644 4f967352d261c2b8feef5856024bd3932ca5890c'),
+        'lib/ezil_host/edge.py':('100644 32093ff572e057573e584c6cc00c1b3b7a79999a','100644 fdf1b993a6e059cd2735b6053ab8468c43b13d7c'),
+        'test/test-units.sh':('100755 3714c4902f76dc84de217188abc3b187e4c0b12a','100755 15b31ca72570c829b71e1065edfed2b0db1032c4'),
+        'test/test_open_url.py':(None,'100644 c7d4540becc7e9aaa40c9524e32a5b7eb2b2c59b'),
+    }),
 )
 
 
