@@ -73,6 +73,8 @@ export interface RetainedRebaseManifestPins {
     activeManifestSha256: string;
     retainedManifestSha256: string;
     interveningManifestSha256?: string;
+    /** After `interveningManifestSha256`, never alone. */
+    secondInterveningManifestSha256?: string;
 }
 
 /** Release records are flat and ASCII. Canonicalize named fields independently of registry key order. */
@@ -110,17 +112,20 @@ export function rebaseReleaseCandidates(entry: unknown, lowerImageDigest: string
     if (!pins) return { sources, target, deployment, repository };
 
     if (rebaseManifestSha256(target) !== pins.activeManifestSha256) throw new Error('release_mismatch');
+    const bridges = [pins.interveningManifestSha256, pins.secondInterveningManifestSha256];
+    // The final hop pins the active release itself: a one-record chain with no intervening release.
+    const final = pins.retainedManifestSha256 === pins.activeManifestSha256;
+    if ((!bridges[0] && bridges[1]) || (final && bridges.some(Boolean))) throw new Error('release_mismatch');
     const retained = pinnedManifest(records, pins.retainedManifestSha256);
-    const intervening = pins.interveningManifestSha256 ? pinnedManifest(records, pins.interveningManifestSha256) : null;
-    const chain = intervening ? [retained, intervening, target] : [retained, target];
+    const intervening = bridges.flatMap(sha => sha ? [pinnedManifest(records, sha)] : []);
+    const chain = final ? [retained] : [retained, ...intervening, target];
     if (new Set(chain.map(release => release.lowerImageDigest)).size !== chain.length
         || chain.some(release => !(['accountId', 'region', 'namespace', 'launchTemplateId'] as const).every(key => release[key] === target[key])
             || release.lowerImageRef !== `${repository}@${release.lowerImageDigest}`
             || release.previousLowerImageRef !== `${repository}@${release.previousLowerImageDigest}`)) {
         throw new Error('release_mismatch');
     }
-    if (retained.previousLowerImageDigest !== lowerImageDigest
-        || (intervening ? !linksTo(retained, intervening) || !linksTo(intervening, target) : !linksTo(retained, target))) {
+    if (retained.previousLowerImageDigest !== lowerImageDigest || chain.some((release, i) => i > 0 && !linksTo(chain[i - 1]!, release))) {
         throw new Error('unsupported_predecessor');
     }
     return { sources, target: retained, deployment: LifecycleDeploymentSchema.parse(sourceDeploymentFor(deployment, retained)), repository };

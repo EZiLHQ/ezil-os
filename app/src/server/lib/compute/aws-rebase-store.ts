@@ -3,7 +3,8 @@ import { buildImageRecovery, recoveryFor, verifyImageRestore, MaintenanceReportS
 import { decideAdmission } from './admission';
 import { readAwsAdmissionConfig, type Env } from './aws-config';
 import { createHash } from 'node:crypto';
-import { assertImageExecution, launchFor, verifyImageLaunch, type Execution, type ImageLaunchReceipt } from './aws-rebase-evidence';
+import { isDeepStrictEqual } from 'node:util';
+import { assertImageExecution, launchFor, preparationFor, verifyImageLaunch, type Execution, type ImageLaunchReceipt } from './aws-rebase-evidence';
 import type { Ec2EnrollmentView } from './aws-enroll';
 import type { Ec2VolumeView } from './aws-clients';
 import { sql } from 'drizzle-orm';
@@ -16,7 +17,7 @@ import { parseRebaseRelease, parseRebaseSourceRelease, rebaseReleaseCandidates, 
 import { ImageJobConflictError, lockImagePlacement, setImageReservation, writeImagePlacement, recordImageUsage, withAdmission, ENROLLMENT_PENDING, ENROLLMENT_SUCCEEDED, readImageAdmissionCounters, type ImagePlacement, type ImagePlacementFields, type AdmissionLock, type PlacementDb, type PlacementExecutor } from './placement';
 import { reverseMoveHolds } from './provider-reverse-store';
 import { paidUserHoursExemption, type UserHoursExemption } from './paid-compute-policy';
-import { isRetainedRebaseJob, readRetainedRebaseApproval, retainedRebaseJobId } from './aws-retained-rebase';
+import { isRetainedRebaseJob, logPausedRetainedLaunch, pausedRetainedDispatchHolds, pausedRetainedLaunchHolds, readRetainedRebaseApproval, retainedRebaseJobId } from './aws-retained-rebase';
 
 export const IMAGE_JOB_PHASES = ['reserved', 'fencing', 'snapshot_pending', 'snapshot_ready', 'launch_pending', 'verifying', 'failed', 'unconfirmed', 'recovery_pending', 'restore_pending', 'rebind_pending', 'succeeded', 'recovered', 'cancelled'] as const;
 export type ImageJobPhase = typeof IMAGE_JOB_PHASES[number];
@@ -297,7 +298,9 @@ const valueSql = (j: ImageJob, key: keyof ImageJob, type: string) => {
     return sql`${value}::${sql.raw(type)}`;
 };
 
-export function createImageJobStore(db: PlacementDb, env: Env = process.env, userHoursExemption: UserHoursExemption = paidUserHoursExemption()) {
+/** `wallClock`: the trusted current time for the staging pause exception only, read under the admission lock. */
+export function createImageJobStore(db: PlacementDb, env: Env = process.env, userHoursExemption: UserHoursExemption = paidUserHoursExemption(),
+    wallClock: () => Date = () => new Date()) {
     const read = async (tx: PlacementExecutor, jobId: string): Promise<ImageJob | null> => {
         const rows = rowsOf(await tx.execute(sql`SELECT ${columnNames} FROM public.ezil_computer_image_jobs WHERE job_id = ${RebaseUuid.parse(jobId)}::uuid LIMIT 2`));
         if (rows.length > 1) throw new ImageJobConflictError();
@@ -329,6 +332,37 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
             || p.volumeId !== (expected.rebindDocument ? expected.restoredVolumeId : expected.sourceVolumeId) || p.fsUuid !== expected.fsUuid
             || (expected.launchJobId !== null && (p.lifecycleJobId !== (expected.rebindJobId ?? expected.launchJobId) || p.lifecycleDigest !== (expected.rebindDigest ?? expected.launchDigest)))) throw new ImageJobConflictError();
         return p;
+    };
+    /**
+     * 🔴 A retained hop's FIRST launch StartExecution while the staging pause is on needs the same live paused window that
+     * admitted it, on a wall clock read under the lock: a retry of a persisted but undispatched launch can never outlive the
+     * signed window (the 10-minute enrollment permit alone is not enough). That one wall clock read also requires the
+     * orchestrator's two-minute enrollment runway, which it checked on a `now` taken before its lookups and this lock wait.
+     * Ordinary jobs, and the pause off, are unchanged.
+     * An undispatched launch refused here stays `unconfirmed` with its snapshot and untouched source volume, no instance.
+     */
+    const retainedDispatchAllowed = (j: ImageJob) => {
+        if (!isRetainedRebaseJob(j)) return true;
+        const config = readAwsAdmissionConfig(env);
+        if (!config.enabled) return false;
+        if (!config.killSwitch) return true;
+        try {
+            const at = wallClock();
+            return Date.parse(parseEnrollmentUserData(JSON.parse(j.launchDocument!).userData).rebasePermit!.expiresAt) - at.getTime() > 120000
+                && pausedRetainedDispatchHolds(env, j, preparationFor(j).intent.deployment, at);
+        } catch { return false; }
+    };
+    /** Admission's pause exception: `work` is this retained job's own launch and its paused window holds; any doubt is false. */
+    const pausedLaunchHolds = (expected: ImageJob, work: LifecycleWork, p: ImagePlacement, preparationJobId: string) => {
+        try {
+            const prepared = preparationFor(expected).intent.deployment;
+            return work.intent.operation === 'replace' && work.intent.computerId === expected.computerId
+                && work.intent.dataVolumeId === expected.sourceVolumeId && work.intent.instanceType === p.instanceType
+                && work.intent.rebasePreparation?.preparationJobId === expected.jobId
+                && work.intent.rebasePreparation.digest === expected.preparationDigest
+                && preparationJobId === expected.jobId && isDeepStrictEqual(work.intent.deployment, prepared)
+                && pausedRetainedLaunchHolds(env, p, expected, prepared, wallClock());
+        } catch { return false; }
     };
     const save = async (tx: PlacementExecutor, expected: ImageJob, candidate: ImageJob) => {
         const next = validateImageJob(candidate);
@@ -431,7 +465,8 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                 return { placement, job };
             });
         },
-        async authority(a: { computerId: string; imageJobId: string; imageJobPhase: 'preparation' | 'launch' | 'recovery' | 'rebind'; jobId: string; leaseEpoch: number; digest: string }, now = new Date()) {
+        /** `dispatch`: the orchestrator is about to issue a first StartExecution (not a running execution's callback). */
+        async authority(a: { computerId: string; imageJobId: string; imageJobPhase: 'preparation' | 'launch' | 'recovery' | 'rebind'; jobId: string; leaseEpoch: number; digest: string }, now = new Date(), dispatch?: true) {
             return withAdmission(db, async (tx, lock) => {
                 const j = await read(tx, a.imageJobId);
                 if (!j || j.computerId !== a.computerId) return false;
@@ -446,7 +481,8 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                 if (a.imageJobPhase === 'preparation') return ['reserved', 'fencing', 'snapshot_pending', 'unconfirmed'].includes(j.phase)
                     && !j.launchDocument && a.jobId === j.jobId && a.digest === j.preparationDigest && a.leaseEpoch === j.sourceLeaseEpoch;
                 if (a.imageJobPhase === 'launch') return ['launch_pending', 'verifying', 'unconfirmed'].includes(j.phase)
-                    && !j.recoveryDocument && Date.parse(parseEnrollmentUserData(JSON.parse(j.launchDocument!).userData).rebasePermit!.expiresAt) > now.getTime() && a.jobId === j.launchJobId && a.digest === j.launchDigest && a.leaseEpoch === j.targetLeaseEpoch;
+                    && !j.recoveryDocument && Date.parse(parseEnrollmentUserData(JSON.parse(j.launchDocument!).userData).rebasePermit!.expiresAt) > now.getTime() && a.jobId === j.launchJobId && a.digest === j.launchDigest && a.leaseEpoch === j.targetLeaseEpoch
+                    && (!dispatch || retainedDispatchAllowed(j));
                 if (a.imageJobPhase === 'recovery') return ['recovery_pending', 'restore_pending', 'unconfirmed'].includes(j.phase)
                     && !!j.recoveryDocument && !j.rebindDocument && a.jobId === j.recoveryJobId && a.digest === j.recoveryDigest && a.leaseEpoch === j.sourceLeaseEpoch;
                 if (a.imageJobPhase === 'rebind') return ['rebind_pending', 'unconfirmed'].includes(j.phase) && !!j.rebindDocument
@@ -570,7 +606,8 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                 return next;
             });
         },
-        async admitLaunch(expected: ImageJob, work: LifecycleWork, now: Date): Promise<ImageJob> {
+        /** `signedRetained`: set only by the signed operator route's launch of a retained-classified job; see the pause below. */
+        async admitLaunch(expected: ImageJob, work: LifecycleWork, now: Date, signedRetained?: true): Promise<ImageJob> {
             if (expected.phase !== 'snapshot_ready' || expected.launchDocument) throw new ImageJobConflictError();
             const lease = parseEnrollmentUserData(work.intent.userData!);
             const permit = lease.rebasePermit;
@@ -585,8 +622,17 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                 const decision = decideAdmission({ config, counters, userId: p.ownerUserId, now,
                     region: { kind: 'lease', region: p.region }, instanceType: work.intent.instanceType, userHoursExempt });
                 if (!decision.admit) {
-                    console.warn('[image-rebase] AWS launch admission refused', { reason: decision.reason });
-                    throw new Error('operator_required');
+                    // 🔴 Staging pause exception: ONLY this signed retained hop's own launch (its preparation, volume, instance type
+                    // and the approval's chain re-proved under this lock) removes the pause's reason; every other reason refuses.
+                    // `now` was taken before the lock wait: the approval's expiry is judged on a wall clock read here, under the lock.
+                    const paused = signedRetained === true && decision.reasons.includes('kill_switch')
+                        && pausedLaunchHolds(expected, work, p, permit.preparationJobId);
+                    const reasons = paused ? decision.reasons.filter(r => r !== 'kill_switch') : decision.reasons;
+                    if (signedRetained) logPausedRetainedLaunch(expected.computerId, !paused ? 'not_held' : reasons.length > 0 ? 'refused' : 'admitted');
+                    if (reasons.length > 0) {
+                        console.warn('[image-rebase] AWS launch admission refused', { reason: reasons[0] });
+                        throw new Error('operator_required');
+                    }
                 }
                 const next = await save(tx, expected, { ...expected, phase: 'launch_pending', launchJobId: work.intent.jobId,
                     launchDocument: JSON.parse(work.input).document as string, launchDigest: work.digest,

@@ -294,7 +294,7 @@ export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, aut
         const start = async (work: { input: string; stateMachineArn: string; name: string }, mode: 'preparation' | 'launch') => {
             if (!await deps.store.authority({ computerId: j!.computerId, imageJobId: j!.jobId, imageJobPhase: mode,
                 jobId: mode === 'preparation' ? j!.jobId : j!.launchJobId!, leaseEpoch: mode === 'preparation' ? j!.sourceLeaseEpoch : j!.targetLeaseEpoch!,
-                digest: mode === 'preparation' ? j!.preparationDigest : j!.launchDigest! }, deps.now())) throw new Error('authority_revoked');
+                digest: mode === 'preparation' ? j!.preparationDigest : j!.launchDigest! }, deps.now(), true)) throw new Error('authority_revoked');
             try { await deps.starter.start(j!.region, work); }
             catch (error) { await failJob(mode === 'preparation' ? 'preparation_failed' : 'launch_unconfirmed', (!isDefiniteAwsRefusal(error) || toAwsClientError(error).retryable)); }
         };
@@ -333,7 +333,8 @@ export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, aut
                     leaseEpoch: epoch, nonce: nonce.nonce, provision: false, enrollUrl, rebase: { snapshotId: j.snapshotId!, volumeId: j.sourceVolumeId,
                         fromDigest: j.fromDigest, toDigest: j.toDigest }, rebasePermit: permit }),
                 rebasePreparation: { v: 1, preparationJobId: j.jobId, executionArn: j.preparationExecutionArn!, digest: j.preparationDigest } });
-            j = await deps.store.admitLaunch(j, workLaunch, now);
+            // Only the signed operator route's retained hop may ask admission for the staging pause exception.
+            j = await deps.store.admitLaunch(j, workLaunch, now, deps.allowRetainedTarget && !automatic && isRetainedRebaseJob(j) ? true : undefined);
         }
         const work = launchFor(j);
         const permitExpiresAt = () => {

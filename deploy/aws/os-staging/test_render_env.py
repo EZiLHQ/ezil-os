@@ -40,6 +40,25 @@ class RenderEnvTests(unittest.TestCase):
         with self.assertRaisesRegex(renderer.RenderError, "byte limit"):
             renderer.validate({**self.values, key: "x" * 4097}, "staging")
 
+    def test_retained_rebase_approval_carries_the_paused_hop_fields_only_on_staging(self):
+        # The app's strict schema (aws-retained-rebase.ts) owns the shape; the renderer forwards it verbatim on staging.
+        key = "EZIL_AWS_RETAINED_REBASE_APPROVAL"
+        raw = json.dumps({"schemaVersion": 1, "computerId": "22222222-2222-4222-8222-222222222222",
+                          "ownerUserId": "11111111-1111-4111-8111-111111111111", "sourceGeneration": 3,
+                          "sourceLeaseEpoch": 7, "sourceFenceToken": "33333333-3333-4333-8333-333333333333",
+                          "sourceLowerDigest": "sha256:" + "a" * 64, "activeManifestSha256": "b" * 64,
+                          "retainedManifestSha256": "c" * 64, "interveningManifestSha256": "d" * 64,
+                          "secondInterveningManifestSha256": "e" * 64,
+                          "pausedLaunchExpiresAt": "2026-12-06T18:00:00.000Z"}, separators=(",", ":"))
+        values = {**self.values, key: raw}
+        self.assertEqual(renderer.validate(values, "staging"), values)
+        (app, cron), names = self.render_fixture(values)
+        self.assertIn(f"{key}={raw}", app.decode().splitlines())
+        self.assertNotIn(raw, names)
+        self.assertNotIn(key, cron.decode())
+        with self.assertRaisesRegex(renderer.RenderError, "staging-only"):
+            renderer.validate(values, "production")
+
     def test_auto_update_cohort_is_optional_and_preserves_retained_bridge_key(self):
         cohort = {"EZIL_AWS_AUTO_REBASE": "1",
                   "EZIL_AWS_AUTO_REBASE_COMPUTER_IDS": "22222222-2222-4222-8222-222222222222"}
