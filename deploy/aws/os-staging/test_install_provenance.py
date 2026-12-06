@@ -12,6 +12,18 @@ from test_deploy_tooling import JOBS, SandboxTestCase
 BUCKET = 'ezil-main-preview-artifacts-452630323510-aps1'
 HOST = 'i-014810524754b9ed0'
 HOST_PIN = 'vpc-0f6bc19fdfd4209aa\tezil-os-billing-staging-host\tbilling-staging'
+WRAPPER_OPEN = "cat >\"$f\" <<'OS_STAGING_SSM'\n"
+WRAPPER_CLOSE = "\nOS_STAGING_SSM\n"
+ISOLATED_SHA_READ = """exec -T web node -e 'process.stdout.write(process.env.EZIL_GIT_SHA || "")' </dev/null)"""
+
+
+def split_payload(payload):
+    """deploy.sh's file-backed install-verified command: (wrapper head, installer body, wrapper tail)."""
+    assert payload.count(WRAPPER_OPEN) == 1 and payload.count(WRAPPER_CLOSE) == 1, payload[:200]
+    head, rest = payload.split(WRAPPER_OPEN)
+    body, tail = rest.split(WRAPPER_CLOSE)
+    return head + WRAPPER_OPEN, body, tail
+
 
 class VerifiedInstallTests(SandboxTestCase):
     def prepare(self, *, source=None, label=None, runtime_sha=None, tag='v1', public_config=None, oci=False, bad_oci_config=False):
@@ -68,17 +80,43 @@ class VerifiedInstallTests(SandboxTestCase):
         self.directory = directory
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    def install(self, receipt_hash, source=None, **extra):
+    def deploy(self, receipt_hash, source=None, ssm_stdout=None):
         source = source or self.box.sha
-        # Use deploy.sh's real embedding logic, but only a fake send-command.
-        result = self.box.deploy_sh('install-verified', 'v1', source, receipt_hash,
-                                   OS_STAGING_INSTANCE_ID=HOST,
-                                   OS_STAGING_ARTIFACT_BUCKET=BUCKET, FAKE_DESCRIBE=HOST_PIN)
+        if ssm_stdout is None:
+            ssm_stdout = f'Installed TAG: v1\nDeployed SHA: {source}'
+        # deploy.sh's real embedding logic, but only a fake send-command and a fake invocation stdout.
+        return self.box.deploy_sh('install-verified', 'v1', source, receipt_hash,
+                                  OS_STAGING_INSTANCE_ID=HOST, OS_STAGING_ARTIFACT_BUCKET=BUCKET,
+                                  FAKE_DESCRIBE=HOST_PIN, FAKE_SSM_STDOUT=ssm_stdout)
+
+    def install(self, receipt_hash, source=None, transport='file', unfixed_installer=False, **extra):
+        """Run the generated payload. 'file' executes deploy.sh's own SSM command (file-backed launch) under sh;
+        'stdin' feeds the installer to bash on its stdin, as the earlier transport and the fixed document do."""
+        source = source or self.box.sha
+        result = self.deploy(receipt_hash, source)
         self.assertEqual(result.returncode, 0, result.stderr)
+        head, body, tail = split_payload(self.box.payloads()[-1])
+        digest = hashlib.sha256((body + '\n').encode()).hexdigest()
+        self.assertEqual(tail.count(digest), 1)
+        if unfixed_installer:  # f3c117b0's runtime SHA read, without its stdin isolation
+            self.assertEqual(body.count(ISOLATED_SHA_READ), 1)
+            body = body.replace(ISOLATED_SHA_READ, ISOLATED_SHA_READ.replace(" </dev/null)", ")"))
         generated = self.box.root / 'generated.sh'
-        generated.write_text('\n'.join(self.box.payloads()[-1].splitlines()[1:-1]) + '\n')
-        return self.box.install([], script=generated, FAKE_INSPECT_JSON=json.dumps(self.loaded),
-                                **{'FAKE_SHA': source, **extra})
+        generated.write_text(body + '\n')
+        _, host_path = self.box.host_script([], script=generated)
+        rewritten = host_path.read_text()
+        environment = self.box.environment(FAKE_INSPECT_JSON=json.dumps(self.loaded), **{'FAKE_SHA': source, **extra})
+        if transport == 'stdin':
+            command, extra_run = ['bash'], {'input': rewritten}
+        else:
+            # The rewritten host paths change the body, so its digest is replaced in deploy.sh's own wrapper.
+            wrapper = self.box.root / 'ssm-command.sh'
+            wrapper.write_text(head + rewritten + WRAPPER_CLOSE +
+                               tail.replace(digest, hashlib.sha256((rewritten + '\n').encode()).hexdigest()))
+            command, extra_run = ['sh', str(wrapper)], {'stdin': subprocess.DEVNULL}
+        result = subprocess.run(command, capture_output=True, text=True, cwd=self.box.root, env=environment,
+                                timeout=60, **extra_run)
+        return self.box.root / 'host', result
 
     def test_verified_install_accepts_bound_archives_and_loaded_image(self):
         receipt = self.prepare()
@@ -144,6 +182,89 @@ class VerifiedInstallTests(SandboxTestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Loaded image ID differs', result.stderr)
         self.assertFalse(any('up' in c for c in self.box.calls()))
+
+    def assert_completed(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.rstrip('\n').split('\n')[-2:], ['Installed TAG: v1', 'Deployed SHA: ' + self.box.sha])
+        calls = self.box.calls()
+        enabled = {c[3] for c in calls if c[:3] == ['systemctl', 'enable', '--now']}
+        self.assertEqual(enabled, {f'ezil-os-staging-{j}.timer' for j in JOBS})
+        # Runtime SHA read, running capacity read, footer.
+        self.assertEqual(len([c for c in calls if c[0] == 'docker' and 'exec' in c]), 3)
+
+    def test_stdin_transport_reproduces_the_swallowed_install_and_deploy_rejects_it(self):
+        # H1 (2026-12-06): f3c117b0's installer on bash's stdin, compose exec draining it, ends rc 0 at the web log
+        # snapshot with no timer restore and no footer. deploy.sh must not report that as an install.
+        receipt = self.prepare()
+        _, result = self.install(receipt, transport='stdin', unfixed_installer=True, FAKE_EXEC_CONSUMES_STDIN='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('Installed TAG:', result.stdout)
+        self.assertNotIn('Deployed SHA:', result.stdout)
+        self.assertIn('Web log snapshot: ', result.stdout)
+        self.assertFalse(any(c[:2] == ['systemctl', 'enable'] for c in self.box.calls()))
+        rejected = self.deploy(receipt, ssm_stdout=result.stdout)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn('Verified install has no exact footer', rejected.stderr)
+
+    def test_file_launch_completes_when_compose_children_drain_stdin(self):
+        drains = ({'FAKE_EXEC_CONSUMES_STDIN': '1'}, {'FAKE_UP_CONSUMES_STDIN': '1'},
+                  {'FAKE_EXEC_CONSUMES_STDIN': '1', 'FAKE_UP_CONSUMES_STDIN': '1'})
+        for unfixed in (False, True):  # the launch alone protects the installer, isolated or not
+            for drain in drains:
+                with self.subTest(unfixed_installer=unfixed, drain=sorted(drain)):
+                    receipt = self.prepare()
+                    (self.box.state / 'log').unlink(missing_ok=True)
+                    _, result = self.install(receipt, unfixed_installer=unfixed, **drain)
+                    self.assert_completed(result)
+                    accepted = self.deploy(receipt, ssm_stdout=result.stdout)
+                    self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def test_stdin_transport_isolates_the_runtime_sha_read(self):
+        # The reviewed fixed document still feeds the installer on bash's stdin: the runtime SHA read must not drain it.
+        receipt = self.prepare()
+        _, result = self.install(receipt, transport='stdin', FAKE_EXEC_CONSUMES_STDIN='1')
+        self.assert_completed(result)
+
+    def test_file_launch_mismatch_still_fails_without_timer_restore(self):
+        receipt = self.prepare()
+        _, result = self.install(receipt, FAKE_SHA='f' * 40, FAKE_EXEC_CONSUMES_STDIN='1', FAKE_UP_CONSUMES_STDIN='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Runtime SHA mismatch; release owner must recover', result.stderr)
+        self.assertNotIn('Installed TAG:', result.stdout)
+        self.assertFalse(any(c[:2] == ['systemctl', 'enable'] for c in self.box.calls()))
+
+    def test_file_launch_refuses_a_payload_that_differs_from_its_digest(self):
+        receipt = self.prepare()
+        self.assertEqual(self.deploy(receipt).returncode, 0)
+        head, body, tail = split_payload(self.box.payloads()[-1])
+        wrapper = self.box.root / 'ssm-command.sh'
+        wrapper.write_text(head + body.replace('set -euo pipefail', 'set -uo pipefail', 1) + WRAPPER_CLOSE + tail)
+        (self.box.state / 'log').unlink(missing_ok=True)
+        result = subprocess.run(['sh', str(wrapper)], capture_output=True, text=True, cwd=self.box.root,
+                                env=self.box.environment(), stdin=subprocess.DEVNULL, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.box.calls(), [])
+        self.assertEqual(list((self.box.root / 'tmp').iterdir()), [])
+
+    def test_deploy_requires_the_exact_ordered_footer(self):
+        receipt = self.prepare()
+        sha = self.box.sha
+        good = f'KEY_A\nWeb log snapshot: /var/log/x\nInstalled TAG: v1\nDeployed SHA: {sha}'
+        self.assertEqual(self.deploy(receipt, ssm_stdout=good).returncode, 0)
+        self.assertEqual(self.deploy(receipt, ssm_stdout=good + '\n\n').returncode, 0)
+        for case, stdout in {
+                'empty': '', 'cut short': 'KEY_A\nWeb log snapshot: /var/log/x',
+                'no sha line': 'Installed TAG: v1', 'reversed': f'Deployed SHA: {sha}\nInstalled TAG: v1',
+                'wrong tag': f'Installed TAG: v2\nDeployed SHA: {sha}', 'wrong sha': 'Installed TAG: v1\nDeployed SHA: ' + 'f' * 40,
+                'undefined sha': 'Installed TAG: v1\nDeployed SHA: undefined',
+                'duplicate tag': f'Installed TAG: v1\nInstalled TAG: v1\nDeployed SHA: {sha}',
+                'duplicate sha': f'Deployed SHA: {sha}\nInstalled TAG: v1\nDeployed SHA: {sha}',
+                'trailing line': f'Installed TAG: v1\nDeployed SHA: {sha}\nlater',
+                'padded': f'Installed TAG: v1 \nDeployed SHA: {sha}'}.items():
+            with self.subTest(case=case):
+                result = self.deploy(receipt, ssm_stdout=stdout)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Verified install has no exact footer', result.stderr)
 
     def test_runtime_mismatch_fails_with_recovery_message(self):
         receipt = self.prepare()

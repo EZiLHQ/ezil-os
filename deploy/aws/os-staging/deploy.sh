@@ -105,13 +105,23 @@ temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 
 ssm_run() {
-    local body=$1 command_id status attempt
+    local body=$1 launch=${2:-stdin} command_id status attempt
     # The payload contains only checked-in scripts and nonsecret identifiers.
-    python3 - "$body" "$temporary/ssm.json" <<'PY'
-import json, pathlib, sys
+    python3 - "$body" "$temporary/ssm.json" "$launch" <<'PY'
+import hashlib, json, pathlib, sys
 body = pathlib.Path(sys.argv[1]).read_text()
-payload = {"commands": ["bash <<'OS_STAGING_SSM'\n" + body + "\nOS_STAGING_SSM"],
-           "executionTimeout": ["900"]}
+if sys.argv[3] == "file":
+    # Staging install-verified only: bash reads the script from a digest-checked private file and its stdin is
+    # /dev/null, so no child (docker compose forwards stdin) can swallow the unparsed rest of the script.
+    if "\nOS_STAGING_SSM\n" in "\n" + body + "\n":
+        raise SystemExit("SSM payload contains its own delimiter")
+    digest = hashlib.sha256((body + "\n").encode()).hexdigest()
+    command = ("set -eu\numask 077\nf=$(mktemp)\ncat >\"$f\" <<'OS_STAGING_SSM'\n" + body + "\nOS_STAGING_SSM\n"
+               "printf '%s  %s\\n' " + digest + " \"$f\" | sha256sum --check --status || { rm -f \"$f\"; exit 1; }\n"
+               "rc=0\nbash \"$f\" </dev/null || rc=$?\nrm -f \"$f\"\nexit \"$rc\"")
+else:
+    command = "bash <<'OS_STAGING_SSM'\n" + body + "\nOS_STAGING_SSM"
+payload = {"commands": [command], "executionTimeout": ["900"]}
 encoded = json.dumps(payload)
 if len(encoded.encode()) > 60000:
     raise SystemExit("SSM payload too large")
@@ -239,7 +249,21 @@ if approved:
 pathlib.Path(destination).write_text(
     prefix + "set -- " + shlex.join(args) + "\n" + pathlib.Path(source).read_text())
 PY_EMBED
-        ssm_run "$temporary/host.sh";;
+        if [[ $command_name == install ]]; then
+            ssm_run "$temporary/host.sh"
+        else
+            ssm_run "$temporary/host.sh" file | tee "$temporary/installed"
+            # SSM Success alone is not completion: a script cut short still ends with status 0. The installer's last
+            # two lines must be exactly its footer, each once; a cut-short script, a SHA mismatch or truncated SSM
+            # output all fail closed here.
+            python3 - "$temporary/installed" "$tag" "$approved_sha" <<'PY' || fail 'Verified install has no exact footer (Installed TAG, then Deployed SHA); timers may remain stopped. Inspect the SSM command privately before any retry.'
+import pathlib, sys
+lines = pathlib.Path(sys.argv[1]).read_text().rstrip("\n").split("\n")
+footer = ["Installed TAG: " + sys.argv[2], "Deployed SHA: " + sys.argv[3]]
+counts = [sum(line.startswith(marker) for line in lines) for marker in ("Installed TAG:", "Deployed SHA:")]
+sys.exit(0 if lines[-2:] == footer and counts == [1, 1] else 1)
+PY
+        fi;;
     smoke)
         result=0
         write_out='%{http_code}'

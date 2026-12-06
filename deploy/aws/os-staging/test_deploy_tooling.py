@@ -87,9 +87,13 @@ elif name == "docker":
     elif args[:2] == ["container", "inspect"] and '--format' in args:
         print('ezil-os-staging:previous sha256:' + '1' * 64)
     elif "up" in args:
+        if os.environ.get('FAKE_UP_CONSUMES_STDIN'):  # a compose child that drains the inline-bash script
+            sys.stdin.buffer.read()
         with open(state / "log", "a") as log:
             log.write(json.dumps(["compose.env", pathlib.Path("compose.env").read_text()]) + "\n")
     elif "exec" in args:
+        if os.environ.get('FAKE_EXEC_CONSUMES_STDIN'):  # real `compose exec -T` forwards stdin until end of file
+            sys.stdin.buffer.read()
         if 'registryCapacity' in args[-1]:  # the installer's post-recreate capacity read of the running app
             sys.stdout.write(os.environ.get('FAKE_RUNNING_CAPACITY', 'unavailable'))
         else:
