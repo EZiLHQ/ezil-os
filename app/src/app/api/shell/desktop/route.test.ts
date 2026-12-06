@@ -143,7 +143,7 @@ describe('POST: automatic AWS image update on a desktop open (same engine and an
             provider: 'cloudflare-guacamole', computeProvider: 'aws-ec2', computeUpdating: true, computeLaunching: true,
             computeUpdatePercent: 20, computeUpdateStage: 'saving_files',
         });
-        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, true);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, true, false);
     });
 
     it('a warm, an intent-less ask, or the gate closed never advances and keeps the refusal', async () => {
@@ -161,7 +161,7 @@ describe('POST: automatic AWS image update on a desktop open (same engine and an
         state.previewUrl = async () => rebaseRequired;
         vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
         expect(await (await post({ computerId, intent: 'open' })).json()).toEqual(rebaseRequired);
-        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, true);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, true, false);
     });
 
     it('a placement fence during an open joins the job in flight (allowStart false); a warm gets the error', async () => {
@@ -172,7 +172,7 @@ describe('POST: automatic AWS image update on a desktop open (same engine and an
         expect(await (await post({ computerId, intent: 'open' })).json()).toMatchObject({
             ok: false, error: 'computer_updating', computeUpdatePercent: 60, computeUpdateStage: 'checking_computer',
         });
-        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, false);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, false, false);
         expect((await post({ computerId, intent: 'warm' })).status).toBe(500);
         expect(state.advance).toHaveBeenCalledTimes(1);
     });

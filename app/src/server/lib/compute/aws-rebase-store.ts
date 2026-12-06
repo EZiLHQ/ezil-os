@@ -3,7 +3,8 @@ import { buildImageRecovery, recoveryFor, verifyImageRestore, MaintenanceReportS
 import { decideAdmission } from './admission';
 import { readAwsAdmissionConfig, type Env } from './aws-config';
 import { createHash } from 'node:crypto';
-import { assertImageExecution, launchFor, verifyImageLaunch, type Execution, type ImageLaunchReceipt } from './aws-rebase-evidence';
+import { isDeepStrictEqual } from 'node:util';
+import { assertImageExecution, launchFor, preparationFor, verifyImageLaunch, type Execution, type ImageLaunchReceipt } from './aws-rebase-evidence';
 import type { Ec2EnrollmentView } from './aws-enroll';
 import type { Ec2VolumeView } from './aws-clients';
 import { sql } from 'drizzle-orm';
@@ -17,6 +18,8 @@ import { ImageJobConflictError, lockImagePlacement, setImageReservation, writeIm
 import { reverseMoveHolds } from './provider-reverse-store';
 import { paidUserHoursExemption, type UserHoursExemption } from './paid-compute-policy';
 import { isRetainedRebaseJob, readRetainedRebaseApproval, retainedRebaseJobId } from './aws-retained-rebase';
+import { isAutomaticImageJob } from './aws-auto-update-job';
+import { logOwnerUpdatePermit, ownerUpdatePermitHolds } from './aws-owner-update-permit';
 
 export const IMAGE_JOB_PHASES = ['reserved', 'fencing', 'snapshot_pending', 'snapshot_ready', 'launch_pending', 'verifying', 'failed', 'unconfirmed', 'recovery_pending', 'restore_pending', 'rebind_pending', 'succeeded', 'recovered', 'cancelled'] as const;
 export type ImageJobPhase = typeof IMAGE_JOB_PHASES[number];
@@ -297,7 +300,9 @@ const valueSql = (j: ImageJob, key: keyof ImageJob, type: string) => {
     return sql`${value}::${sql.raw(type)}`;
 };
 
-export function createImageJobStore(db: PlacementDb, env: Env = process.env, userHoursExemption: UserHoursExemption = paidUserHoursExemption()) {
+/** `wallClock`: the trusted current time for the staging owner-permit exception only, read under the admission lock. */
+export function createImageJobStore(db: PlacementDb, env: Env = process.env, userHoursExemption: UserHoursExemption = paidUserHoursExemption(),
+    wallClock: () => Date = () => new Date()) {
     const read = async (tx: PlacementExecutor, jobId: string): Promise<ImageJob | null> => {
         const rows = rowsOf(await tx.execute(sql`SELECT ${columnNames} FROM public.ezil_computer_image_jobs WHERE job_id = ${RebaseUuid.parse(jobId)}::uuid LIMIT 2`));
         if (rows.length > 1) throw new ImageJobConflictError();
@@ -329,6 +334,41 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
             || p.volumeId !== (expected.rebindDocument ? expected.restoredVolumeId : expected.sourceVolumeId) || p.fsUuid !== expected.fsUuid
             || (expected.launchJobId !== null && (p.lifecycleJobId !== (expected.rebindJobId ?? expected.launchJobId) || p.lifecycleDigest !== (expected.rebindDigest ?? expected.launchDigest)))) throw new ImageJobConflictError();
         return p;
+    };
+    /** The staging pause is on (a valid enabled admission config with its kill switch on). */
+    const pauseOn = () => {
+        const config = readAwsAdmissionConfig(env);
+        return config.enabled && config.killSwitch;
+    };
+    /**
+     * 🔴 An automatic job's FIRST StartExecution (preparation or launch) while the staging pause is on needs the owner
+     * update permit (aws-owner-update-permit.ts) still binding this job, on a wall clock read under the lock; a launch
+     * also keeps the orchestrator's two-minute enrollment runway on that same read. Without the pause, nothing changes.
+     */
+    const automaticDispatchAllowed = (j: ImageJob, launch: boolean) => {
+        if (!isAutomaticImageJob(j) || !pauseOn()) return true;
+        try {
+            const at = wallClock();
+            const held = (!launch || Date.parse(parseEnrollmentUserData(JSON.parse(j.launchDocument!).userData).rebasePermit!.expiresAt) - at.getTime() > 120000)
+                && ownerUpdatePermitHolds(env, j, at, preparationFor(j).intent.deployment);
+            logOwnerUpdatePermit(j.computerId, 'dispatch', held ? 'admitted' : 'not_held');
+            return held;
+        } catch { return false; }
+    };
+    /** `work` is exactly this job's own launch: its preparation, volume, instance type and prepared deployment. */
+    const ownLaunch = (expected: ImageJob, work: LifecycleWork, p: ImagePlacement, preparationJobId: string, prepared: unknown) =>
+        work.intent.operation === 'replace' && work.intent.computerId === expected.computerId
+            && work.intent.dataVolumeId === expected.sourceVolumeId && work.intent.instanceType === p.instanceType
+            && work.intent.rebasePreparation?.preparationJobId === expected.jobId
+            && work.intent.rebasePreparation.digest === expected.preparationDigest
+            && preparationJobId === expected.jobId && isDeepStrictEqual(work.intent.deployment, prepared);
+    /** Admission's owner-permit exception: `work` is this automatic job's own launch and the permit still binds it. */
+    const ownerPermitLaunchHolds = (expected: ImageJob, work: LifecycleWork, p: ImagePlacement, preparationJobId: string) => {
+        try {
+            const prepared = preparationFor(expected).intent.deployment;
+            return p.ownerUserId === expected.ownerUserId && ownLaunch(expected, work, p, preparationJobId, prepared)
+                && ownerUpdatePermitHolds(env, expected, wallClock(), prepared);
+        } catch { return false; }
     };
     const save = async (tx: PlacementExecutor, expected: ImageJob, candidate: ImageJob) => {
         const next = validateImageJob(candidate);
@@ -431,7 +471,8 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                 return { placement, job };
             });
         },
-        async authority(a: { computerId: string; imageJobId: string; imageJobPhase: 'preparation' | 'launch' | 'recovery' | 'rebind'; jobId: string; leaseEpoch: number; digest: string }, now = new Date()) {
+        /** `dispatch`: the orchestrator is about to issue a first StartExecution (not a running execution's callback). */
+        async authority(a: { computerId: string; imageJobId: string; imageJobPhase: 'preparation' | 'launch' | 'recovery' | 'rebind'; jobId: string; leaseEpoch: number; digest: string }, now = new Date(), dispatch?: true) {
             return withAdmission(db, async (tx, lock) => {
                 const j = await read(tx, a.imageJobId);
                 if (!j || j.computerId !== a.computerId) return false;
@@ -444,9 +485,11 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                         || (p.enrollNonceHash ?? p.enrollConsumedHash) !== createHash('sha256').update(lease.nonce).digest('hex')) return false;
                 }
                 if (a.imageJobPhase === 'preparation') return ['reserved', 'fencing', 'snapshot_pending', 'unconfirmed'].includes(j.phase)
-                    && !j.launchDocument && a.jobId === j.jobId && a.digest === j.preparationDigest && a.leaseEpoch === j.sourceLeaseEpoch;
+                    && !j.launchDocument && a.jobId === j.jobId && a.digest === j.preparationDigest && a.leaseEpoch === j.sourceLeaseEpoch
+                    && (!dispatch || automaticDispatchAllowed(j, false));
                 if (a.imageJobPhase === 'launch') return ['launch_pending', 'verifying', 'unconfirmed'].includes(j.phase)
-                    && !j.recoveryDocument && Date.parse(parseEnrollmentUserData(JSON.parse(j.launchDocument!).userData).rebasePermit!.expiresAt) > now.getTime() && a.jobId === j.launchJobId && a.digest === j.launchDigest && a.leaseEpoch === j.targetLeaseEpoch;
+                    && !j.recoveryDocument && Date.parse(parseEnrollmentUserData(JSON.parse(j.launchDocument!).userData).rebasePermit!.expiresAt) > now.getTime() && a.jobId === j.launchJobId && a.digest === j.launchDigest && a.leaseEpoch === j.targetLeaseEpoch
+                    && (!dispatch || automaticDispatchAllowed(j, true));
                 if (a.imageJobPhase === 'recovery') return ['recovery_pending', 'restore_pending', 'unconfirmed'].includes(j.phase)
                     && !!j.recoveryDocument && !j.rebindDocument && a.jobId === j.recoveryJobId && a.digest === j.recoveryDigest && a.leaseEpoch === j.sourceLeaseEpoch;
                 if (a.imageJobPhase === 'rebind') return ['rebind_pending', 'unconfirmed'].includes(j.phase) && !!j.rebindDocument
@@ -480,6 +523,13 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                             || j.sourceRelease.lowerImageRef !== retained.target.previousLowerImageRef
                             || !retained.sources.some(source => equal(source, j.sourceRelease))) throw new ImageJobConflictError();
                     } catch { throw new ImageJobConflictError(); }
+                }
+                // 🔴 Under the staging pause an automatic reservation needs the owner update permit binding this exact job,
+                // re-proved under this lock on a wall clock (aws-owner-update-permit.ts). Without the pause, nothing changes.
+                if (stoppedOnly && pauseOn()) {
+                    const held = ownerUpdatePermitHolds(env, j, wallClock(), prep.intent.deployment);
+                    logOwnerUpdatePermit(j.computerId, 'reserve', held ? 'admitted' : 'not_held');
+                    if (!held) throw new Error('operator_required');
                 }
                 if (existing) {
                     if (p.imageUpgradeJobId !== existing.jobId || !equal(existing, j)) throw new ImageJobConflictError();
@@ -585,8 +635,17 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                 const decision = decideAdmission({ config, counters, userId: p.ownerUserId, now,
                     region: { kind: 'lease', region: p.region }, instanceType: work.intent.instanceType, userHoursExempt });
                 if (!decision.admit) {
-                    console.warn('[image-rebase] AWS launch admission refused', { reason: decision.reason });
-                    throw new Error('operator_required');
+                    // The owner update permit's exception: ONLY an automatic job's own launch that the live permit still binds
+                    // (aws-owner-update-permit.ts), on a wall clock read here. Every other reason still refuses.
+                    const owned = decision.reasons.includes('kill_switch') && isAutomaticImageJob(expected)
+                        && ownerPermitLaunchHolds(expected, work, p, permit.preparationJobId);
+                    const reasons = owned ? decision.reasons.filter(r => r !== 'kill_switch') : decision.reasons;
+                    if (decision.reasons.includes('kill_switch') && isAutomaticImageJob(expected))
+                        logOwnerUpdatePermit(expected.computerId, 'launch', !owned ? 'not_held' : reasons.length > 0 ? 'refused' : 'admitted');
+                    if (reasons.length > 0) {
+                        console.warn('[image-rebase] AWS launch admission refused', { reason: reasons[0] });
+                        throw new Error('operator_required');
+                    }
                 }
                 const next = await save(tx, expected, { ...expected, phase: 'launch_pending', launchJobId: work.intent.jobId,
                     launchDocument: JSON.parse(work.input).document as string, launchDigest: work.digest,

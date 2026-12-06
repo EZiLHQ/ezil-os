@@ -144,6 +144,8 @@ export async function POST(req: Request) {
         // One target per open: a project and a repository address together is a malformed link, never a guess.
         if (hasProject && hasRepository) return shellRefusal(400, 'repo_url_invalid', "This link names two repositories. Open one at a time.");
         if (assignment !== undefined && !hasRepository) return assignmentLocked();
+        // The owner's own first-party open: the only ask a staging owner update permit can lift the pause for.
+        const firstParty = isStageFirstPartyOpen(req, intent, !!ctx.delegation);
         let response: Response;
         try {
             if (hasProject) {
@@ -154,7 +156,7 @@ export async function POST(req: Request) {
                         && req.headers.get('sec-fetch-site') === 'same-origin' && !isCrossOriginWrite(req) });
             } else {
                 // Staging retained boot (aws-stage-retained-boot.ts): only this request's own first-party open carries the flag.
-                const opener = isStageFirstPartyOpen(req, intent, !!ctx.delegation)
+                const opener = firstParty
                     ? appRouter.createCaller({ ...ctx, stageRetainedBootOpen: true }, { signal: req.signal }) : caller;
                 const preview = await opener.cloudflareGuacamole.codePreviewUrl({
                     computerId, intent, ...(codeFolder !== undefined ? { codeFolder } : {}),
@@ -163,13 +165,13 @@ export async function POST(req: Request) {
             }
         } catch (error) {
             // tRPC wraps placement errors from its procedures. Control lookups can throw the original.
-            const joined = await imageUpdateForOpenError(ctx.db as unknown as PlacementDb, computerId, ctx.user.id, intent, error);
+            const joined = await imageUpdateForOpenError(ctx.db as unknown as PlacementDb, computerId, ctx.user.id, intent, error, firstParty);
             if (joined) return joined;
             throw error;
         }
         if (intent === 'open' && process.env.EZIL_AWS_AUTO_REBASE === '1') {
             const result = await response.clone().json().catch(() => null);
-            const started = await imageUpdateForOpenAnswer(ctx.db as unknown as PlacementDb, computerId, ctx.user.id, intent, result);
+            const started = await imageUpdateForOpenAnswer(ctx.db as unknown as PlacementDb, computerId, ctx.user.id, intent, result, firstParty);
             if (started) return started;
         }
         return response;
