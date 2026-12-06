@@ -313,6 +313,7 @@ jobs:
                    shell/ezil/apps/code-folder-test.mjs \
                    shell/ezil/apps/loopback-link-test.mjs \
                    shell/ezil/apps/code-link-routing-test.mjs \
+                   shell/ezil/apps/computer-update-link.test.mjs \
                    shell/ezil/apps/preview-focus-test.mjs \
                    shell/ezil/apps/frame-confirmation-test.mjs \
                    shell/ezil/apps/registry-trace-test.mjs \
@@ -331,6 +332,7 @@ jobs:
                    shell/ezil/local-surfaces-test.mjs \
                    shell/ezil/ui/Settings/settings-test.mjs \
                    shell/ezil/ui/Settings/current-computer-test.mjs \
+                   shell/ezil/ui/Settings/computer-update-test.mjs \
                    shell/ezil/ui/Settings/computers-test.mjs \
                    shell/ezil/ui/Settings/troubleshoot-test.mjs \
                    shell/ezil/ui/Settings/system-describe-test.mjs \
