@@ -115,9 +115,13 @@ omitted.
   connection runs one call at a time.
 - **Refs after `browser_close`.** EZiL's next session starts at `e1`; upstream keeps its context and prefixes later
   pages' refs with their frame (`f1e2`). Both are accepted by the tools that take refs.
-- **Stray rejections.** Upstream adds a process-wide `unhandledRejection` listener for each live session. While a
-  session is open, an unrelated rejection in the sidecar is appended to the next result, and the sidecar does not exit on
-  it. The listener is removed with the session.
+- **Stray rejections.** Upstream adds a process-wide `unhandledRejection` listener per backend and appends whatever it
+  collects to tool results. EZiL removes that listener as each backend is created. So no rejection from elsewhere in the
+  sidecar reaches a result unredacted, and the process behaves exactly as without the lane. Upstream's only other use of
+  that listener is in `browser_run_code_unsafe`, which is omitted.
+- **Desktop pages.** The lane names each context it creates. The legacy verbs, the observation read, the tab session
+  and the profile-builder tab cap leave exactly those pages out, so they still act only on the user's own tabs. The
+  lane's Chrome connection drops when its last session ends.
 
 ## Older desktops and the EZiL Browser app
 

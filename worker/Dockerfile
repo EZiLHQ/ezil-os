@@ -454,6 +454,7 @@ RUN cd /opt/ezil-sidecar \
   && node --check /opt/ezil-sidecar/redact.mjs \
   && node --check /opt/ezil-sidecar/page-scripts.mjs \
   && node --check /opt/ezil-sidecar/mcp-playwright.mjs \
+  && node --check /opt/ezil-sidecar/desktop-pages.mjs \
   && node -e "import('/opt/ezil-sidecar/verbs.mjs').then(m=>{const n=Object.keys(m.VERBS).length;if(n!==10)throw new Error('expected 10 verbs, got '+n);console.log('sidecar verbs ok:',n)})" \
   && node -e "const legacy=require('module').createRequire('/opt/ezil-sidecar/package.json')('playwright-core/package.json').version;if(legacy!=='1.62.1')throw new Error('legacy playwright-core '+legacy);import('/opt/ezil-sidecar/mcp-playwright.mjs').then(m=>{m.loadPlaywrightMcp();console.log('sidecar pins ok: playwright-core',legacy,'and @playwright/mcp',m.PLAYWRIGHT_MCP_PIN.version,'on playwright-core',m.PLAYWRIGHT_MCP_PIN.coreVersion)})"
 
