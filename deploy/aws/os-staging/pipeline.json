@@ -23,9 +23,9 @@
     "OS source provenance"
   ],
   "environment_reviewers": null,
-  "ssm_document_name": null,
-  "ssm_document_version": null,
-  "ssm_document_sha256": null,
+  "ssm_document_name": "EZiL-OS-Staging-InstallVerified-v2",
+  "ssm_document_version": "1",
+  "ssm_document_sha256": "faff4cbc50fabafbf489663540bf5199c76e6b4ac0e8af1967da95ded3293450",
   "account": "452630323510",
   "region": "ap-south-1",
   "app_origin": "https://os-staging.ezil.work",
