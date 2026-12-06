@@ -101,6 +101,9 @@ omitted.
 - **Origins.** Only approved origins (`EZIL_BROWSER_TEST_ALLOWED_ORIGINS`) can be opened, and once a session starts only
   its own origin. Every other request is aborted (`net::ERR_BLOCKED_BY_CLIENT`). A redirect elsewhere fails the
   navigation. `about:`, `data:` and `file:` URLs are refused. Popups to other origins close before they load.
+  Unlike v1 sessions, pages run without the `sandbox` Content-Security-Policy header. That header suppresses dialogs and
+  popups, so upstream's `browser_handle_dialog` and tabs could not work under it. The proxy and the origin route are the
+  containment instead.
 - **Output files.** Upstream writes snapshot files after each action and links to them. On EZiL those files go to a
   private per-session directory on the desktop, which is removed when the session ends, so Code cannot open the links.
   An explicit `browser_snapshot` is inline, as upstream.
@@ -131,7 +134,10 @@ omitted.
   the real sidecar on 9223 and EZiL Chromium. The same scenario also runs through the pinned official CLI attached to a
   second Chrome from the same binary, and the two are compared.
   - Tool lists: deep-equal definitions.
-  - All 26 steps: identical text after normalising the origin, output paths, timings, ref numbering and focus markers.
+  - All 32 steps, covering every one of the 21 served default tools: identical text after normalising the origin,
+    output paths, timings, ref numbering and focus markers.
+  - It passed against this host's Chrome 149 and against the Chrome 158 that the c47db3b5 desktop image ships.
+  - The opt-in `vision` tools are compared by schema only; their behaviour is not exercised.
   - It also checks:
     - the session page is a target of the desktop Chrome
     - no Playwright-managed browser is running

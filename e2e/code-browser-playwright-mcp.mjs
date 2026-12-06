@@ -149,8 +149,14 @@ try {
 <button type="button" onmouseover="document.getElementById('status').textContent='Hovered'">Hover me</button>
 <button type="button" onclick="document.getElementById('status').textContent=confirm('Proceed?')?'Confirmed':'Declined'">Ask</button>
 <button type="button" onclick="setTimeout(()=>{document.getElementById('status').textContent='Ready later'},300)">Later</button>
+<div role="button" aria-label="Drag source" draggable="true" ondragstart="event.dataTransfer.setData('text/plain','moved')">Drag source</div>
+<div role="region" aria-label="Drop zone" ondragover="event.preventDefault()" ondrop="event.preventDefault();this.textContent='Dropped '+event.dataTransfer.getData('text/plain')">Drop here</div>
+<p id="theme">light</p>
 <a href="/next">Next page</a>
-<script>console.log('fixture loaded'); fetch('/api/ping');</script>`);
+<script>console.log('fixture loaded'); fetch('/api/ping');
+const dark = matchMedia('(prefers-color-scheme: dark)');
+const theme = () => { document.getElementById('theme').textContent = dark.matches ? 'Theme dark' : 'Theme light'; };
+theme(); dark.addEventListener('change', theme);</script>`);
     });
 
     // 3. EZiL: Chrome with the user's own state in its persistent profile, the sidecar on 9223 with a boot capability.
@@ -218,6 +224,7 @@ try {
             mark: refOf(snap.text, /button "Mark done"/), name: refOf(snap.text, /textbox "Name"/),
             size: refOf(snap.text, /combobox "Size"/), hover: refOf(snap.text, /button "Hover me"/),
             ask: refOf(snap.text, /button "Ask"/), later: refOf(snap.text, /button "Later"/),
+            source: refOf(snap.text, /button "Drag source"/), zone: refOf(snap.text, /region "Drop zone"/),
         };
         await run('browser_click', { element: 'Mark done button', target: refs.mark });
         await run('browser_type', { element: 'Name textbox', target: refs.name, text: 'Ada' });
@@ -232,6 +239,15 @@ try {
         await run('browser_take_screenshot', { type: 'png', scale: 'css' });
         await run('browser_console_messages', { level: 'info' });
         await run('browser_network_requests', { static: false });
+        await run('browser_network_request', { index: 1, part: 'response-body' });
+        await run('browser_fill_form', { fields: [
+            { name: 'Name', type: 'textbox', target: refs.name, value: 'Grace' },
+            { name: 'Size', type: 'combobox', target: refs.size, value: 'Small' },
+        ] });
+        await run('browser_drag', { startElement: 'Drag source', startTarget: refs.source, endElement: 'Drop zone', endTarget: refs.zone });
+        await run('browser_emulate_media', { colorScheme: 'dark' });
+        await run('browser_wait_for', { text: 'Theme dark' });
+        await run('browser_snapshot', {});
         await run('browser_find', { text: 'Second' });
         await run('browser_tabs', { action: 'new', url: fixture.origin + '/next' });
         await run('browser_tabs', { action: 'list' });
@@ -271,8 +287,15 @@ try {
     assert.match(ezilRun.find(entry => entry.name === 'browser_wait_for').text, /Ready later/);
     assert.match(ezilRun.find(entry => entry.name === 'browser_network_requests').text, /api\/ping/);
     assert.match(ezilRun.find(entry => entry.name === 'browser_console_messages').text, /fixture loaded/);
+    // Request 1 is the document itself; its body comes back through the session's proxy.
+    assert.match(ezilRun.find(entry => entry.name === 'browser_network_request').text, /<h1>Project preview<\/h1>/);
+    const afterForm = ezilRun.find((entry, index) => entry.name === 'browser_snapshot' && ezilRun[index - 1]?.name === 'browser_wait_for'
+        && ezilRun[index - 2]?.name === 'browser_emulate_media').text;
+    assert.match(afterForm, /textbox "Name" \[ref=e\d+\]: Grace/);
+    assert.match(afterForm, /Dropped moved/);
+    assert.match(afterForm, /Theme dark/);
     assert.equal((await contextIds()).length, contextsBefore, 'browser_close left a session context behind');
-    step('click, type, keys, select, hover, dialog, wait, resize, screenshot, console, network, tabs, back, close and relaunch work');
+    step('click, type, keys, select, hover, dialog, wait, resize, screenshot, console, network list and body, fill form, drag, media, tabs, back, close and relaunch work');
 
     // 7. The same Chrome: an EZiL session's page is a target of the desktop Chrome's own CDP endpoint.
     await code.call('browser_navigate', { url: fixture.origin + '/next?from=ezil' });
