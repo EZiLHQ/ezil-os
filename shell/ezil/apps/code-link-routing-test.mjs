@@ -61,12 +61,15 @@ await check('register_link_frame: an accepted loopback link opens with the exact
     const f = frame();
     f.send(f.link('http://localhost:3000/a?b=1#c'));
     assert.deepEqual(f.opened, [{ computerId: COMPUTER, url: 'http://localhost:3000/a?b=1#c' }]);
+    // An ordinary dev-server port (Vite preview), raw, with no proxy config in the editor.
+    f.advance(500); f.send(f.link('http://localhost:4173/'));
+    assert.deepEqual(f.opened.at(-1), { computerId: COMPUTER, url: 'http://localhost:4173/' });
     for (const [url, reason] of [['https://example.com/', 'external_not_supported'], ['http://localhost:9222/', 'reserved_port'],
         ['http://u:p@localhost:3000/', 'malformed'], ['invalid:', 'malformed'], ['vscode://x', 'malformed']]) {
         f.advance(500); f.send(f.link(url));
         assert.equal(f.refused.at(-1), reason, url);
     }
-    assert.equal(f.opened.length, 1, 'only the accepted link opened');
+    assert.equal(f.opened.length, 2, 'only the two accepted links opened');
 });
 
 await check('register_link_frame: an AWS refusal is a typed unsupported notice, never a target', () => {
@@ -119,8 +122,18 @@ await check('register_link_frame: refuses to bind a non-origin, a missing comput
     assert.equal(posted.length, 0, 'no hello from a refused binding');
 });
 
+/** A Browser window element as registry.js `launch` leaves it: stamped with its computer (none for `stamp === null`). */
+function browserWindow (stamp = COMPUTER, doc = new JSDOM('<!doctype html><body></body>').window.document) {
+    const el = doc.createElement('div');
+    el.className = 'window';
+    el.setAttribute('data-app', 'desktop');
+    if ( stamp !== null ) el.setAttribute('data-ezil-computer-id', stamp);
+    doc.body.appendChild(el);
+    return el;
+}
+
 /** A hand-off with every side effect recorded in one ordered log. */
-function handoff ({ answers = [{ verdict: true, error: null }], owner = () => null, browser = () => ({ id: 'browser' }) } = {}) {
+function handoff ({ answers = [{ verdict: true, error: null }], owner = () => null, browser = () => browserWindow() } = {}) {
     const log = [];
     const focusCalls = [];
     const refused = [];
@@ -241,6 +254,90 @@ await check('hand-off: a Browser that did not open (or a throw) is open_failed a
     assert.deepEqual(threw.log, ['owner', 'focus', 'refuse:open_failed']);
 });
 
+/**
+ * The shell document the race checks read through the real `browser_owner`, and a registry stand-in shaped like
+ * registry.js: `launch('desktop')` is single-instance (it restores and returns whatever Browser window is open, else
+ * opens one stamped for the ctx's computer). `launches` records every call to it.
+ */
+function raceShell () {
+    const doc = new JSDOM('<!doctype html><body></body>').window.document;
+    const launches = [];
+    const open = () => doc.querySelector('.window[data-app="desktop"]:not([data-closing="1"])');
+    const registry = {
+        launchContext: ctx => ({ ...ctx }), gestureContext: ctx => ({ ...ctx, historyMode: 'push' }),
+        launch: async (id, ctx) => { launches.push([id, ctx.computer.id]); return open() ?? browserWindow(String(ctx.computer.id), doc); },
+    };
+    return { doc, launches, registry, open, owner: () => browser_owner(doc), other: () => browserWindow(OTHER, doc) };
+}
+const desktops = doc => [...doc.querySelectorAll('.window[data-app="desktop"]')].map(el => el.getAttribute('data-ezil-computer-id'));
+
+await check('hand-off race (a): another computer\'s Browser opens between the server\'s yes and launch, which reuses it -> wrong_computer, Code not minimised, one focus', async () => {
+    for (const stamp of [OTHER, null]) {
+        const shell = raceShell();
+        // Both owner checks see no Browser; it appears right after the second one, and the single-instance launch
+        // hands back that window.
+        const h = handoff({ owner: shell.owner, browser: () => { browserWindow(stamp, shell.doc); return shell.registry.launch('desktop', { computer: { id: COMPUTER } }); } });
+        assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), false, String(stamp));
+        assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', 'refuse:wrong_computer'], String(stamp));
+        assert.equal(h.focusCalls.length, 1);
+        assert.deepEqual(h.refused, ['wrong_computer']);
+        assert.deepEqual(desktops(shell.doc), [stamp], 'the other computer\'s Browser keeps its stamp; no second Browser');
+    }
+});
+
+await check('hand-off race (b): another computer\'s Browser opens while the registry loads -> never launched or restored, wrong_computer, Code not minimised, one focus', async () => {
+    const shell = raceShell();
+    const load = async () => { await new Promise(r => setTimeout(r, 0)); shell.other(); return shell.registry; };
+    const h = handoff({ owner: shell.owner, browser: () => routing.launch_browser({ payload: {} }, { id: COMPUTER }, { load, doc: shell.doc }) });
+    assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), false);
+    assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', 'refuse:wrong_computer']);
+    assert.equal(h.focusCalls.length, 1);
+    assert.deepEqual(shell.launches, [], 'launch never ran: the other computer\'s Browser was not restored or raised');
+    assert.deepEqual(desktops(shell.doc), [OTHER]);
+    // Positive control: the same path with nothing appearing launches THIS computer's Browser and minimises Code.
+    const calm = raceShell();
+    const ok = handoff({ owner: calm.owner, browser: () => routing.launch_browser({ payload: {} }, { id: COMPUTER }, { load: async () => calm.registry, doc: calm.doc }) });
+    assert.equal(await ok.run({ computerId: COMPUTER, url: URL_A }), true);
+    assert.deepEqual(ok.log, ['owner', 'focus', 'owner', 'launch', 'minimise']);
+    assert.deepEqual(calm.launches, [['desktop', COMPUTER]]);
+    assert.deepEqual(desktops(calm.doc), [COMPUTER]);
+});
+
+await check('hand-off race (c): launch returns this computer\'s own Browser (new or reused) -> Code minimised as before', async () => {
+    for (const preopen of [false, true]) {
+        const shell = raceShell();
+        if ( preopen ) browserWindow(COMPUTER, shell.doc);
+        const h = handoff({ owner: shell.owner, browser: () => routing.launch_browser({ payload: {} }, { id: COMPUTER }, { load: async () => shell.registry, doc: shell.doc }) });
+        assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), true, `preopen=${preopen}`);
+        assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', 'minimise']);
+        assert.equal(h.focusCalls.length, 1);
+        assert.deepEqual(shell.launches, [['desktop', COMPUTER]]);
+        assert.deepEqual(desktops(shell.doc), [COMPUTER], 'one Browser, this computer\'s');
+    }
+});
+
+await check('hand-off race (d): launch returns null, throws, or the registry fails to load -> open_failed, Code stays, one focus', async () => {
+    const shell = raceShell();
+    const cases = {
+        null: () => null,
+        throws: () => { throw new Error('launch threw'); },
+        rejects: () => Promise.reject(new Error('launch rejected')),
+        load: () => routing.launch_browser({}, { id: COMPUTER }, { load: () => Promise.reject(new Error('chunk')), doc: shell.doc }),
+    };
+    for (const [name, browser] of Object.entries(cases)) {
+        const h = handoff({ owner: shell.owner, browser });
+        assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), false, name);
+        assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', 'refuse:open_failed'], name);
+        assert.equal(h.focusCalls.length, 1, name);
+    }
+});
+
+await check('window_owner: the stamp, else \'\' (unstamped, null, not an element)', () => {
+    assert.equal(routing.window_owner(browserWindow(COMPUTER)), COMPUTER);
+    assert.equal(routing.window_owner(browserWindow(null)), '');
+    for (const v of [null, undefined, {}, { getAttribute: 1 }, 'x']) assert.equal(routing.window_owner(v), '');
+});
+
 await check('hand-off: one at a time, and only for this Code window\'s own computer', async () => {
     let release;
     const gate = new Promise(r => { release = r; });
@@ -283,6 +380,11 @@ await check('receiver + hand-off: external, reserved and malformed links never r
     f.send(f.link(URL_A));
     await new Promise(r => setTimeout(r, 0));
     assert.deepEqual(h.focusCalls, [[COMPUTER, 'chromium', LINK_FOCUS_TIMEOUT_MS, { url: URL_A }]]);
+    f.advance(500);
+    f.send(f.link('http://localhost:4173/'));
+    await new Promise(r => setTimeout(r, 0));
+    assert.deepEqual(h.focusCalls.at(-1), [COMPUTER, 'chromium', LINK_FOCUS_TIMEOUT_MS, { url: 'http://localhost:4173/' }]);
+    assert.equal(h.focusCalls.length, 2);
 });
 
 await check('browser_owner: the open Browser window\'s stamped computer, null with none, ignoring a closing one', () => {
@@ -347,7 +449,7 @@ await check('hand-off over the real session.focusAppAnswer: a 12 s server answer
         const make = () => create_browser_handoff({
             computer: { id: COMPUTER, name: 'Fixture' }, focus: session.focusAppAnswer,
             browserOwner: () => null,
-            launchBrowser: async () => { log.push('launch'); return { id: 'browser' }; },
+            launchBrowser: async () => { log.push('launch'); return browserWindow(); },
             minimiseCode: () => { log.push('minimise'); },
             refuse: reason => { log.push('refuse:' + reason); },
         });

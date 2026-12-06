@@ -82,22 +82,37 @@ export function register_link_frame (iframe, { origin, computerId, open, refuse,
     return unregister;
 }
 
+const OPEN_BROWSER = '.window[data-app="desktop"]:not([data-closing="1"])';
+
+/**
+ * The computer id a window is stamped with (registry.js `launch` stamps `data-ezil-computer-id`); `''` when it has no
+ * stamp, or is not a window at all — never equal to a real computer id.
+ */
+export function window_owner (el) {
+    const id = typeof el?.getAttribute === 'function' ? el.getAttribute('data-ezil-computer-id') : null;
+    return typeof id === 'string' ? id : '';
+}
+
 /**
  * The open Browser window's computer id: `null` when no Browser window is open, `''` when one is open without the
  * registry's stamp (treated as another computer's: never retargeted on a guess).
  */
 export function browser_owner (doc) {
-    const el = doc.querySelector('.window[data-app="desktop"]:not([data-closing="1"])');
-    return el ? (el.getAttribute('data-ezil-computer-id') ?? '') : null;
+    const el = doc.querySelector(OPEN_BROWSER);
+    return el ? window_owner(el) : null;
 }
 
 /**
  * Open the Browser app for `computer`, or bring its window forward: a click's launch, not a route's (Code's routing
  * keys don't ride along), for THIS computer even after a Settings switch. The registry is loaded on use: it imports
- * the Code window's module.
+ * the Code window's module. The Browser is single-instance, so `launch` restores whatever Browser window is open: when
+ * one for ANOTHER computer appeared while the registry loaded, it is returned as it is, never launched, raised or
+ * restored, and the hand-off refuses it by its stamp. `load` and `doc` are seams for tests.
  */
-export async function launch_browser (ctx, computer) {
-    const { launch, launchContext, gestureContext } = await import('./registry.js');
+export async function launch_browser (ctx, computer, { load = () => import('./registry.js'), doc = globalThis.document } = {}) {
+    const { launch, launchContext, gestureContext } = await load();
+    const el_open = doc?.querySelector(OPEN_BROWSER) ?? null;
+    if ( el_open && window_owner(el_open) !== String(computer?.id) ) return el_open;
     return launch('desktop', { ...gestureContext(launchContext(ctx)), computer });
 }
 
@@ -110,8 +125,10 @@ export async function launch_browser (ctx, computer) {
  *   refuse(reason)  -> the notice over Code
  * Order: refuse when the open Browser is another computer's; focus ONCE with `LINK_FOCUS_TIMEOUT_MS` (a transport
  * failure — timeout or network — is `open_failed`, never retried: the first request may have opened the tab);
- * on the server's yes, check the owner again, open the Browser, THEN minimise Code. One hand-off at a time: clicks
- * while one is in flight are dropped until it settles (at the latest when the focus call times out).
+ * on the server's yes, check the owner again, open the Browser, check the stamp of the window it RETURNED (a
+ * single-instance launch reuses whatever Browser is open by then, which may be another computer's: `wrong_computer`,
+ * Code stays in front), THEN minimise Code. One hand-off at a time: clicks while one is in flight are dropped until it
+ * settles (at the latest when the focus call times out).
  */
 export function create_browser_handoff ({ computer, focus, browserOwner, launchBrowser, minimiseCode, refuse }) {
     let pending = false;
@@ -133,6 +150,7 @@ export function create_browser_handoff ({ computer, focus, browserOwner, launchB
             if ( foreign() ) { refuse('wrong_computer'); return false; }
             const el_browser = await launchBrowser();
             if ( ! el_browser ) { refuse('open_failed'); return false; }
+            if ( window_owner(el_browser) !== String(computer.id) ) { refuse('wrong_computer'); return false; }
             minimiseCode();
             return true;
         } catch {

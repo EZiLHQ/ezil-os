@@ -60,6 +60,8 @@ const shell = createServer((req, res) => {
 
 const LINKS = {
     raw: 'http://localhost:3000/a?b=1#c',
+    // An ordinary dev-server port (Vite preview), raw: no proxy config in the editor.
+    raw4173: 'http://localhost:4173/',
     wrapped: '__CODE__/proxy/3000/items?x=1#frag',
     reserved: 'http://localhost:9222/json',
     external: 'https://example.com/docs',
@@ -212,6 +214,17 @@ try {
         assert.equal(editorLoads, loads);
         assert.equal(await code.locator('#draft').inputValue(), 'unsaved words');
         pass(`[${view}] code-server-wrapped <code origin>/proxy/3000/items?x=1#frag hands localhost:3000 with path, query and fragment to the same Browser`);
+
+        await restoreCode(page);
+        await clickLink(page, code, 'raw4173');
+        await waitMinimized(page, CODE, true);
+        assert.deepEqual(focusCalls.slice(focusBefore + 2), [{ computerId, app: 'chromium', url: LINKS.raw4173 }]);
+        assert.equal(await page.locator(BROWSER).count(), 1, 'the single Browser window, raised again');
+        assert.equal(await page.locator(BROWSER).getAttribute('data-ezil-computer-id'), computerId);
+        assert.deepEqual(await codeState(page), before);
+        assert.equal(editorLoads, loads);
+        assert.equal(await code.locator('#draft').inputValue(), 'unsaved words');
+        pass(`[${view}] raw ${LINKS.raw4173} (an ordinary dev port, no proxy config): one focus with that url, the same Browser, Code minimised and intact`);
 
         await restoreCode(page);
         const focusMid = focusCalls.length;
