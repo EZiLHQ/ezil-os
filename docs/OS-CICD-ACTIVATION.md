@@ -120,7 +120,7 @@ Historical preview job `118929573380` proves successful OIDC assumption of
 
 | Existing identity | Effective inspected authority | Delivery implication |
 | --- | --- | --- |
-| `arn:aws:iam::452630323510:role/ezil-os-staging-lease` | Trusts immutable repo subjects for staging/production/Production; DynamoDB PutItem/DeleteItem/GetItem on `arn:aws:dynamodb:us-east-1:452630323510:table/ezil-ci-staging` | Lease only, no app artifact or SSM delivery |
+| `arn:aws:iam::452630323510:role/ezil-os-staging-lease` | Trusts immutable repo subjects for staging/production/Production; DynamoDB PutItem/DeleteItem/GetItem on `arn:aws:dynamodb:us-east-1:452630323510:table/ezil-ci-staging` | Lease only, no app artifact or SSM delivery; resource holds reuse the same `shared-staging` row (docs/STAGING-RELEASE-LOCKS.md) |
 | `ezil-mum-deploy`, `ezil-pilot-deploy`, `ezil-prd-deploy` | aws-pilot/aws-prd subjects; scoped infrastructure stacks/assets | Not the OS app bucket/install path; those GitHub environments are absent |
 | `ezil/mum/ezil-mum-lifecycle-AppCallerRoleEA1CB1F0-J7TJ1Dtg4yGL` | App-host/GitHub aws-mum-staging trust; lifecycle/rebase/recovery, decrypt and describe | AppCaller is not a delivery role |
 | `ezil-ci-runner` | EC2 trust, lease and SSM managed-instance core | No registered repository Actions runners; not an existing GitHub delivery path |
