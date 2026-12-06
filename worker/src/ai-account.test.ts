@@ -10,7 +10,9 @@ const credential = (sub: string, expires = Date.now() / 1000 + 3600) => ({
   creditsRelay: 'none' as const,
   token: 'e30.' + Buffer.from(JSON.stringify({ sub, exp: expires, role: 'authenticated' })).toString('base64url') + '.fixture',
 });
-const current = async () => credential(owner);
+// Each balance read checks the stored token both before and after the gateway call.
+const ownerCredential = credential(owner);
+const current = async () => ownerCredential;
 const abort = () => new AbortController().signal;
 
 describe('staging owner AI account balance', () => {
@@ -49,8 +51,8 @@ describe('staging owner AI account balance', () => {
   it('withholds the zero wallet during unconfirmed delivery and preserves a verified held amount', async () => {
     const fetch = async () => Response.json({ available_micro: '0', held_micro: '2' });
     for (const creditsRelay of ['pending', 'unknown'] as const) {
-      const current = async () => ({ ...credential(owner), creditsRelay });
-      expect(await readAiAccountBalance({ owner, sandboxId, current, fetch: fetch as typeof globalThis.fetch, signal: abort() }))
+      const unconfirmed = { ...ownerCredential, creditsRelay };
+      expect(await readAiAccountBalance({ owner, sandboxId, current: async () => unconfirmed, fetch: fetch as typeof globalThis.fetch, signal: abort() }))
         .toBeNull();
     }
     expect(await readAiAccountBalance({ owner, sandboxId, current, fetch: fetch as typeof globalThis.fetch, signal: abort() }))
