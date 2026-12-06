@@ -518,7 +518,7 @@ function ref (snapshot, label) {
     return line.match(/\[ref=([a-z0-9]+)\]/)[1];
 }
 
-/** Every browser process this test process started, by parent chain, and any process run from Playwright's browser cache. */
+/** Every browser process this test process started, by parent chain, and any of them run from Playwright's browser cache. */
 function browserProcesses () {
     const parents = new Map();
     const lines = new Map();
@@ -535,7 +535,9 @@ function browserProcesses () {
     // Descendants only: run directly, this process's own command line names the Chrome binary.
     const ours = [...lines.keys()].filter(pid => pid !== process.pid && under(pid, process.pid) && /chrom|headless_shell/i.test(lines.get(pid)));
     const describe = pids => pids.map(pid => `${chain(pid).join('<')} ${lines.get(pid)?.slice(0, 160)}`).join('\n');
-    return { ours, under, describe, cached: [...lines.values()].filter(line => line.includes('ms-playwright')) };
+    // Run from Playwright's browser cache by this process: another user's Playwright on a shared host is not ours.
+    const cached = [...lines.entries()].filter(([pid, line]) => line.includes('ms-playwright') && under(pid, process.pid)).map(([, line]) => line);
+    return { ours, under, describe, cached };
 }
 const playwrightCache = () => {
     const path = join(homedir(), '.cache', 'ms-playwright');

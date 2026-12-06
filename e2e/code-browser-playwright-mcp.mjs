@@ -123,6 +123,19 @@ function normal (text, origin) {
 }
 const refOf = (text, pattern) => new RegExp(pattern.source + ' \\[ref=(e\\d+)\\]').exec(text)?.[1];
 
+/**
+ * The command lines naming `needle` among this run's own descendants (both servers and both Chromes are its children).
+ * Other processes on a shared host, such as another user's Playwright, are not this run's.
+ */
+function descendantsRunning (needle) {
+    const rows = execFileSync('ps', ['-eo', 'pid=,ppid=,args='], { encoding: 'utf8' }).split('\n')
+        .map(line => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line)).filter(Boolean)
+        .map(([, pid, ppid, args]) => ({ pid: Number(pid), ppid: Number(ppid), args }));
+    const parent = new Map(rows.map(row => [row.pid, row.ppid]));
+    const ours = pid => { for (let p = pid; p > 1; p = parent.get(p) ?? 0) if (p === process.pid) return true; return false; };
+    return rows.filter(row => row.args.includes(needle) && ours(row.pid)).map(row => row.args);
+}
+
 try {
     // 1. The adapter, bundled as the VSIX bundles it.
     const adapter = path.join(work, 'browser-mcp-server.js');
@@ -297,6 +310,24 @@ theme(); dark.addEventListener('change', theme);</script>`);
     assert.equal((await contextIds()).length, contextsBefore, 'browser_close left a session context behind');
     step('click, type, keys, select, hover, dialog, wait, resize, screenshot, console, network list and body, fill form, drag, media, tabs, back, close and relaunch work');
 
+    // 6b. browser_close is a queue barrier: a call held in flight, a navigate queued behind it, then close. The queued
+    //     navigate is answered without running, so nothing reopens the session.
+    await code.call('browser_navigate', { url: fixture.origin + '/' });
+    assert.equal((await contextIds()).length, contextsBefore + 1);
+    const heldWait = code.call('browser_wait_for', { time: 3 });
+    const queuedNavigate = code.call('browser_navigate', { url: fixture.origin + '/next?queued=1' });
+    await delay(500);
+    const barrierClose = await code.call('browser_close', {});
+    const [heldResult, queuedResult] = await Promise.all([heldWait, queuedNavigate]);
+    assert.equal(barrierClose.isError, false, barrierClose.text);
+    assert.equal(queuedResult.isError, true);
+    assert.equal(queuedResult.text, '### Error\nbrowser_close ended this EZiL Browser session before the call ran.');
+    await delay(1500);
+    assert.equal((await contextIds()).length, contextsBefore, 'a call queued before browser_close reopened the browser');
+    const { targetInfos: afterBarrier } = await cdp.send('Target.getTargets');
+    assert.ok(!afterBarrier.some(target => target.url.includes('queued=1')), 'the queued navigate ran');
+    step('browser_close is a queue barrier: held call + queued navigate + close does not reopen', { held: heldResult.text.split('\n')[0] });
+
     // 7. The same Chrome: an EZiL session's page is a target of the desktop Chrome's own CDP endpoint.
     await code.call('browser_navigate', { url: fixture.origin + '/next?from=ezil' });
     const ids = await contextIds();
@@ -309,8 +340,7 @@ theme(); dark.addEventListener('change', theme);</script>`);
     assert.deepEqual(sessionCookies, [], 'the session context sees the user\'s cookies');
     const targets = targetInfos;
     const msPlaywright = path.join(process.env.HOME ?? '/root', '.cache/ms-playwright');
-    const running = execFileSync('ps', ['-eo', 'args'], { encoding: 'utf8' }).split('\n').filter(line => line.includes(msPlaywright));
-    assert.deepEqual(running, [], 'a Playwright-managed browser is running');
+    assert.deepEqual(descendantsRunning(msPlaywright), [], 'a Playwright-managed browser is running');
     step('drives the desktop\'s own Chrome: the session page is its CDP target, no managed Chromium', { targets: targets.length });
 
     // 8. Refusals: unserved tools, stripped arguments, other origins, redirects and popups out.
