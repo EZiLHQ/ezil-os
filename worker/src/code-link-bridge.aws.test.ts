@@ -186,9 +186,10 @@ describe('AWS Code workbench: the link bridge only on a host that opens URLs (br
   });
 
   it('the wait is measured from the document being ready, not from the start of the request', async () => {
-    // The document takes 80 ms, the status 100 ms from the start; a 60 ms wait from the document still sees it.
+    // The document takes 300 ms, the status 400 ms from the start; a 250 ms wait from the document still sees it
+    // (a wait measured from the start would have ended at 250 ms).
     const s = await serveWith(base + '/?folder=/workspace', {
-      statusDelayMs: 100, waitMs: 60, document: () => new Promise((resolve) => setTimeout(resolve, 80)),
+      statusDelayMs: 400, waitMs: 250, document: () => new Promise((resolve) => setTimeout(resolve, 300)),
     });
     expect(await s.res.text()).toContain('data-ezil-link-bridge');
   });
