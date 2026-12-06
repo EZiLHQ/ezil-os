@@ -522,6 +522,7 @@ import {
   type ProcessLike,
   type RestartReport,
 } from './sandbox-control';
+import { buildOpenLoopbackTabCommand, checkCloudflareLoopbackUrl } from './loopback-link';
 import {
   seedWorkspaceIfAbsent,
   realR2KeyPrefix,
@@ -841,7 +842,7 @@ const PUBLIC_ERROR_CODES = [
   'already_migrated',
   'aws_desktop_config_refused', 'aws_desktop_failed', 'aws_desktop_starting', 'aws_desktop_unreachable',
   'aws_origin_starting', 'aws_origin_unavailable', 'aws_preview_auth_required', 'aws_routing_disabled',
-  'bad_request', 'body_too_large', 'browser_response_too_large', 'browser_sidecar_disabled',
+  'bad_request', 'body_too_large', 'browser_open_failed', 'browser_response_too_large', 'browser_sidecar_disabled',
   'browser_sidecar_unreachable', 'browser_verb_method_mismatch', 'browser_verb_missing',
   'browser_verb_not_allowed', 'capture_failed', 'chunk_mismatch', 'chunk_unavailable', 'commit_in_progress',
   'container_running', 'container_still_running_after_destroy',
@@ -864,7 +865,7 @@ const PUBLIC_ERROR_CODES = [
   'invalid_body', 'invalid_body_base64', 'invalid_chunk_index', 'invalid_code_port',
   'invalid_content_type', 'invalid_continuation_token', 'invalid_desktop_mode', 'invalid_focus_app',
   'invalid_if_match_version', 'invalid_json_body', 'invalid_key', 'invalid_max_results', 'invalid_prefix',
-  'invalid_preview_zone_root', 'invalid_redirect', 'key_has_control_chars', 'key_too_long',
+  'invalid_preview_zone_root', 'invalid_redirect', 'invalid_url', 'key_has_control_chars', 'key_too_long',
   'method_not_allowed', 'migrating', 'migration_failed', 'migration_not_started', 'missing_project_id',
   'neko_credentials_unavailable', 'neko_logs_disabled', 'neko_logs_read_failed', 'neko_logs_stat_failed',
   'no_checkpoint', 'no_context', 'no_head', 'no_system_snapshot', 'no_workspace', 'not_found',
@@ -883,7 +884,7 @@ const PUBLIC_ERROR_CODES = [
   'repo_open_ref_not_found', 'repo_open_timeout', 'repo_open_token_expired', 'repo_open_unreachable',
   'repo_open_unsupported_provider', 'repo_open_workspace_not_ready', 'repo_open_workspace_unavailable',
   'computer_updating',
-  'request_too_large',
+  'request_too_large', 'reserved_port',
   'restart_already_in_progress', 'restart_disabled', 'restart_not_supported_for_mode',
   'restart_not_supported_for_mode:guacamole', 'restart_not_supported_for_mode:neko', 'runtime_not_running',
   'runtime_running', 'sandbox_runtime_blocked', 'screen_bad_request', 'screen_login_failed_no_token',
@@ -6577,6 +6578,15 @@ async function handleTwen(request: Request, env: Env, sandboxName: string): Prom
 //   interpolated into the in-container `neko-switch-app.sh` invocation with
 //   no shell-injection surface.
 //
+// Optional `url` (only with `chromium`): a local dev link to open in the
+// visible Chromium first, in a NEW foreground tab, through the browser's
+// loopback CDP (`./loopback-link.ts`). Absent only when the key is absent:
+// `null`, `''` or a non-string is `invalid_url`. Re-checked here with the
+// Cloudflare rules (the app checked it too), so a link to another host, a
+// control port or the SDK's 3000 is a 400 before anything runs. The open and
+// the raise are two execs so a failure is attributed honestly:
+// `browser_open_failed` (the tab did not open) vs `focus_switch_failed`.
+//
 // Response: { ok, sandboxId, app } on success; { ok: false, error } otherwise.
 async function handleFocus(request: Request, env: Env, sandboxName: string): Promise<Response> {
   let body: unknown = {};
@@ -6587,18 +6597,37 @@ async function handleFocus(request: Request, env: Env, sandboxName: string): Pro
     return json({ ok: false, error: 'invalid_json_body' }, 400);
   }
 
-  const rawApp =
-    body !== null && typeof body === 'object' && !Array.isArray(body)
-      ? (body as Record<string, unknown>).app
-      : undefined;
+  const record: Record<string, unknown> =
+    body !== null && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+  const rawApp = record.app;
   const validated = validateFocusApp(rawApp);
   if (!validated.ok) {
     return json({ ok: false, error: validated.error }, 400);
   }
   const { app } = validated;
 
+  let href: string | undefined;
+  if (record.url !== undefined) {
+    if (app !== 'chromium') return json({ ok: false, sandboxId: sandboxName, app, error: 'invalid_url' }, 400);
+    const checked = checkCloudflareLoopbackUrl(record.url);
+    if (!checked.ok) return json({ ok: false, sandboxId: sandboxName, app, error: checked.error }, 400);
+    href = checked.href;
+  }
+
   try {
     const sandbox = openSandbox(env, sandboxName);
+    if (href !== undefined) {
+      let opened: { exitCode: number };
+      try {
+        opened = await sandbox.exec(buildOpenLoopbackTabCommand(href));
+      } catch (err) {
+        console.error('[worker] focus url open failed:', err);
+        return json({ ok: false, sandboxId: sandboxName, app, error: 'browser_open_failed' }, 500);
+      }
+      if (opened.exitCode !== 0) {
+        return json({ ok: false, sandboxId: sandboxName, app, error: `browser_open_failed: exit=${opened.exitCode}` }, 500);
+      }
+    }
     const result = await sandbox.exec(buildFocusAppCommand(app));
     if (result.exitCode !== 0) {
       return json(

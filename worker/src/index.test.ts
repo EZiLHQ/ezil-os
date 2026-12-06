@@ -1275,6 +1275,12 @@ describe('POST /sandbox/:id/focus wiring', () => {
     expect(src).toContain('await sandbox.exec(buildFocusAppCommand(app));');
   });
 
+  it('a `url` is re-checked by the Cloudflare loopback rules and reaches exec only through buildOpenLoopbackTabCommand', () => {
+    expect(src).toContain('const checked = checkCloudflareLoopbackUrl(record.url);');
+    expect(src).toContain('await sandbox.exec(buildOpenLoopbackTabCommand(href));');
+    expect(src).not.toMatch(/exec\(`[^`]*json\/new/);
+  });
+
   it('Env carries SANDBOX_FOCUS as a non-secret, optional string', () => {
     expect(src).toContain('SANDBOX_FOCUS?: string;');
   });

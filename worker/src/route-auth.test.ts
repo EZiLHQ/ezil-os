@@ -1244,6 +1244,135 @@ describe('POST /sandbox/:name/focus is HMAC-gated with a closed-enum `app`', () 
   });
 });
 
+// ── POST /sandbox/:name/focus with `url` (Code localhost link → Browser) ────
+// The real route table, a recording fake: which commands reached `exec`, in
+// order. The command builder's injection safety is proven exhaustively in
+// `loopback-link.test.ts`; this block proves the ROUTE uses it, re-checks the
+// URL, and attributes each failure to its own step.
+
+describe('POST /sandbox/:name/focus with a loopback `url`', () => {
+  const OPEN_PREFIX = "curl --fail --silent --show-error --max-time 5 --noproxy 127.0.0.1 --output /dev/null --request PUT 'http://127.0.0.1:9222/json/new?";
+
+  function recording(fail?: (command: string) => number) {
+    const commands: string[] = [];
+    const fake = fakeSandboxNamespace({
+      execResult: (command) => {
+        commands.push(command);
+        const exitCode = fail?.(command) ?? 0;
+        return { exitCode, stdout: '', stderr: exitCode ? 'PRIVATE_STDERR' : '' };
+      },
+    });
+    return { ...fake, commands };
+  }
+
+  async function focusWith(binding: unknown, body: unknown, env: Record<string, unknown> = {}, signed = true) {
+    return worker.fetch(
+      new Request(`https://api-desktop.ezil.org/sandbox/${SANDBOX_NAME}/focus`, {
+        method: 'POST',
+        headers: signed ? { authorization: `Bearer ${await mintToken()}` } : {},
+        body: JSON.stringify(body),
+      }),
+      { Sandbox: binding, SANDBOX_HMAC_SECRET: SECRET, ...env },
+    );
+  }
+
+  it('opens the canonical URL in a new tab, THEN raises Chromium: two execs, in that order', async () => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3002/a?b=1#c' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, sandboxId: SANDBOX_NAME, app: 'chromium' });
+    expect(commands).toEqual([
+      `${OPEN_PREFIX}http%3A%2F%2Flocalhost%3A3002%2Fa%3Fb%3D1%23c'`,
+      '/usr/local/bin/neko-switch-app.sh chromium',
+    ]);
+  });
+
+  it('positive control: no `url` is the exact pre-existing single exec', async () => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'chromium' });
+    expect(res.status).toBe(200);
+    expect(commands).toEqual(['/usr/local/bin/neko-switch-app.sh chromium']);
+  });
+
+  it('refuses port 3000 on Cloudflare (the sandbox SDK control plane) with reserved_port and never execs', async () => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3000/' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('reserved_port');
+    expect(commands).toEqual([]);
+  });
+
+  it.each([
+    ['http://169.254.169.254/latest/meta-data/', 'invalid_url'],
+    ['http://10.0.0.1:3002/', 'invalid_url'],
+    ['http://localhost.evil.com:3002/', 'invalid_url'],
+    ['http://127.0.0.1.nip.io:3002/', 'invalid_url'],
+    ['http://[::ffff:127.0.0.1]:3002/', 'invalid_url'],
+    ['http://user:pw@localhost:3002/', 'invalid_url'],
+    ["http://localhost:3002/'$(id)'", 'ok-but-encoded'],
+    ['http://localhost:9222/json/version', 'reserved_port'],
+    ['http://localhost:8443/', 'reserved_port'],
+    ['file:///etc/passwd', 'invalid_url'],
+    [null, 'invalid_url'],
+    ['', 'invalid_url'],
+    [42, 'invalid_url'],
+  ])('re-checks %p in the Worker: %s', async (url, expected) => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'chromium', url });
+    if (expected === 'ok-but-encoded') {
+      expect(res.status).toBe(200);
+      expect(commands[0]).toBe(`${OPEN_PREFIX}http%3A%2F%2Flocalhost%3A3002%2F%27%24%28id%29%27'`);
+      return;
+    }
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe(expected);
+    expect(commands).toEqual([]);
+  });
+
+  it('a `url` with any app other than chromium is invalid_url, never execs', async () => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'vscode', url: 'http://localhost:3002/' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toBe('invalid_url');
+    expect(commands).toEqual([]);
+  });
+
+  it('a tab that did not open is browser_open_failed (500), no stderr, and the raise is NOT attempted', async () => {
+    const { binding, commands } = recording((command) => (command.startsWith('curl ') ? 22 : 0));
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3002/' });
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(JSON.parse(text)).toEqual({ ok: false, sandboxId: SANDBOX_NAME, app: 'chromium', error: 'browser_open_failed' });
+    expect(text).not.toContain('PRIVATE_STDERR');
+    expect(commands).toHaveLength(1);
+  });
+
+  it('a tab that opened but a raise that failed is focus_switch_failed, attributed to the second step', async () => {
+    const { binding, commands } = recording((command) => (command.startsWith('/usr/local/bin/neko-switch-app.sh') ? 1 : 0));
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3002/' });
+    expect(res.status).toBe(500);
+    const text = await res.text();
+    expect(((JSON.parse(text)) as { error: string }).error).toBe('focus_switch_failed');
+    expect(text).not.toContain('PRIVATE_STDERR');
+    expect(commands).toHaveLength(2);
+  });
+
+  it('the kill switch (SANDBOX_FOCUS=off) covers a `url` request too: 404, no exec', async () => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3002/' }, { SANDBOX_FOCUS: 'off' });
+    expect(res.status).toBe(404);
+    expect(((await res.json()) as { error: string }).error).toBe('focus_disabled');
+    expect(commands).toEqual([]);
+  });
+
+  it('an unsigned `url` request is 401 and never execs', async () => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3002/' }, {}, false);
+    expect(res.status).toBe(401);
+    expect(commands).toEqual([]);
+  });
+});
+
 // ── POST /sandbox/:name/screen ───────────────────────────────────────────────
 // Live X screen resize. Same shared-HMAC envelope as `/focus`. The mode table
 // and the `NEKO_SCREEN` formatting are proven exhaustively in

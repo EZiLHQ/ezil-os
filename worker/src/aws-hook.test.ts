@@ -527,6 +527,23 @@ describe('AWS desktop relay through the hook (aws-ice)', () => {
     expect(host.bad).toEqual([]);
   });
 
+  it('focus WITH a loopback url for an AWS computer is still focus_unsupported: no host call, no Cloudflare sandbox', async () => {
+    const rec = sandboxRecorder();
+    const e = relayEnv({ Sandbox: rec.ns });
+    await withTunnel(e);
+    const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied' });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
+    host.paths.length = 0;
+    // 3000 is the owner's dev server on AWS, and a valid chromium body: the refusal is the provider's, not the URL's.
+    const body = JSON.stringify({ app: 'chromium', url: 'http://localhost:3000/a?b=1#c' });
+    const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, body), e);
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ ok: false, error: 'focus_unsupported' });
+    expect(host.paths).toEqual([]);
+    expect(rec.opened).toEqual([]);
+    expect(host.bad).toEqual([]);
+  });
+
   it('screen read and resize for an AWS computer go to its neko through the gateway, never a Cloudflare sandbox', async () => {
     const rec = sandboxRecorder();
     const e = relayEnv({ Sandbox: rec.ns });
