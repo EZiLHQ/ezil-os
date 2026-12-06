@@ -468,6 +468,21 @@ RUN npm install --global --prefix /usr/local --no-audit --no-fund opencode-ai@1.
   && bash -c 'test "$(command -v opencode)" = /usr/local/bin/opencode' \
   && bash -lc 'test "$(command -v opencode)" = /usr/local/bin/opencode'
 
+# The official EZiL CLI (EZiLHQ/ezil-cli prerelease standalone-20261206.1, source 5689e8ec), baked the same way so
+# `ezil setup claude` is on every Code terminal's PATH after a normal boot. Only the exact release asset is fetched,
+# and the build refuses unless the archive and the CLI entry match their pins; the install is offline, with no
+# lifecycle scripts. The pins must change together with a new release.
+RUN curl -q --proto '=https' --tlsv1.2 -fsSL --max-time 60 -o /tmp/ezil-cli.tgz \
+    https://github.com/EZiLHQ/ezil-cli/releases/download/standalone-20261206.1/ezil-cli-0.3.0-standalone.20261206.1.tar.gz \
+  && echo 'a5732d806d720d4abb7dc751b6b9e6f6f1951aaf0e4695571fddd23f46a03ba9  /tmp/ezil-cli.tgz' | sha256sum -c --quiet - \
+  && npm install --global --prefix /usr/local --offline --ignore-scripts --no-audit --no-fund /tmp/ezil-cli.tgz \
+  && rm -f /tmp/ezil-cli.tgz \
+  && npm cache clean --force \
+  && echo '7952a4c98adce5cc517bbc13c4fe24726bc32157346d36e6333bb309668610ac  /usr/local/lib/node_modules/@ezilhq/cli/dist/ezil.js' | sha256sum -c --quiet - \
+  && test -x /usr/local/bin/ezil \
+  && bash -c 'test "$(command -v ezil)" = /usr/local/bin/ezil && test "$(ezil --version)" = "ezil 0.3.0-standalone.20261206.1"' \
+  && bash -lc 'test "$(command -v ezil)" = /usr/local/bin/ezil'
+
 # The official MIT OpenCode IDE extension launches the CLI already baked above.
 # Install it as a built-in so both new and restored Code profiles see it without
 # writing into their ephemeral/user extension directory or changing saved choices.
