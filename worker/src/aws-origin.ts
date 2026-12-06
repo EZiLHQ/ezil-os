@@ -368,8 +368,9 @@ async function withCodeFolderBridge(res: Response, origins: readonly string[]): 
   // validators no longer hold (the runtime encodes it again from Content-Encoding), and it is never cached.
   for (const name of ['content-length', 'etag', 'last-modified']) headers.delete(name);
   headers.set('cache-control', 'no-cache, no-store');
-  // Links: refusal only. AWS has no Browser link route, so a clicked link is consumed with a notice, never opened.
-  return new Response(injectCodeLinkBridge(injectCodeBillingBridge(injectCodeDiagBridge(injectCodeFolderBridge(html, origins), origins), origins), origins, 'refuse'), { status: res.status, statusText: res.statusText, headers });
+  // Links: the same route-mode bridge as Cloudflare. A clicked local link goes to the shell for the computer's Browser;
+  // where this computer can't focus Browser yet, the shell says so instead of opening a tab (code-link-bridge.ts).
+  return new Response(injectCodeLinkBridge(injectCodeBillingBridge(injectCodeDiagBridge(injectCodeFolderBridge(html, origins), origins), origins), origins), { status: res.status, statusText: res.statusText, headers });
 }
 
 /**
