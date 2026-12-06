@@ -173,6 +173,12 @@ describe('POST: exactly the consent page on the stage origin, or back to the for
         expect(h.signOut).toEqual([]);
     });
 
+    it('the real browser POST from this no-referrer form (Sec-Fetch-Site same-origin, Origin serialized as null) works', async () => {
+        // Fetch serializes Origin as `null` for a non-GET request under `Referrer-Policy: no-referrer`; proxy.ts and this
+        // route both let `Sec-Fetch-Site: same-origin` decide.
+        expect(location(await signIn({}, { ...PROXIED, 'sec-fetch-site': 'same-origin', origin: 'null' }))).toBe(CONSENT);
+    });
+
     it('a browser POST with only an Origin header (no Sec-Fetch-Site) from the stage origin works too', async () => {
         expect(location(await signIn({}, { ...PROXIED, origin: STAGE }))).toBe(CONSENT);
     });
