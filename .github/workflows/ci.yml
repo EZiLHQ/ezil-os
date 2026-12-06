@@ -87,6 +87,8 @@ jobs:
         run: node --test e2e/copilot-ezil-messages-mock.test.mjs
       - name: Copilot Chat context patch
         run: node --test worker/copilot-chat/context-patch.test.cjs
+      - name: EZiL provider setup skill
+        run: node --test skills/ezil-provider-setup.test.mjs
 
   app:
     name: app (typecheck + unit)
