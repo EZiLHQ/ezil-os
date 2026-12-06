@@ -85,12 +85,14 @@ function assertReleaseSupported(region: string, lower: string | null): void {
  * The read-only preflight before `available` may be said, in the order the engine itself would refuse. Null when
  * eligible, else the `unavailable` reason. Nothing here reserves, dispatches or writes.
  */
-async function updateBlocker(db: PlacementDb, p: Placement, lower: string | null, ownerUserId: string): Promise<string | null> {
+async function updateBlocker(db: PlacementDb, p: Placement, lower: string | null, ownerUserId: string,
+    firstParty: boolean): Promise<string | null> {
     const auto = await engine();
-    // The engine's own rollout classification, read once (staging, opt-in, cohort, then admission and the kill switch).
+    // The engine's own rollout classification, read once (staging, opt-in, cohort, then admission and the kill switch,
+    // which a live owner update permit lifts for this owner's own first-party request only).
     // `paused` (a lower mismatch already brought us here) is checked before predecessor and plan, so it never claims
     // those passed.
-    const rollout = auto.automaticImageUpdateRollout(p.computerId);
+    const rollout = auto.automaticImageUpdateRollout(p.computerId, firstParty ? ownerUserId : undefined);
     if (rollout === 'not_offered') return 'update_not_offered';
     // An unrecorded lower proves no older release, and the engine refuses it (`source_digest_unknown`) paused or not:
     // waiting out a pause would never help. Offered, it meets the source check below in its usual order (after busy).
@@ -114,7 +116,9 @@ async function updateBlocker(db: PlacementDb, p: Placement, lower: string | null
     return null;
 }
 
-export async function ownerImageUpdate(db: PlacementDb, computerId: string, ownerUserId: string, request: boolean): Promise<ComputerUpdateStatus> {
+/** `firstParty`: the owner's own first-party Settings request, computed by the route from the request itself. */
+export async function ownerImageUpdate(db: PlacementDb, computerId: string, ownerUserId: string, request: boolean,
+    firstParty = false): Promise<ComputerUpdateStatus> {
     const answer = (state: ComputerUpdateState, fields: Partial<ComputerUpdateStatus> = {}): ComputerUpdateStatus => ({
         ok: true, computerId, provider: 'aws-ec2', state, restartRequired: false, reason: null, percent: null, stage: null, ...fields,
     });
@@ -161,7 +165,7 @@ export async function ownerImageUpdate(db: PlacementDb, computerId: string, owne
         if (job.phase === 'failed') return failed(job.failureCode);
         if (!request) return updating(imageUpdateMilestone(job.phase));
         // A second click joins the same deterministic job; it can never start another.
-        return settle(await (await engine()).advanceStagingImageJob(db, computerId, ownerUserId, false), true);
+        return settle(await (await engine()).advanceStagingImageJob(db, computerId, ownerUserId, false, undefined, firstParty), true);
     }
     if (!p || p.provider !== 'aws-ec2') return cloudflare();
 
@@ -173,11 +177,11 @@ export async function ownerImageUpdate(db: PlacementDb, computerId: string, owne
     if (!target || lower === target) return answer('up_to_date');
 
     // Fresh on every GET and POST: a POST revalidates here, immediately before any reservation or dispatch.
-    const blocker = await updateBlocker(db, p, lower, ownerUserId);
+    const blocker = await updateBlocker(db, p, lower, ownerUserId, firstParty);
     if (blocker) return unavailable(blocker);
     // The update snapshots a stopped volume. A RUNNING computer is eligible once stopped; a request for it is the
     // pre-Stop authority check and changes nothing.
     if (p.state !== 'STOPPED') return answer('available', { restartRequired: true, reason: 'stop_required' });
     if (!request) return answer('available');
-    return settle(await (await engine()).advanceStagingImageJob(db, computerId, ownerUserId, true), false);
+    return settle(await (await engine()).advanceStagingImageJob(db, computerId, ownerUserId, true, undefined, firstParty), false);
 }

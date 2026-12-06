@@ -1,5 +1,6 @@
 import { appRouter } from '@/server/api/root';
 import { createTRPCContext } from '@/server/api/trpc';
+import { isStageFirstPartyOpen } from '@/server/lib/compute/aws-stage-retained-boot';
 import type { PlacementDb } from '@/server/lib/compute/placement';
 import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/shell/http';
 import { isCrossOriginWrite } from '@/utils/request-origin';
@@ -31,18 +32,29 @@ async function shellCaller(req: Request) {
 
 type Shell = Awaited<ReturnType<typeof shellCaller>>;
 
+/**
+ * The owner's own first-party Settings ask, the only one a staging owner update permit (aws-owner-update-permit.ts)
+ * lifts the operations pause for: no delegation and no Authorization header, a same-origin fetch, and a POST must also
+ * come from the staging OS origin. Computed from the request itself; nothing in the body can set it.
+ */
+function firstPartySettings(req: Request, { ctx }: Shell): boolean {
+    if (req.method.toUpperCase() === 'POST') return isStageFirstPartyOpen(req, 'open', !!ctx.delegation);
+    return !ctx.delegation && req.headers.get('authorization') === null && req.headers.get('sec-fetch-site') === 'same-origin';
+}
+
 /** `computer.get` (NOT_FOUND for anyone else's computer, 400 for a malformed id) before any placement or job read. */
-async function status({ ctx, caller }: Shell, userId: string, computerId: string, request: boolean): Promise<Response> {
+async function status({ ctx, caller }: Shell, userId: string, computerId: string, request: boolean, firstParty: boolean): Promise<Response> {
     await caller.computer.get({ id: computerId });
     const { ownerImageUpdate } = await import('@/server/lib/compute/owner-image-update');
-    return shellJson(await ownerImageUpdate(ctx.db as unknown as PlacementDb, computerId, userId, request));
+    return shellJson(await ownerImageUpdate(ctx.db as unknown as PlacementDb, computerId, userId, request, firstParty));
 }
 
 export async function GET(req: Request) {
     try {
         const shell = await shellCaller(req);
         if (!shell.ctx.user) return shellUnauthenticated();
-        return await status(shell, shell.ctx.user.id, new URL(req.url).searchParams.get('computerId') ?? '', false);
+        return await status(shell, shell.ctx.user.id, new URL(req.url).searchParams.get('computerId') ?? '', false,
+            firstPartySettings(req, shell));
     } catch (err) {
         return shellErrorResponse(err, 'GET /api/shell/computer-update');
     }
@@ -61,7 +73,8 @@ export async function POST(req: Request) {
             return shellJson({ error: { code: 'BAD_REQUEST', message: 'Expected a JSON body.' } }, 400);
         }
         const { computerId } = (body ?? {}) as { computerId?: unknown };
-        return await status(shell, shell.ctx.user.id, typeof computerId === 'string' ? computerId : '', true);
+        return await status(shell, shell.ctx.user.id, typeof computerId === 'string' ? computerId : '', true,
+            firstPartySettings(req, shell));
     } catch (err) {
         return shellErrorResponse(err, 'POST /api/shell/computer-update');
     }

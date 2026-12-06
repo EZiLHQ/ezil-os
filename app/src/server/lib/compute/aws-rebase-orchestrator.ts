@@ -1,7 +1,7 @@
 import type { ComputeMeter } from '@/server/billing/v2/compute-meter';
 import { recordComputeMeter } from '@/server/billing/v2/compute-meter-observation';
 import { resumeImageRecovery } from './aws-rebase-recover-orchestrator';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { isAwsComputersEnabled, readAwsEnrollUrl, meteredSizeForInstanceType, type Env } from './aws-config';
@@ -20,6 +20,7 @@ import { assertImageExecution, preparationFor, launchFor, verifyImageSnapshot, I
 import { isDefiniteAwsRefusal, isExecutionAbsent, toAwsClientError } from './aws-errors';
 import { ImageJobConflictError, type ImagePlacement } from './placement';
 import { isRetainedRebaseJob, readRetainedRebaseApproval, retainedRebaseJobId } from './aws-retained-rebase';
+import { automaticJobId, isAutomaticImageJob } from './aws-auto-update-job';
 
 /** `sourceRetirementExecutionArn`: plan/prepare only, a lookup hint for the release of a released pool host (DESIGN R, a) or of
  * an aged-out regular host (R2); nothing in it is trusted (aws-historical-source readReleasedPoolHostProof/readRetiredSourceProof). */
@@ -55,18 +56,7 @@ interface AutomaticOpen {
     canBoot: (p: ImagePlacement) => Promise<boolean>;
 }
 
-// The name survives app restarts and distinguishes open-driven jobs from the
-// operator's randomly named repairs. Bind it to the retained source epoch and target.
-function automaticJobId(fields: Pick<ImageJob, 'computerId' | 'sourceGeneration' | 'sourceLeaseEpoch'>, amiId: string): string {
-    const hex = createHash('sha256').update(JSON.stringify([
-        'aws-image-update-on-open-v1', fields.computerId, fields.sourceGeneration, fields.sourceLeaseEpoch, amiId,
-    ])).digest('hex');
-    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
-}
-
-export function isAutomaticImageJob(job: ImageJob) {
-    return job.jobId === automaticJobId(job, job.targetRelease.amiId);
-}
+export { isAutomaticImageJob };
 
 type SourceIdentityField = 'instanceId' | 'volumeId' | 'fsUuid' | 'fenceToken' | 'instanceType';
 
@@ -294,7 +284,7 @@ export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, aut
         const start = async (work: { input: string; stateMachineArn: string; name: string }, mode: 'preparation' | 'launch') => {
             if (!await deps.store.authority({ computerId: j!.computerId, imageJobId: j!.jobId, imageJobPhase: mode,
                 jobId: mode === 'preparation' ? j!.jobId : j!.launchJobId!, leaseEpoch: mode === 'preparation' ? j!.sourceLeaseEpoch : j!.targetLeaseEpoch!,
-                digest: mode === 'preparation' ? j!.preparationDigest : j!.launchDigest! }, deps.now())) throw new Error('authority_revoked');
+                digest: mode === 'preparation' ? j!.preparationDigest : j!.launchDigest! }, deps.now(), true)) throw new Error('authority_revoked');
             try { await deps.starter.start(j!.region, work); }
             catch (error) { await failJob(mode === 'preparation' ? 'preparation_failed' : 'launch_unconfirmed', (!isDefiniteAwsRefusal(error) || toAwsClientError(error).retryable)); }
         };

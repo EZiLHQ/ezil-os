@@ -27,6 +27,7 @@ const h = vi.hoisted(() => ({
     automatic: true,
     advance: vi.fn(),
     inspect: vi.fn(),
+    rolloutArgs: [] as unknown[][],
 }));
 
 vi.mock('@/server/lib/compute/placement', async original => ({
@@ -54,7 +55,10 @@ vi.mock('@/server/lib/compute/progress', async original => ({
 vi.mock('@/server/lib/compute/aws-auto-update', () => ({
     advanceStagingImageJob: h.advance,
     automaticImageUpdateOffered: () => h.offered,
-    automaticImageUpdateRollout: () => (h.offered ? 'offered' : h.paused ? 'paused' : 'not_offered'),
+    automaticImageUpdateRollout: (...args: unknown[]) => {
+        h.rolloutArgs.push(args);
+        return h.offered ? 'offered' : h.paused ? 'paused' : 'not_offered';
+    },
     automaticImageUpdatePlanAllows: h.plan,
 }));
 vi.mock('@/server/lib/compute/aws-rebase-store', () => ({ createImageJobStore: () => ({ inspect: h.inspect }) }));
@@ -307,8 +311,18 @@ describe('request (POST): revalidated, then only the guarded engine, mapped onto
         h.advance.mockResolvedValue(reply(202, { jobId: JOB, phase: 'snapshot_pending', eligible: true }));
         expect(await ownerImageUpdate(db, C, U, true)).toEqual({ ...base, state: 'updating', percent: 20, stage: 'saving_files' });
         expect(h.plan).toHaveBeenCalledTimes(1);
-        expect(h.advance).toHaveBeenCalledExactlyOnceWith(db, C, U, true);
+        expect(h.advance).toHaveBeenCalledExactlyOnceWith(db, C, U, true, undefined, false);
         expect(h.plan.mock.invocationCallOrder[0]!).toBeLessThan(h.advance.mock.invocationCallOrder[0]!);
+    });
+
+    it('a first-party request asks the rollout (and the engine) on the owner\'s behalf; any other request never does', async () => {
+        h.advance.mockResolvedValue(reply(202, { jobId: JOB, phase: 'snapshot_pending', eligible: true }));
+        await ownerImageUpdate(db, C, U, true, true);
+        expect(h.rolloutArgs.at(-1)).toEqual([C, U]);
+        expect(h.advance).toHaveBeenLastCalledWith(db, C, U, true, undefined, true);
+        await ownerImageUpdate(db, C, U, true);
+        expect(h.rolloutArgs.at(-1)).toEqual([C, undefined]);
+        expect(h.advance).toHaveBeenLastCalledWith(db, C, U, true, undefined, false);
     });
 
     it('a job already in flight is joined (allowStart false), twice without a second start', async () => {
@@ -319,7 +333,7 @@ describe('request (POST): revalidated, then only the guarded engine, mapped onto
         const second = await ownerImageUpdate(db, C, U, true);
         expect(first).toEqual({ ...base, state: 'updating', percent: 60, stage: 'checking_computer' });
         expect(second).toEqual(first);
-        expect(h.advance.mock.calls).toEqual([[db, C, U, false], [db, C, U, false]]);
+        expect(h.advance.mock.calls).toEqual([[db, C, U, false, undefined, false], [db, C, U, false, undefined, false]]);
     });
 
     it('a succeeded, eligible job is up_to_date (not the 80% Code-open milestone)', async () => {

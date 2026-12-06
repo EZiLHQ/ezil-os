@@ -4,6 +4,7 @@ import { billingComputeMeter } from '@/server/billing/v2/compute-meter';
 import { automaticImageUpdateWait, type AutomaticImageUpdateWait } from './aws-auto-update-progress';
 import { sharedAwsSdkCollaborators } from './aws-clients';
 import { automaticImageUpdateCohortIncludes, instanceTypeForTier, readAwsAdmissionConfig, readAwsEnrollUrl } from './aws-config';
+import { ownerUpdatePermitNames } from './aws-owner-update-permit';
 import { imageDesktopHealthy } from './aws-rebase-health';
 import { handleImageRebase, isAutomaticImageJob, type ImageRebaseDeps, type ImageRebaseResponse } from './aws-rebase-orchestrator';
 import { createImageJobStore, isTerminalImageJob } from './aws-rebase-store';
@@ -20,20 +21,23 @@ const isStaging = () => readAwsEnrollUrl(process.env) === 'https://os-staging.ez
  * - `paused`: all of the above hold and the admission config is valid and enabled, with its explicit kill switch on
  *   (staging pauses admission between maintenance windows). It says nothing about the computer's release or plan,
  *   which are checked later;
- * - `offered`: all of the above and admission open.
+ * - `offered`: all of the above and admission open; or, with the pause on, `firstPartyOwner` (set only for the owner's
+ *   own first-party Settings or Code request) is named, with this computer, by a live owner update permit
+ *   (aws-owner-update-permit.ts). The permit's allocation, lower and target are re-proved under the store's lock.
  */
 export type AutomaticImageUpdateRollout = 'offered' | 'paused' | 'not_offered';
-export function automaticImageUpdateRollout(computerId: string): AutomaticImageUpdateRollout {
+export function automaticImageUpdateRollout(computerId: string, firstPartyOwner?: string): AutomaticImageUpdateRollout {
     const env = process.env;
     if (!isStaging() || env.EZIL_AWS_AUTO_REBASE !== '1' || !automaticImageUpdateCohortIncludes(computerId, env)) return 'not_offered';
     const admission = readAwsAdmissionConfig(env);
     if (!admission.enabled) return 'not_offered';
-    return admission.killSwitch ? 'paused' : 'offered';
+    if (!admission.killSwitch) return 'offered';
+    return firstPartyOwner !== undefined && ownerUpdatePermitNames(env, computerId, firstPartyOwner, new Date()) ? 'offered' : 'paused';
 }
 
 /** The one rollout gate for automatic image updates: staging, opted in, this computer in the cohort, admission open. */
-export function automaticImageUpdateOffered(computerId: string): boolean {
-    return automaticImageUpdateRollout(computerId) === 'offered';
+export function automaticImageUpdateOffered(computerId: string, firstPartyOwner?: string): boolean {
+    return automaticImageUpdateRollout(computerId, firstPartyOwner) === 'offered';
 }
 
 /**
@@ -80,17 +84,18 @@ export async function verifyLaunchedStagingImageUpdates(db: PlacementDb) {
     }));
 }
 
+/** `firstParty`: the owner's own first-party request (computed by the route from the request itself, never its body). */
 export async function advanceStagingImageUpdate(db: PlacementDb, computerId: string, ownerUserId: string,
-    allowStart: boolean): Promise<AutomaticImageUpdateWait | null> {
-    const result = await advanceStagingImageJob(db, computerId, ownerUserId, allowStart);
+    allowStart: boolean, firstParty = false): Promise<AutomaticImageUpdateWait | null> {
+    const result = await advanceStagingImageJob(db, computerId, ownerUserId, allowStart, undefined, firstParty);
     return result ? automaticImageUpdateWait(result) : null;
 }
 
 export async function advanceStagingImageJob(db: PlacementDb, computerId: string, ownerUserId: string, allowStart: boolean,
-    tracking?: { expectedJobId?: string; bindJob?: (jobId: string) => Promise<void> }): Promise<ImageRebaseResponse | null> {
+    tracking?: { expectedJobId?: string; bindJob?: (jobId: string) => Promise<void> }, firstParty = false): Promise<ImageRebaseResponse | null> {
     const env = process.env;
     if (!isStaging()) return null;
-    if (!automaticImageUpdateOffered(computerId)) {
+    if (!automaticImageUpdateOffered(computerId, firstParty ? ownerUserId : undefined)) {
         // A rollout change cannot authorize a dispatch. A bound control can still report the truth about its
         // own previously launched computer, including a terminal verification by the existing minute sweep.
         if (!tracking?.expectedJobId) return null;
@@ -114,7 +119,7 @@ export async function advanceStagingImageJob(db: PlacementDb, computerId: string
     if (body.failureCode && body.failureCode !== 'desktop_unhealthy') {
         console.warn('[aws-auto-update] owner open', { phase: body.phase, reason: body.failureCode });
         if (allowStart && body.jobId === null && body.failureCode === 'image_job_conflict')
-            return advanceStagingImageJob(db, computerId, ownerUserId, false, tracking);
+            return advanceStagingImageJob(db, computerId, ownerUserId, false, tracking, firstParty);
     }
     return result;
 }

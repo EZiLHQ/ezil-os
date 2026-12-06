@@ -12,12 +12,13 @@ const computerId = '22222222-2222-4222-8222-222222222222';
 const OLD = `sha256:${'a'.repeat(64)}`;
 const NEW = `sha256:${'b'.repeat(64)}`;
 const state = vi.hoisted(() => ({
-    signedIn: true, owned: true, gets: [] as unknown[], placementState: 'STOPPED', planAllows: true,
-    advance: vi.fn(),
+    signedIn: true, owned: true, gets: [] as unknown[], placementState: 'STOPPED', planAllows: true, delegated: false,
+    advance: vi.fn(), rollout: vi.fn(),
 }));
 
 vi.mock('@/server/api/trpc', () => ({
-    createTRPCContext: async () => ({ user: state.signedIn ? { id: userId } : null, db: {} }),
+    createTRPCContext: async () => ({ user: state.signedIn ? { id: userId } : null, db: {},
+        ...(state.delegated ? { delegation: { status: 'accepted' } } : {}) }),
 }));
 vi.mock('@/server/api/root', () => ({ appRouter: { createCaller: () => ({ computer: {
     get: async (input: { id: string }) => {
@@ -49,7 +50,7 @@ vi.mock('@/server/lib/compute/progress', async original => ({
     readComputerMeta: async () => ({ transition: null, opening: null }),
 }));
 vi.mock('@/server/lib/compute/aws-auto-update', () => ({
-    advanceStagingImageJob: state.advance, automaticImageUpdateOffered: () => true, automaticImageUpdateRollout: () => 'offered',
+    advanceStagingImageJob: state.advance, automaticImageUpdateOffered: () => true, automaticImageUpdateRollout: state.rollout,
     automaticImageUpdatePlanAllows: async () => state.planAllows,
 }));
 
@@ -62,7 +63,8 @@ const status = { ok: true, computerId, provider: 'aws-ec2', restartRequired: fal
 
 beforeEach(() => {
     vi.stubEnv('EZIL_AWS_COMPUTERS_ENABLED', '1');
-    state.signedIn = true; state.owned = true; state.gets = []; state.placementState = 'STOPPED'; state.planAllows = true;
+    state.signedIn = true; state.owned = true; state.gets = []; state.placementState = 'STOPPED'; state.planAllows = true; state.delegated = false;
+    state.rollout.mockReset().mockReturnValue('offered');
     state.advance.mockReset().mockResolvedValue({ status: 202, body: { schemaVersion: 1, computerId, jobId: '33333333-3333-4333-8333-333333333333',
         phase: 'reserved', eligible: true, failureCode: null } });
 });
@@ -80,7 +82,28 @@ describe('/api/shell/computer-update', () => {
 
     it('POST on a STOPPED computer starts the guarded update and answers updating', async () => {
         expect(await (await post({ computerId })).json()).toEqual({ ...status, state: 'updating', percent: 20, stage: 'saving_files' });
-        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, true);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, true, undefined, false);
+    });
+
+    it('only the owner\'s own first-party staging Settings ask is first-party (the one a staging owner update permit can lift the pause for)', async () => {
+        const staging = { 'sec-fetch-site': 'same-origin', origin: 'https://os-staging.ezil.work' };
+        await post({ computerId }, staging);
+        expect(state.rollout).toHaveBeenLastCalledWith(computerId, userId);
+        expect(state.advance).toHaveBeenLastCalledWith({}, computerId, userId, true, undefined, true);
+        // A bearer token, a delegated session, or a write without the staging OS origin is never first-party.
+        for (const [headers, delegated] of [[{ ...staging, authorization: 'Bearer x' }, false], [staging, true],
+            [{ 'sec-fetch-site': 'same-origin' }, false]] as const) {
+            state.delegated = delegated;
+            await post({ computerId }, headers);
+            expect(state.rollout).toHaveBeenLastCalledWith(computerId, undefined);
+            expect(state.advance).toHaveBeenLastCalledWith({}, computerId, userId, true, undefined, false);
+        }
+        state.delegated = false;
+        // A same-origin status read is first-party (it never dispatches); a read without sec-fetch-site is not.
+        await GET(new Request(`https://os-staging.ezil.work/api/shell/computer-update?computerId=${computerId}`, { headers: { 'sec-fetch-site': 'same-origin' } }));
+        expect(state.rollout).toHaveBeenLastCalledWith(computerId, userId);
+        await get();
+        expect(state.rollout).toHaveBeenLastCalledWith(computerId, undefined);
     });
 
     it('POST on a RUNNING computer is the pre-Stop check: it does nothing and answers stop_required only when eligible', async () => {

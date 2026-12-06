@@ -142,7 +142,33 @@ describe('automatic AWS image update on Code open', () => {
             computeProvider: 'aws-ec2', computeUpdating: true, computeLaunching: true,
             computeUpdatePercent: 20, computeUpdateStage: 'saving_files',
         });
-        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, true);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, true, false);
+    });
+
+    // aws-owner-update-permit.ts: only the owner's own first-party staging open may ask the permit to lift the pause.
+    it('marks only the owner\'s own first-party staging open as first-party, for a start and for a join', async () => {
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        state.advance.mockResolvedValue({ milestone: { percent: 20, stage: 'saving_files' } });
+        const staging = { origin: 'https://os-staging.ezil.work', 'sec-fetch-site': 'same-origin' };
+        const open = (headers: Record<string, string>) => POST(new Request('https://os-staging.ezil.work/api/shell/code-preview-url', {
+            method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ computerId, intent: 'open' }) }));
+        state.answer = rebaseRequired;
+        await open(staging);
+        expect(state.advance).toHaveBeenLastCalledWith({}, computerId, userId, true, true);
+        state.answer = { ok: true };
+        state.error = new TRPCError({ code: 'INTERNAL_SERVER_ERROR', cause: new ImageJobConflictError() });
+        await open(staging);
+        expect(state.advance).toHaveBeenLastCalledWith({}, computerId, userId, false, true);
+        state.error = null;
+        state.answer = rebaseRequired;
+        for (const headers of [{ ...staging, authorization: 'Bearer synthetic' }, { ...staging, origin: 'https://os.ezil.work' },
+            { origin: staging.origin }, { ...staging, 'sec-fetch-site': 'same-site' }]) {
+            await open(headers);
+            expect(state.advance).toHaveBeenLastCalledWith({}, computerId, userId, true, false);
+        }
+        state.delegation = { status: 'accepted' };
+        await open(staging);
+        expect(state.advance).toHaveBeenLastCalledWith({}, computerId, userId, true, false);
     });
 
     it('continues an existing automatic job when tRPC wraps the placement fence', async () => {
@@ -153,7 +179,7 @@ describe('automatic AWS image update on Code open', () => {
             ok: false, error: 'computer_updating', errorCode: 'sandbox_starting',
             computeUpdatePercent: 60, computeUpdateStage: 'checking_computer',
         });
-        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, false);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, false, false);
     });
 
     it('keeps an unproved update phase indeterminate and omits internal evidence', async () => {
@@ -177,6 +203,6 @@ describe('automatic AWS image update on Code open', () => {
         vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
         state.answer = rebaseRequired;
         expect(await (await post({ computerId, intent: 'open' })).json()).toEqual(rebaseRequired);
-        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, true);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith({}, computerId, userId, true, false);
     });
 });
