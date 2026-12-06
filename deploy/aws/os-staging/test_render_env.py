@@ -86,6 +86,71 @@ class RenderEnvTests(unittest.TestCase):
             with self.subTest(missing=key), self.assertRaisesRegex(renderer.RenderError, "OAuth consent"):
                 renderer.validate({**self.values, **partial}, "staging")
 
+    def test_qa_password_signin_is_staging_only_and_exact(self):
+        # The receiver (app/src/server/auth/qa-password-consent.ts readQaSignInConfig) is off unless all of this holds.
+        alice = "0a1b2c3d-0000-4000-8000-00000000a11c=qa-alice@example.com"
+        bob = "0a1b2c3d-0000-4000-8000-0000000000b0=qa-bob@example.com"
+        qa = {"EZIL_QA_PASSWORD_SIGNIN": "enabled", "EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS": f"{alice},{bob}"}
+        consent = {"EZIL_OAUTH_CONSENT_ENABLED": "true",
+                   "EZIL_OAUTH_CONSENT_CLIENT_ID": "812c5e0b-5628-45eb-854f-a7b1c8556a24",
+                   "EZIL_OAUTH_CONSENT_REDIRECT_URI": "https://chat.ezil.work/auth/callback"}
+        values = {**self.values, "NEXT_PUBLIC_SUPABASE_URL": "https://13-203-99-168.sslip.io", **consent, **qa}
+        self.assertNotIn("EZIL_QA_PASSWORD_SIGNIN", renderer.OPTIONAL)
+        self.assertEqual(renderer.validate(values, "staging"), values)
+        (app, cron), names = self.render_fixture(values)
+        for key, value in qa.items():
+            self.assertIn(f"{key}={value}", app.decode().splitlines())
+            self.assertNotIn(value, names)
+            self.assertNotIn(key, cron.decode())
+        # Production never knows the keys, whatever their value, even beside otherwise valid production values.
+        production = {**self.values, "NEXT_PUBLIC_SUPABASE_URL": "https://db.ezil.work", "SUPABASE_DATABASE_URL": PRODUCTION_DB,
+                      "STRIPE_PUBLISHABLE_KEY": "pk_live_synthetic", "STRIPE_SECRET": "sk_live_synthetic"}
+        self.assertEqual(renderer.validate(production, "production"), production)
+        for extra in (qa, {"EZIL_QA_PASSWORD_SIGNIN": "enabled"}, {"EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS": qa["EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS"]}):
+            with self.subTest(production=sorted(extra)), self.assertRaisesRegex(renderer.RenderError, "Unknown key refused"):
+                renderer.validate({**production, **extra}, "production")
+        # Loose values: the flag is exactly enabled, and the accounts exactly two distinct lower-case UUID=email pairs.
+        carol = "0a1b2c3d-0000-4000-8000-0000000000c0=qa-carol@example.com"
+        for key, bad in (("EZIL_QA_PASSWORD_SIGNIN", "true"), ("EZIL_QA_PASSWORD_SIGNIN", "1"),
+                         ("EZIL_QA_PASSWORD_SIGNIN", "Enabled"), ("EZIL_QA_PASSWORD_SIGNIN", "disabled"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", alice),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},{bob},{carol}"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},{bob},"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice}, {bob}"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice};{bob}"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},{alice}"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},0a1b2c3d-0000-4000-8000-0000000000b0=qa-alice@example.com"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},0a1b2c3d-0000-4000-8000-00000000a11c=qa-bob@example.com"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice.upper()},{bob}"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},0a1b2c3d-0000-4000-8000-0000000000b0=QA-Bob@example.com"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},bob=qa-bob@example.com"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},0a1b2c3d-0000-0000-0000-0000000000b0=qa-bob@example.com"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},0a1b2c3d-0000-4000-8000-0000000000b0=qa-bob@localhost"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},0a1b2c3d-0000-4000-8000-0000000000b0="),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},{bob}=x"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", f"{alice},qa-bob@example.com=0a1b2c3d-0000-4000-8000-0000000000b0"),
+                         ("EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS", "*")):
+            with self.subTest(key=key, bad=bad), self.assertRaisesRegex(renderer.RenderError, "QA password sign-in requires enabled"):
+                renderer.validate({**values, key: bad}, "staging")
+        for key in qa:
+            with self.subTest(surrounding_space=key), self.assertRaises(renderer.RenderError):
+                renderer.validate({**values, key: f" {values[key]}"}, "staging")
+        # Partial: one key without the other.
+        for key in qa:
+            partial = {k: v for k, v in values.items() if k != key}
+            with self.subTest(missing=key), self.assertRaisesRegex(renderer.RenderError, "QA password sign-in requires enabled"):
+                renderer.validate(partial, "staging")
+        # The same gate as the receiver: the consent triple and the pinned preview issuer.
+        without_consent = {k: v for k, v in values.items() if k not in consent}
+        for name, bad in (("no consent", without_consent),
+                          ("another issuer", {**values, "NEXT_PUBLIC_SUPABASE_URL": "synthetic-value-never-log-1234567890"}),
+                          ("the issuer with a trailing slash", {**values, "NEXT_PUBLIC_SUPABASE_URL": "https://13-203-99-168.sslip.io/"})):
+            with self.subTest(name), self.assertRaisesRegex(renderer.RenderError, "requires OAuth consent and the preview issuer"):
+                renderer.validate(bad, "staging")
+        # Positive control: consent and the preview issuer on their own are still fine without the QA keys.
+        without_qa = {k: v for k, v in values.items() if k not in qa}
+        self.assertEqual(renderer.validate(without_qa, "staging"), without_qa)
+
     def test_stage_retained_boot_allowance_is_staging_only_and_exact(self):
         key = "EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE"
         enroll = {"EZIL_AWS_ENROLL_URL": "https://os-staging.ezil.work/api/compute/aws/enroll"}
