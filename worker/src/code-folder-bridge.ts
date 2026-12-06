@@ -1,3 +1,5 @@
+/// <reference path="./assignment-click-text.d.ts" />
+
 /**
  * code-folder-bridge.ts — the Code folder bridge, injected by this Worker into code-server's WORKBENCH document
  * (both computers: the Cloudflare code host, `preview-bridge.ts` `handlePreviewProxy`, and an AWS computer's code
