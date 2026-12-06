@@ -330,6 +330,7 @@ GEOMETRY_SUITES=(
     "shell/ezil/display-notice-browser-test.mjs"
     "shell/ezil/apps/resize-test.mjs"
     "shell/ezil/apps/code-full-view-browser-test.mjs"
+    "shell/ezil/assignment-video/tab-browser-test.mjs"
 )
 PORTABLE_SUITES=(
     "shell/touch-focus-browser-test.mjs"
@@ -340,6 +341,10 @@ PORTABLE_SUITES=(
     "shell/ezil/apps/code-auth-recovery-browser-test.mjs"
     "shell/ezil/apps/code-claude-panel-browser-test.mjs"
     "shell/ezil/apps/code-link-browser-handoff-browser-test.mjs"
+    "shell/ezil/assignment-video/frame-cues-browser-test.mjs"
+    "shell/ezil/assignment-video/work-embed-browser-test.mjs"
+    "shell/ezil/assignment-video/work-reopen-browser-test.mjs"
+    "shell/ezil/assignment-video/wrong-tab-browser-test.mjs"
     "shell/ezil/launcher-toggle-browser-test.mjs"
     "shell/ezil/apps/app-store-browser-test.mjs"
     "shell/ezil/apps/os-chrome-browser-test.mjs"
@@ -353,6 +358,7 @@ PORTABLE_SUITES=(
     "shell/ezil/ui/Settings/billing-layout-browser-test.mjs"
     "shell/ezil/ui/Settings/billing-trial-browser-test.mjs"
     "shell/ezil/ui/Settings/credits-real-shape-browser-test.mjs"
+    "shell/ezil/ui/Settings/framed-topup-browser-test.mjs"
     "shell/ezil/ui/feedback-browser-test.mjs"
     "shell/ezil/ui/feedback/capture-browser-test.mjs"
 )
