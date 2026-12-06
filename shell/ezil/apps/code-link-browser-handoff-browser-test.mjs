@@ -91,9 +91,10 @@ const shellOrigin = `http://127.0.0.1:${shell.address().port}`;
 const editorOrigin = `http://127.0.0.1:${editor.address().port}`;
 {
     const script = `import { injectCodeLinkBridge } from ${JSON.stringify(path.join(root, 'worker/src/code-link-bridge.ts'))};`
-        + `process.stdout.write(injectCodeLinkBridge(${JSON.stringify(workbenchPage)}, [${JSON.stringify(shellOrigin)}], 'route'));`;
+        + `process.stdout.write(injectCodeLinkBridge(${JSON.stringify(workbenchPage)}, [${JSON.stringify(shellOrigin)}]));`;
     workbench = execFileSync(process.env.EZIL_BUN ?? 'bun', ['-e', script], { encoding: 'utf8' });
-    assert.ok(workbench.includes('refuse=false'), 'the actual bridge is injected in route mode');
+    // One bridge for both providers: the injected script is the real one, and it has no refusal-only mode left.
+    assert.ok(workbench.includes('data-ezil-link-bridge="1"') && ! /refuse/.test(workbench), 'the actual bridge is injected');
 }
 
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'],
