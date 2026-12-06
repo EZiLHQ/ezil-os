@@ -50,6 +50,11 @@ const {
     feedback: HOSTED_FEEDBACK_ROUTE,
     // Configuration switching is hosted-only (AWS sizes); local has one fixed machine.
     switch: HOSTED_SWITCH_ROUTE,
+    // AWS-only: the guarded image update, the managed Claude Code panel and the Browser tools all refuse any computer
+    // that is not a hosted AWS placement.
+    computerUpdate: HOSTED_COMPUTER_UPDATE_ROUTE,
+    claudePanelIntent: HOSTED_CLAUDE_PANEL_ROUTE,
+    browserTools: HOSTED_BROWSER_TOOLS_ROUTE,
     ...COMMON_SHELL_API_ROUTES
 } = APP_SHELL_API_ROUTES;
 
@@ -161,6 +166,22 @@ describe('the published endpoint map and the served paths are the same nine', ()
         const body = (await res.json()) as { desktopState: { endpoints: Record<string, string> } };
         expect(body.desktopState.endpoints.capacityRetry).toBeUndefined();
         expect((await post(HOSTED_CAPACITY_RETRY_ROUTE, { computerId: computerId(), attemptId: computerId() })).status).toBe(404);
+    });
+
+    it('does not advertise or serve the AWS-only switch, update, Claude panel or Browser tools', async () => {
+        const res = await post(SHELL_API_ROUTES.session, {});
+        const body = (await res.json()) as { desktopState: { endpoints: Record<string, string> } };
+        const hosted = {
+            switch: HOSTED_SWITCH_ROUTE,
+            computerUpdate: HOSTED_COMPUTER_UPDATE_ROUTE,
+            claudePanelIntent: HOSTED_CLAUDE_PANEL_ROUTE,
+            browserTools: HOSTED_BROWSER_TOOLS_ROUTE,
+        };
+        for (const [key, path] of Object.entries(hosted)) {
+            expect(body.desktopState.endpoints[key]).toBeUndefined();
+            expect((await post(path, { computerId: computerId() })).status).toBe(404);
+        }
+        expect((await get(`${HOSTED_COMPUTER_UPDATE_ROUTE}?computerId=${computerId()}`)).status).toBe(404);
     });
 });
 

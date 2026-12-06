@@ -57,6 +57,12 @@ const {
     feedback: HOSTED_FEEDBACK_ROUTE,
     // Configuration switching moves a hosted AWS computer between sizes; local has one fixed machine.
     switch: HOSTED_SWITCH_ROUTE,
+    // AWS-only operations, each refused by its app handler for any other computer: the guarded image update reads
+    // the hosted placement and AWS lower; the managed Claude Code panel needs an AWS control target; Browser tools
+    // bind to a live AWS placement through the signed EZiL ID login. Local serves none of them.
+    computerUpdate: HOSTED_COMPUTER_UPDATE_ROUTE,
+    claudePanelIntent: HOSTED_CLAUDE_PANEL_ROUTE,
+    browserTools: HOSTED_BROWSER_TOOLS_ROUTE,
     ...COMMON_ROUTES
 } = APP_ROUTES;
 
@@ -72,12 +78,15 @@ describe('the route table has not drifted from the app', () => {
         // Without this, a module that somehow resolved to `{}` would make every
         // "same keys" assertion below vacuously true.
         expect(typeof APP_ROUTES).toBe('object');
-        expect(Object.keys(APP_ROUTES).length).toBe(14);
+        expect(Object.keys(APP_ROUTES).length).toBe(17);
         expect(HOSTED_RELAY_ROUTE).toBe('/api/shell/relay-refresh');
         expect(HOSTED_SYSTEM_ROUTE).toBe('/api/shell/system');
         expect(HOSTED_CAPACITY_RETRY_ROUTE).toBe('/api/shell/capacity-retry');
         expect(HOSTED_FEEDBACK_ROUTE).toBe('/api/shell/feedback');
         expect(HOSTED_SWITCH_ROUTE).toBe('/api/shell/switch');
+        expect(HOSTED_COMPUTER_UPDATE_ROUTE).toBe('/api/shell/computer-update');
+        expect(HOSTED_CLAUDE_PANEL_ROUTE).toBe('/api/shell/claude-panel-intent');
+        expect(HOSTED_BROWSER_TOOLS_ROUTE).toBe('/api/shell/browser-tools');
         expect(typeof appSerialize).toBe('function');
     });
 
@@ -110,6 +119,12 @@ describe('the route table has not drifted from the app', () => {
 
     it('does not advertise the hosted-only feedback endpoint', () => {
         expect('feedback' in LOCAL_ROUTES).toBe(false);
+    });
+
+    it('does not advertise the AWS-only update, Claude panel or Browser tools operations', () => {
+        for (const key of ['switch', 'computerUpdate', 'claudePanelIntent', 'browserTools']) {
+            expect(key in LOCAL_ROUTES).toBe(false);
+        }
     });
 
     it('every path is same-origin and relative — never an absolute URL', () => {

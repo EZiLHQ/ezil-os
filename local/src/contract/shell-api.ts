@@ -56,7 +56,9 @@ export type {
 /**
  * The nine routes the local host serves. Same keys, paths and order as
  * `SHELL_API_ROUTES` in `app/src/server/shell/boot-payload.ts`, excluding
- * hosted TURN renewal (`relayRefresh`) and cloud machine metadata (`system`).
+ * hosted TURN renewal (`relayRefresh`), cloud machine metadata (`system`),
+ * hosted Feedback, and the AWS-only operations (`capacityRetry`, `switch`,
+ * `computerUpdate`, `claudePanelIntent`, `browserTools`).
  *
  * 🔴 A KEY HERE IS A SWITCH, NOT DOCUMENTATION. Five of these
  * (`focus`, `telemetry`, `restart`, `activity`, `screen`) are feature-detected
