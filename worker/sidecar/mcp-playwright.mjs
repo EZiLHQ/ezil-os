@@ -29,7 +29,9 @@ import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-brows
  *     0700 directory, removed on release; WebMCP page tools are off; there is no workspace-roots request; upstream's
  *     process-wide `unhandledRejection` listener is removed as soon as it exists (see `attribute`), so the process
  *     behaves exactly as without the lane and no result carries another part's rejection.
- *   - The lane's connection to Chrome is dropped when its last session ends; the next launch connects again.
+ *   - Each context's CDP id is named for the legacy surfaces (desktop-pages.mjs), which then leave its pages alone; a
+ *     context that can't be named is not used. The lane's connection to Chrome is dropped when its last session ends;
+ *     the next launch connects again.
  *   - One call at a time per session, each inside one hard bound (`CALL_MS`, a launch included): a call that outlives it
  *     ends its session and is answered at once, inside Code's own request timeout. Close never waits behind a busy call.
  *     Sessions share the Code lane's two-session capacity with `mcp-browser-session.mjs`, and end on close, release,
@@ -431,7 +433,9 @@ export function createMcpPlaywright (surface, {
             live();
             // The context's first tab, opened here (upstream takes an open page as its first tab): through it the
             // context's CDP id is read and named, so the legacy surfaces leave this context's pages alone (desktop-pages.mjs).
+            // A context that can't be named is not used: the launch fails, and nothing of it stays.
             contextId = await contextIdOf(context, await context.newPage());
+            if (!contextId) throw new Error('unnamed browser context');
             claimBrowserContext(contextId);
             live();
             outputDir = await mkdtemp(join(outputRoot, 'ezil-playwright-mcp-'));

@@ -197,13 +197,15 @@ Upstream reads what that listener collects only there and in the omitted
 
 **The lane's pages and the legacy surfaces** — connectOverCDP adopts into the
 verbs' default context the pages of browser contexts another client created,
-so the lane's tabs appear there beside the user's. `desktop-pages.mjs` tells
-them apart (a page whose browser context a CDP client created), and the verbs'
-active tab, the observation and tab-session reads and the profile-builder tab
-cap list only the desktop's own. Playwright also dismisses every dialog nothing
-claims, so `browser.mjs` claims its default context's dialogs: those of the
-desktop's own pages are settled exactly as before (dismissed; a `beforeunload`
-accepted), and a dialog of the lane's is left for `browser_handle_dialog`.
+so the lane's tabs appear there beside the user's. The lane names each browser
+context it creates, by its CDP id read through the context's first tab (a
+context it can't name is not used: the launch fails), and `desktop-pages.mjs`
+leaves exactly those pages out of the verbs' active tab, the observation and
+tab-session reads and the profile-builder tab cap; with no lane context open
+nothing is looked up. Playwright also dismisses every dialog nothing claims, so
+`browser.mjs` claims its default context's dialogs: a dialog of the lane's
+pages is left for `browser_handle_dialog`, and every other is settled exactly
+as before (dismissed; a `beforeunload` accepted).
 
 Tests: `mcp-playwright.test.mjs` — unit and HTTP tests under bun and node;
 the real-Chrome tests under node only, with `EZIL_TEST_CHROMIUM=<chrome>` or

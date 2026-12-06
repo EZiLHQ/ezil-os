@@ -206,6 +206,35 @@ test('status names the contract and the opted-in capabilities', async () => {
     assert.deepEqual((await createMcpPlaywright('http://127.0.0.1:9', { upstream, capabilities: 'vision,pdf' })('status', {})).capabilities, []);
 });
 
+test('a launch whose browser context cannot be named fails closed: no session, nothing kept, Chrome let go', async () => {
+    const calls = { contexts: 0, closedContexts: 0, servers: 0, disconnects: 0 };
+    const context = {
+        route: async () => {}, newPage: async () => ({}), newCDPSession: async () => { throw Error('no CDP session'); },
+        close: async () => { calls.closedContexts += 1; }, on () {}, off () {}, pages: () => [],
+    };
+    const browser = {
+        isConnected: () => calls.disconnects === 0, on () {}, off () {},
+        newContext: async () => { calls.contexts += 1; return context; },
+        close: async () => { calls.disconnects += 1; },
+    };
+    const outputRoot = await mkdtemp(join(tmpdir(), 'ezil-mcp-out-'));
+    try {
+        const service = createMcpPlaywright('http://127.0.0.1:9', {
+            allowedOrigins: 'http://127.0.0.1:47621', outputRoot,
+            upstream: () => ({ chromium: { connectOverCDP: async () => browser }, createConnection () { calls.servers += 1; throw Error('unexpected'); } }),
+        });
+        const requestId = randomUUID();
+        const reply = await service('call', { binding, connectionId, requestId, name: 'browser_navigate', arguments: { url: 'http://127.0.0.1:47621/' } });
+        assert.deepEqual(reply, { ok: false, runId: requestId, error: 'cdp_attach_failed', stage: 'attach', retryable: true });
+        assert.deepEqual([service.active(), service.held(), service.connected()], [0, 0, false]);
+        assert.deepEqual(calls, { contexts: 1, closedContexts: 1, servers: 0, disconnects: 1 });
+        assert.deepEqual(await readdir(outputRoot), []);
+        assert.deepEqual((await caller(service)('browser_snapshot')).result, NO_TABS_ERROR);
+    } finally {
+        await rm(outputRoot, { recursive: true, force: true });
+    }
+});
+
 test('takes exactly its fields, and a request ID is used once: pending while it runs, a conflict after', async () => {
     const { service } = unreachable();
     const requestId = randomUUID();

@@ -130,7 +130,7 @@ export function createMcpObservation (surface, { origin = UNIVERSE_STAGING_ORIGI
             }
 
             const browser = await surface.connect();
-            // Not another client's adopted pages (Code's official Playwright MCP sessions): only the desktop's own.
+            // Never the lane's adopted pages (Code's official Playwright MCP sessions, desktop-pages.mjs): only the desktop's own.
             const pages = await desktopPages(browser);
             if (pages.length > MAX_TABS) return failure('browser_page_unavailable');
             const eligible = pages.filter(page => pageKind(page.url(), origin));

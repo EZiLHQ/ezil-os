@@ -116,8 +116,8 @@ export class BrowserSurface {
      */
     async activePage () {
         const browser = await this.connect();
-        // Never a page of another client's browser context that this connection adopted (Code's official Playwright
-        // MCP sessions): their windows can be in front, and they are not the tab the user is looking at.
+        // Never one of the lane's pages (Code's official Playwright MCP sessions, adopted into this connection's
+        // default context, desktop-pages.mjs): their windows can be in front, and they are not the user's tab.
         const pages = await desktopPages(browser);
         if (pages.length === 0) {
             const err = new Error('the browser has no open page');

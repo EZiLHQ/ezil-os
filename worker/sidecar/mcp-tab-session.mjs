@@ -94,7 +94,7 @@ export function createBrowserTabSession (surface, sessions, revision, readLegacy
             return { id, current };
         }
         const browser = await surface.connect();
-        // Not another client's adopted pages (Code's official Playwright MCP sessions): only the desktop's own.
+        // Never the lane's adopted pages (Code's official Playwright MCP sessions, desktop-pages.mjs): only the desktop's own.
         const pages = await desktopPages(browser);
         if (pages.length > MAX_TABS) return null;
         // Observe only the single eligible visible tab; a hidden or foreign tab cannot be selected by the caller.
