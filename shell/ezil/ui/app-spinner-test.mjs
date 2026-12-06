@@ -169,6 +169,41 @@ const NOISE = /\d+%|min left|Estimated|✓|Next session|Last recorded update|App
     spinner.render({ kind: 'progress' });
     push('link action: never offered while opening', link().hidden === true && $(spinner, '.ezil-boot-actions').hidden === true);
 }
+{
+    // A caller's in-shell action on a failure (Code's update refusal): "View computer status", never a link.
+    const views = [];
+    const spinner = AppSpinner({ label: 'Opening Code…', onViewStatus: (...args) => views.push(args) });
+    const view = () => $(spinner, '.ezil-opening-view-status');
+    const link = () => $(spinner, '.ezil-opening-link');
+    spinner.render({ kind: 'failed', reason: 'computer_update_required' });
+    push('view action: a failure without `view` does not offer it', view().hidden === true && view().textContent === '');
+    spinner.render({ kind: 'failed', reason: 'computer_update_required', view: true });
+    push('view action: without its own words it says "View computer status"', view().hidden === false && view().textContent === 'View computer status');
+    for (const bad of ['', '   ', 7, null]) {
+        spinner.render({ kind: 'failed', reason: 'computer_update_required', view: true, viewLabel: bad });
+        push(`view action: words ${JSON.stringify(bad)} fall back to "View computer status"`, view().textContent === 'View computer status');
+    }
+    spinner.render({ kind: 'failed', reason: 'computer_update_required', view: true, viewLabel: 'Open Settings → Computer' });
+    push('view action: shown beside Try again as a button with the caller\'s words; the link stays hidden and addressless',
+        view().hidden === false && view().tagName === 'BUTTON' && view().getAttribute('type') === 'button'
+        && view().textContent === 'Open Settings → Computer' && ! view().hasAttribute('href') && ! view().hasAttribute('target')
+        && $(spinner, '.ezil-boot-retry').hidden === false && $(spinner, '.ezil-boot-actions').hidden === false
+        && link().hidden === true && ! link().hasAttribute('href'));
+    push('view action: the failure keeps its own words', titleOf(spinner) === 'Your computer needs an update before it can start', titleOf(spinner));
+    const click = new dom.window.MouseEvent('click', { bubbles: true, cancelable: true });
+    view().dispatchEvent(click);
+    push('view action: a click calls onViewStatus exactly once, with nothing, and cancels the default',
+        views.length === 1 && views[0].length === 0 && click.defaultPrevented === true, JSON.stringify(views));
+    spinner.render({ kind: 'failed', reason: 'unknown', view: true });
+    push('view action: words are per paint; the next one without them says "View computer status" again', view().textContent === 'View computer status');
+    for (const flag of ['true', 1, {}]) {
+        spinner.render({ kind: 'failed', reason: 'computer_update_required', view: flag });
+        push(`view action: requires boolean true (${JSON.stringify(flag)})`, view().hidden === true);
+    }
+    spinner.render({ kind: 'failed', reason: 'computer_update_required', view: true });
+    spinner.render({ kind: 'progress' });
+    push('view action: never offered while opening', view().hidden === true && $(spinner, '.ezil-boot-actions').hidden === true);
+}
 for (const flag of [undefined, null, false, 'true', 'false', 1, 0, {}, [], true]) {
     const spinner = AppSpinner({ label: 'Opening Preview…', isLaunching: () => flag });
     spinner.render({ kind: 'progress' });

@@ -260,9 +260,10 @@ export function AppSpinner ({ computerId, onProgressChange, label = 'Opening…'
     /**
      * Write the DOM. textContent only; nothing is rebuilt.
      * @param {{state: string, title: string, status?: string, meta?: string, bar: null | 'indeterminate' | number,
-     *   retry?: boolean, retryLabel?: string, openAws?: boolean, view?: boolean, feedback?: boolean, details?: string|null,
-     *   link?: {label: string, href: string}|null}} m
+     *   retry?: boolean, retryLabel?: string, openAws?: boolean, view?: boolean, viewLabel?: string, feedback?: boolean,
+     *   details?: string|null, link?: {label: string, href: string}|null}} m
      *   `retryLabel`: the one action's words when it is not Try again (Phase B: [Open my AWS computer], `openAws`).
+     *   `viewLabel`: "View computer status"'s words when a failure names them (Code: [Open Settings → Computer]).
      *   `link`: an extra https link beside the actions, opened in a new tab without a referrer.
      */
     function paint (m) {
@@ -300,7 +301,8 @@ export function AppSpinner ({ computerId, onProgressChange, label = 'Opening…'
         if (el_retry.textContent !== retryLabel) el_retry.textContent = retryLabel;
         el_view.hidden = !m.view;
         // Its words exist only while it is offered: a hidden control adds no copy to the surface.
-        el_view.textContent = m.view ? OPEN_COPY.viewStatus : '';
+        const viewLabel = typeof m.viewLabel === 'string' && m.viewLabel.trim() ? m.viewLabel.trim().slice(0, 80) : OPEN_COPY.viewStatus;
+        el_view.textContent = m.view ? viewLabel : '';
         el_feedback.hidden = !(m.feedback && feedbackAvailable());
         const link = linkOf(m.link);
         el_link.hidden = !link;
@@ -438,6 +440,8 @@ export function AppSpinner ({ computerId, onProgressChange, label = 'Opening…'
      *   re-asking because the AWS observation said the computer is still opening.
      *   `state.move` (Phase B, the desktop window): 'moving' (its open handed back a moving answer) or
      *   'needs_attention' (the open was answered `computeMoveNeedsAttention`).
+     *   On a failure, `state.link` adds the caller's https link and `state.view === true` adds "View computer status"
+     *   (`onViewStatus`, an in-shell action: Code's update refusal), in `state.viewLabel`'s words when given.
      */
     function render (state, extra = {}) {
         latestState = state; latestExtra = extra ?? {};
@@ -588,7 +592,8 @@ export function AppSpinner ({ computerId, onProgressChange, label = 'Opening…'
             endOpen();
             // `state.copy`: the caller's app-specific words for this one failure (round 6: Code on a running computer).
             const copy = failureCopy ?? state.copy ?? BOOT_FAILURE_COPY[state.reason] ?? BOOT_FAILURE_COPY.unknown;
-            paint({ state: 'failed', title: copy.title, status: copy.body, bar: null, retry: true, feedback: true, link: state.link });
+            paint({ state: 'failed', title: copy.title, status: copy.body, bar: null, retry: true, feedback: true, link: state.link,
+                view: state.view === true, viewLabel: state.viewLabel });
             return;
         }
 

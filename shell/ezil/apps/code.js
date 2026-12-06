@@ -154,7 +154,7 @@ import { browser_owner, create_browser_handoff, launch_browser, link_notice, ope
 import { computeBootUiState, FRAME_CONFIRM_DEADLINE_MS } from '../boot-phases.js';
 import AppSpinner, { computerUpdateMilestone } from '../ui/app-spinner.js';
 import { legacyWorkLink } from './legacy-work-link.js';
-import { computerUpdateLink } from './computer-update-link.js';
+import { COMPUTER_UPDATE_LABEL, offersComputerSettings, openComputerSettings } from './computer-update-link.js';
 import { TRANSITION_EVENT, watchComputerTransition } from '../ui/computer-progress.js';
 import attach_app_drawer from '../ui/app-drawer.js';
 import { createFullView, is_minimized } from '../ui/full-view.js';
@@ -930,6 +930,9 @@ export async function openCodeWindow (ctx = {}) {
             if ( last_failure?.errorCode === 'identity_refresh_required' ) forgetIdentityRefresh();
             void session.userRetry(computer.id, last_failure, reopen_after_retry);
         }, failureCopy: nativeFailureCopy,
+        // "View computer status" (and [Open Settings → Computer] on an update refusal): Settings → Computer in this
+        // desktop, while this window's computer is the current one.
+        onViewStatus: nativeSurface ? undefined : () => { void openComputerSettings(ctx, computer).catch(() => {}); },
         onProgressChange: () => {
             const seen = progress.computerProgress();
             if ( ! seen ) return;
@@ -1196,9 +1199,9 @@ export async function openCodeWindow (ctx = {}) {
             const timed_out = failed.kind === 'failed' && failed.reason === 'timeout';
             const shown = timed_out ? code_timeout(failed) : failed;
             generic_timeout = timed_out && ! shown.copy ? failed : null;
-            // A computer that needs an update: Settings → Computer says whether that update can run now.
-            const update_link = computerUpdateLink({ origin: globalThis.location?.origin, reason: shown.reason, computerId: computer.id });
-            progress.render(update_link ? { ...shown, link: update_link } : shown);
+            // A computer that needs an update: Settings → Computer, in this desktop, says whether that update can run now.
+            const update_view = ! nativeSurface && offersComputerSettings(shown.reason) && session.currentComputer()?.id === computer.id;
+            progress.render(update_view ? { ...shown, view: true, viewLabel: COMPUTER_UPDATE_LABEL } : shown);
             // Terminal: the mint failed for real.
             trace.step('mint_error');
             trace.end('error');
