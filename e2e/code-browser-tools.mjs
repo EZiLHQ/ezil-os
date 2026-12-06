@@ -113,6 +113,9 @@ try {
         browserOpen: createMcpBrowserOpen(surface, { allowedOrigins: fixture.origin }),
         browserSession,
         codeBrowserSessions: true,
+        // A sidecar without the Playwright MCP lane (an older image): Code falls back to these v1 tools.
+        // The lane itself is covered by e2e/code-browser-playwright-mcp.mjs.
+        codePlaywrightMcp: false,
     });
     server.listen(9223, '127.0.0.1');
     await once(server, 'listening');
@@ -122,7 +125,7 @@ try {
     // 4. Discovery: the normal stdio MCP handshake and tool list. Off by default: a sidecar started without the
     // session switch serves browser_open_url only, and the adapter lists only that.
     server.close();
-    const off = createSidecarServer(surface, { codeBrowserOpenToken: capability, browserSession });
+    const off = createSidecarServer(surface, { codeBrowserOpenToken: capability, browserSession, codePlaywrightMcp: false });
     off.listen(9223, '127.0.0.1');
     await once(off, 'listening');
     const plain = startAdapter(adapter, capability);
