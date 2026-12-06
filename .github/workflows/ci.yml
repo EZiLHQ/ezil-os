@@ -482,7 +482,8 @@ jobs:
         run: PATH="$PWD/sdk/node_modules/.bin:$PATH" bun run --cwd tools typecheck
       - name: Unit tests
         shell: bash
-        run: bun test tools/
+        working-directory: tools
+        run: bun test
       - name: Hosted migration helper tests
         shell: bash
         run: node --test app/scripts/ci-migrate.test.mjs
