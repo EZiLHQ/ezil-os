@@ -649,6 +649,18 @@ async function handleFocus(req: Request, deps: ShellRouterDeps): Promise<Respons
         return shellError('BAD_REQUEST', `app must be one of: ${LOCAL_FOCUSABLE_APPS.join(', ')}`);
     }
 
+    // A local dev link (`url`) for the visible Chromium is not implemented here: refused as a value
+    // on a 200, before the container is touched, so the shell never reports a link opened that was not.
+    if (body['url'] !== undefined) {
+        return shellJson({
+            ok: false,
+            app,
+            error: 'focus_unsupported',
+            correlationId,
+            provider: LOCAL_DESKTOP_PROVIDER_TAG,
+        });
+    }
+
     const result = await deps.host.focusApp(computerId, app as LocalFocusableApp);
     // A VALUE on a 200, like the hosted procedure: a focus switch the container
     // refused is a real answer the UI must render honestly, not an exception.
