@@ -14,6 +14,8 @@ try { ({ chromium } = require('playwright')); } catch { console.log('SKIP playwr
 // EZIL_SHELL_OUT_DIR: a bundle built from this tree (`build-shell.sh` honours the same variable).
 const assets = process.env.EZIL_SHELL_OUT_DIR || fileURLToPath(new URL('../../app/public/os/', import.meta.url));
 let usageFails = false;
+/** Set only during the update-refusal block: `computer.list` answers this one owned computer. */
+let ownedComputer = null;
 const requests = [];
 // Anything the page asked for that this host does not serve. The shell is
 // served at `/os` AND at `/app/<id>`, so a URL resolved against the
@@ -49,6 +51,14 @@ const server = createServer((req, res) => {
             period: { unit: 'standard_seconds', usedStandardSeconds: 3600, allowanceStandardSeconds: 7200, remainingStandardSeconds: 3600, startsAt: '2026-10-01T00:00:00Z', resetsAt: '2026-11-01T00:00:00Z' },
             storage: { state: 'unavailable', capBytes: '2147483648', samples: [] }, egress: { state: 'unavailable', usedBytes: null },
         } } } })); return;
+    }
+    // Code's mint, asked only by the configured page of the update-refusal block below: the server's refusal of a
+    // computer that needs an update.
+    if (url.pathname === '/api/shell/code-preview-url') {
+        res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ok: false, errorCode: 'computer_rebase_required' })); return;
+    }
+    if (ownedComputer && url.pathname === '/api/trpc/computer.list') {
+        res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ result: { data: { json: [ownedComputer] } } })); return;
     }
     if (url.pathname.startsWith('/api/')) { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ result: { data: { json: [] } } })); return; }
     // The two document routes, as the Next app serves them; nothing else.
@@ -368,6 +378,93 @@ try {
             '🔴 a rapid Back, Back: once the first Back\'s late focus has landed, Code is in front and names the address bar');
         await tab.close();
     }
+    // ── Code's update refusal opens Settings → Computer in THIS tab ─────────
+    // A configured computer (so Code mints), answered `computer_rebase_required`. [Open Settings → Computer] is a
+    // button, not a link: the click opens the shell's own Settings window on its Computer tab through the registry,
+    // pushes one entry (app-history.js owns its query) and leaves Code open. No popup, no page load, no write. Its
+    // Computer tab reads that same computer's update status (`computer.list` answers the one owned computer here).
+    // Positive control for "nothing opens": the same click while another computer is current.
+    {
+        ownedComputer = { id: computerId, name: 'Fixture computer', slot: 1, createdAt: '2026-10-01T00:00:00Z', lastOpenedAt: null };
+        const configured = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+        const pageErrors = [];
+        configured.on('page', page => page.on('pageerror', error => pageErrors.push(error.message)));
+        await configured.addInitScript(({ computerId }) => {
+            window.__EZIL_BOOT__ = { user: { id: 'fixture-user', email: 'fixture@example.com' }, computer: { id: computerId, name: 'Fixture computer', slot: 1 },
+                apps: [{ id: 'desktop' }], desktopState: { provider: 'cloudflare-guacamole', configured: true, hasHmacSecret: true, status: 'idle',
+                    endpoints: { session: '/api/shell/session', desktop: '/api/shell/desktop', previewUrl: '/api/shell/preview-url',
+                        codePreviewUrl: '/api/shell/code-preview-url', focus: '/api/shell/focus' } } };
+            history.replaceState({ ...history.state, __NA: true, __PRIVATE_NEXTJS_INTERNALS_TREE: { tree: ['', {}], renderedSearch: '' } }, '', location.href);
+            window.__reloadingPops = 0;
+            addEventListener('popstate', event => { if (event.state && !event.state.__NA) window.__reloadingPops += 1; });
+        }, { computerId });
+        const tab = await configured.newPage();
+        let loads = 0;
+        tab.on('load', () => { loads += 1; });
+        const sent = [];
+        tab.on('request', request => { const u = new URL(request.url()); sent.push(`${request.method()} ${u.pathname}${u.search}`); });
+        // Writes only: Settings' own read of the update status is a GET.
+        const writes = from => sent.slice(from).filter(r => /^POST \/api\/(trpc\/|shell\/computer-update\b)|\/api\/shell\/(start|stop|restart)\b/.test(r));
+        const at = pathname => tab.waitForFunction(p => location.pathname === p, pathname);
+        const now = () => tab.evaluate(() => [location.pathname, new URLSearchParams(location.search).get('tab'), history.length,
+            window.__marker ?? null, window.__reloadingPops]);
+        const settingsWindow = tab.locator('.window[data-app="settings"]');
+        const computerPane = settingsWindow.locator('.ezil-settings-pane[data-pane="computers"].active');
+        await tab.goto(`${origin}/app/code`);
+        const action = tab.locator('.window[data-app="code"]').getByRole('button', { name: 'Open Settings → Computer', exact: true });
+        await action.waitFor({ state: 'visible' });
+        // As a person sees it: the window's open fade has finished.
+        await tab.waitForFunction(() => { const w = document.querySelector('.window[data-app="code"]');
+            return !! w && w.getAnimations().length === 0 && getComputedStyle(w).opacity === '1'; });
+        assert.equal(await tab.locator('.window[data-app="code"] .ezil-opening-title').textContent(), 'Your computer needs an update before it can start');
+        assert.deepEqual(await action.evaluate(b => [b.tagName, b.getAttribute('type'), b.hasAttribute('href')]), ['BUTTON', 'button', false],
+            'the update refusal\'s action is a button, not a link');
+        assert.equal(await tab.locator('.window[data-app="code"] .ezil-opening-link').isVisible(), false, 'no external link is offered beside it');
+        const evidence = process.env.EZIL_TEST_EVIDENCE_DIR;
+        if (evidence) await tab.screenshot({ path: path.join(evidence, 'ui-code-update-refusal.png') });
+        await tab.evaluate(() => { window.__marker = 'same-document'; });
+        const [, , depth] = await now();
+        const loadsBefore = loads, from = sent.length;
+        const updateRead = tab.waitForRequest(r => r.method() === 'GET' && new URL(r.url()).pathname === '/api/shell/computer-update');
+        await action.click();
+        await computerPane.waitFor({ state: 'visible' });
+        assert.equal(new URL((await updateRead).url()).searchParams.get('computerId'), computerId,
+            '🔴 the Computer tab reads the update status of Code\'s own computer');
+        await settingsWindow.and(tab.locator('.window-active')).waitFor(); await at('/app/settings'); await tab.waitForTimeout(300);
+        assert.equal(await settingsWindow.locator('.window-head-title').first().textContent(), 'Settings');
+        assert.equal(await settingsWindow.locator('.ezil-settings-tab.active').getAttribute('data-tab'), 'computers', 'the Computer tab is the one selected');
+        assert.deepEqual(await now(), ['/app/settings', 'computers', depth + 1, 'same-document', 0],
+            '🔴 one pushed /app/settings entry (tab=computers) in the same document: no reload, no Next traversal');
+        assert.equal(loads, loadsBefore, '🔴 no page load');
+        assert.equal(configured.pages().length, 1, '🔴 no new browser tab');
+        assert.equal(await tab.locator('.window[data-app="code"]').count(), 1, 'Code stays open behind Settings');
+        if (evidence) await tab.screenshot({ path: path.join(evidence, 'ui-code-update-settings.png') });
+        assert.ok(sent.slice(from).filter(r => r.startsWith('GET /api/shell/computer-update?'))
+            .every(r => r === `GET /api/shell/computer-update?computerId=${computerId}`), 'every update read names that computer, and only it');
+        assert.deepEqual(writes(from), [], '🔴 no update POST, no tRPC write (no computer.select) and no start, stop or restart');
+        await tab.goBack(); await at('/app/code');
+        await tab.locator('.window[data-app="code"].window-active').waitFor();
+        assert.equal(await settingsWindow.count(), 1, 'Back returns to Code and closes nothing');
+        await tab.goForward(); await at('/app/settings');
+        await settingsWindow.and(tab.locator('.window-active')).waitFor();
+        assert.equal(await computerPane.isVisible(), true, 'Forward brings Settings back on its Computer tab');
+        assert.deepEqual((await now()).slice(3), ['same-document', 0], 'Back and Forward stay in the same document');
+        // Another computer current (as a Switch would leave it): its Computer tab is not Code's, so the click opens nothing.
+        await settingsWindow.locator('.window-close-btn').first().click(); await settingsWindow.waitFor({ state: 'detached' });
+        await tab.evaluate(other => window.ezil.session.setCurrentComputer({ id: other, name: 'Other computer', slot: 2 }),
+            '22222222-2222-4222-8222-222222222222');
+        const before = await now(), quiet = sent.length;
+        await action.click(); await tab.waitForTimeout(500);
+        assert.equal(await settingsWindow.count(), 0, '🔴 positive control: while another computer is current, nothing opens');
+        assert.deepEqual(await now(), before, 'and no entry is written');
+        assert.deepEqual(writes(quiet), [], 'and nothing is written to the server');
+        assert.equal(await tab.evaluate(() => window.ezil.session.currentComputer()?.id), '22222222-2222-4222-8222-222222222222',
+            'and the current computer is not switched back');
+        assert.equal(configured.pages().length, 1);
+        assert.deepEqual(pageErrors, []);
+        await configured.close();
+        ownedComputer = null;
+    }
     // 🔴 PRE-EXISTING, NOT A ROUTE ARTIFACT: `bundle.min.css` carries jQuery
     // UI's theme sprites as `url("images/ui-icons_*.png")`, which resolve
     // against the STYLESHEET (`/os/bundle.min.css`), and `build-shell.sh`
@@ -385,5 +482,5 @@ try {
     assert.deepEqual(missing.filter(request => !sprite(request)), [], 'nothing was requested from a path this host does not serve');
     assert.ok(!missing.some(request => request.startsWith('/app/')), 'nothing resolved against /app/');
     assert.deepEqual(errors, []);
-    console.log(`PASS ${checks} checks, local Chromium: fresh Code/Browser, refresh, Settings close/reopen/default/deep section, repeated target, two OS tabs, ordinary entry, invalid target, truthful Usage and failed-refresh recovery, /app/<id> reloads (no route-specific 404; the jQuery UI sprite 404 is the same at /os), alias canonicalisation, gesture-only pushes, Back/Forward focus without closing, the entry follows the screen (Back, Back, reload: Code windowed as on screen; full as control), invalid links`);
+    console.log(`PASS ${checks} checks, local Chromium: fresh Code/Browser, refresh, Settings close/reopen/default/deep section, repeated target, two OS tabs, ordinary entry, invalid target, truthful Usage and failed-refresh recovery, /app/<id> reloads (no route-specific 404; the jQuery UI sprite 404 is the same at /os), alias canonicalisation, gesture-only pushes, Back/Forward focus without closing, the entry follows the screen (Back, Back, reload: Code windowed as on screen; full as control), invalid links, Code's update refusal opening Settings → Computer in this tab (no popup, no reload, Back/Forward; nothing while another computer is current)`);
 } finally { await context.close(); await browser.close(); await new Promise(resolve => server.close(resolve)); }
