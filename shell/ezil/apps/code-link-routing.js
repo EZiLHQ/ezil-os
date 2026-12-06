@@ -15,9 +15,14 @@ import { classifyCodeLink, LINK_NOTICE } from './loopback-link.js';
 
 const LINK_GAP_MS = 400;
 const NOTICE_MS = 6000;
-export const FOCUS_TIMEOUT_MS = 8_000;
-/** One retry after a transport failure (`undefined` from the focus call), this long after it. */
-export const FOCUS_RETRY_MS = 1_000;
+/**
+ * The shell's timeout for the focus call that carries a url. It must outlast the server's whole budget for that call
+ * (the app allows 15 s; inside it the Worker's AWS delivery 11 s and a <=3 s capability read): a shorter one aborts a
+ * slow open that still lands, and the user sees a failure for a tab that did open. Never retried: a request that may
+ * have landed must not be sent again, or the Browser gets the page twice. The desktop window's own focus button (no
+ * url) keeps its own timeout in desktop-window.js.
+ */
+export const LINK_FOCUS_TIMEOUT_MS = 20_000;
 /** The server's focus refusal -> the notice shown for it. Anything else is `open_failed`. */
 const FOCUS_REFUSAL_NOTICE = { focus_unsupported: 'unsupported_provider', reserved_port: 'reserved_port' };
 
@@ -103,11 +108,12 @@ export async function launch_browser (ctx, computer) {
  *   launchBrowser() -> the Browser window, or null (`launch_browser`)
  *   minimiseCode()  -> minimise the Code window (never close it, never touch its frame)
  *   refuse(reason)  -> the notice over Code
- * Order: refuse when the open Browser is another computer's; focus (one retry after ~1s on a transport failure);
- * on the server's yes, check the owner again, open the Browser, THEN minimise Code. One hand-off at a time.
+ * Order: refuse when the open Browser is another computer's; focus ONCE with `LINK_FOCUS_TIMEOUT_MS` (a transport
+ * failure — timeout or network — is `open_failed`, never retried: the first request may have opened the tab);
+ * on the server's yes, check the owner again, open the Browser, THEN minimise Code. One hand-off at a time: clicks
+ * while one is in flight are dropped until it settles (at the latest when the focus call times out).
  */
-export function create_browser_handoff ({ computer, focus, browserOwner, launchBrowser, minimiseCode, refuse,
-    wait = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+export function create_browser_handoff ({ computer, focus, browserOwner, launchBrowser, minimiseCode, refuse }) {
     let pending = false;
     const foreign = () => {
         const owner = browserOwner();
@@ -118,11 +124,7 @@ export function create_browser_handoff ({ computer, focus, browserOwner, launchB
         pending = true;
         try {
             if ( foreign() ) { refuse('wrong_computer'); return false; }
-            let answer = await focus(computer.id, 'chromium', FOCUS_TIMEOUT_MS, { url });
-            if ( answer?.verdict === undefined ) {
-                await wait(FOCUS_RETRY_MS);
-                answer = await focus(computer.id, 'chromium', FOCUS_TIMEOUT_MS, { url });
-            }
+            const answer = await focus(computer.id, 'chromium', LINK_FOCUS_TIMEOUT_MS, { url });
             if ( answer?.verdict !== true ) {
                 const known = answer?.verdict === false && Object.hasOwn(FOCUS_REFUSAL_NOTICE, answer.error ?? '');
                 refuse(known ? FOCUS_REFUSAL_NOTICE[answer.error] : 'open_failed');

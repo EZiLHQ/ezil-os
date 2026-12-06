@@ -11,7 +11,7 @@ globalThis.btoa ??= dom.window.btoa;
 globalThis.window = { __EZIL_BOOT__: { user: { id: 'u-1' }, computer: { id: 'computer-1' }, desktopState: {} } };
 const { LINK_NOTICE } = await import('./loopback-link.js');
 const routing = await import('./code-link-routing.js');
-const { link_notice, register_link_frame, create_browser_handoff, browser_owner, FOCUS_TIMEOUT_MS, FOCUS_RETRY_MS } = routing;
+const { link_notice, register_link_frame, create_browser_handoff, browser_owner, LINK_FOCUS_TIMEOUT_MS } = routing;
 const session = await import('../session.js');
 let checks = 0;
 async function check (name, run) { await run(); checks++; console.log(`PASS ${name}`); }
@@ -123,7 +123,6 @@ await check('register_link_frame: refuses to bind a non-origin, a missing comput
 function handoff ({ answers = [{ verdict: true, error: null }], owner = () => null, browser = () => ({ id: 'browser' }) } = {}) {
     const log = [];
     const focusCalls = [];
-    const waits = [];
     const refused = [];
     let i = 0;
     const run = create_browser_handoff({
@@ -132,22 +131,37 @@ function handoff ({ answers = [{ verdict: true, error: null }], owner = () => nu
             focusCalls.push(args); log.push('focus');
             const a = answers[Math.min(i++, answers.length - 1)];
             if ( a instanceof Error ) throw a;
-            return typeof a === 'function' ? a() : a;
+            return typeof a === 'function' ? a(...args) : a;
         },
         browserOwner: () => { log.push('owner'); return owner(); },
         launchBrowser: async () => { log.push('launch'); return browser(); },
         minimiseCode: () => { log.push('minimise'); },
         refuse: reason => { log.push('refuse:' + reason); refused.push(reason); },
-        wait: async ms => { log.push('wait'); waits.push(ms); },
     });
-    return { run, log, focusCalls, waits, refused };
+    return { run, log, focusCalls, refused };
 }
 const URL_A = 'http://localhost:3000/a?b=1#c';
+/** The server's whole budget for a focus call with a url (the app's 15 s; the Worker's 11 s + a <=3 s read inside it). */
+const SERVER_BUDGET_MS = 15_000;
+
+/**
+ * A focus endpoint that takes `serverMs` to answer, seen through a client timeout: every call LANDS (the tab opens
+ * on the computer whether or not the client is still waiting), and the client sees `undefined` when its timeout is
+ * shorter than the server's time. `tabs` counts the pages the user's Browser really got.
+ */
+function slowServer (serverMs) {
+    const server = { tabs: 0 };
+    server.answer = (_computerId, _app, timeoutMs) => {
+        server.tabs++;
+        return timeoutMs >= serverMs ? { verdict: true, error: null } : { verdict: undefined, error: null };
+    };
+    return server;
+}
 
 await check('hand-off: focus {computerId, chromium, url} first, then open the Browser, THEN minimise Code', async () => {
     const h = handoff();
     assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), true);
-    assert.deepEqual(h.focusCalls, [[COMPUTER, 'chromium', FOCUS_TIMEOUT_MS, { url: URL_A }]]);
+    assert.deepEqual(h.focusCalls, [[COMPUTER, 'chromium', LINK_FOCUS_TIMEOUT_MS, { url: URL_A }]]);
     assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', 'minimise']);
     assert.deepEqual(h.refused, []);
 });
@@ -179,20 +193,43 @@ await check('hand-off: the server\'s refusal keeps Code in front with its notice
     }
 });
 
-await check('hand-off: a transport failure retries once after ~1s; a second one is open_failed', async () => {
-    const recovered = handoff({ answers: [{ verdict: undefined, error: null }, { verdict: true, error: null }] });
-    assert.equal(await recovered.run({ computerId: COMPUTER, url: URL_A }), true);
-    assert.deepEqual(recovered.log, ['owner', 'focus', 'wait', 'focus', 'owner', 'launch', 'minimise']);
-    assert.deepEqual(recovered.waits, [FOCUS_RETRY_MS]);
-    assert.equal(FOCUS_RETRY_MS, 1000);
-    assert.deepEqual(recovered.focusCalls[1], [COMPUTER, 'chromium', FOCUS_TIMEOUT_MS, { url: URL_A }]);
-    const lost = handoff({ answers: [{ verdict: undefined, error: null }] });
+await check('hand-off: the url call\'s timeout is >= 20 s, above the server\'s whole budget for it', async () => {
+    assert.ok(LINK_FOCUS_TIMEOUT_MS >= 20_000, String(LINK_FOCUS_TIMEOUT_MS));
+    assert.ok(LINK_FOCUS_TIMEOUT_MS > SERVER_BUDGET_MS);
+    const h = handoff();
+    await h.run({ computerId: COMPUTER, url: URL_A });
+    assert.equal(h.focusCalls.length, 1);
+    assert.ok(h.focusCalls[0][2] >= 20_000, `timeout passed: ${h.focusCalls[0][2]}`);
+});
+
+await check('hand-off: a url call is never retried: a transport failure is open_failed after exactly one focus call, Code stays in front', async () => {
+    // A later answer that WOULD succeed is never asked for.
+    const lost = handoff({ answers: [{ verdict: undefined, error: null }, { verdict: true, error: null }] });
     assert.equal(await lost.run({ computerId: COMPUTER, url: URL_A }), false);
-    assert.deepEqual(lost.log, ['owner', 'focus', 'wait', 'focus', 'refuse:open_failed']);
-    // A refusal on the retry is read like any refusal.
-    const refusedLater = handoff({ answers: [{ verdict: undefined, error: null }, { verdict: false, error: 'focus_unsupported' }] });
-    await refusedLater.run({ computerId: COMPUTER, url: URL_A });
-    assert.deepEqual(refusedLater.refused, ['unsupported_provider']);
+    assert.deepEqual(lost.log, ['owner', 'focus', 'refuse:open_failed']);
+    assert.equal(lost.focusCalls.length, 1);
+    assert.deepEqual(lost.refused, ['open_failed']);
+    // Positive control: the same helper with a yes opens the Browser and minimises Code.
+    const ok = handoff({ answers: [{ verdict: true, error: null }] });
+    assert.equal(await ok.run({ computerId: COMPUTER, url: URL_A }), true);
+    assert.deepEqual(ok.log.slice(-2), ['launch', 'minimise']);
+});
+
+await check('hand-off: a slow success (the server answers after 9, 12, 14.9, 15 s) opens exactly one tab, the Browser opens, Code is minimised', async () => {
+    for (const serverMs of [9_000, 12_000, 14_900, SERVER_BUDGET_MS]) {
+        const server = slowServer(serverMs);
+        const h = handoff({ answers: [server.answer] });
+        assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), true, `${serverMs} ms`);
+        assert.equal(h.focusCalls.length, 1, `${serverMs} ms: one focus call`);
+        assert.equal(server.tabs, 1, `${serverMs} ms: one tab in the user's Browser`);
+        assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', 'minimise'], `${serverMs} ms`);
+    }
+    // A server that never answers inside the client's timeout: still one request (one tab at most), open_failed.
+    const hung = slowServer(LINK_FOCUS_TIMEOUT_MS + 1);
+    const h = handoff({ answers: [hung.answer] });
+    assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), false);
+    assert.equal(hung.tabs, 1);
+    assert.deepEqual(h.log, ['owner', 'focus', 'refuse:open_failed']);
 });
 
 await check('hand-off: a Browser that did not open (or a throw) is open_failed and Code is never minimised', async () => {
@@ -214,6 +251,19 @@ await check('hand-off: one at a time, and only for this Code window\'s own compu
     assert.equal(await first, true);
     assert.equal(h.focusCalls.length, 1);
     assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), true, 'the next one after it settles runs');
+    // The guard is held for the whole (long) url call and released when it fails too, not only on success.
+    let fail;
+    const failGate = new Promise(r => { fail = r; });
+    const slow = handoff({ answers: [() => failGate.then(() => ({ verdict: undefined, error: null })), { verdict: true, error: null }] });
+    const pendingRun = slow.run({ computerId: COMPUTER, url: URL_A });
+    await new Promise(r => setTimeout(r, 0));
+    assert.equal(await slow.run({ computerId: COMPUTER, url: 'http://localhost:3000/again' }), false, 'dropped while the slow one is in flight');
+    assert.equal(slow.focusCalls.length, 1);
+    fail();
+    assert.equal(await pendingRun, false);
+    assert.deepEqual(slow.refused, ['open_failed']);
+    assert.equal(await slow.run({ computerId: COMPUTER, url: URL_A }), true, 'the next click after the timed-out one runs');
+    assert.equal(slow.focusCalls.length, 2);
     const foreign = handoff();
     assert.equal(await foreign.run({ computerId: OTHER, url: URL_A }), false);
     assert.deepEqual(foreign.log, []);
@@ -232,7 +282,7 @@ await check('receiver + hand-off: external, reserved and malformed links never r
     assert.deepEqual(notices, ['external_not_supported', 'external_not_supported', 'reserved_port', 'reserved_port', 'malformed', 'malformed']);
     f.send(f.link(URL_A));
     await new Promise(r => setTimeout(r, 0));
-    assert.deepEqual(h.focusCalls, [[COMPUTER, 'chromium', FOCUS_TIMEOUT_MS, { url: URL_A }]]);
+    assert.deepEqual(h.focusCalls, [[COMPUTER, 'chromium', LINK_FOCUS_TIMEOUT_MS, { url: URL_A }]]);
 });
 
 await check('browser_owner: the open Browser window\'s stamped computer, null with none, ignoring a closing one', () => {
@@ -275,6 +325,56 @@ await check('session.focusApp / focusAppAnswer: body {computerId, app} unchanged
     const before = calls.length;
     assert.equal(await session.focusApp('', 'chromium'), false);
     assert.equal(calls.length, before, 'no request without a computer');
+});
+
+await check('hand-off over the real session.focusAppAnswer: a 12 s server answer -> one request with a >= 20 s timeout, Browser opens, Code minimised; the no-url path keeps its timeout', async () => {
+    const realTimeout = AbortSignal.timeout;
+    const realFetch = globalThis.fetch;
+    const timeouts = [];
+    const requests = [];
+    let serverMs = 12_000;
+    let tabs = 0;
+    AbortSignal.timeout = ms => { timeouts.push(ms); return new AbortController().signal; };
+    globalThis.fetch = async (url, opts = {}) => {
+        const body = JSON.parse(opts.body);
+        requests.push(body);
+        if ( body.url !== undefined ) tabs++; // the request lands and the page opens, whatever the client does next
+        if ( timeouts.at(-1) < serverMs ) throw new DOMException('The operation timed out.', 'TimeoutError');
+        return { ok: true, status: 200, json: async () => ({ ok: true, app: 'chromium', correlationId: 'c' }) };
+    };
+    try {
+        const log = [];
+        const make = () => create_browser_handoff({
+            computer: { id: COMPUTER, name: 'Fixture' }, focus: session.focusAppAnswer,
+            browserOwner: () => null,
+            launchBrowser: async () => { log.push('launch'); return { id: 'browser' }; },
+            minimiseCode: () => { log.push('minimise'); },
+            refuse: reason => { log.push('refuse:' + reason); },
+        });
+        assert.equal(await make()({ computerId: COMPUTER, url: URL_A }), true);
+        assert.deepEqual(requests, [{ computerId: COMPUTER, app: 'chromium', url: URL_A }], 'exactly one request');
+        assert.equal(tabs, 1);
+        assert.equal(timeouts.length, 1);
+        assert.ok(timeouts[0] >= 20_000, `timeout on the wire: ${timeouts[0]}`);
+        assert.deepEqual(log, ['launch', 'minimise']);
+        // Past the client's timeout: one request, open_failed, Code stays in front.
+        serverMs = timeouts[0] + 1;
+        requests.length = 0; tabs = 0; log.length = 0;
+        assert.equal(await make()({ computerId: COMPUTER, url: URL_A }), false);
+        assert.equal(requests.length, 1, 'never re-sent');
+        assert.equal(tabs, 1);
+        assert.deepEqual(log, ['refuse:open_failed']);
+        // The no-url path (the desktop window's focus button) is untouched: its own 8 s, and the 12 s default.
+        serverMs = 0;
+        timeouts.length = 0; requests.length = 0;
+        assert.equal(await session.focusApp(COMPUTER, 'chromium', 8_000), true);
+        assert.equal(await session.focusApp(COMPUTER, 'chromium'), true);
+        assert.deepEqual(timeouts, [8_000, 12_000]);
+        assert.deepEqual(requests, [{ computerId: COMPUTER, app: 'chromium' }, { computerId: COMPUTER, app: 'chromium' }]);
+    } finally {
+        AbortSignal.timeout = realTimeout;
+        globalThis.fetch = realFetch;
+    }
 });
 
 await check('link_notice: one role="status" element, class-styled (no inline style), text only, known reasons only; hides after its time', () => {
