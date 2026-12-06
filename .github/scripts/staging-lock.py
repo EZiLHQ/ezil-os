@@ -29,19 +29,28 @@ SCOPE = "shared-staging"
 MAX_LEASE_TTL_SECONDS = 10_800
 # Resource holds cover mutation only; read-only acceptance runs unlocked and
 # fences on generations. A hold that expires unreleased stays fenced until an
-# operator reconciles it after its SSM/Worker operations are terminal.
+# operator reconciles it after its SSM/Worker operations are terminal, at least
+# RECONCILE_AFTER seconds after expiry so runner clock skew cannot cut it short.
 MAX_RESOURCE_TTL = 3_600
-UMBRELLA = "staging-resource-holds"
+RECONCILE_AFTER = 300
+# Longer than the 200 characters every version of this CLI allows an owner, so
+# no caller, old or new, can claim the umbrella through `owner = :owner`.
+UMBRELLA = "staging-resource-holds:" + "reserved-" * 20
 FOREVER = 4_102_444_800  # 2100-01-01
 CONFLICT = 3
 FREE = {"owner": "", "generation": "", "expires_at": 0}
-# Same-resource scopes. A release acquires every resource it mutates at once.
+# Same-resource scopes (docs/staging-lock/LEGACY-CALLER-INVENTORY.md). A release
+# acquires every resource it mutates at once.
 RESOURCES = {
-    "chat-app-host": "EZiL Chat staging app host and its release inputs (release env, staging secrets, artifacts)",
-    "connect-worker": "Cloudflare Worker ezil-mcp-staging (EZiL Connect staging) with its secrets and bindings",
+    "chat-app-host": "EZiL Chat staging app host stack, its image archive release files, staging image tags "
+                     "and staging secrets",
+    "connect-worker": "Cloudflare Worker ezil-mcp-staging (connect-staging.ezil.work), its staging KV and secrets",
     "os-worker": "Cloudflare Worker ezil-os-worker-staging and its container application",
     "os-vercel-preview": "Vercel staging alias ezil-os-staging.vercel.app",
-    "os-aws-app-host": "OS AWS staging app host that deploy/aws/os-staging delivers to over SSM",
+    "os-e2e-computer": "The hosted computer that live-check starts and stops (EZIL_E2E_COMPUTER_ID)",
+    "os-aws-app-host": "os-staging.ezil.work app host and its os-staging/images/ release prefix",
+    "gateway-worker": "Cloudflare Worker ezil-ai-gateway-staging (ai-staging.ezil.work)",
+    "works-preview": "Vercel aliases works-preview.ezil.work and works-api-preview.ezil.work",
 }
 # Flags each command takes; any other flag is rejected rather than ignored.
 # Original commands still accept (and validate) every flag they always took.
@@ -198,6 +207,12 @@ def acquire_resources(owner, names, ttl, wait):
         if not ok:
             return 1
         holds, mode = state(found)
+        # Success is read back by token: a retried PutItem whose first attempt
+        # committed reports a conflict even though the hold is ours.
+        if all(holds.get(name, FREE)["generation"] == token for name in names):
+            print(f"Resource lease {', '.join(names)} held by {owner} until {holds[names[0]]['expires_at']}")
+            print(f"generation {token}")
+            return 0
         # Any hold on these names blocks, as does any hold by the same owner label.
         blocker = legacy_blocker(found, now) or (mode == "draining" and "a rollback drain") or next(
             (f"{hold['owner']} on {name}" + ("" if hold["expires_at"] > now else " (expired: reconcile it first)")
@@ -206,14 +221,11 @@ def acquire_resources(owner, names, ttl, wait):
         if blocker is None:
             taken = {name: {"owner": owner, "generation": token, "expires_at": now + ttl} for name in names}
             result = write(found, {**holds, **taken}, mode)
-            if result == 0:
-                print(f"Resource lease {', '.join(names)} held by {owner} until {now + ttl}")
-                print(f"generation {token}")
-            if result != CONFLICT:
-                return result
-            conflicts += 1
+            if result == 1:
+                return 1
+            conflicts += result == CONFLICT
             if conflicts <= 10:
-                continue  # lost a compare-and-set race: re-read at once
+                continue  # re-read: confirm the write, or retry a lost race at once
             blocker = "concurrent writers"
         if time.monotonic() >= deadline:
             print(f"Resource is reserved by {blocker}; timed out waiting", file=sys.stderr)
@@ -221,20 +233,21 @@ def acquire_resources(owner, names, ttl, wait):
         time.sleep(min(20, max(1, deadline - time.monotonic())))
 
 
-def update_holds(check, change, problem):
-    """Apply change to the named holds once check passes, retrying lost races."""
+def update_holds(check, after, problem):
+    """Set the named holds to after once check passes; done when the row shows after."""
     for _ in range(10):
         now = int(time.time())
         found, ok = read()
         if not ok:
             return 1
         holds, mode = state(found)
+        if all(holds.get(name) == hold for name, hold in after.items()):
+            return 0
         if not check(holds, now):
             print(problem, file=sys.stderr)
             return 2
-        result = write(found, {**holds, **change(holds)}, mode)
-        if result != CONFLICT:
-            return result
+        if write(found, {**holds, **after}, mode) == 1:
+            return 1
     print("Resource lease update kept losing races; retry", file=sys.stderr)
     return 1
 
@@ -243,7 +256,7 @@ def release_resources(owner, names, generation):
     """Normal release by the live holder: the next acquisition may start at once."""
     result = update_holds(
         lambda holds, now: all(live(holds.get(name, FREE), owner, generation, now) for name in names),
-        lambda holds: {name: {**FREE, "generation": generation} for name in names},
+        {name: {**FREE, "generation": generation} for name in names},
         "Not a live hold of this owner and generation; an expired hold needs reconcile")
     if result == 0:
         print(f"Resource lease {', '.join(names)} released by {owner}")
@@ -254,10 +267,10 @@ def reconcile(names, generation):
     """Free expired holds of generation once their SSM/Worker operations are terminal."""
     result = update_holds(
         lambda holds, now: all(holds.get(name, FREE)["generation"] == generation and holds[name]["owner"]
-                               and holds[name]["expires_at"] <= now for name in names),
+                               and holds[name]["expires_at"] + RECONCILE_AFTER <= now for name in names),
         # A fresh generation fails any fence taken before the unknown outcome.
-        lambda holds: {name: {**FREE, "generation": secrets.token_hex(8)} for name in names},
-        "Only an expired, unreleased hold of this generation can be reconciled")
+        {name: {**FREE, "generation": secrets.token_hex(8)} for name in names},
+        f"Only a hold of this generation expired over {RECONCILE_AFTER}s ago and unreleased can be reconciled")
     if result == 0:
         print(f"Resource lease {', '.join(names)} reconciled")
     return result
@@ -271,13 +284,13 @@ def reconcile_legacy(owner, expires_at):
         "--condition-expression", "attribute_not_exists(#v) AND #o = :o AND #e = :e AND #e < :now",
         "--expression-attribute-names", json.dumps({"#v": "rev", "#o": "owner", "#e": "expires_at"}),
         "--expression-attribute-values",
-        json.dumps({":o": {"S": owner}, ":e": {"N": str(expires_at)}, ":now": {"N": str(now)}}),
+        json.dumps({":o": {"S": owner}, ":e": {"N": str(expires_at)}, ":now": {"N": str(now - RECONCILE_AFTER)}}),
     )
     if result.returncode == 0:
         print(f"Original lease of {owner}, expired at {expires_at}, reconciled at {now}")
         return 0
     if "ConditionalCheckFailedException" in result.stderr:
-        print("No expired original lease with exactly that owner and expiry", file=sys.stderr)
+        print(f"No original lease of exactly that owner and expiry expired over {RECONCILE_AFTER}s ago", file=sys.stderr)
         return 2
     print("AWS original lease reconcile failed", file=sys.stderr)
     return 1
@@ -328,19 +341,19 @@ def set_mode(target):
             return 1
         holds, mode = state(found)
         busy = sorted(name for name, hold in holds.items() if hold["owner"])
+        if is_umbrella(found) and mode == target:
+            print(f"Staging lease mode is {target}")
+            return 0
         if target == "retired" and legacy_blocker(found, now):
             problem = f"Cut over only from a free row, not an {legacy_blocker(found, now)}"
         elif target == "draining" and not is_umbrella(found):
             problem = "No resource leases to drain"
         elif target == "shared" and (mode != "draining" or busy):
             problem = f"Restore needs a rollback drain with no live or expired holds (mode {mode}, held {busy})"
+        elif write(found, holds, target) == 1:
+            return 1
         else:
-            result = write(found, holds, target)
-            if result == 0:
-                print(f"Staging lease mode {mode} -> {target}")
-            if result != CONFLICT:
-                return result
-            continue
+            continue  # re-read confirms the mode, or retries a lost race
         print(problem, file=sys.stderr)
         return 2
     return 1
@@ -365,7 +378,7 @@ def main():
     if given - FLAGS[command]:
         extra = ", --".join(sorted(flag.replace("_", "-") for flag in given - FLAGS[command]))
         parser.error(f"{args.command} does not take --{extra}")
-    if "owner" in FLAGS[command] and (not args.owner or len(args.owner) > 200 or args.owner == UMBRELLA):
+    if "owner" in FLAGS[command] and (not args.owner or len(args.owner) > 200):
         parser.error("invalid owner")
     if "generation" in FLAGS[command] and not args.generation:
         parser.error(f"{args.command} needs the acquisition's --generation")
