@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { claimBrowserContext, releaseBrowserContext } from './desktop-pages.mjs';
 import { createBrowserOpenProxy } from './mcp-browser-open-proxy.mjs';
 import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-browser-open.mjs';
 
@@ -277,6 +278,20 @@ function attribute (task, ms) {
     return run;
 }
 
+/** A browser context's CDP id, read through one of its pages on the lane's own connection. */
+async function contextIdOf (context, page) {
+    let session;
+    try {
+        session = await context.newCDPSession(page);
+        const { targetInfo } = await session.send('Target.getTargetInfo');
+        return typeof targetInfo?.browserContextId === 'string' ? targetInfo.browserContextId : null;
+    } catch {
+        return null;
+    } finally {
+        void session?.detach().catch(() => undefined);
+    }
+}
+
 function removeDirectory (directory) {
     const remove = () => rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }).catch(() => undefined);
     // A response upstream was still serialising when the session ended can recreate the directory; take it again.
@@ -363,6 +378,7 @@ export function createMcpPlaywright (surface, {
             // The context first (upstream's backend sees it close and disposes), then upstream's server (aborting
             // any handler still running), the proxy, and last the output directory upstream may still be writing.
             await within(Promise.resolve().then(() => session.context.close()).catch(() => undefined), RELEASE_MS);
+            releaseBrowserContext(session.contextId);
             await within(Promise.resolve().then(() => session.server.close()).catch(() => undefined), RELEASE_MS);
             try { session.proxy.close(); } catch { /* already closed */ }
             await removeDirectory(session.outputDir);
@@ -387,6 +403,7 @@ export function createMcpPlaywright (surface, {
         let connection;
         let proxy;
         let context;
+        let contextId = null;
         let outputDir;
         let server;
         try {
@@ -412,6 +429,11 @@ export function createMcpPlaywright (surface, {
                 } catch { /* the page or context is gone */ }
             });
             live();
+            // The context's first tab, opened here (upstream takes an open page as its first tab): through it the
+            // context's CDP id is read and named, so the legacy surfaces leave this context's pages alone (desktop-pages.mjs).
+            contextId = await contextIdOf(context, await context.newPage());
+            claimBrowserContext(contextId);
+            live();
             outputDir = await mkdtemp(join(outputRoot, 'ezil-playwright-mcp-'));
             live();
             const pinnedContext = context;
@@ -433,7 +455,7 @@ export function createMcpPlaywright (surface, {
             live();
             const time = now();
             const session = {
-                key: keyOf(input), origin: target.origin, browser: connection, proxy, context, server, transport, outputDir,
+                key: keyOf(input), origin: target.origin, browser: connection, proxy, context, contextId, server, transport, outputDir,
                 created: time, touched: time, busy: true, released: null, reason: null,
             };
             session.ended = new Promise(resolve => { session.end = () => resolve(ENDED); });
@@ -448,6 +470,7 @@ export function createMcpPlaywright (surface, {
             return { session };
         } catch (error) {
             if (context) await within(context.close().catch(() => undefined), RELEASE_MS);
+            releaseBrowserContext(contextId);
             if (server) await within(Promise.resolve().then(() => server.close()).catch(() => undefined), RELEASE_MS);
             proxy?.close();
             if (outputDir) await removeDirectory(outputDir);

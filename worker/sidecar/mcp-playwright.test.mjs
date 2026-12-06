@@ -1098,6 +1098,20 @@ chromeTest('real Chrome: the legacy verbs, the observation and tab-session reads
             const looked = await observation({ binding, action: { kind: 'read' } });
             assert.deepEqual([looked.ok, looked.observed, looked.pageUrl], [true, 'profile_builder', site.origin + '/builder/profile-builder'], JSON.stringify(looked));
 
+            // The profile-builder tab cap (12) counts the user's tabs, not the lane's: eight lane tabs beside four of the user's.
+            const second = caller(service, { binding, connectionId: 'P'.repeat(22) });
+            assert.equal((await second('browser_navigate', { url: site.origin + '/lane' })).ok, true);
+            for (const lane of [call, second]) {
+                while ((textOf(await lane('browser_tabs', { action: 'list' })).match(/^- \d+:/gm) ?? []).length < 4) {
+                    assert.equal((await lane('browser_tabs', { action: 'new' })).ok, true);
+                }
+            }
+            for (let i = 0; i < 3; i++) await browser.contexts()[0].newPage();
+            assert.deepEqual([browser.contexts()[0].pages().length, (await desktopTabs(browser)).length], [12, 4]);
+            const builder = await observation({ binding, requestId: randomUUID(), action: { kind: 'open_profile_builder' } });
+            assert.deepEqual([builder.ok, builder.observed], [true, 'profile_builder'], JSON.stringify(builder));
+            assert.equal((await second('browser_close')).ok, true);
+
             // When its last session ends the lane drops its own connection to Chrome; the next navigate connects again.
             assert.equal(service.connected(), true);
             assert.equal((await call('browser_close')).ok, true);

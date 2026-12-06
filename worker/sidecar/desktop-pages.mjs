@@ -2,41 +2,40 @@
  * The desktop's own pages, as a legacy (playwright-core 1.62) connection sees them.
  *
  * `connectOverCDP` adopts into a connection's default context the pages of every browser context another CDP client
- * created: Code's official Playwright MCP sessions (`mcp-playwright.mjs`) hold a connection of their own, so their
- * tabs and popups appear here beside the desktop user's tabs. The legacy surfaces (the verbs' active tab, the
+ * created. Code's official Playwright MCP sessions (`mcp-playwright.mjs`) hold a connection of their own, so their
+ * tabs and popups appear here beside the desktop user's tabs, and the legacy surfaces (the verbs' active tab, the
  * observation and tab-session reads, the profile-builder tab cap and the dialog policy) must not take them for the
- * user's. A page of the default context is another client's when its browser context is one a CDP client created:
- * `Target.getBrowserContexts` lists every such context, whichever client made it, and never the desktop's own default
- * context (nor an incognito window Chrome itself opened). A page's context never changes, so each verdict is kept.
- * Contexts this connection created itself (its disposable sessions) are contexts of their own here, listed as before.
- * Where the check can't be made (no CDP session, a page going away), a page counts as the desktop's, as it always did.
+ * user's. The lane names each browser context it creates (`claimBrowserContext`, by its CDP id), and a page whose
+ * browser context is one of those is the lane's. A page's context never changes, so each page's id is kept. With no
+ * lane context open nothing is looked up, and where a page's id can't be read (no CDP session, a page going away) it
+ * counts as the desktop's, as every page always did.
  *
  * Plain ESM with no Playwright import, so the modules that use it load where the sidecar's dependencies are absent.
  */
 
-const verdicts = new WeakMap();
+const laneContexts = new Set();
+const contextIds = new WeakMap();
 
-async function createdContexts (browser) {
-    if (typeof browser?.newBrowserCDPSession !== 'function') return null;
-    let session;
-    try {
-        session = await browser.newBrowserCDPSession();
-        const { browserContextIds } = await session.send('Target.getBrowserContexts');
-        return Array.isArray(browserContextIds) ? browserContextIds : null;
-    } catch {
-        return null;
-    } finally {
-        void session?.detach().catch(() => undefined);
-    }
+/** The Playwright MCP lane names a browser context it created; the legacy surfaces leave its pages alone. */
+export function claimBrowserContext (id) {
+    if (typeof id === 'string' && id) laneContexts.add(id);
+}
+
+/** The lane's context is gone. */
+export function releaseBrowserContext (id) {
+    laneContexts.delete(id);
 }
 
 async function contextIdOf (context, page) {
+    if (contextIds.has(page)) return contextIds.get(page);
     if (typeof context?.newCDPSession !== 'function') return null;
     let session;
     try {
         session = await context.newCDPSession(page);
         const { targetInfo } = await session.send('Target.getTargetInfo');
-        return typeof targetInfo?.browserContextId === 'string' ? targetInfo.browserContextId : null;
+        const id = typeof targetInfo?.browserContextId === 'string' ? targetInfo.browserContextId : null;
+        if (id) contextIds.set(page, id);
+        return id;
     } catch {
         return null;
     } finally {
@@ -45,35 +44,27 @@ async function contextIdOf (context, page) {
     }
 }
 
-/** Those of `pages` (pages of the connection's default context `context`) that another client's browser context owns. */
-export async function foreignPages (browser, context, pages) {
-    const unknown = pages.filter(page => !verdicts.has(page));
-    if (unknown.length) {
-        const created = await createdContexts(browser);
-        if (created) {
-            await Promise.all(unknown.map(async page => {
-                const id = await contextIdOf(context, page);
-                if (id) verdicts.set(page, created.includes(id));
-            }));
-        }
-    }
-    return new Set(pages.filter(page => verdicts.get(page) === true));
+/** Those of `pages` (pages of `context`) that are the lane's. */
+export async function lanePages (context, pages) {
+    if (!laneContexts.size) return new Set();
+    const ids = await Promise.all(pages.map(page => contextIdOf(context, page)));
+    return new Set(pages.filter((page, index) => ids[index] !== null && laneContexts.has(ids[index])));
 }
 
-/** Whether one page of the connection's default context `context` belongs to another client's browser context. */
-export async function foreignPage (browser, context, page) {
-    return (await foreignPages(browser, context, [page])).has(page);
+/** Whether one page of `context` is the lane's. */
+export async function lanePage (context, page) {
+    return (await lanePages(context, [page])).has(page);
 }
 
-/** The desktop user's own tabs: the open pages of the connection's default context, less another client's. */
+/** The desktop user's own tabs: the open pages of the connection's first (default) context, less the lane's. */
 export async function desktopTabs (browser) {
     const [context] = browser.contexts();
     const pages = (context?.pages() ?? []).filter(page => !page.isClosed());
-    const foreign = await foreignPages(browser, context, pages);
-    return pages.filter(page => !foreign.has(page));
+    const lane = await lanePages(context, pages);
+    return pages.filter(page => !lane.has(page));
 }
 
-/** The open pages the legacy surfaces always listed (the default context's first, then this connection's own), less another client's. */
+/** The open pages the legacy surfaces always listed (the first context's, then the connection's own), less the lane's. */
 export async function desktopPages (browser) {
     const [, ...own] = browser.contexts();
     return [...await desktopTabs(browser), ...own.flatMap(context => context.pages()).filter(page => !page.isClosed())];

@@ -23,7 +23,7 @@
  */
 
 import { chromium } from 'playwright-core';
-import { desktopPages, foreignPage } from './desktop-pages.mjs';
+import { desktopPages, lanePage } from './desktop-pages.mjs';
 import { passwordValues } from './page-scripts.mjs';
 
 /** How many console lines / network records are retained. */
@@ -90,8 +90,8 @@ export class BrowserSurface {
      * Playwright dismisses every dialog nothing claims, on every page it is attached to, and `connectOverCDP` adopts
      * into this connection's default context the pages of browser contexts another CDP client created: Code's official
      * Playwright MCP sessions (`mcp-playwright.mjs`), whose own connection holds each dialog for `browser_handle_dialog`.
-     * So this connection claims its default context's dialogs, settles those of the desktop's own pages exactly as
-     * Playwright did (dismiss; accept a `beforeunload`), and leaves a dialog of another client's context to that client.
+     * So this connection claims its default context's dialogs, leaves a dialog of the lane's pages to the lane
+     * (desktop-pages.mjs), and settles every other exactly as Playwright did (dismiss; accept a `beforeunload`).
      */
     leaveForeignDialogs (browser) {
         const context = browser.contexts()[0];
@@ -100,8 +100,7 @@ export class BrowserSurface {
 
     async settleDialog (browser, context, dialog) {
         const page = dialog.page();
-        // `foreignPage`: a page of a browser context a CDP client created (desktop-pages.mjs), not the desktop's own.
-        if (page && await foreignPage(browser, context, page)) return;
+        if (page && await lanePage(context, page)) return;
         await (dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()).catch(() => undefined);
     }
 
