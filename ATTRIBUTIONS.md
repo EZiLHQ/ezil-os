@@ -201,6 +201,50 @@ If you believe an attribution is missing or inaccurate, please open an issue
   are pinned in `worker/opencode/README.md`. Both packages are separate
   upstream releases and are not modified here.
 
+### Playwright and the official Playwright MCP server (`microsoft/playwright`, `microsoft/playwright-mcp`)
+- **URL:** https://github.com/microsoft/playwright and
+  https://github.com/microsoft/playwright-mcp
+- **License:** Apache-2.0, Copyright (c) Microsoft Corporation (read from each
+  installed package's `package.json` and `LICENSE` under
+  `worker/sidecar/node_modules`). The playwright-core and `playwright`
+  packages also carry a `NOTICE` — Playwright's code derived from the
+  Puppeteer project (Apache-2.0) — which is reproduced in this repository's
+  `NOTICE`.
+- **Used for:** the browser sidecar (`worker/sidecar/`), installed unmodified
+  into the desktop image at `/opt/ezil-sidecar` by `npm install --omit=dev`
+  from the exact pins in `worker/sidecar/package.json`:
+  - `playwright-core` **1.62.1** — the sidecar's fixed verb set, Code's
+    disposable session tools and the EZiL Browser app lane connect to the
+    desktop's own Chrome over CDP with it (`browser.mjs`).
+  - `@playwright/mcp` **0.0.86** (integrity
+    `sha512-4SL9OSINmik3+EObCYJIxH8BkhcqqGU6CM8XIgztW015iBVR9WR6Q0xF180Ery+xuEVyyK5r6nC2bOg3zjgCoA==`)
+    — Code's official Playwright MCP lane (`mcp-playwright.mjs`) hosts its
+    `createConnection` server in-process; each tool runs upstream's own code,
+    on a context of the desktop's own Chrome.
+  - `playwright-core` **1.66.0-alpha-2026-11-18** — pinned exactly by
+    `@playwright/mcp` and nested under it by npm: that lane's CDP connection
+    and tool implementation.
+  - `playwright` **1.66.0-alpha-2026-11-18** — a dependency of
+    `@playwright/mcp`, installed with its own nested copy of the same core;
+    no EZiL code imports it.
+
+  None of these packages has an install script, so no browser is downloaded
+  (the image build fails if Playwright's browser cache appears), and nothing
+  in the sidecar launches a browser.
+- **Bundled third-party code:** each playwright-core build inlines
+  permissively licensed npm packages (MIT, ISC, BSD-3-Clause and
+  BlueOak-1.0.0 — among them the MCP TypeScript SDK and Zod) and a WebP codec
+  compiled from libwebp with Emscripten (BSD-3-Clause and MIT). Their full
+  notices ship beside the bundles as `lib/utilsBundle.js.LICENSE`,
+  `lib/serverRegistry.js.LICENSE` and `lib/webp_codec.LICENSE`, with
+  `ThirdPartyNotices.txt` at each package root. No copyleft license was found
+  among them.
+- The tool names, descriptions and input schemas in
+  `app/src/server/browser-tools/playwright-mcp-catalog.js` are the pinned
+  server's own `tools/list` reply (Apache-2.0, as above), generated from it
+  and not edited; which of them EZiL serves, and how, is EZiL's own
+  (`app/src/server/browser-tools/playwright-mcp.js`).
+
 ### Google Chrome
 - Installed via the official `google-chrome-stable` `.deb` from
   `dl.google.com`, not the open-source Chromium project. Google Chrome is
@@ -290,6 +334,14 @@ anyone relies on an assumed license:
   package's installed `package.json` under `worker/node_modules` (i.e.
   from the actual artifact this repository builds with), not assumed from
   the npm registry page or from memory.
+- The browser sidecar's Playwright packages were checked the same way, in
+  `worker/sidecar/node_modules` as `npm install --omit=dev` lays them out:
+  each `package.json` license field, `LICENSE` and `NOTICE` file, and the
+  bundled `lib/*.LICENSE` notices (searched for GPL, LGPL, AGPL and MPL text;
+  none found). The integrities pinned for `@playwright/mcp` 0.0.86 and
+  playwright-core 1.66.0-alpha-2026-11-18 in
+  `app/src/server/browser-tools/playwright-mcp.js` match the npm registry's
+  `dist.integrity` for both.
 - `worker/src/`, `worker/scripts/`, and `worker/bootstrap/` were searched
   for literal `onlook`/`puter` references; no real hits were found (only
   incidental substring matches inside the word "computer"). That search

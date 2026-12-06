@@ -20,9 +20,23 @@ full license text.
 
 This repository contains original EZiL code, ordinary unmodified third-party
 dependencies and container-image components (Apache Guacamole, Neko,
-code-server, Google Chrome, the Cloudflare Sandbox SDK, and their transitive
-npm dependencies), and a modified fork of the Puter web desktop
-(https://github.com/HeyPuter/puter), which is licensed AGPL-3.0-only.
+code-server, Google Chrome, the Cloudflare Sandbox SDK, Playwright and the
+official Playwright MCP server, and their transitive npm dependencies), and a
+modified fork of the Puter web desktop (https://github.com/HeyPuter/puter),
+which is licensed AGPL-3.0-only.
+
+The desktop image's browser sidecar (worker/sidecar/) installs, unmodified,
+Microsoft's Playwright (playwright-core 1.62.1; playwright and playwright-core
+1.66.0-alpha-2026-11-18) and the official Playwright MCP server
+(@playwright/mcp 0.0.86), each licensed under the Apache License, Version 2.0.
+Playwright's NOTICE reads:
+
+    Playwright
+    Copyright (c) Microsoft Corporation
+
+    This software contains code derived from the Puppeteer project
+    (https://github.com/puppeteer/puppeteer), available under the Apache 2.0
+    license (https://github.com/puppeteer/puppeteer/blob/master/LICENSE).
 
 Puter-derived source is confined to shell/src/ and HAS BEEN MODIFIED by
 EZiL: the cloud backend it originally depended on — identity, filesystem,

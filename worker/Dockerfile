@@ -417,26 +417,43 @@ RUN test -f /opt/ezil-sandbox-template/package.json \
 #
 # `playwright-core` — not `playwright` — on purpose: we connect to a browser
 # that is already running, so none of the browser DOWNLOADS the full package
-# pulls in are wanted. `--omit=dev` keeps it to that one dependency. The
-# version is pinned in `sidecar/package.json`; `npm ci` is not used because
-# there is no lockfile to keep in step with a single pinned dependency.
+# pulls in are wanted. `--omit=dev` keeps it to the pinned dependencies. The
+# versions are pinned in `sidecar/package.json`; `npm ci` is not used because
+# there is no lockfile to keep in step with two exact pins.
 #
-# The final `node -e` runs verbs.mjs's LOAD-TIME route/contract conformance
-# check inside the image (it throws when the served routes and
-# `sidecar/contract.mjs` have drifted) and asserts the verb COUNT, so a server
-# whose wire has drifted from its own declaration fails the BUILD rather than
-# failing to be noticed. It imports the module without binding any port.
+# Code's official Playwright MCP lane (`sidecar/mcp-playwright.mjs`) runs the
+# pinned `@playwright/mcp` 0.0.86, which pins playwright-core (and `playwright`)
+# 1.66.0-alpha-2026-11-18 exactly. npm nests that core under
+# `@playwright/mcp/node_modules` (the legacy verbs keep the top-level 1.62.1)
+# and hoists `playwright` with its own nested copy; neither package has an
+# install script, and the check below fails the build if any browser was
+# downloaded into Playwright's cache. The lane, like the verbs, only ever
+# connects to this desktop's Chrome over CDP.
+#
+# The `node -e` checks run inside the image: verbs.mjs's LOAD-TIME
+# route/contract conformance check (it throws when the served routes and
+# `sidecar/contract.mjs` have drifted) with the verb COUNT, so a server whose
+# wire has drifted from its own declaration fails the BUILD rather than failing
+# to be noticed; then the pins as the code resolves them — the legacy
+# playwright-core and, through the lane's own loader, @playwright/mcp and the
+# core it nests. Both import modules without binding any port. The Playwright
+# MCP routes are not verbs: they stay outside `VERBS`, so the count stays 10.
 COPY sidecar /opt/ezil-sidecar
 RUN cd /opt/ezil-sidecar \
   && npm install --omit=dev --no-audit --no-fund \
+  && test ! -e "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}" \
   && test -f /opt/ezil-sidecar/server.mjs \
   && test -d /opt/ezil-sidecar/node_modules/playwright-core \
+  && test -d /opt/ezil-sidecar/node_modules/@playwright/mcp \
+  && test -d /opt/ezil-sidecar/node_modules/@playwright/mcp/node_modules/playwright-core \
   && node --check /opt/ezil-sidecar/server.mjs \
   && node --check /opt/ezil-sidecar/verbs.mjs \
   && node --check /opt/ezil-sidecar/browser.mjs \
   && node --check /opt/ezil-sidecar/redact.mjs \
   && node --check /opt/ezil-sidecar/page-scripts.mjs \
-  && node -e "import('/opt/ezil-sidecar/verbs.mjs').then(m=>{const n=Object.keys(m.VERBS).length;if(n!==10)throw new Error('expected 10 verbs, got '+n);console.log('sidecar verbs ok:',n)})"
+  && node --check /opt/ezil-sidecar/mcp-playwright.mjs \
+  && node -e "import('/opt/ezil-sidecar/verbs.mjs').then(m=>{const n=Object.keys(m.VERBS).length;if(n!==10)throw new Error('expected 10 verbs, got '+n);console.log('sidecar verbs ok:',n)})" \
+  && node -e "const legacy=require('module').createRequire('/opt/ezil-sidecar/package.json')('playwright-core/package.json').version;if(legacy!=='1.62.1')throw new Error('legacy playwright-core '+legacy);import('/opt/ezil-sidecar/mcp-playwright.mjs').then(m=>{m.loadPlaywrightMcp();console.log('sidecar pins ok: playwright-core',legacy,'and @playwright/mcp',m.PLAYWRIGHT_MCP_PIN.version,'on playwright-core',m.PLAYWRIGHT_MCP_PIN.coreVersion)})"
 
 # Bake opencode into the system image before the npm inventory and manifest:
 # user installs exceed the per-computer system-layer save limit. Use the
