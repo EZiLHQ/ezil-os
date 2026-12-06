@@ -35,16 +35,21 @@
       }
       h1 { margin: 0 0 0.5rem; font-size: 2rem; letter-spacing: 0.5px; }
       p  { margin: 0.25rem 0; color: #9fb0c8; }
-      .badge {
+      .new-tab {
         display: inline-block;
-        margin-top: 1rem;
-        padding: 0.35rem 0.9rem;
+        margin-top: 1.25rem;
+        padding: 0.6rem 1.4rem;
+        border: 0;
         border-radius: 999px;
         background: #1f6feb;
         color: #fff;
-        font-size: 0.8rem;
-        letter-spacing: 0.6px;
+        font: inherit;
+        font-size: 0.95rem;
+        font-weight: 600;
+        cursor: pointer;
       }
+      .new-tab:hover { background: #388bfd; }
+      .new-tab:focus-visible { outline: 3px solid #e6edf3; outline-offset: 3px; }
     </style>
   </head>
   <body>
@@ -52,7 +57,15 @@
       <h1>EZiL OS Browser</h1>
       <p>Native browser is running on the EZiL OS desktop.</p>
       <p>VS Code and this browser are both mandatory desktop applications.</p>
-      <span class="badge" id="ready-badge">DESKTOP READY</span>
+      <button type="button" class="new-tab" id="new-tab">Open a new tab</button>
     </main>
+    <script>
+      // A real <button>: Enter/Space fire click natively. window.open needs this
+      // user gesture; "noopener" keeps the new tab unrelated to this page.
+      // chrome://newtab is blocked from file://, so open a clean blank tab.
+      document.getElementById('new-tab').addEventListener('click', function () {
+        window.open('about:blank', '_blank', 'noopener');
+      });
+    </script>
   </body>
 </html>
