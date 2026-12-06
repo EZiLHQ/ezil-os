@@ -9,6 +9,10 @@ export default defineConfig({
     resolve: {
         alias: {
             '@': path.resolve(__dirname, './src'),
+            // `server-only` is not an app dependency: Next resolves it to its own
+            // bundled marker at build time. Tests run as server code, so they get
+            // the same no-op file Next selects under the react-server condition.
+            'server-only': path.resolve(__dirname, './node_modules/next/dist/compiled/server-only/empty.js'),
         },
     },
 });

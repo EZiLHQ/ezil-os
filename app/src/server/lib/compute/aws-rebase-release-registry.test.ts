@@ -17,7 +17,7 @@ describe('staging-only 52-record capacity', () => {
         expect([rebaseRegistryCapacity('mum'), rebaseRegistryCapacity('prd'), rebaseRegistryCapacity(undefined)]).toEqual([52, 48, 48]);
         expect([REBASE_RELEASE_REGISTRY_CAPACITY, PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY]).toEqual([52, 48]);
         const production = (count: number) => (JSON.parse(fixtureLiveWidthRegistry(count).rendered
-            .replaceAll('ezil-mum-', 'ezil-prd-').replaceAll('"namespace":"mum"', '"namespace":"prd"')) as Record<string, any>)['ap-south-1'];
+            .replaceAll('ezil-mum-', 'ezil-prd-').replaceAll('"namespace":"mum"', '"namespace":"prd"')) as Record<string, ReturnType<typeof fixtureLiveWidthRegistry>['entry']>)['ap-south-1'];
         for (const [count, readable] of [[48, true], [49, false]] as const) {
             const entry = production(count);
             const lower = entry.releases[0].lowerImageDigest;
