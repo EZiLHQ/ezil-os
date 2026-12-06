@@ -465,21 +465,25 @@ test('the scratch root is this user\'s 0700 directory; only gone or replaced sid
             await mkdir(join(root, name, 'ezil-playwright-mcp-x'), { recursive: true });
             await writeFile(join(root, name, 'ezil-playwright-mcp-x', 'page.yml'), 'snapshot');
         };
-        // 11: gone. 12: its PID now runs another process. 13: can't be told. 14: still running. 15: a link.
-        for (const name of ['11-5', '12-5', '13-5', '14-7']) await residue(name);
-        await symlink(outside, join(root, '15-1'));
+        // Synthetic PIDs above Linux's PID_MAX_LIMIT (2^22), so none can be this test's own PID (a fresh container
+        // runs it as a low PID such as 12). Same digit count per round, so the sorted order matches small PIDs'.
+        const [gone, reused, unknown, running, link] = [5000011, 5000012, 5000013, 5000014, 5000015];
+        assert.ok(![gone, reused, unknown, running, link].includes(process.pid));
+        // gone: no process. reused: its PID now runs another process. unknown: can't be told. running: alive. link: a link.
+        for (const name of [`${gone}-5`, `${reused}-5`, `${unknown}-5`, `${running}-7`]) await residue(name);
+        await symlink(outside, join(root, `${link}-1`));
         await mkdir(join(root, 'notes'));
-        const known = new Map([[process.pid, `${process.pid}-100`], [11, null], [12, '12-999'], [13, undefined], [14, '14-7'], [15, null]]);
+        const known = new Map([[process.pid, `${process.pid}-100`], [gone, null], [reused, `${reused}-999`], [unknown, undefined], [running, `${running}-7`], [link, null]]);
         const identify = async pid => (known.has(pid) ? known.get(pid) : null);
         const prepared = await preparePlaywrightMcpScratch({ base, uid, identify });
-        assert.deepEqual(prepared.removed, ['11-5', '12-5']);
+        assert.deepEqual(prepared.removed, [`${gone}-5`, `${reused}-5`]);
         assert.equal(prepared.dir, join(root, `${process.pid}-100`));
-        assert.deepEqual((await readdir(root)).sort(), [`${process.pid}-100`, '13-5', '14-7', '15-1', 'notes'].sort());
+        assert.deepEqual((await readdir(root)).sort(), [`${process.pid}-100`, `${unknown}-5`, `${running}-7`, `${link}-1`, 'notes'].sort());
         assert.equal((await stat(root)).mode & 0o777, 0o700);
         assert.equal((await stat(prepared.dir)).mode & 0o777, 0o700);
         assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'x', 'a link is never followed');
-        // Bounded: one start removes at most `maxStale`.
-        for (let i = 100; i < 110; i++) await residue(`${i}-1`);
+        // Bounded: one start removes at most `maxStale`. These gone PIDs (also above 2^22) sort before the kept ones.
+        for (let i = 4300100; i < 4300110; i++) await residue(`${i}-1`);
         assert.equal((await preparePlaywrightMcpScratch({ base, uid, identify, maxStale: 4 })).removed.length, 4);
         // Fails closed on a root that is a link or another user's.
         const linked = await mkdtemp(join(tmpdir(), 'ezil-scratch-link-'));
