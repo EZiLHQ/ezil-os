@@ -1,0 +1,17 @@
+name: Approved AWS staging entry
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Reviewed exact candidate, previous app and retained Worker pins
+        type: string
+        required: true
+permissions: {}
+jobs:
+  staging-branch-required:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require dispatch from the staging release branch
+        run: |
+          echo "::error::Select release/os-staging to run the reviewed staging workflow."
+          exit 1
