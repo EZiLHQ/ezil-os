@@ -78,13 +78,13 @@ jobs:
           python3 -B deploy/aws/os-staging/release_admission.py "$RUNNER_TEMP/candidate.json"
       - uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::452630323510:role/ezil-os-staging-lease
+          role-to-assume: arn:aws:iam::452630323510:role/ezil-os-app-staging-lease
           aws-region: us-east-1
           unset-current-credentials: true
       - name: Acquire existing shared lease without waiting or displacing an owner
         id: acquire
         run: |
-          [[ $(aws sts get-caller-identity --query Arn --output text) == arn:aws:sts::452630323510:assumed-role/ezil-os-staging-lease/* ]]
+          [[ $(aws sts get-caller-identity --query Arn --output text) == arn:aws:sts::452630323510:assumed-role/ezil-os-app-staging-lease/* ]]
           python3 .github/scripts/staging-lock.py acquire --owner "$LEASE_OWNER" --ttl 2100 --wait 0
           python3 - <<'PY'
           import json, os, pathlib
@@ -122,13 +122,13 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@v4
         if: ${{ always() && steps.cleanup.outputs.release == 'true' }}
         with:
-          role-to-assume: arn:aws:iam::452630323510:role/ezil-os-staging-lease
+          role-to-assume: arn:aws:iam::452630323510:role/ezil-os-app-staging-lease
           aws-region: us-east-1
           unset-current-credentials: true
       - name: Release only this run's lease
         if: ${{ always() && steps.cleanup.outputs.release == 'true' }}
         run: |
-          [[ $(aws sts get-caller-identity --query Arn --output text) == arn:aws:sts::452630323510:assumed-role/ezil-os-staging-lease/* ]]
+          [[ $(aws sts get-caller-identity --query Arn --output text) == arn:aws:sts::452630323510:assumed-role/ezil-os-app-staging-lease/* ]]
           python3 .github/scripts/staging-lock.py release --owner "$LEASE_OWNER"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}

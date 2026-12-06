@@ -30,7 +30,7 @@ PINNED = {
     'instance_environment': 'billing-staging', 'vpc_id': 'vpc-0f6bc19fdfd4209aa',
     'artifact_bucket': 'ezil-main-preview-artifacts-452630323510-aps1',
     'artifact_prefix': 'os-staging/images/', 'worker_name': 'ezil-os-worker-staging',
-    'lease_role_arn': 'arn:aws:iam::452630323510:role/ezil-os-staging-lease',
+    'lease_role_arn': 'arn:aws:iam::452630323510:role/ezil-os-app-staging-lease',
 }
 
 
