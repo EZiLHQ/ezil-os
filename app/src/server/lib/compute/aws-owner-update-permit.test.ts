@@ -267,7 +267,8 @@ describe('staging owner update permit: Settings\' preflight never advises a Stop
     it('binds only the exact STOPPED placement: its allocation and recorded lower, live', () => {
         const s = permitSetup();
         const p = { computerId: s.source.computerId, ownerUserId: s.owner, state: 'STOPPED', generation: s.source.sourceGeneration,
-            leaseEpoch: s.source.sourceLeaseEpoch, fenceToken: s.source.sourceFenceToken as string | null };
+            leaseEpoch: s.source.sourceLeaseEpoch, fenceToken: s.source.sourceFenceToken as string | null,
+            region: s.source.deployment.region as string | null };
         const now = s.deps.now();
         expect(ownerUpdatePermitBindsPlacement(s.env, p, s.source.fromDigest, now)).toBe(true);
         for (const drift of [{ state: 'RUNNING' }, { ownerUserId: OTHER }, { computerId: OTHER }, { generation: p.generation + 1 },
@@ -276,8 +277,26 @@ describe('staging owner update permit: Settings\' preflight never advises a Stop
         expect(ownerUpdatePermitBindsPlacement(s.env, p, `sha256:${'e'.repeat(64)}`, now)).toBe(false);
         expect(ownerUpdatePermitBindsPlacement(s.env, p, null, now)).toBe(false);
         expect(ownerUpdatePermitBindsPlacement(s.env, p, s.source.fromDigest, new Date(now.getTime() + 3_600_000))).toBe(false);
+        expect(ownerUpdatePermitBindsPlacement(s.env, { ...p, region: null }, s.source.fromDigest, now)).toBe(false);
         s.env.EZIL_AWS_KILL_SWITCH = '0';
         expect(ownerUpdatePermitBindsPlacement(s.env, p, s.source.fromDigest, now)).toBe(false);
+    });
+
+    it('a wrong target manifest, or registry drift away from it, never binds (read-only status stays paused)', () => {
+        const s = permitSetup();
+        const p = { computerId: s.source.computerId, ownerUserId: s.owner, state: 'STOPPED', generation: s.source.sourceGeneration,
+            leaseEpoch: s.source.sourceLeaseEpoch, fenceToken: s.source.sourceFenceToken as string | null, region: s.source.deployment.region as string | null };
+        const now = s.deps.now();
+        s.permit.targetManifestSha256 = 'f'.repeat(64);
+        s.apply();
+        expect(ownerUpdatePermitBindsPlacement(s.env, p, s.source.fromDigest, now)).toBe(false);
+        // The permit is right but the live registry no longer resolves this lower to its target.
+        const good = permitSetup();
+        const map = JSON.parse(good.env.EZIL_AWS_LIFECYCLE_DEPLOYMENTS!) as Record<string, { releases: unknown[] }>;
+        map[good.source.deployment.region]!.releases = map[good.source.deployment.region]!.releases.slice(0, 1);
+        good.env.EZIL_AWS_LIFECYCLE_DEPLOYMENTS = JSON.stringify(map);
+        expect(ownerUpdatePermitBindsPlacement(good.env, { ...p, computerId: good.source.computerId, ownerUserId: good.owner },
+            good.source.fromDigest, good.deps.now())).toBe(false);
     });
 });
 
