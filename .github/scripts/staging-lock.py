@@ -207,25 +207,26 @@ def acquire_resources(owner, names, ttl, wait):
         if not ok:
             return 1
         holds, mode = state(found)
-        # Success is read back by token: a retried PutItem whose first attempt
-        # committed reports a conflict even though the hold is ours.
-        if all(holds.get(name, FREE)["generation"] == token for name in names):
-            print(f"Resource lease {', '.join(names)} held by {owner} until {holds[names[0]]['expires_at']}")
-            print(f"generation {token}")
-            return 0
+        # A retried PutItem whose first attempt committed reports a conflict;
+        # the fresh token in the row shows the hold is ours.
+        ours = conflicts and all(holds.get(name, FREE)["generation"] == token for name in names)
         # Any hold on these names blocks, as does any hold by the same owner label.
-        blocker = legacy_blocker(found, now) or (mode == "draining" and "a rollback drain") or next(
+        blocker = None if ours else legacy_blocker(found, now) or (mode == "draining" and "a rollback drain") or next(
             (f"{hold['owner']} on {name}" + ("" if hold["expires_at"] > now else " (expired: reconcile it first)")
              for name, hold in sorted(holds.items()) if hold["owner"] and (name in names or hold["owner"] == owner)),
             None)
         if blocker is None:
             taken = {name: {"owner": owner, "generation": token, "expires_at": now + ttl} for name in names}
-            result = write(found, {**holds, **taken}, mode)
-            if result == 1:
-                return 1
-            conflicts += result == CONFLICT
+            result = 0 if ours else write(found, {**holds, **taken}, mode)
+            if result == 0:
+                expires = holds[names[0]]["expires_at"] if ours else now + ttl
+                print(f"Resource lease {', '.join(names)} held by {owner} until {expires}")
+                print(f"generation {token}")
+            if result != CONFLICT:
+                return result
+            conflicts += 1
             if conflicts <= 10:
-                continue  # re-read: confirm the write, or retry a lost race at once
+                continue  # lost a race, or the write committed before a retry: re-read at once
             blocker = "concurrent writers"
         if time.monotonic() >= deadline:
             print(f"Resource is reserved by {blocker}; timed out waiting", file=sys.stderr)
@@ -234,20 +235,22 @@ def acquire_resources(owner, names, ttl, wait):
 
 
 def update_holds(check, after, problem):
-    """Set the named holds to after once check passes; done when the row shows after."""
-    for _ in range(10):
+    """Set the named holds to after once check passes, retrying lost races."""
+    for attempt in range(10):
         now = int(time.time())
         found, ok = read()
         if not ok:
             return 1
         holds, mode = state(found)
-        if all(holds.get(name) == hold for name, hold in after.items()):
+        # A retried PutItem whose first attempt committed reports a conflict.
+        if attempt and all(holds.get(name) == hold for name, hold in after.items()):
             return 0
         if not check(holds, now):
             print(problem, file=sys.stderr)
             return 2
-        if write(found, {**holds, **after}, mode) == 1:
-            return 1
+        result = write(found, {**holds, **after}, mode)
+        if result != CONFLICT:
+            return result
     print("Resource lease update kept losing races; retry", file=sys.stderr)
     return 1
 
@@ -334,26 +337,28 @@ def status():
 
 def set_mode(target):
     """cutover retires original leases; rollback drains resource holds; restore readmits original leases."""
-    for _ in range(10):
+    for attempt in range(10):
         now = int(time.time())
         found, ok = read()
         if not ok:
             return 1
         holds, mode = state(found)
         busy = sorted(name for name, hold in holds.items() if hold["owner"])
-        if is_umbrella(found) and mode == target:
-            print(f"Staging lease mode is {target}")
-            return 0
+        if attempt and is_umbrella(found) and mode == target:
+            return 0  # a retried PutItem whose first attempt committed reported a conflict
         if target == "retired" and legacy_blocker(found, now):
             problem = f"Cut over only from a free row, not an {legacy_blocker(found, now)}"
         elif target == "draining" and not is_umbrella(found):
             problem = "No resource leases to drain"
         elif target == "shared" and (mode != "draining" or busy):
             problem = f"Restore needs a rollback drain with no live or expired holds (mode {mode}, held {busy})"
-        elif write(found, holds, target) == 1:
-            return 1
         else:
-            continue  # re-read confirms the mode, or retries a lost race
+            result = write(found, holds, target)
+            if result == 0:
+                print(f"Staging lease mode {mode} -> {target}")
+            if result != CONFLICT:
+                return result
+            continue
         print(problem, file=sys.stderr)
         return 2
     return 1

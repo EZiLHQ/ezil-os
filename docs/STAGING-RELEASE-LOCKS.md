@@ -47,9 +47,10 @@ older OS, Works and Gateway copies (they all refuse owners over 200 characters).
 ```
 
 - Every resource write is a conditional PutItem on the exact `rev` it read, or on
-  `attribute_not_exists(scope)` for an absent row. The writer confirms success
-  by reading the row back, so an AWS CLI retry of a write that had already
-  committed is still recognised as a success. A lost race re-reads.
+  `attribute_not_exists(scope)` for an absent row. A lost race re-reads and
+  retries. After a conflict, if the row already shows the writer's own change
+  (its fresh token or target state), that counts as success: an AWS CLI retry
+  of a PutItem that had already committed reports a conflict.
 - `expires_at` is `4102444800` (2100-01-01) while any hold is live or
   expired-unreleased, and in the `retired` and `draining` modes. The original CLI's
   condition `attribute_not_exists OR expires_at < now OR owner = :owner` therefore
@@ -64,12 +65,12 @@ older OS, Works and Gateway copies (they all refuse owners over 200 characters).
 | --- | --- | --- |
 | `acquire --resource N… --owner O [--ttl S≤3600] [--wait S≤3600]` | all N were free, no original lease row exists, not draining, O holds nothing | prints `generation <token>`; one TTL, **no renewal** |
 | `assert --resource N… --owner O --generation T [--min-remaining S]` | O and T hold every N live for more than S seconds (default 120) | run before every provider operation, with S ≥ that operation's timeout |
-| `release --resource N… --owner O --generation T` | O and T hold every N **live**, or T already released them | frees N at once; keeps T for `fence`; repeating it is a no-op |
+| `release --resource N… --owner O --generation T` | O and T hold every N **live** | frees N at once; keeps T for `fence`; a repeat exits 2 without writing |
 | `fence --resource N --generation T` | N was released cleanly by T and nobody acquired or reconciled it since | for read-only acceptance after release |
 | `reconcile --resource N… --generation T` | every N is an unreleased hold of T that expired at least 300 s ago | operator only, after provider-terminal proof; assigns a new generation |
 | `reconcile-legacy --owner O --expires-at E` | the row is exactly an original lease of O that expired at E, at least 300 s ago | operator only, after provider-terminal proof; deletes that row |
 | `status` | read succeeded | JSON: `owner`, `expires_at`, `mode`, `holds` |
-| `cutover` / `rollback` / `restore` | see Modes | global; reject `--resource`; repeating one is a no-op |
+| `cutover` / `rollback` / `restore` | see Modes | global; reject `--resource` |
 
 Exit codes: `2` means the lock state refused the request. `1` means AWS or a read
 failed. Argument errors exit `2` before any write. Any flag that a command would
@@ -201,16 +202,23 @@ for each hold (tokens are in `status`), then step 9.
 
 ## Evidence
 
-- **Offline:** `python3 -B .github/scripts/staging-lock.test.py` passes 30 tests,
+- **Offline:** `python3 -B .github/scripts/staging-lock.test.py` passes 31 tests,
   stdlib only. The fake AWS CLI evaluates the condition expressions, rejects
   unused expression names and can simulate a lost write response.
   - The suite covers original and resource contention, independent and
     all-or-nothing scopes, wrong and stale owner and generation, no renewal,
-    fail-closed expiry with the reconcile grace, `reconcile-legacy`, fence,
-    cutover, drain rollback and restore, compare-and-set races and lost
-    responses.
-  - An independent review mutated each guard. Its four surviving mutants now have
-    tests.
+    fail-closed expiry with the reconcile grace and its boundary,
+    `reconcile-legacy`, fence, cutover, drain rollback and restore,
+    compare-and-set races, lost responses, and an old-CLI waiter right after a
+    committed release.
+  - An independent review mutated each guard in two rounds. The first round
+    found three defects. These are fixed and tested here: an old copy could claim
+    the umbrella label, a retried write could strand its hold, and clock skew
+    could shorten reconcile. The second round killed 51 of 54 mutants. Of the
+    three survivors, one is equivalent and one is now pinned by the boundary
+    test.
+  - Compared with the base across 154 old-style commands, the only behaviour
+    change is that `assert --min-remaining` is now accepted.
 - **Emulator:** the real AWS CLI 2.37.5 ran against a local moto 5.2.6 DynamoDB,
   with no route to AWS, using helper `74bbf59d` and the original 98f5b90d CLI.
   - 34 scenario steps matched: parallel holds, old-CLI exclusion and reacquire,
@@ -229,9 +237,8 @@ for each hold (tokens are in `status`), then step 9.
   - **Left behind:** no test hold. No provider operation ran and no cutover
     happened.
   - **Not covered:** the later review fixes. These are the longer umbrella label,
-    write confirmation by read-back, the reconcile grace, the idempotent repeat
-    of release and modes, and the extra resources. A re-run of the canary above
-    covers them.
+    read-back after a conflict, the reconcile grace, and the extra resources. A
+    re-run of the canary above covers them.
 
 ## Cutover prerequisites
 

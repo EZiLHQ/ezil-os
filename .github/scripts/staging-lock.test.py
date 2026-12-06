@@ -33,7 +33,7 @@ def matches(item, condition, names, values):
 
 class LeaseTests(unittest.TestCase):
     def setUp(self):
-        self.items, self.now, self.before_write, self.lose_response = {}, 1000, None, False
+        self.items, self.now, self.before_write, self.after_write, self.lose_response = {}, 1000, None, None, False
         def aws(*args):
             def flag(name): return json.loads(args[args.index(name) + 1]) if name in args else {}
             op = args[0]
@@ -56,6 +56,9 @@ class LeaseTests(unittest.TestCase):
             if self.lose_response:  # committed, but the CLI's retry then fails its condition
                 self.lose_response = False
                 return SimpleNamespace(returncode=254, stdout='', stderr='An error occurred (ConditionalCheckFailedException)')
+            if self.after_write:
+                hook, self.after_write = self.after_write, None
+                hook()
             return SimpleNamespace(returncode=0, stdout='', stderr='')
         self.addCleanup(patch.stopall)
         patch.object(lease, 'aws', aws).start()
@@ -168,6 +171,8 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(self.take('os-1', ['os-worker'])[0], 2, 'expiry alone frees nothing')
         self.assertEqual(lease.set_mode('retired'), 2)
         self.assertEqual(lease.reconcile_legacy('cb1-chat', 1060), 2, 'within the clock-skew grace')
+        self.now = 1360
+        self.assertEqual(lease.reconcile_legacy('cb1-chat', 1060), 2, 'grace boundary')
         self.now = 1361
         self.assertEqual(lease.reconcile_legacy('cb1-chat', 1059), 2, 'exact expiry required')
         self.assertEqual(lease.reconcile_legacy('cb1-other', 1060), 2, 'exact owner required')
@@ -196,7 +201,7 @@ class LeaseTests(unittest.TestCase):
         self.assertEqual(self.hold('os-worker')['generation'], second)
         self.assertEqual(lease.release_resources('os-1', ['os-worker'], second), 0)
         rev = self.items['shared-staging']['rev']
-        self.assertEqual(lease.release_resources('os-1', ['os-worker'], second), 0, 'idempotent')
+        self.assertEqual(lease.release_resources('os-1', ['os-worker'], second), 2, 'already released')
         self.assertEqual(self.items['shared-staging']['rev'], rev, 'a repeated release writes nothing')
 
     def test_no_renewal_and_one_hold_per_owner_label(self):
@@ -310,6 +315,16 @@ class LeaseTests(unittest.TestCase):
         self.lose_response = True
         self.assertEqual(lease.set_mode('shared'), 0)
         self.assertEqual(self.umbrella_expiry(), 0)
+
+    def test_committed_writes_report_success_even_if_an_original_waiter_follows(self):
+        _, token = self.take('os-1', ['os-worker'])
+        self.after_write = lambda: lease.acquire('works-1', 600, 0)
+        self.assertEqual(lease.release_resources('os-1', ['os-worker'], token), 0)
+        self.assertEqual(lease.assert_owner('works-1'), 0)
+        lease.release('works-1')
+        self.take('os-2', ['os-worker'])
+        lease.set_mode('draining')
+        self.assertEqual(lease.set_mode('shared'), 2, 'restore needs released holds')
 
     def test_lost_race_on_the_same_resource_leaves_one_holder(self):
         self.before_write = lambda: self.take('chat-2', ['chat-app-host'])
