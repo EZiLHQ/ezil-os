@@ -68,6 +68,8 @@ const lane = (capabilities: string[] = []) => Response.json({ ok: true, enabled:
 const reply = (body: Record<string, unknown>, result: object) => Response.json({ ok: true, runId: body.requestId, result });
 const textResult = (text: string) => ({ content: [{ type: 'text', text }] });
 const unavailableText = { content: [{ type: 'text', text: '### Error\nEZiL Browser is unavailable.' }], isError: true };
+/** What a call still queued when browser_close arrives is answered with: it is never sent. */
+const closedFirst = { content: [{ type: 'text', text: '### Error\nbrowser_close ended this EZiL Browser session before the call ran.' }], isError: true };
 /** The Playwright lane is on, and every call is answered with its own name as text. */
 const echo: Answer = (route, body) => route === 'mcp/status' ? lane() : reply(body, textResult(String(body.name)));
 
@@ -453,6 +455,8 @@ describe('Code Browser MCP, Playwright MCP catalog', () => {
             mcp.call(4, 'browser_snapshot');
             await until(() => stub.held.length === 1, 'the running call');
             mcp.call(10, 'browser_close');
+            // The call queued behind the running one is answered by the close, never sent (see the barrier test below).
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 4, result: closedFirst });
             mcp.call(11, 'browser_close', {});
             await until(() => stub.held.length === 2, 'the close');
             await Bun.sleep(30);
@@ -463,12 +467,81 @@ describe('Code Browser MCP, Playwright MCP catalog', () => {
             const answered = [await mcp.receive(), await mcp.receive()];
             expect(answered.map(message => message.id).sort()).toEqual([10, 11]);
             for (const message of answered) expect(message.result).toEqual(textResult('### Result\nNo open tabs.'));
-            // The running call and the queued one are untouched: the queued one goes once the running one ends.
+            // The running call is untouched: the sidecar ends it with its session.
             expect(stub.held.map(entry => entry.body.name)).toEqual(['browser_navigate', 'browser_close']);
             stub.held[0]!.answer(reply(stub.held[0]!.body, textResult('navigated')));
             expect((await mcp.receive())).toMatchObject({ id: 3, result: textResult('navigated') });
-            await until(() => stub.held.length === 3, 'the queued call');
-            expect(stub.held[2]!.body.name).toBe('browser_snapshot');
+            await Bun.sleep(30);
+            expect(stub.held).toHaveLength(2);
+            await nothingPending(mcp, 12);
+        } finally { mcp.close(); }
+    });
+
+    test('browser_close is a queue barrier: held call + queued navigate + close never reopens the browser', async () => {
+        const stub = holding();
+        const mcp = session(stub.request);
+        try {
+            await initialize(mcp);
+            mcp.call(3, 'browser_wait_for', { time: 10 }); // held in flight
+            mcp.call(4, 'browser_navigate', { url: 'http://127.0.0.1:3032/reopen' }); // queued behind it
+            mcp.call(5, 'browser_snapshot'); // queued behind it
+            await until(() => stub.held.length === 1, 'the held call');
+            mcp.call(10, 'browser_close');
+            // Both queued calls are answered at once, in order, and leave their places.
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 4, result: closedFirst });
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 5, result: closedFirst });
+            await until(() => stub.held.length === 2, 'the close');
+            // A call made after the close waits for it, rather than racing it to the sidecar.
+            mcp.call(11, 'browser_navigate', { url: 'http://127.0.0.1:3032/after' });
+            const held = stub.held[0]!;
+            held.answer(Response.json({ ok: false, runId: held.body.requestId, error: 'target_closed', stage: 'runtime', retryable: false }));
+            expect((await mcp.receive()).id).toBe(3);
+            await Bun.sleep(40);
+            expect(stub.held.map(entry => entry.body.name)).toEqual(['browser_wait_for', 'browser_close']);
+            const close = stub.held[1]!;
+            close.answer(reply(close.body, textResult('### Result\nNo open tabs.')));
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 10, result: textResult('### Result\nNo open tabs.') });
+            // Only the call made after the close goes to the sidecar; the queued navigate never does.
+            await until(() => stub.held.length === 3, 'the call after the close');
+            await Bun.sleep(40);
+            expect(stub.held.map(entry => [entry.body.name, (entry.body.arguments as Record<string, unknown>).url])).toEqual([
+                ['browser_wait_for', undefined], ['browser_close', undefined], ['browser_navigate', 'http://127.0.0.1:3032/after'],
+            ]);
+            stub.held[2]!.answer(reply(stub.held[2]!.body, textResult('navigated')));
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 11, result: textResult('navigated') });
+            // The answered calls' ids and places are free again.
+            mcp.call(4, 'browser_snapshot');
+            await until(() => stub.held.length === 4, 'the reused id');
+            stub.held[3]!.answer(reply(stub.held[3]!.body, textResult('snapshot')));
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 4, result: textResult('snapshot') });
+            await nothingPending(mcp, 12);
+        } finally { mcp.close(); }
+    });
+
+    test('a tool name that is not a string is refused with fixed text, no sidecar call, and the server keeps serving', async () => {
+        const stub = sidecar(echo);
+        const mcp = session(stub.request);
+        const refused = { content: [{ type: 'text', text: '### Error\nTool name must be a string.' }], isError: true };
+        try {
+            await initialize(mcp);
+            // The first one arrives before the lane is known, the others after.
+            const names: unknown[] = [{ toString: 1 }, { toString: 1, valueOf: 1 }, ['browser_evaluate'], ['browser_snapshot'], 1, null, true, {}];
+            let id = 2;
+            for (const name of names) {
+                mcp.send({ id: ++id, method: 'tools/call', params: { name, arguments: {} } });
+                expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id, result: refused });
+            }
+            mcp.send({ id: ++id, method: 'tools/call', params: { arguments: {} } });
+            expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id, result: refused });
+            // Inherited property names are no tool either.
+            for (const name of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
+                mcp.call(++id, name, {});
+                expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `### Error\nTool "${name}" not found.` }], isError: true } });
+            }
+            expect(stub.calls()).toHaveLength(0);
+            await nothingPending(mcp, ++id);
+            mcp.call(++id, 'browser_snapshot', {});
+            expect((await mcp.receive()).result).toEqual(textResult('browser_snapshot'));
         } finally { mcp.close(); }
     });
 
@@ -482,6 +555,8 @@ describe('Code Browser MCP, Playwright MCP catalog', () => {
             mcp.call(26, 'browser_snapshot');
             expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id: 26, error: { code: -32600, message: 'Request unavailable' } });
             mcp.call(27, 'browser_close');
+            // The 15 queued calls are answered by the close, in order, and never sent.
+            for (let id = 11; id < 26; id++) expect(await mcp.receive()).toEqual({ jsonrpc: '2.0', id, result: closedFirst });
             await until(() => stub.held.length === 2, 'the close');
             expect(stub.held.map(entry => entry.body.name)).toEqual(['browser_snapshot', 'browser_close']);
             const close = stub.held[1]!;

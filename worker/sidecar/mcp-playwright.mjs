@@ -120,7 +120,9 @@ export function playwrightMcpServed (capabilities = []) {
 
 /** The refusal check the app's `playwrightMcpCall` makes, with the same fixed texts: `{ name, arguments }` or `{ error }`. */
 export function playwrightMcpCall (name, value, capabilities = []) {
-    if (typeof name !== 'string' || !playwrightMcpServed(capabilities).has(name)) {
+    // Never converted: an object without a callable `toString` would throw, and an array would stand in for its tool.
+    if (typeof name !== 'string') return { error: 'Tool name must be a string.' };
+    if (!playwrightMcpServed(capabilities).has(name)) {
         return { error: Object.hasOwn(PLAYWRIGHT_MCP_OMITTED, name) ? `Tool "${name}" is not available in EZiL Browser.` : `Tool "${name}" not found.` };
     }
     const args = value === undefined ? {} : value;

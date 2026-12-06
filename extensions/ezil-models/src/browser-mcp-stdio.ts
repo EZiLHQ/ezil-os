@@ -114,6 +114,7 @@ function toolError(message: string): PlaywrightToolResult {
     return { content: [{ type: 'text', text: '### Error\n' + message }], isError: true };
 }
 const unavailable = () => toolError('EZiL Browser is unavailable.');
+const closedFirst = () => toolError('browser_close ended this EZiL Browser session before the call ran.');
 
 function post(request: BrowserRequest, url: string, token: string, body: object, signal: AbortSignal): Promise<Response> {
     return request(url, {
@@ -320,9 +321,9 @@ export function serveBrowserMcp(
             return playwrightReceipt(await boundedJson(response, replyBytes), requestId) ?? unavailable();
         } catch { return unavailable(); }
     }
-    /** Send the queued Playwright calls one at a time, in arrival order. */
+    /** Send the queued Playwright calls one at a time, in arrival order; none while a close is in flight. */
     function drain(): void {
-        const next = running ? undefined : queue.shift();
+        const next = running || closingBrowser ? undefined : queue.shift();
         if (!next) return;
         running = true;
         void relayCall(next.name, next.args, next.controller.signal).then(value => {
@@ -343,8 +344,15 @@ export function serveBrowserMcp(
             // Sent at once, past the queue: the sidecar closes the browser without waiting for a running call, so an
             // owner can end a stuck session. One close at a time, shared by its callers and tied to none of them.
             if (closeCallers.size >= closeWaiters) return error(id, -32600, 'Request unavailable');
+            // A barrier: the calls still queued were made before this close, so none of them may run after it (a queued
+            // navigate would open a new session). Each is answered now and never sent. Calls made after this close wait
+            // in the queue until it settles.
+            for (const dropped of queue.splice(0)) {
+                pending.delete(dropped.id);
+                result(dropped.id, closedFirst());
+            }
             const shared = closingBrowser ??= relayCall(checked.name, checked.arguments, closed.signal)
-                .finally(() => { closingBrowser = undefined; });
+                .finally(() => { closingBrowser = undefined; drain(); });
             const caller = new AbortController();
             closeCallers.set(id, caller);
             void shared.then(value => { if (!caller.signal.aborted) result(id, value); }).finally(() => closeCallers.delete(id));

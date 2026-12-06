@@ -92,6 +92,16 @@ test('the sidecar\'s Playwright MCP classes, pin and refusal check are the app\'
     const base = [...PLAYWRIGHT_MCP_MATCHED, ...PLAYWRIGHT_MCP_SCOPED].sort();
     assert.deepEqual([...playwrightMcpServed(['constructor', 'toString', '__proto__', 'hasOwnProperty'])].sort(), base);
     assert.equal(playwrightMcpCall('browser_mouse_click_xy', { x: 1, y: 1 }, ['constructor']).error, 'Tool "browser_mouse_click_xy" not found.');
+    // A name that is not a string is refused with fixed text: never converted, so an object without a callable
+    // `toString` can't throw and an array can't stand in for the tool it holds.
+    for (const name of [{ toString: 1 }, { toString: 1, valueOf: 1 }, ['browser_evaluate'], ['browser_snapshot'], 1, null, undefined, true, {}]) {
+        assert.deepEqual(playwrightMcpCall(name, {}), { error: 'Tool name must be a string.' }, JSON.stringify(name));
+        assert.deepEqual(app.playwrightMcpCall(name, {}), { error: 'Tool name must be a string.' }, JSON.stringify(name));
+    }
+    for (const name of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
+        assert.deepEqual(playwrightMcpCall(name, {}), { error: `Tool "${name}" not found.` }, name);
+        assert.deepEqual(app.playwrightMcpCall(name, {}), { error: `Tool "${name}" not found.` }, name);
+    }
 });
 
 test('every call is answered inside Code\'s 25 s request timeout, and the longest wait EZiL serves fits inside that bound', () => {

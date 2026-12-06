@@ -114,7 +114,9 @@ export function playwrightMcpTools(capabilities = []) {
  * `{ error }` with fixed text.
  */
 export function playwrightMcpCall(name, value, capabilities = []) {
-    if (typeof name !== 'string' || !playwrightMcpToolNames(capabilities).includes(name)) {
+    // Never converted: an object without a callable `toString` would throw, and an array would stand in for its tool.
+    if (typeof name !== 'string') return { error: 'Tool name must be a string.' };
+    if (!playwrightMcpToolNames(capabilities).includes(name)) {
         return { error: Object.hasOwn(PLAYWRIGHT_MCP_OMITTED, name) ? `Tool "${name}" is not available in EZiL Browser.` : `Tool "${name}" not found.` };
     }
     const args = value === undefined ? {} : value;

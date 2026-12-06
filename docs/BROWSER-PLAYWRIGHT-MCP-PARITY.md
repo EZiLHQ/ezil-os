@@ -112,7 +112,9 @@ omitted.
 - **Results** larger than 4 MiB are refused with a fixed error result.
 - **Lifecycle.** A session ends after 5 min idle, after 15 min in total, when its context closes or when Chrome goes
   away. Code's two session slots are shared with the v1 session tools, and a full lane answers `browser_busy`. Each
-  connection runs one call at a time.
+  connection runs one call at a time. `browser_close` is a barrier: it goes past the queue, the calls still queued
+  behind a running one are answered with an error and never sent (so a queued `browser_navigate` cannot reopen the
+  browser), and calls made after it wait until it settles.
 - **Refs after `browser_close`.** EZiL's next session starts at `e1`; upstream keeps its context and prefixes later
   pages' refs with their frame (`f1e2`). Both are accepted by the tools that take refs.
 - **Stray rejections.** Upstream adds a process-wide `unhandledRejection` listener per backend and appends whatever it
