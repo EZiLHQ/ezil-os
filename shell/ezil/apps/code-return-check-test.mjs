@@ -18,7 +18,8 @@ const watcherSource = slice('    const stop_runtime_recheck = heartbeat_timer ==
 const bootPreflight = slice('    async function start_boot () {', '        if ( desktop_state.configured !== true ) {') + '\n}';
 const flush = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
 
-function fixture(answers = []) {
+/** `gate`: an assignment gate as `openWithAssignmentConsent` returns it; omitted, the ordinary Code window (none). */
+function fixture(answers = [], { gate } = {}) {
     const dom = new JSDOM('<main><iframe src="https://synthetic.invalid/old-runtime"></iframe></main>');
     const { document } = dom.window;
     let visible = 'visible', connected = true, clock = 1000, seq = 0;
@@ -39,8 +40,11 @@ function fixture(answers = []) {
             now: () => clock, online: () => connected,
             schedule: (fn, delay) => { const id = ++seq; timers.set(id, { fn, delay }); return id; },
             cancel: id => timers.delete(id) }),
+        fixtureGate: gate,
     });
-    vm.runInContext('let disposed=false, attempt=1, last_failure, last_progress, generic_timeout, running_signal;', context);
+    // The window's own bindings the sliced blocks read and write, declared outside them in `openCodeWindow` as there.
+    vm.runInContext('let disposed=false, attempt=1, last_failure, last_progress, generic_timeout, running_signal;'
+        + ' let assignmentGate=fixtureGate, gate_reveal=null, repository_folder=null, assignment_open, updating=false, updateMilestone=null;', context);
     vm.runInContext(stateSource + bootPreflight + watcherSource
         + '\nglobalThis.api={state:el_state, button:el_state_start, frame:el_iframe, boot:start_boot, bootAttempts:()=>attempt-1, reconnecting:()=>show_state(\'reconnecting\'), stop:stop_runtime_recheck, close:()=>{disposed=true;stop_runtime_recheck();}};', context);
     const api = context.api;
@@ -169,6 +173,23 @@ for (const answer of [true, undefined]) {
         } finally { h.done(); }
     });
 }
+
+test('an assignment gate that still locks the editor keeps the frame inert after a true return, and blocks a boot it refuses', async () => {
+    let locked = true, access = null;
+    const h = fixture([true], { gate: { locked: () => locked, access: () => access } });
+    try {
+        await h.away();
+        assert.equal(h.state.hidden, true, 'the running answer retires Checking');
+        assert.equal(h.frame.inert, true, 'the gate, not the return check, still parks the editor');
+        await h.boot();
+        assert.equal(h.bootAttempts(), 0, 'a gate refusing access starts no boot');
+        locked = false; access = { granted: true };
+        await h.boot();
+        assert.equal(h.bootAttempts(), 1, 'the released gate lets the ordinary boot run');
+        assert.equal(h.frame.inert, false);
+        assert.equal(h.frame.hasAttribute('aria-hidden'), false);
+    } finally { h.done(); }
+});
 
 test('a transition arriving during a pending true check keeps its cover', async () => {
     let resolve; const h = fixture([new Promise(r => { resolve = r; })]);
