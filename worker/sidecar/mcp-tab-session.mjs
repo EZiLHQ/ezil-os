@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { desktopPages } from './desktop-pages.mjs';
 import { applyPublicAction, browserTabPolicy, discardRefs, neutralTab, pageVisibility, readPublicTab, validUiInput } from './mcp-tab-actions.mjs';
 
 const MAX_TABS = 12;
@@ -93,7 +94,8 @@ export function createBrowserTabSession (surface, sessions, revision, readLegacy
             return { id, current };
         }
         const browser = await surface.connect();
-        const pages = browser.contexts().flatMap(context => context.pages()).filter(page => !page.isClosed());
+        // Never the lane's adopted pages (Code's official Playwright MCP sessions, desktop-pages.mjs): only the desktop's own.
+        const pages = await desktopPages(browser);
         if (pages.length > MAX_TABS) return null;
         // Observe only the single eligible visible tab; a hidden or foreign tab cannot be selected by the caller.
         const candidates = await Promise.all(pages.map(async page => {

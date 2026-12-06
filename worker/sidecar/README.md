@@ -118,6 +118,99 @@ PNGs are **byte identical** — a masked box is the same box, unmasked dots are
 not. Remove `mask` from the screenshot options in `verbs.mjs` and that test goes
 red.
 
+## Code's official Playwright MCP lane (`mcp-playwright.mjs`)
+
+`POST /internal/code/browser/mcp/{status,call,release}` hosts the pinned
+official Playwright MCP server (`@playwright/mcp` 0.0.86, on the playwright-core
+1.66.0-alpha-2026-11-18 it pins exactly) inside this process. Code's
+`ezil-browser` stdio built-in lists the tools from
+`app/src/server/browser-tools/playwright-mcp.js` and relays each `tools/call`
+here; every tool runs upstream's own code (`createConnection` with a context
+getter) and the reply carries upstream's CallToolResult unchanged. The routes
+are not verbs: they stay outside `VERBS` (still 10) and have no CDP
+passthrough. The lane opens its own `connectOverCDP` to the same endpoint as
+the verbs — this desktop's Chrome; it never launches a browser, and it drops
+that connection when its last session ends.
+
+**Gate** — exactly that of Code's session tools: served only where
+`EZIL_CODE_BROWSER_SESSIONS=on` (and `createSidecarServer`'s
+`codePlaywrightMcp` is not `false`, which answers 404 so Code falls back to
+the session tools); a loopback peer; no `Origin`; `Authorization: Bearer` with
+this boot's `EZIL_CODE_BROWSER_MCP_TOKEN`. The binding is derived here from
+that capability and a body naming `binding` is refused (400). Bodies are at
+most 16 KiB.
+
+| Operation | Body | Reply |
+|---|---|---|
+| `status` | `{}` | `{ok:true, enabled:true, contract:'playwright-mcp/0.0.86+ezil.1', capabilities}` — `['vision']` when `EZIL_CODE_BROWSER_MCP_CAPS=vision`, else `[]` |
+| `call` | `{requestId, connectionId, name, arguments?}` | `{ok:true, runId, result}` (upstream's `{content, isError?}`), or `{ok:false, runId, error, stage, retryable}` |
+| `release` | `{requestId, connectionId}` | `{ok:true, runId, released:true}` |
+
+`requestId` is a UUID used once (a repeat is `request_pending` while it runs,
+`request_conflict` after; no result is kept to replay). `connectionId`
+(`^[A-Za-z0-9_-]{22}$`) names Code's stdio connection; Code calls `release`
+when it ends.
+
+**Sessions** are keyed by (binding, lane `code`, connectionId); under any other
+key a session does not exist. The first `browser_navigate` (or `browser_tabs`
+`new` with a `url`) to an approved origin launches one: a fresh context on this
+Chrome with the context-local proxy that serves only that origin, a context
+route that aborts every other request, no downloads, no service workers and at
+most 4 tabs. Tabs and popups upstream opens are in that context and inherit it
+all; a redirect hop elsewhere is refused by the proxy. Without a session,
+`browser_close` answers upstream's own close text, `browser_tabs` `list` its
+empty list, and every other tool upstream's "No open tabs" error.
+`browser_close` runs upstream's close and then ends the session (at once, if a
+call is still running); the same connection's next navigate launches afresh.
+Sessions end on close, release, idle (5 min), lifetime (15 min), a closed
+context and a Chrome disconnect, and share the Code lane's two-session cap with
+the session tools (`shared` in both registries).
+
+**Bounds** — every call, a launch included, is answered within 22 s (under
+Code's 25 s request timeout): upstream's action timeout is 5 s and its
+navigation timeout 12 s. A call that outlives the bound ends its session and
+answers `navigation_timeout` (navigations) or `connection_lost`. Results over
+4 MiB are refused with fixed text.
+
+**Refused before upstream**, as an upstream-style error result
+(`### Error\n…`, `isError: true`) with fixed text: tools not served (omitted,
+an opt-in that is off, unknown — so no WebMCP page tool), `filename` and
+`isolatedContext`, `arguments._meta` (upstream reads it before its schema drops
+unknown keys), `browser_wait_for` `time` above 15 s (upstream allows 30), and a
+navigation URL that is not an approved http(s) origin without credentials, or,
+once launched, not the session's own origin. URLs are normalised first exactly
+as upstream does (`example.com` → `https://example.com`).
+
+**Files** — upstream's automatic output (post-action snapshots, console logs,
+screenshots) goes only to a per-session 0700 directory under the system temp
+directory, removed on release; nothing is written to this process's working
+directory, and there is no workspace-roots request.
+
+**Unhandled rejections** — upstream's backend adds a process-wide
+`unhandledRejection` listener that would append any unhandled rejection in this
+process (a verb, the app lane, another session), with its stack, to its next
+result and keep the process from exiting on it. The lane removes that listener,
+by identity, as soon as the backend exists, so this process behaves exactly as
+without the lane (Node's default: it exits) and no result carries one.
+Upstream reads what that listener collects only there and in the omitted
+`browser_run_code_unsafe`.
+
+**The lane's pages and the legacy surfaces** — connectOverCDP adopts into the
+verbs' default context the pages of browser contexts another client created,
+so the lane's tabs appear there beside the user's. The lane names each browser
+context it creates, by its CDP id read through the context's first tab (a
+context it can't name is not used: the launch fails), and `desktop-pages.mjs`
+leaves exactly those pages out of the verbs' active tab, the observation and
+tab-session reads and the profile-builder tab cap; with no lane context open
+nothing is looked up. Playwright also dismisses every dialog nothing claims, so
+`browser.mjs` claims its default context's dialogs: a dialog of the lane's
+pages is left for `browser_handle_dialog`, and every other is settled exactly
+as before (dismissed; a `beforeunload` accepted).
+
+Tests: `mcp-playwright.test.mjs` — unit and HTTP tests under bun and node;
+the real-Chrome tests under node only, with `EZIL_TEST_CHROMIUM=<chrome>` or
+`node worker/sidecar/mcp-playwright.test.mjs <chrome>`.
+
 ## Running it by hand
 
 ```bash

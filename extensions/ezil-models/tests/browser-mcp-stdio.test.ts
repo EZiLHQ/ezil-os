@@ -6,6 +6,16 @@ import { browserDefinitionVersion, hasBrowserCapability, serveBrowserMcp, status
 const cap = 'a'.repeat(43);
 const allSix = ['browser_open_url', 'browser_launch', 'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_close'];
 
+/**
+ * An older desktop image: its sidecar has no Playwright lane, so the Playwright status route answers 404 and the
+ * `ezil-browser-tools/1` tools follow. That request is answered here, before the stub sees it, so it is neither counted
+ * nor recorded; browser-mcp-playwright.test.ts covers the Playwright lane.
+ */
+function olderSidecar(stub: BrowserRequest): BrowserRequest {
+    return async (url, init) => String(url) === 'http://127.0.0.1:9223/internal/code/browser/mcp/status'
+        ? new Response(null, { status: 404 }) : stub(url, init);
+}
+
 function session(request: BrowserRequest, timing?: StatusTiming) {
     const input = new PassThrough();
     const output = new PassThrough();
@@ -45,12 +55,12 @@ async function nothingPending(mcp: ReturnType<typeof session>, id: number) {
 /** A sidecar that refuses connections until `upAt`, then answers `status` with `answer`. */
 function lateSidecar(upAt: number, answer: () => Response) {
     const seen = { asked: 0 };
-    const request: BrowserRequest = async url => {
+    const request: BrowserRequest = olderSidecar(async url => {
         expect(String(url)).toBe('http://127.0.0.1:9223/internal/code/browser/session/status');
         seen.asked++;
         if (Date.now() < upAt) throw new TypeError('connection refused');
         return answer();
-    };
+    });
     return { seen, request };
 }
 
@@ -70,7 +80,7 @@ describe('Code Browser MCP', () => {
 
     test('lists a URL-only tool and calls the fixed localhost operation with the boot token', async () => {
         let requestId: string | undefined;
-        const mcp = session((async (url, init) => {
+        const mcp = session(olderSidecar(async (url, init) => {
             // The session tools are off on this desktop: the sidecar has no status route for them.
             if (String(url).endsWith('/session/status')) return new Response(null, { status: 404 });
             expect(url).toBe('http://127.0.0.1:9223/internal/code/browser/open-url');
@@ -192,7 +202,7 @@ describe('Code Browser MCP', () => {
 
     test('lists the session tools only when the sidecar says they are on, with the boot capability', async () => {
         const seen: { auth?: string | null } = {};
-        const mcp = session((async (url, init) => {
+        const mcp = session(olderSidecar(async (url, init) => {
             expect(String(url)).toBe('http://127.0.0.1:9223/internal/code/browser/session/status');
             seen.auth = new Headers(init?.headers).get('authorization');
             return Response.json({ ok: true, enabled: true });
@@ -323,7 +333,7 @@ describe('Code Browser MCP', () => {
         const sessionId = 'S'.repeat(22);
         const ref = 'R'.repeat(22);
         const seen: { path: string; body: Record<string, unknown> }[] = [];
-        const mcp = session((async (url, init) => {
+        const mcp = session(olderSidecar(async (url, init) => {
             expect(init?.redirect).toBe('error');
             expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + cap);
             expect(new Headers(init?.headers).has('origin')).toBe(false);
@@ -373,7 +383,7 @@ describe('Code Browser MCP', () => {
 
     test('refuses malformed session arguments before dispatch and withholds a receipt for another session', async () => {
         let calls = 0;
-        const mcp = session((async (_url, init) => {
+        const mcp = session(olderSidecar(async (_url, init) => {
             calls++;
             const runId = JSON.parse(String(init?.body)).requestId;
             return Response.json({ ok: true, runId, sessionId: 'O'.repeat(22), closed: true });
@@ -403,7 +413,7 @@ describe('Code Browser MCP', () => {
 
     test('a stalled sidecar: ordinary calls cap at 16, Close keeps bounded reserved capacity and coalesces per session', async () => {
         const stalled: { path: string; body: Record<string, unknown>; answer: (r: Response) => void }[] = [];
-        const mcp = session((async (url, init) => new Promise<Response>(answer => {
+        const mcp = session(olderSidecar(async (url, init) => new Promise<Response>(answer => {
             stalled.push({ path: String(url).split('/').pop()!, body: JSON.parse(String(init?.body)), answer });
         })));
         const call = (id: number, name: string, args: object) => mcp.send({ id, method: 'tools/call', params: { name, arguments: args } });

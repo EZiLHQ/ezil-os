@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { desktopTabs } from './desktop-pages.mjs';
 
 const PROFILE_PATH = '/builder/profile-builder';
 const REQUEST = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -87,7 +88,8 @@ export function createProfileBuilderTab (surface, sessions, { origin, now, pageK
             if (!context || stopped()) return (run.result = fail('browser_unavailable'));
             let held = [...tabs].find(tab => tab.binding === binding && tab.page.context() === context && pageKind(tab.page.url(), origin));
             if (!held) {
-                if (tabs.size + (inFlight.size - 1) >= MAX_TABS || context.pages().length >= 12) return (run.result = fail('browser_unavailable'));
+                // The desktop's own tabs only: the lane's adopted pages (Code's official Playwright MCP sessions) don't count.
+                if (tabs.size + (inFlight.size - 1) >= MAX_TABS || (await desktopTabs(browser)).length >= 12) return (run.result = fail('browser_unavailable'));
                 dispatched = true;
                 const page = await context.newPage();
                 held = { page, binding };

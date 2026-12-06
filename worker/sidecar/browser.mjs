@@ -23,6 +23,7 @@
  */
 
 import { chromium } from 'playwright-core';
+import { desktopPages, lanePage } from './desktop-pages.mjs';
 import { passwordValues } from './page-scripts.mjs';
 
 /** How many console lines / network records are retained. */
@@ -69,6 +70,7 @@ export class BrowserSurface {
                 this.browser = browser;
                 this.refGeneration += 1;
                 this.refs.clear();
+                this.leaveForeignDialogs(browser);
                 browser.on('disconnected', () => {
                     if (this.browser === browser) this.browser = null;
                 });
@@ -85,6 +87,24 @@ export class BrowserSurface {
     }
 
     /**
+     * Playwright dismisses every dialog nothing claims, on every page it is attached to, and `connectOverCDP` adopts
+     * into this connection's default context the pages of browser contexts another CDP client created: Code's official
+     * Playwright MCP sessions (`mcp-playwright.mjs`), whose own connection holds each dialog for `browser_handle_dialog`.
+     * So this connection claims its default context's dialogs, leaves a dialog of the lane's pages to the lane
+     * (desktop-pages.mjs), and settles every other exactly as Playwright did (dismiss; accept a `beforeunload`).
+     */
+    leaveForeignDialogs (browser) {
+        const context = browser.contexts()[0];
+        context?.on('dialog', (dialog) => { void this.settleDialog(browser, context, dialog); });
+    }
+
+    async settleDialog (browser, context, dialog) {
+        const page = dialog.page();
+        if (page && await lanePage(context, page)) return;
+        await (dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()).catch(() => undefined);
+    }
+
+    /**
      * The page a verb acts on: the tab the user is actually looking at.
      *
      * Chrome marks exactly one tab per window `document.visibilityState ===
@@ -96,9 +116,9 @@ export class BrowserSurface {
      */
     async activePage () {
         const browser = await this.connect();
-        const contexts = browser.contexts();
-        const pages = [];
-        for (const ctx of contexts) for (const p of ctx.pages()) if (!p.isClosed()) pages.push(p);
+        // Never one of the lane's pages (Code's official Playwright MCP sessions, adopted into this connection's
+        // default context, desktop-pages.mjs): their windows can be in front, and they are not the user's tab.
+        const pages = await desktopPages(browser);
         if (pages.length === 0) {
             const err = new Error('the browser has no open page');
             err.code = 'chrome_unreachable';
