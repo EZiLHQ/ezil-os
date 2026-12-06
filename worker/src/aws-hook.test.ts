@@ -99,6 +99,11 @@ interface FakeHost {
   nekoDown?: boolean;
   pushed?: { ai?: { baseUrl: string; proxyToken: string }; expiresAt: number; neko: { user: string; admin: string }; backend: Array<{ urls: string[] }> };
   turnCalls: number; turnStatus?: number; bad: string[]; paths: string[];
+  /** The host advertises the `open-url` op on its GW-5 status (a newer AMI); absent on an older host. */
+  browserOpenUrl?: boolean;
+  /** What the host's open-url route answers, and the delivered bodies it saw. */
+  openUrlAnswer?: { status: number; body: unknown };
+  openUrlBodies?: string[];
 }
 function installAwsHost(over: Partial<FakeHost> = {}): FakeHost {
   const h: FakeHost = { configured: false, desktop: 'absent', ice: 'none', relayExpiresAt: Date.now() + 1_200_000,
@@ -124,7 +129,14 @@ function installAwsHost(over: Partial<FakeHost> = {}): FakeHost {
     if (url.pathname.startsWith('/__ezil/control/restart-desktop/')) return j({ ok: true, state: 'restart_requested' });
     if (url.pathname === '/__p/8443/healthz') return h.codeUp ? j({ status: 'alive' }) : j({ ok: false, error: 'desktop_unreachable' }, 502);
     // Like the host: the held config's expiry once one was pushed (agent.py _desktop_status).
-    if (url.pathname === '/__ezil/control/desktop') return j({ ok: true, configured: h.configured, expiresAt: h.pushed?.expiresAt ?? null, desktop: h.desktop, ice: h.ice, bootId: h.bootId, aiConfigured: h.aiConfigured });
+    if (url.pathname === '/__ezil/control/desktop') return j({ ok: true, configured: h.configured, expiresAt: h.pushed?.expiresAt ?? null, desktop: h.desktop, ice: h.ice, bootId: h.bootId, aiConfigured: h.aiConfigured,
+      ...(h.browserOpenUrl === undefined ? {} : { browserOpenUrl: h.browserOpenUrl }) });
+    if (url.pathname.startsWith('/__ezil/control/open-url/')) {
+      if (url.pathname.slice('/__ezil/control/open-url/'.length) !== (await sha256Hex(body))) h.bad.push('open-url digest');
+      (h.openUrlBodies ??= []).push(body);
+      const a = h.openUrlAnswer ?? { status: 200, body: { ok: true } };
+      return j(a.body, a.status);
+    }
     if (url.pathname.startsWith('/__ezil/control/ice/')) {
       if (url.pathname.slice(20) !== (await sha256Hex(body))) h.bad.push('digest');
       h.pushed = JSON.parse(body);
@@ -527,19 +539,111 @@ describe('AWS desktop relay through the hook (aws-ice)', () => {
     expect(host.bad).toEqual([]);
   });
 
-  it('focus WITH a loopback url for an AWS computer is still focus_unsupported: no host call, no Cloudflare sandbox', async () => {
+  it('focus WITHOUT a url for an AWS computer makes no host call at all, even on a host that opens urls', async () => {
+    const rec = sandboxRecorder();
+    const e = relayEnv({ Sandbox: rec.ns });
+    await withTunnel(e);
+    const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied', browserOpenUrl: true });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
+    for (const body of [JSON.stringify({ app: 'chromium' }), '', 'not json', '[1]', JSON.stringify({ app: 'chromium', url: undefined })]) {
+      host.paths.length = 0;
+      const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, body), e);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ ok: false, error: 'focus_unsupported' });
+      expect(host.paths).toEqual([]);
+    }
+    expect(rec.opened).toEqual([]);
+    expect(host.bad).toEqual([]);
+  });
+
+  it('focus WITH a loopback url on an OLDER host (no browserOpenUrl) is still focus_unsupported: one status read, no open', async () => {
     const rec = sandboxRecorder();
     const e = relayEnv({ Sandbox: rec.ns });
     await withTunnel(e);
     const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied' });
     expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
+    for (const advertised of [undefined, false]) {
+      host.browserOpenUrl = advertised;
+      host.paths.length = 0;
+      // 3000 is the owner's dev server on AWS, and a valid chromium body: the refusal is the host's, not the URL's.
+      const body = JSON.stringify({ app: 'chromium', url: 'http://localhost:3000/a?b=1#c' });
+      const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, body), e);
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({ ok: false, error: 'focus_unsupported' });
+      expect(host.paths).toEqual(['GET /__ezil/control/desktop']);
+    }
+    expect(host.openUrlBodies).toBeUndefined();
+    expect(rec.opened).toEqual([]);
+    expect(host.bad).toEqual([]);
+  });
+
+  it('focus WITH a loopback url on a host that advertises browserOpenUrl: one signed delivery of the canonical href', async () => {
+    const rec = sandboxRecorder();
+    const e = relayEnv({ Sandbox: rec.ns });
+    await withTunnel(e);
+    const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied', browserOpenUrl: true });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
     host.paths.length = 0;
-    // 3000 is the owner's dev server on AWS, and a valid chromium body: the refusal is the provider's, not the URL's.
-    const body = JSON.stringify({ app: 'chromium', url: 'http://localhost:3000/a?b=1#c' });
+    const body = JSON.stringify({ app: 'chromium', url: 'http://LOCALHOST:3000/a?b=1#c' });
     const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, body), e);
-    expect(res.status).toBe(404);
-    expect(await res.json()).toEqual({ ok: false, error: 'focus_unsupported' });
-    expect(host.paths).toEqual([]);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, sandboxId: SID, app: 'chromium' });
+    const delivered = JSON.stringify({ v: 1, url: 'http://localhost:3000/a?b=1#c' });
+    expect(host.paths).toEqual(['GET /__ezil/control/desktop', `POST /__ezil/control/open-url/${await sha256Hex(delivered)}`]);
+    expect(host.openUrlBodies).toEqual([delivered]);
+    expect(rec.opened).toEqual([]);
+    expect(host.bad).toEqual([]);
+  });
+
+  it('a url refused by the AWS rules is a 400 before any host call', async () => {
+    const rec = sandboxRecorder();
+    const e = relayEnv({ Sandbox: rec.ns });
+    await withTunnel(e);
+    const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied', browserOpenUrl: true });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
+    const cases: Array<[unknown, string, number, string?]> = [
+      ['http://localhost:9222/json', 'reserved_port', 400],
+      ['http://user:pw@localhost:3000/', 'invalid_url', 400],
+      ['http://localhost.evil.com:3000/', 'invalid_url', 400],
+      ['http://169.254.169.254/latest/meta-data/', 'invalid_url', 400],
+      ['http://localhost:3000/?q=`id`', 'invalid_url', 400],
+      [null, 'invalid_url', 400],
+      ['http://localhost:3000/', 'invalid_url', 400, 'vscode'],
+    ];
+    for (const [url, error, status, app = 'chromium'] of cases) {
+      host.paths.length = 0;
+      const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, JSON.stringify({ app, url })), e);
+      expect(res.status).toBe(status);
+      expect(await res.json()).toEqual({ ok: false, sandboxId: SID, app, error });
+      expect(host.paths).toEqual([]);
+    }
+    expect(rec.opened).toEqual([]);
+  });
+
+  it('host answers map to browser_open_failed / focus_switch_failed, never forwarding host detail', async () => {
+    const rec = sandboxRecorder();
+    const e = relayEnv({ Sandbox: rec.ns });
+    await withTunnel(e);
+    const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied', browserOpenUrl: true });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
+    const cases: Array<[{ status: number; body: unknown }, number, string]> = [
+      [{ status: 409, body: { ok: false, error: 'browser_open_failed' } }, 502, 'browser_open_failed'],
+      [{ status: 409, body: { ok: false, error: 'focus_switch_failed' } }, 502, 'focus_switch_failed'],
+      [{ status: 409, body: { ok: false, error: 'desktop_unavailable' } }, 502, 'browser_open_failed'],
+      [{ status: 503, body: { ok: false, error: 'agent_unavailable' } }, 502, 'browser_open_failed'],
+      [{ status: 404, body: { ok: false, error: 'not_found' } }, 502, 'browser_open_failed'],
+      [{ status: 200, body: { ok: false, detail: 'secret stderr' } }, 502, 'browser_open_failed'],
+      [{ status: 400, body: { ok: false, error: 'open_url_invalid' } }, 400, 'invalid_url'],
+    ];
+    for (const [answer, status, error] of cases) {
+      host.openUrlAnswer = answer;
+      const body = JSON.stringify({ app: 'chromium', url: 'http://127.0.0.1:3000/' });
+      const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, body), e);
+      expect(res.status).toBe(status);
+      const text = await res.text();
+      expect(JSON.parse(text)).toEqual({ ok: false, sandboxId: SID, app: 'chromium', error });
+      expect(text).not.toContain('secret');
+    }
     expect(rec.opened).toEqual([]);
     expect(host.bad).toEqual([]);
   });

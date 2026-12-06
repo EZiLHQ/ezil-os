@@ -80,6 +80,8 @@ DESKTOP_STOP_TIMEOUT = 150
 # runDir markers under which this agent never restarts the desktop: a committed stop, a shutdown
 # begun, and a reverse-move export's quiesce (§2.5 step 3).
 DESKTOP_DOWN_MARKERS = (desktop.STOPPING, SHUTDOWN_PENDING, desktop.EXPORT_QUIESCE)
+# `open-url` (edge POST /__ezil/control/open-url/<sha256>): a closed field set, the URL re-checked here.
+OPEN_URL_KEYS = frozenset(("op", "leaseEpoch", "ts", "seq", "mac", "url"))
 
 
 def _is_number(v):
@@ -206,8 +208,13 @@ class Agent:
             if (set(msg) != standalone_git.STATUS_KEYS or not isinstance(msg.get("jobId"), str)
                     or not standalone_git.HEX64.fullmatch(msg["jobId"])):
                 return {"ok": False, "error": "standalone_repo_invalid"}
+        elif op == "open-url":
+            if set(msg) != OPEN_URL_KEYS or not desktop.open_url_valid(msg.get("url")):
+                return {"ok": False, "error": "open_url_invalid"}
         elif op not in ("presence", "fence", "desktop_status"):
             return {"ok": False, "error": "unknown_op"}
+        if op == "open-url":
+            return self._open_url(seq, msg["url"])
         with self.lock:
             if seq <= self.last_seq:
                 return {"ok": False, "error": "replayed"}
@@ -236,6 +243,20 @@ class Agent:
             tunnel.fence(self.cfg, f"fence:{str(msg.get('newEpoch'))[:32]}")
             self.stop_request = {"kind": "fence", "warn": 0, "reason": "fence"}
             return {"ok": True}
+
+    def _open_url(self, seq, url):
+        """Replay check and persist under the lock; the two execs (at most ~7 s) run outside it so the
+        idle loop is never held. Refused while the desktop is stopping, quiesced, being restarted or not
+        running: `desktop_unavailable`. Otherwise desktop.open_url's own code."""
+        with self.lock:
+            if seq <= self.last_seq:
+                return {"ok": False, "error": "replayed"}
+            self._persist_seq(seq)
+            down = (self._host_stopping() or self.restart_request or self.restart_in_progress
+                    or any(os.path.exists(self._marker(m)) for m in DESKTOP_DOWN_MARKERS))
+        if down or self._desktop_state() != "running":
+            return {"ok": False, "error": "desktop_unavailable"}
+        return desktop.open_url(self.cfg, url)
 
     def _restart_path(self):
         return os.path.join(self.cfg.stateDir, "desktop-restart-requests.json")
@@ -410,6 +431,9 @@ class Agent:
                 # codeBrowserSessionsConfigured: the current spec turned the session verbs on.
                 "codeBrowserSessions": True,
                 "codeBrowserSessionsConfigured": desktop.ai_configured(self.cfg, "codeBrowserSessions"),
+                # browserOpenUrl: this agent accepts the signed `open-url` op (older agents answer unknown_op
+                # and older edges 404), so the Worker opens a loopback link only on a host that says so.
+                "browserOpenUrl": True,
                 "desktop": self._desktop_state(), "ice": desktop.read_ice_state(self.cfg),
                 "unit": self._desktop_unit(), "restartsExhausted": self._restarts_exhausted(now)}
         from . import pool

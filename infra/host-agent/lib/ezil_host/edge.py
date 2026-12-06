@@ -22,6 +22,8 @@ Routing is by the signed path only:
                                        route, with this boot's capability (staging hosts only).
   POST /__ezil/control/panel-intent/<sha256(body)> -> the managed panel's owner intent, verified
                                        for this host and stored in runDir (panel_intent_store.py).
+  POST /__ezil/control/open-url/<sha256(body)> -> the agent's `open-url`: a checked loopback dev link opened in
+                                       the desktop's visible Chromium, which is then raised (aws-open-url.ts).
 Anything else is 404.
 
 One request per connection (the upstream gets `Connection: close`), so a second request on
@@ -110,6 +112,11 @@ MAX_BROWSER_RESPONSE = 98304
 # covered by the path-only gw1 signature, so its sha256 is in the signed path and the body must hash to it.
 PANEL_INTENT_RE = re.compile(r"^/__ezil/control/panel-intent/([0-9a-f]{64})$")
 PANEL_INTENT_CL_RE = re.compile(r"[1-9][0-9]{0,3}")
+# A loopback dev link to open in the visible Chromium (worker/src/aws-open-url.ts): the body {"v":1,"url":…} is not
+# covered by the path-only gw1 signature, so its sha256 is in the signed path and the body must hash to it.
+OPEN_URL_PATH_RE = re.compile(r"^/__ezil/control/open-url/([0-9a-f]{64})$")
+MAX_OPEN_URL_BODY = 4096
+OPEN_URL_ERRORS = frozenset({"open_url_invalid", "desktop_unavailable", "browser_open_failed", "focus_switch_failed"})
 BROWSER_TIMEOUT = 9
 
 STREAM_BLOCK = 65536
@@ -485,6 +492,10 @@ class Edge:
         if m:
             self._panel_intent(client, head, m.group(1), query)
             return
+        m = OPEN_URL_PATH_RE.fullmatch(path)
+        if m:
+            self._open_url(client, head, m.group(1), query)
+            return
         if path == DESKTOP_STATUS_PATH:
             self._desktop_status(client, head, query)
             return
@@ -536,7 +547,8 @@ class Edge:
                                      "unit", "restartsExhausted", "bootId", "aiConfigured",
                                      "profileEditor", "profileEditorConfigured",
                                      "codeBrowser", "codeBrowserConfigured",
-                                     "codeBrowserSessions", "codeBrowserSessionsConfigured") if k in resp})
+                                     "codeBrowserSessions", "codeBrowserSessionsConfigured",
+                                     "browserOpenUrl") if k in resp})
 
     def _ice(self, client, head, digest, query):
         """POST /__ezil/control/ice/<sha256>: a Content-Length body (no chunking, at most
@@ -598,6 +610,58 @@ class Edge:
             _reply(client, 503, {"ok": False, "error": "panel_intent_unavailable"})
             return
         _reply(client, 200, {"ok": True, **stored})
+
+    # ------------------------------------------------------------ loopback dev link -> visible Chromium
+    def _open_url(self, client, head, digest, query):
+        """POST /__ezil/control/open-url/<sha256>: exactly Content-Length bytes (1..4096, no chunking, nothing
+        after), hashed BEFORE parsing and compared with the signed digest; the body is {"v":1,"url":…} and
+        nothing else (no duplicate keys), the url passing desktop.open_url_valid. Relayed to the agent as
+        `open-url`. Answers 200 {"ok": true}, 409 {"ok": false, "error": <one of OPEN_URL_ERRORS>}, or 503
+        agent_unavailable; never the url, never the agent's other fields."""
+        cl, te = head.get("content-length"), head.get("transfer-encoding")
+        if head.method != "POST" or query:
+            _reply(client, 404, {"ok": False, "error": "not_found"})
+            return
+        if te or len(cl) != 1 or not FOLDER_CL_RE.fullmatch(cl[0]) or int(cl[0]) > MAX_OPEN_URL_BODY:
+            _reply(client, 400, {"ok": False, "error": "open_url_invalid"})
+            return
+        try:
+            body, trailing = _recv_exact(client, int(cl[0]), head.rest)
+        except (ValueError, OSError):
+            _reply(client, 400, {"ok": False, "error": "open_url_invalid"})
+            return
+        if trailing:
+            _reply(client, 400, {"ok": False, "error": "open_url_invalid"})
+            return
+        if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
+            _reply(client, 400, {"ok": False, "error": "open_url_digest_mismatch"})
+            return
+
+        def no_duplicates(pairs):
+            keys = [k for k, _ in pairs]
+            if len(keys) != len(set(keys)):
+                raise ValueError("duplicate_key")
+            return dict(pairs)
+        try:
+            req = json.loads(body.decode("utf-8", "strict"), object_pairs_hook=no_duplicates)
+        except ValueError:
+            req = None
+        if (not isinstance(req, dict) or sorted(req) != ["url", "v"] or type(req["v"]) is not int or req["v"] != 1
+                or not desktop.open_url_valid(req["url"])):
+            _reply(client, 400, {"ok": False, "error": "open_url_invalid"})
+            return
+        try:
+            resp = self.seq.send("open-url", url=req["url"])
+        except (OSError, ValueError, AttributeError):    # AttributeError: a reply that is not an object
+            resp = None
+        if isinstance(resp, dict) and resp.get("ok") is True:
+            _reply(client, 200, {"ok": True})
+            return
+        error = resp.get("error") if isinstance(resp, dict) else None
+        if isinstance(error, str) and error in OPEN_URL_ERRORS:
+            _reply(client, 409, {"ok": False, "error": error})
+            return
+        _reply(client, 503, {"ok": False, "error": "agent_unavailable"})
 
     # ------------------------------------------------------------ per-tab Code folder continuity
     def _folder(self, client, head, digest, query):

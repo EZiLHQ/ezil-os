@@ -523,6 +523,7 @@ import {
   type RestartReport,
 } from './sandbox-control';
 import { buildOpenLoopbackTabCommand, checkCloudflareLoopbackUrl } from './loopback-link';
+import { awsFocus } from './aws-open-url';
 import {
   seedWorkspaceIfAbsent,
   realR2KeyPrefix,
@@ -8660,12 +8661,16 @@ const worker = {
       const unauthorized = await authorizeSignedControlRequest(request, env, url);
       if (unauthorized) return unauthorized;
       const name = decodeURIComponent(focusMatch[1]);
-      // An AWS computer has no host-side focus operation (GW-5 carries stop/fence only), so it
-      // is refused as unsupported, like `focus_disabled`: never via a Cloudflare Sandbox.
+      // An AWS computer has no host-side app switch, so a plain focus is refused as unsupported,
+      // like `focus_disabled`: never via a Cloudflare Sandbox. Only a checked loopback `url`, on a
+      // host that advertises `browserOpenUrl`, is opened in its Chromium and raised (./aws-open-url).
       try {
         const aws = await awsControlTarget(env, request, name, 'focus');
         if (aws instanceof Response) return aws;
-        if (aws) return json({ ok: false, error: 'focus_unsupported' }, 404);
+        if (aws) {
+          const answer = await awsFocus(request, aws, (input, init) => fetch(input, init));
+          return json(answer.body, answer.status);
+        }
       } catch {
         return json({ ok: false, error: 'focus_upstream_exception' }, 502);
       }
