@@ -1,0 +1,32 @@
+name: Observe OS staging OIDC identity
+on:
+  push:
+    branches: [release/os-staging]
+    paths: [.github/workflows/os-staging-oidc-observe.yml]
+permissions: {}
+jobs:
+  observe:
+    environment: os-app-staging
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const token = await core.getIDToken('sts.amazonaws.com');
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+            const expected = {
+              iss: 'https://token.actions.githubusercontent.com',
+              aud: 'sts.amazonaws.com',
+              repository_id: '1339112799',
+              environment: 'os-app-staging',
+              ref: 'refs/heads/release/os-staging',
+            };
+            for (const [field, value] of Object.entries(expected)) {
+              if (claims[field] !== value) throw new Error('Unexpected OIDC claim: ' + field);
+            }
+            if (typeof claims.sub !== 'string' || !claims.sub.endsWith(':environment:os-app-staging')) {
+              throw new Error('Unexpected OS staging OIDC subject');
+            }
+            core.info(JSON.stringify({ subject: claims.sub, ...expected }));
