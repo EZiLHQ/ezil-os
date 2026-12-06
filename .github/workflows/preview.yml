@@ -32,6 +32,7 @@ env:
     worker/neko
     worker/assets
     worker/bootstrap
+    worker/claude-code
     worker/copilot-chat
     worker/ezil-models
     worker/opencode

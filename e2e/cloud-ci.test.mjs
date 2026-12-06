@@ -1352,7 +1352,7 @@ test('image change paths cover desktop inputs without rebuilding for app/Worker 
   const covered = file => inputs.some(input => file === input || file.startsWith(`${input}/`));
   for (const file of ['docker/neko/build.sh', 'worker/neko/Dockerfile', 'worker/assets/browser-home.html',
     'worker/assets/neko-branding/Dockerfile', 'worker/bootstrap/dist/workspace-bootstrap.mjs',
-    'worker/guacamole/root-index.html', 'worker/sandbox-template/package.json', 'worker/sidecar/index.js',
+    'worker/claude-code/ezil-skill-seed.mjs', 'worker/guacamole/root-index.html', 'worker/sandbox-template/package.json', 'worker/sidecar/index.js',
     'worker/scripts/start-neko.sh', 'worker/Dockerfile', 'worker/.dockerignore',
     '.github/scripts/image-plan.mjs', '.github/scripts/build-images.sh', '.github/scripts/test-desktop.sh']) {
     assert.ok(covered(file), `image input omitted: ${file}`);
