@@ -97,7 +97,7 @@ def render(root, ref):
                             f'const CI_PRIVATE_PACKAGE_LINES = {{ start: {start}, end: {end} }}', triage)
     require(count == 1, 'Triage citation contract changed')
     output['tools/triage.ts'] = triage
-    output['.github/workflows/staging-entry.yml'] = '''# OFFLINE PROPOSAL ONLY. Requires separate source/security/build-window approval.
+    output['.github/workflows/staging-entry.yml'] = '''# The release contract checks the exact source and protected staging build window.
 name: Approved AWS staging entry
 on:
   workflow_dispatch:
@@ -115,9 +115,6 @@ jobs:
     uses: ./.github/workflows/staging-release.yml
     with:
       candidate: ${{ inputs.candidate }}
-      public_supabase_url: ${{ vars.OS_STAGING_PUBLIC_SUPABASE_URL }}
-      public_supabase_anon_key: ${{ vars.OS_STAGING_PUBLIC_SUPABASE_ANON_KEY }}
-      stripe_publishable_key: ${{ vars.OS_STAGING_STRIPE_PUBLISHABLE_KEY }}
 '''
     return output
 
