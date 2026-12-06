@@ -25,10 +25,10 @@ class StagingPipelineTests(unittest.TestCase):
                         **{k: 'e' * 64 for k in ('receipt_sha256', 'previous_app_archive_sha256',
                                                 'previous_runtime_archive_sha256', 'worker_bundle_sha256')}}
 
-    def test_checked_in_pipeline_is_disabled_with_no_invented_branch_or_role(self):
+    def test_checked_in_staging_branch_is_bound_without_enabling_delivery(self):
         contract = json.loads(Path(__file__).with_name('pipeline.json').read_text())
         self.assertFalse(contract['enabled'])
-        self.assertIsNone(contract['release_ref'])
+        self.assertEqual(contract['release_ref'], 'refs/heads/release/os-staging')
         self.assertIsNone(contract['delivery_role_arn'])
         with self.assertRaisesRegex(ValueError, 'disabled'):
             prepare(contract, self.request)

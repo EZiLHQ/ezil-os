@@ -1,10 +1,27 @@
 {
   "schema": 1,
   "enabled": false,
-  "release_ref": null,
+  "release_ref": "refs/heads/release/os-staging",
   "delivery_role_arn": null,
-  "public_config": null,
-  "required_checks": null,
+  "public_config": {
+    "supabase_url": "https://13-203-99-168.sslip.io",
+    "anon_key_sha256": "eb10d06644cc3edda37a0dc8337b70c5a27bb4ce828270b9a93dc9fb5f9abc82"
+  },
+  "required_checks": [
+    "worker (typecheck + unit) (ubuntu-latest)",
+    "app (typecheck + unit) (ubuntu-latest)",
+    "sdk + mcp (typecheck + unit) (ubuntu-latest)",
+    "shell (bundle check + browser suites) (ubuntu-latest)",
+    "tools (typecheck + unit)",
+    "DCO",
+    "CodeQL (javascript-typescript)",
+    "computer infrastructure (typecheck + test + synth)",
+    "ezil-models (EZiL Chat provider + committed VSIX)",
+    "container (real image)",
+    "local (typecheck + unit + smoke)",
+    "OS cloud release contracts",
+    "OS source provenance"
+  ],
   "environment_reviewers": null,
   "ssm_document_name": null,
   "ssm_document_version": null,
