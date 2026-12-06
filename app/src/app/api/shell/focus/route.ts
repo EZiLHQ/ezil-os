@@ -27,7 +27,13 @@ import { shellErrorResponse, shellJson, shellUnauthenticated } from '@/server/sh
  * validated exactly once, by that procedure's `z.enum(FOCUSABLE_APPS)` — one
  * authorization implementation, one validation implementation.
  *
- *   POST { computerId, app } -> { ok, app, error?, correlationId }
+ *   POST { computerId, app, url? } -> { ok, app, error?, correlationId }
+ *
+ * `url` (optional, `app: 'chromium'` only): a local dev link to open in the
+ * computer's visible Chromium before it is raised. Passed through untouched
+ * and only when the key is present; the procedure validates it
+ * (`checkLoopbackUrl`), so a refused link is `{ ok:false, error:'invalid_url'
+ * | 'reserved_port' }` on a 200, and a non-string or >2048 chars is a 400.
  */
 
 async function shellCaller(req: Request) {
@@ -52,7 +58,8 @@ export async function POST(req: Request) {
             return shellJson({ error: { code: 'BAD_REQUEST', message: 'Expected a JSON body.' } }, 400);
         }
 
-        const { computerId = '', app = '' } = (body ?? {}) as { computerId?: string; app?: string };
+        const fields = (body ?? {}) as { computerId?: string; app?: string; url?: string };
+        const { computerId = '', app = '' } = fields;
 
         const result = await caller.cloudflareGuacamole.focusApp({
             computerId,
@@ -60,6 +67,8 @@ export async function POST(req: Request) {
             // gate, and it rejects anything else as a 400. Re-checking here
             // would be a second implementation of the same rule, free to drift.
             app: app as 'chromium',
+            // Same rule for `url`: forwarded as given, validated once in the procedure.
+            ...(fields.url !== undefined ? { url: fields.url } : {}),
         });
 
         return shellJson(result);

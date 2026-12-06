@@ -907,6 +907,12 @@ export interface GuacamoleFocusResult {
  * and the shell must never claim the pixel changed on the strength of it (the
  * round trip is a real completion signal for the REQUEST; the encoder catching
  * up is a separate, estimated thing).
+ *
+ * `url` (optional, LAST so every existing positional caller is unchanged): a
+ * loopback dev link ALREADY checked by `checkLoopbackUrl`
+ * (`./loopback-link.ts`), forwarded in the signed body so the Worker opens it
+ * in the visible Chromium before raising it. Absent, the body is exactly
+ * `{"app":…}`, byte for byte what it was.
  */
 export async function requestGuacamoleFocusApp(
     config: CloudflareGuacamoleConfig,
@@ -915,6 +921,7 @@ export async function requestGuacamoleFocusApp(
     app: FocusableApp,
     correlationId: string = newCorrelationId(),
     auth: WorkerAuth = { kind: 'v1' },
+    url?: string,
 ): Promise<GuacamoleFocusResult> {
     if (!config.isConfigured) {
         return { ok: false, error: 'provider_not_configured' };
@@ -922,7 +929,8 @@ export async function requestGuacamoleFocusApp(
     if (auth.kind === 'v2' && !hmacSecret.trim()) return { ok: false, error: V2_SECRET_MISSING };
 
     const endpoint = `${config.workerUrl.replace(/\/$/, '')}/sandbox/${encodeURIComponent(sandboxName)}/focus`;
-    const focusBody = JSON.stringify({ app });
+    // The same string is signed (v2 binds the body) and sent.
+    const focusBody = JSON.stringify(url === undefined ? { app } : { app, url });
 
     try {
         const res = await fetch(endpoint, {

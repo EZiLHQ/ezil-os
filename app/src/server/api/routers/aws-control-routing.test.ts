@@ -132,3 +132,108 @@ describe('control calls: AWS computers are signed as AWS', () => {
         expect(spies.relay).not.toHaveBeenCalled();
     });
 });
+
+describe('focusApp with a loopback url (Code localhost link -> Browser)', () => {
+    /** A caller whose computers table answers "not yours" (assertOwnedComputer's NOT_FOUND). */
+    function foreignCaller() {
+        const fake = createFakePlacementDb({ placements: [] });
+        const db = Object.assign(fake.db, { query: { computers: { findFirst: async () => undefined } } });
+        spies.focus.mockReset();
+        return cloudflareGuacamoleRouter.createCaller({ user: { id: userId }, db } as never);
+    }
+
+    it('forwards the canonical href as the LAST argument, on the owner-derived sandbox', async () => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        const { api } = caller();
+        const result = await api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3000/a?b=1#c' });
+        expect(result).toMatchObject({ ok: true, app: 'chromium' });
+        expect(spies.focus).toHaveBeenCalledTimes(1);
+        const args = spies.focus.mock.calls[0]!;
+        expect(args).toHaveLength(7);
+        expect(args[2]).toBe(deriveGuacamoleSandboxId(userId, computerId));
+        expect(args[3]).toBe('chromium');
+        expect(args[5]).toEqual({ kind: 'v1' });
+        expect(args[6]).toBe('http://localhost:3000/a?b=1#c');
+    });
+
+    it('forwards the CANONICAL form, not the raw string', async () => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        const { api } = caller();
+        await api.focusApp({ computerId, app: 'chromium', url: 'HTTP://LOCALHOST:5173' });
+        expect(spies.focus.mock.calls[0]![6]).toBe('http://localhost:5173/');
+    });
+
+    it('positive control: no url is the exact six-argument legacy call', async () => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        const { api } = caller();
+        await api.focusApp({ computerId, app: 'chromium' });
+        expect(spies.focus.mock.calls[0]).toHaveLength(6);
+    });
+
+    it('an AWS computer forwards the url too, signed v2 aws-ec2 (the Worker answers focus_unsupported today)', async () => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
+        const { api } = caller([placementRow({ computer_id: computerId, owner_user_id: userId, generation: 4, lease_epoch: 7, state: 'RUNNING' })]);
+        await api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3000/' });
+        const args = spies.focus.mock.calls[0]!;
+        expect((args[5] as { kind: string; claims: { provider: string } }).claims.provider).toBe('aws-ec2');
+        expect(args[6]).toBe('http://localhost:3000/');
+    });
+
+    it.each([
+        ['http://169.254.169.254/', 'invalid_url'],
+        ['http://169.254.169.254:3000/latest/meta-data/', 'invalid_url'],
+        ['http://10.0.0.1:3000/', 'invalid_url'],
+        ['http://localhost.evil.com:3000/', 'invalid_url'],
+        ['http://127.0.0.1.nip.io:3000/', 'invalid_url'],
+        ['http://[::ffff:127.0.0.1]:3000/', 'invalid_url'],
+        ['http://user:pw@localhost:3000/', 'invalid_url'],
+        ['https://example.com/', 'invalid_url'],
+        ['javascript:alert(1)', 'invalid_url'],
+        ['http://localhost:3000/\nX', 'invalid_url'],
+        ['', 'invalid_url'],
+        ['http://localhost:9222/json/version', 'reserved_port'],
+        ['http://localhost:8443/', 'reserved_port'],
+        ['http://localhost/', 'reserved_port'],
+    ])('refuses %s as a value (%s) with no placement read and no Worker call', async (url, error) => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
+        const row = () => [placementRow({ computer_id: computerId, owner_user_id: userId })];
+        // Positive control: what a VALID url reads (the owner check AND controlTarget's placement read).
+        const valid = caller(row());
+        await valid.api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3000/' });
+        expect(spies.focus).toHaveBeenCalledTimes(1);
+        const { api, statements } = caller(row());
+        const result = await api.focusApp({ computerId, app: 'chromium', url });
+        expect(result).toMatchObject({ ok: false, app: 'chromium', error, provider: 'cloudflare-guacamole' });
+        expect(typeof (result as { correlationId?: unknown }).correlationId).toBe('string');
+        expect(spies.focus).not.toHaveBeenCalled();
+        // The owner check ran (it reads the placement); controlTarget's read never did.
+        expect(statements.length).toBeGreaterThan(0);
+        expect(statements.length).toBeLessThan(valid.statements.length);
+    });
+
+    it('a url over 2048 characters, or not a string, is a zod BAD_REQUEST with no Worker call', async () => {
+        const { api } = caller();
+        await expect(api.focusApp({ computerId, app: 'chromium', url: `http://localhost:3000/${'a'.repeat(2048)}` }))
+            .rejects.toMatchObject({ code: 'BAD_REQUEST' });
+        await expect(api.focusApp({ computerId, app: 'chromium', url: 42 as unknown as string }))
+            .rejects.toMatchObject({ code: 'BAD_REQUEST' });
+        expect(spies.focus).not.toHaveBeenCalled();
+    });
+
+    it('the owner check runs first: a foreign computer is NOT_FOUND even with a valid or invalid url, no Worker call', async () => {
+        const api = foreignCaller();
+        await expect(api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3000/' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        await expect(api.focusApp({ computerId, app: 'chromium', url: 'http://169.254.169.254/' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        expect(spies.focus).not.toHaveBeenCalled();
+    });
+
+    it('a foreign AWS placement is NOT_FOUND with a url too, nothing forwarded', async () => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
+        const { api } = caller([placementRow({ computer_id: computerId, owner_user_id: other })]);
+        await expect(api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3000/' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+        expect(spies.focus).not.toHaveBeenCalled();
+    });
+});

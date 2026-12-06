@@ -30,7 +30,6 @@ export const LOOPBACK_RESERVED_PORTS: readonly number[] = [4243, 5679, 8080, 818
 export type LoopbackUrlError = 'invalid_url' | 'reserved_port';
 export type LoopbackUrlCheck = { ok: true; href: string } | { ok: false; error: LoopbackUrlError };
 /** Control characters, space, DEL and backslash: the parser silently drops or rewrites these. */
-// eslint-disable-next-line no-control-regex -- matching control characters is the point
 const LOOPBACK_URL_FORBIDDEN = /[\u0000- \u007f\\]|\s/u;
 
 /**
