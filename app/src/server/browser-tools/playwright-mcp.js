@@ -97,7 +97,9 @@ function strip(tool) {
 /** The names served for a set of enabled opt-in capabilities, in upstream's listing order. */
 export function playwrightMcpToolNames(capabilities = []) {
     const served = new Set([...PLAYWRIGHT_MCP_MATCHED, ...PLAYWRIGHT_MCP_SCOPED]);
-    for (const capability of capabilities) for (const name of PLAYWRIGHT_MCP_OPT_IN[capability] ?? []) served.add(name);
+    for (const capability of capabilities) {
+        if (Object.hasOwn(PLAYWRIGHT_MCP_OPT_IN, capability)) for (const name of PLAYWRIGHT_MCP_OPT_IN[capability]) served.add(name);
+    }
     return UPSTREAM_TOOLS.map(tool => tool.name).filter(name => served.has(name));
 }
 
@@ -108,7 +110,7 @@ export function playwrightMcpTools(capabilities = []) {
 
 /**
  * The refusal check on a call before it is relayed: the tool must be served and the arguments a plain object without
- * a stripped property. Upstream validates the rest against its own schema. Returns `{ name, arguments }` or
+ * a stripped property or `_meta`. Upstream validates the rest against its own schema. Returns `{ name, arguments }` or
  * `{ error }` with fixed text.
  */
 export function playwrightMcpCall(name, value, capabilities = []) {
@@ -117,7 +119,8 @@ export function playwrightMcpCall(name, value, capabilities = []) {
     }
     const args = value === undefined ? {} : value;
     if (args === null || typeof args !== 'object' || Array.isArray(args)) return { error: 'Tool arguments must be an object.' };
-    const refused = (PLAYWRIGHT_MCP_STRIPPED[name] ?? []).find(key => Object.hasOwn(args, key));
+    // Upstream reads `arguments._meta` (cwd, raw and json output) before its schema drops unknown keys.
+    const refused = ['_meta', ...(PLAYWRIGHT_MCP_STRIPPED[name] ?? [])].find(key => Object.hasOwn(args, key));
     if (refused) return { error: `"${refused}" is not available in EZiL Browser.` };
     return { name, arguments: args };
 }
