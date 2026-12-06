@@ -1055,3 +1055,75 @@ def _stop(cfg, grace=10.0, kill=False):
 
 def exec_(cfg, argv, **kw):
     return runc(cfg, "exec", cfg.containerId, *argv, **kw)
+
+
+# ------------------------------------------------------------- open a loopback URL in the visible Chromium
+# The Worker's AWS `POST /sandbox/:name/focus {app:'chromium', url}` (worker/src/aws-open-url.ts) delivers a
+# canonical WHATWG href that its own twin of this check already accepted. Re-checked here with one anchored
+# pattern over the string itself, never re-parsed: http/https, host exactly localhost | 127.0.0.1 | [::1], an
+# explicit port 1024-65535 outside the desktop's control ports (3000 and 3002 are the owner's dev servers on
+# AWS), then path, query and fragment from RFC 3986's printable set. Quotes, backticks, <>{}|^\, space,
+# controls and non-ASCII are refused. The vectors are shared with the Worker (aws-open-url.vectors.json).
+OPEN_URL_MAX = 2048
+OPEN_URL_RESERVED_PORTS = frozenset((4243, 5679, 8080, 8181, 8443, 9090, 9222, 9223, 47631))
+_URL_SAFE = r"A-Za-z0-9\-._~!$&'()*+,;=:@%\[\]"     # [] stay literal in WHATWG paths/queries (?ids[]=1)
+OPEN_URL_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})"
+                         r"/(?!/)[" + _URL_SAFE + r"/]*"
+                         r"(?:\?[" + _URL_SAFE + r"/?]*)?"
+                         r"(?:#[" + _URL_SAFE + r"/?#]*)?")
+# The browser's CDP, loopback inside the container (start-neko.sh EZIL_CDP_PORT); PUT since Chrome 111.
+CDP_NEW_TAB = "http://127.0.0.1:9222/json/new?"
+SWITCH_APP_BIN = "/usr/local/bin/neko-switch-app.sh"
+STRICT_ENCODED_RE = re.compile(r"[A-Za-z0-9%._~-]+")
+OPEN_URL_CURL_SECONDS = 2
+OPEN_URL_OPEN_TIMEOUT = 4      # the runc exec around curl; the edge's agent socket waits at most 10 s
+OPEN_URL_SWITCH_TIMEOUT = 3
+
+
+def open_url_valid(url):
+    if not isinstance(url, str) or not url.isascii() or len(url) > OPEN_URL_MAX:
+        return False
+    m = OPEN_URL_RE.fullmatch(url)
+    if m is None:
+        return False
+    port = int(m.group(1))
+    return 1024 <= port <= 65535 and port not in OPEN_URL_RESERVED_PORTS
+
+
+def percent_encode_strict(value):
+    """Every UTF-8 byte outside [A-Za-z0-9._~-] as %XX (worker/src/loopback-link.ts percentEncodeStrict)."""
+    return "".join(chr(b) if (0x30 <= b <= 0x39 or 0x41 <= b <= 0x5a or 0x61 <= b <= 0x7a or b in b"-._~")
+                   else f"%{b:02X}" for b in value.encode("utf-8"))
+
+
+def open_url_argv(url):
+    """(open, raise) argv for a checked URL; ValueError otherwise. Argv only: no shell ever sees the URL.
+    curl -q first: HOME is on the guest's volume, so a guest ~/.curlrc must not apply."""
+    if not open_url_valid(url):
+        raise ValueError("open_url_invalid")
+    encoded = percent_encode_strict(url)
+    if not STRICT_ENCODED_RE.fullmatch(encoded):
+        raise ValueError("open_url_invalid")
+    return (["curl", "-q", "--fail", "--silent", "--max-time", str(OPEN_URL_CURL_SECONDS), "--noproxy", "127.0.0.1",
+             "--output", "/dev/null", "--request", "PUT", CDP_NEW_TAB + encoded],
+            [SWITCH_APP_BIN, "chromium"])
+
+
+def open_url(cfg, url):
+    """Open `url` in a new foreground tab of the running desktop's Chromium, then raise its window.
+    {"ok": True} or {"ok": False, "error": open_url_invalid | browser_open_failed | focus_switch_failed}.
+    Output is discarded, never returned: the caller sees a code only."""
+    try:
+        steps = zip(open_url_argv(url), (OPEN_URL_OPEN_TIMEOUT, OPEN_URL_SWITCH_TIMEOUT),
+                    ("browser_open_failed", "focus_switch_failed"))
+    except ValueError:
+        return {"ok": False, "error": "open_url_invalid"}
+    for argv, timeout, error in steps:
+        try:
+            r = exec_(cfg, argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                      timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            return {"ok": False, "error": error}
+        if r.returncode != 0:
+            return {"ok": False, "error": error}
+    return {"ok": True}

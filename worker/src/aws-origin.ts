@@ -39,6 +39,7 @@ import {
 import { injectCodeFolderBridge, isHtmlDocument, isWorkbenchDocumentRequest } from './code-folder-bridge';
 import { injectCodeDiagBridge } from './code-diag-bridge';
 import { injectCodeBillingBridge } from './code-billing-bridge';
+import { injectCodeLinkBridge } from './code-link-bridge';
 import {
   PREVIEW_COOKIE_NAME,
   PREVIEW_COOKIE_TTL_S,
@@ -352,6 +353,51 @@ export interface AwsBrowserDeps {
    * code-server's workbench document only. Empty or absent: nothing is injected.
    */
   codeShellOrigins?: readonly string[];
+  /**
+   * The host's signed `desktop` status read: does it open a URL in its Browser (`browserOpenUrl`, `./aws-open-url.ts`
+   * `awsHostOpensUrls`)? Code's link bridge goes in only on a yes; absent, it never does (the folder, diag and billing
+   * bridges do not depend on it). It must honour `signal`: the caller bounds the read.
+   */
+  hostOpensUrls?: (record: AwsTunnelRecord, nowSeconds: number, signal: AbortSignal) => Promise<boolean>;
+  /** Tests only: how long the workbench document waits for the host's capability read. */
+  linkProbeWaitMs?: number;
+}
+
+/**
+ * How long Code's workbench document, once code-server has answered it, waits for the host's `desktop` status
+ * (`browserOpenUrl`) before it is served without the link bridge. The read starts with the document fetch.
+ */
+export const AWS_LINK_BRIDGE_PROBE_WAIT_MS = 1_500;
+
+/** The host's capability read, started early and settled once the document is ready (or dropped). */
+interface LinkCapabilityRead {
+  settle(waitMs: number): Promise<boolean>;
+  cancel(): void;
+}
+
+function startLinkCapabilityRead(hostOpensUrls: NonNullable<AwsBrowserDeps['hostOpensUrls']>, record: AwsTunnelRecord,
+  nowSeconds: number): LinkCapabilityRead {
+  const controller = new AbortController();
+  // Any failure (unsigned record, unreachable host, a non-JSON answer, the abort) is "no capability".
+  let read: Promise<boolean>;
+  try {
+    read = hostOpensUrls(record, nowSeconds, controller.signal).then((v) => v === true, () => false);
+  } catch {
+    read = Promise.resolve(false);
+  }
+  return {
+    cancel: () => controller.abort(),
+    async settle(waitMs) {
+      const wait: { timer?: ReturnType<typeof setTimeout> } = {};
+      const late = new Promise<boolean>((resolve) => { wait.timer = setTimeout(() => resolve(false), waitMs); });
+      try {
+        return await Promise.race([read, late]);
+      } finally {
+        if (wait.timer !== undefined) clearTimeout(wait.timer);
+        controller.abort();
+      }
+    },
+  };
 }
 
 /**
@@ -359,15 +405,23 @@ export interface AwsBrowserDeps {
  * (`preview-bridge.ts` `handlePreviewProxy`). Any other answer (a redirect, an error, another type) is returned
  * untouched; so is the document when no origin is configured or code-server's page has no nonce to carry.
  */
-async function withCodeFolderBridge(res: Response, origins: readonly string[]): Promise<Response> {
-  if (origins.length === 0 || !isHtmlDocument(res.status, res.headers.get('content-type'))) return res;
-  const html = await res.text();
+async function withCodeFolderBridge(res: Response, origins: readonly string[], links: LinkCapabilityRead | null,
+  waitMs: number): Promise<Response> {
+  if (origins.length === 0 || !isHtmlDocument(res.status, res.headers.get('content-type'))) {
+    links?.cancel();
+    return res;
+  }
+  // Links: the same route-mode bridge as Cloudflare, but only where the host opens a URL in its Browser
+  // (`browserOpenUrl`, ./aws-open-url.ts). On an older host the bridge would eat the click only for the focus to be
+  // refused, so code-server's own `/proxy/<port>/` tab is left to open as before.
+  const [html, linkBridge] = await Promise.all([res.text(), links ? links.settle(waitMs) : Promise.resolve(false)]);
   const headers = new Headers(res.headers);
   // The body changed, as on the Cloudflare host (`preview-bridge.ts` STRIP_RESPONSE_HEADERS): its old length and
   // validators no longer hold (the runtime encodes it again from Content-Encoding), and it is never cached.
   for (const name of ['content-length', 'etag', 'last-modified']) headers.delete(name);
   headers.set('cache-control', 'no-cache, no-store');
-  return new Response(injectCodeBillingBridge(injectCodeDiagBridge(injectCodeFolderBridge(html, origins), origins), origins), { status: res.status, statusText: res.statusText, headers });
+  const bridged = injectCodeBillingBridge(injectCodeDiagBridge(injectCodeFolderBridge(html, origins), origins), origins);
+  return new Response(linkBridge ? injectCodeLinkBridge(bridged, origins) : bridged, { status: res.status, statusText: res.statusText, headers });
 }
 
 /**
@@ -461,24 +515,32 @@ export async function handleAwsBrowserHost(request: Request, url: URL, deps: Aws
       }
     }
   }
+  const nowSeconds = Math.floor(deps.nowMs() / 1000);
+  const origins = deps.codeShellOrigins ?? [];
+  const workbench = port === CODE_PREVIEW_PORT && isWorkbenchDocumentRequest(request.method, url.pathname, request.headers.get('upgrade'));
+  // The workbench document only (and only where bridges go in): the host's capability read for the link bridge runs
+  // alongside code-server's answer, so the editor's load waits on it at most AWS_LINK_BRIDGE_PROBE_WAIT_MS more.
+  const links = workbench && origins.length > 0 && deps.hostOpensUrls ? startLinkCapabilityRead(deps.hostOpensUrls, record, nowSeconds) : null;
   let answered: Response;
   try {
-    answered = await proxyToAwsOrigin(request, url, record, deps.zone, port, deps.fetch, Math.floor(deps.nowMs() / 1000));
+    answered = await proxyToAwsOrigin(request, url, record, deps.zone, port, deps.fetch, nowSeconds);
   } catch {
+    links?.cancel();
     // A fetch exception may contain its URL: never propagate or log it. The document gets the recovery UI.
     return originDown();
   }
-  if (port === CODE_PREVIEW_PORT && isWorkbenchDocumentRequest(request.method, url.pathname, request.headers.get('upgrade'))) {
+  if (workbench) {
     if (isOriginGatewayFailure(answered.status)) {
       // The tunnel's gateway (no connector for this epoch) or the host answered that code-server is not there.
       // The origin's body is dropped unread: nothing of it is shown or reflected.
       const recovery = codeOriginRecovery(request, deps.codeShellOrigins);
       if (recovery) {
+        links?.cancel();
         try { await answered.body?.cancel(); } catch { /* already consumed or absent */ }
         return recovery;
       }
     }
-    return withCodeFolderBridge(answered, deps.codeShellOrigins ?? []);
+    return withCodeFolderBridge(answered, origins, links, deps.linkProbeWaitMs ?? AWS_LINK_BRIDGE_PROBE_WAIT_MS);
   }
   return answered;
 }

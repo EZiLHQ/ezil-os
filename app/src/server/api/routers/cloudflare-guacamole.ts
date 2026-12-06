@@ -77,6 +77,7 @@ import {
     fitScreenRequest,
     surfacePreviewErrorAsValue,
 } from '@/server/lib/cloudflare-guacamole-provider';
+import { checkLoopbackUrl, LOOPBACK_URL_MAX_LENGTH } from '@/server/lib/loopback-link';
 import { controlTargetFor, type ControlTarget } from '@/server/lib/compute/aws-control-auth';
 import { failureFields, failureReason, FailureDiagnosticsError } from '@/server/lib/failure-diagnostics';
 import { awsPreviewRefusal, prepareAwsPoolSession, requestAwsPreview, waitForAwsPreviewPlacement, type AwsPreviewResult } from '@/server/lib/compute/aws-preview';
@@ -1260,16 +1261,47 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
      * Returns the outcome as a VALUE on a 200, like `terminate` above: a focus
      * switch that the container refused is a real answer the UI must render
      * honestly, not an exception for a client to retry.
+     *
+     * Optional `url`: a local dev link from Code (`http://localhost:3000/a`)
+     * to open in the computer's visible Chromium, in a new foreground tab,
+     * before it is raised. `app` is already `'chromium'`-only, so a url can
+     * only ever ride with chromium. Two refusal shapes, deliberately:
+     *  - not a string, or longer than 2048: zod, a 400 BAD_REQUEST;
+     *  - a string that is not this computer's own loopback (another host,
+     *    credentials, a control port, whitespace…): a VALUE on a 200,
+     *    `{ ok:false, error:'invalid_url' | 'reserved_port' }`, checked by
+     *    `checkLoopbackUrl` AFTER the ownership check and BEFORE any
+     *    placement read or Worker call. The Worker re-checks it (and also
+     *    refuses 3000 on Cloudflare, the sandbox SDK's own port, as
+     *    `reserved_port`). Only the canonical href is forwarded. The host or
+     *    sandbox is never taken from the client: it is derived from the
+     *    signed-in user + computerId, as for every control here.
      */
     focusApp: protectedProcedure
         .input(
             z.object({
                 computerId: z.string().uuid(),
                 app: z.enum(FOCUSABLE_APPS),
+                url: z.string().max(LOOPBACK_URL_MAX_LENGTH).optional(),
             }),
         )
         .mutation(async ({ ctx, input }) => {
             await assertOwnedComputer(ctx.db, ctx.user.id, input.computerId);
+
+            let href: string | undefined;
+            if (input.url !== undefined) {
+                const checked = checkLoopbackUrl(input.url);
+                if (!checked.ok) {
+                    return {
+                        ok: false as const,
+                        app: input.app,
+                        error: checked.error,
+                        correlationId: newCorrelationId(),
+                        provider: 'cloudflare-guacamole' as const,
+                    };
+                }
+                href = checked.href;
+            }
 
             const config = resolveCloudflareGuacamoleConfig();
             if (!config.isConfigured) {
@@ -1279,7 +1311,9 @@ export const cloudflareGuacamoleRouter = createTRPCRouter({
             const hmacSecret = process.env.CLOUDFLARE_GUACAMOLE_HMAC_SECRET?.trim() ?? '';
             const target = await controlTarget(ctx.db, ctx.user.id, input.computerId);
             const correlationId = newCorrelationId();
-            const result = await requestGuacamoleFocusApp(config, hmacSecret, target.sandboxName, input.app, correlationId, target.auth);
+            const result = href === undefined
+                ? await requestGuacamoleFocusApp(config, hmacSecret, target.sandboxName, input.app, correlationId, target.auth)
+                : await requestGuacamoleFocusApp(config, hmacSecret, target.sandboxName, input.app, correlationId, target.auth, href);
 
             return {
                 ok: result.ok,

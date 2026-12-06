@@ -907,6 +907,16 @@ export interface GuacamoleFocusResult {
  * and the shell must never claim the pixel changed on the strength of it (the
  * round trip is a real completion signal for the REQUEST; the encoder catching
  * up is a separate, estimated thing).
+ *
+ * `url` (optional, LAST so every existing positional caller is unchanged): a
+ * loopback dev link ALREADY checked by `checkLoopbackUrl`
+ * (`./loopback-link.ts`), forwarded in the signed body so the Worker opens it
+ * in the visible Chromium before raising it. Absent, the body is exactly
+ * `{"app":…}`, byte for byte what it was. With a url, success also needs the
+ * Worker's `opened: true`; an older Worker's bare `{ok:true}` (it ignored the
+ * url) is `{ ok: false, error: 'focus_unsupported' }`. A url is only sent
+ * under v2 (`auth.kind === 'v2'`); with a v1 target it is `focus_unsupported`
+ * without calling the Worker, which would refuse it as `hmac_v2_required`.
  */
 export async function requestGuacamoleFocusApp(
     config: CloudflareGuacamoleConfig,
@@ -915,14 +925,19 @@ export async function requestGuacamoleFocusApp(
     app: FocusableApp,
     correlationId: string = newCorrelationId(),
     auth: WorkerAuth = { kind: 'v1' },
+    url?: string,
 ): Promise<GuacamoleFocusResult> {
     if (!config.isConfigured) {
         return { ok: false, error: 'provider_not_configured' };
     }
+    // The Worker opens a url only under a v2 envelope bound to this sandbox (401 hmac_v2_required
+    // otherwise): a v1 target is answered here as the same honest `focus_unsupported`, with no call.
+    if (url !== undefined && auth.kind !== 'v2') return { ok: false, error: 'focus_unsupported' };
     if (auth.kind === 'v2' && !hmacSecret.trim()) return { ok: false, error: V2_SECRET_MISSING };
 
     const endpoint = `${config.workerUrl.replace(/\/$/, '')}/sandbox/${encodeURIComponent(sandboxName)}/focus`;
-    const focusBody = JSON.stringify({ app });
+    // The same string is signed (v2 binds the body) and sent.
+    const focusBody = JSON.stringify(url === undefined ? { app } : { app, url });
 
     try {
         const res = await fetch(endpoint, {
@@ -942,7 +957,7 @@ export async function requestGuacamoleFocusApp(
         // the reason, so parse either way — same reasoning as
         // `requestGuacamoleSandboxTerminate`.
         const text = await res.text().catch(() => '');
-        let data: { ok?: unknown; error?: unknown } = {};
+        let data: { ok?: unknown; error?: unknown; opened?: unknown } = {};
         try {
             data = text ? (JSON.parse(text) as typeof data) : {};
         } catch {
@@ -963,6 +978,18 @@ export async function requestGuacamoleFocusApp(
                         ? data.error
                         : `worker_http_${res.status}: ${text.slice(0, 300)}`,
             };
+        }
+
+        // Version skew: a Worker from before `url` reads only `app`, raises Chromium and answers a bare
+        // `{ok:true}` with no tab opened. Only `opened: true` says the link was opened, so anything else is
+        // the same `focus_unsupported` an AWS host without the op answers, and the shell keeps Code up.
+        if (url !== undefined && data.opened !== true) {
+            console.warn('[cloudflare-guacamole] focus with a url answered without opened (older Worker)', {
+                sandboxName,
+                app,
+                status: res.status,
+            });
+            return { ok: false, error: 'focus_unsupported' };
         }
 
         return { ok: true };

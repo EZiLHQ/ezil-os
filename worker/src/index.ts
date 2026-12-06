@@ -522,6 +522,8 @@ import {
   type ProcessLike,
   type RestartReport,
 } from './sandbox-control';
+import { buildOpenLoopbackTabCommand, checkCloudflareLoopbackUrl } from './loopback-link';
+import { awsFocus, awsHostOpensUrls } from './aws-open-url';
 import {
   seedWorkspaceIfAbsent,
   realR2KeyPrefix,
@@ -841,7 +843,7 @@ const PUBLIC_ERROR_CODES = [
   'already_migrated',
   'aws_desktop_config_refused', 'aws_desktop_failed', 'aws_desktop_starting', 'aws_desktop_unreachable',
   'aws_origin_starting', 'aws_origin_unavailable', 'aws_preview_auth_required', 'aws_routing_disabled',
-  'bad_request', 'body_too_large', 'browser_response_too_large', 'browser_sidecar_disabled',
+  'bad_request', 'body_too_large', 'browser_open_failed', 'browser_response_too_large', 'browser_sidecar_disabled',
   'browser_sidecar_unreachable', 'browser_verb_method_mismatch', 'browser_verb_missing',
   'browser_verb_not_allowed', 'capture_failed', 'chunk_mismatch', 'chunk_unavailable', 'commit_in_progress',
   'container_running', 'container_still_running_after_destroy',
@@ -864,7 +866,7 @@ const PUBLIC_ERROR_CODES = [
   'invalid_body', 'invalid_body_base64', 'invalid_chunk_index', 'invalid_code_port',
   'invalid_content_type', 'invalid_continuation_token', 'invalid_desktop_mode', 'invalid_focus_app',
   'invalid_if_match_version', 'invalid_json_body', 'invalid_key', 'invalid_max_results', 'invalid_prefix',
-  'invalid_preview_zone_root', 'invalid_redirect', 'key_has_control_chars', 'key_too_long',
+  'invalid_preview_zone_root', 'invalid_redirect', 'invalid_url', 'key_has_control_chars', 'key_too_long',
   'method_not_allowed', 'migrating', 'migration_failed', 'migration_not_started', 'missing_project_id',
   'neko_credentials_unavailable', 'neko_logs_disabled', 'neko_logs_read_failed', 'neko_logs_stat_failed',
   'no_checkpoint', 'no_context', 'no_head', 'no_system_snapshot', 'no_workspace', 'not_found',
@@ -883,7 +885,7 @@ const PUBLIC_ERROR_CODES = [
   'repo_open_ref_not_found', 'repo_open_timeout', 'repo_open_token_expired', 'repo_open_unreachable',
   'repo_open_unsupported_provider', 'repo_open_workspace_not_ready', 'repo_open_workspace_unavailable',
   'computer_updating',
-  'request_too_large',
+  'request_too_large', 'reserved_port',
   'restart_already_in_progress', 'restart_disabled', 'restart_not_supported_for_mode',
   'restart_not_supported_for_mode:guacamole', 'restart_not_supported_for_mode:neko', 'runtime_not_running',
   'runtime_running', 'sandbox_runtime_blocked', 'screen_bad_request', 'screen_login_failed_no_token',
@@ -6577,7 +6579,43 @@ async function handleTwen(request: Request, env: Env, sandboxName: string): Prom
 //   interpolated into the in-container `neko-switch-app.sh` invocation with
 //   no shell-injection surface.
 //
-// Response: { ok, sandboxId, app } on success; { ok: false, error } otherwise.
+// Optional `url` (only with `chromium`): a local dev link to open in the
+// visible Chromium first, in a NEW foreground tab, through the browser's
+// loopback CDP (`./loopback-link.ts`). Absent only when the key is absent:
+// `null`, `''` or a non-string is `invalid_url`. Re-checked here with the
+// Cloudflare rules (the app checked it too), so a link to another host, a
+// control port or the SDK's 3000 is a 400 before anything runs. The open and
+// the raise are two execs so a failure is attributed honestly:
+// `browser_open_failed` (the tab did not open) vs `focus_switch_failed`.
+//
+// Response: { ok, sandboxId, app } on success, plus `opened: true` when a
+// `url` was opened; { ok: false, error } otherwise.
+
+/**
+ * A focus whose body carries `url` (a JSON object with `url !== undefined`, the exact test
+ * `handleFocus` and `awsFocus` apply, so `url: null` counts) is accepted only with verified v2
+ * claims whose `sandboxId` is the path's sandbox: the legacy v1 envelope binds neither the body nor
+ * the target, so a captured v1 token could otherwise open any link on any computer. 401
+ * `hmac_v2_required` otherwise. A body that is not a JSON object names no url and is left to the
+ * route's own handling, so a focus-only call is byte-for-byte what it was (v1 or v2). Runs after
+ * `authorizeSignedControlRequest`; `preauthorizeV2` already refuses a mismatched target where the
+ * path names one, the equality here also holds where it does not (`/sandbox/preview/focus`).
+ */
+async function refuseFocusUrlWithoutV2(request: Request, sandboxName: string): Promise<Response | null> {
+  let body: unknown;
+  try {
+    const raw = await request.clone().text();
+    body = raw.trim() === '' ? {} : JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+  if ((body as Record<string, unknown>).url === undefined) return null;
+  const claims = verifiedV2Claims.get(request);
+  if (!claims || claims.sandboxId !== sandboxName) return json({ ok: false, error: 'hmac_v2_required' }, 401);
+  return null;
+}
+
 async function handleFocus(request: Request, env: Env, sandboxName: string): Promise<Response> {
   let body: unknown = {};
   try {
@@ -6587,18 +6625,37 @@ async function handleFocus(request: Request, env: Env, sandboxName: string): Pro
     return json({ ok: false, error: 'invalid_json_body' }, 400);
   }
 
-  const rawApp =
-    body !== null && typeof body === 'object' && !Array.isArray(body)
-      ? (body as Record<string, unknown>).app
-      : undefined;
+  const record: Record<string, unknown> =
+    body !== null && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
+  const rawApp = record.app;
   const validated = validateFocusApp(rawApp);
   if (!validated.ok) {
     return json({ ok: false, error: validated.error }, 400);
   }
   const { app } = validated;
 
+  let href: string | undefined;
+  if (record.url !== undefined) {
+    if (app !== 'chromium') return json({ ok: false, sandboxId: sandboxName, app, error: 'invalid_url' }, 400);
+    const checked = checkCloudflareLoopbackUrl(record.url);
+    if (!checked.ok) return json({ ok: false, sandboxId: sandboxName, app, error: checked.error }, 400);
+    href = checked.href;
+  }
+
   try {
     const sandbox = openSandbox(env, sandboxName);
+    if (href !== undefined) {
+      let opened: { exitCode: number };
+      try {
+        opened = await sandbox.exec(buildOpenLoopbackTabCommand(href));
+      } catch (err) {
+        console.error('[worker] focus url open failed:', err);
+        return json({ ok: false, sandboxId: sandboxName, app, error: 'browser_open_failed' }, 500);
+      }
+      if (opened.exitCode !== 0) {
+        return json({ ok: false, sandboxId: sandboxName, app, error: `browser_open_failed: exit=${opened.exitCode}` }, 500);
+      }
+    }
     const result = await sandbox.exec(buildFocusAppCommand(app));
     if (result.exitCode !== 0) {
       return json(
@@ -6611,7 +6668,8 @@ async function handleFocus(request: Request, env: Env, sandboxName: string): Pro
         500,
       );
     }
-    return json({ ok: true, sandboxId: sandboxName, app });
+    // `opened` only when a url was opened: the app reads it so an older Worker's url-blind `{ok:true}` is never a tab.
+    return json({ ok: true, sandboxId: sandboxName, app, ...(href !== undefined ? { opened: true } : {}) });
   } catch (err) {
     return json(
       { ok: false, sandboxId: sandboxName, app, error: publicErrorCode(err) },
@@ -8281,6 +8339,11 @@ const worker = {
         fetch: (input, init) => fetch(input, init),
         nowMs: Date.now,
         codeShellOrigins: codeShellOriginsFor(env.SANDBOX_PREVIEW_ZONE_ROOT),
+        // Code's link bridge only on a host that opens URLs in its Browser (./aws-open-url.ts, the focus route's read).
+        hostOpensUrls: (record, nowSeconds, signal) => {
+          const zone = resolveAwsOriginZone(env);
+          return zone ? awsHostOpensUrls(record, zone, (input, init) => fetch(input, init), nowSeconds, undefined, signal) : Promise.resolve(false);
+        },
       });
       if (awsBrowser) return awsBrowser;
     }
@@ -8631,12 +8694,20 @@ const worker = {
       const unauthorized = await authorizeSignedControlRequest(request, env, url);
       if (unauthorized) return unauthorized;
       const name = decodeURIComponent(focusMatch[1]);
-      // An AWS computer has no host-side focus operation (GW-5 carries stop/fence only), so it
-      // is refused as unsupported, like `focus_disabled`: never via a Cloudflare Sandbox.
+      // A body `url` opens something on the computer: v2 bound to THIS sandbox only, before either
+      // provider branch reads the body (no AWS status read, no Cloudflare exec). Focus-only is unchanged.
+      const unboundUrl = await refuseFocusUrlWithoutV2(request, name);
+      if (unboundUrl) return unboundUrl;
+      // An AWS computer has no host-side app switch, so a plain focus is refused as unsupported,
+      // like `focus_disabled`: never via a Cloudflare Sandbox. Only a checked loopback `url`, on a
+      // host that advertises `browserOpenUrl`, is opened in its Chromium and raised (./aws-open-url).
       try {
         const aws = await awsControlTarget(env, request, name, 'focus');
         if (aws instanceof Response) return aws;
-        if (aws) return json({ ok: false, error: 'focus_unsupported' }, 404);
+        if (aws) {
+          const answer = await awsFocus(request, aws, (input, init) => fetch(input, init));
+          return json(answer.body, answer.status);
+        }
       } catch {
         return json({ ok: false, error: 'focus_upstream_exception' }, 502);
       }

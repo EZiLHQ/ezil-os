@@ -1123,23 +1123,37 @@ async function previewUrlOnce (computerId, signal) {
  * two lists is how they drift, and the whole reason this endpoint needed
  * reconciling in the first place was three copies of an app enum disagreeing.
  *
+ * `options.url` (optional): a loopback page for that app to open (a link the
+ * user clicked in Code, `apps/code-link-routing.js`). Sent as `url` in the body
+ * only when given; the server derives the sandbox from the signed owner and
+ * `computerId`, never from anything this sends.
+ *
  * @returns {Promise<boolean|undefined>} `true`/`false` is a real answer from
  *   the server. `undefined` means OUR request never landed (offline, timeout)
  *   and must not be read as either verdict. Even `true` only means the request
  *   completed — nothing here can observe that the pixel changed, and no caller
  *   may claim it did.
  */
-export async function focusApp (computerId, app, timeoutMs = STATUS_TIMEOUT_MS) {
-    if ( ! computerId || ! app ) return false;
-    const res = await request(endpoint('focus'), {
-        method: 'POST',
-        body: { computerId, app },
-        timeoutMs,
-    });
+export async function focusApp (computerId, app, timeoutMs = STATUS_TIMEOUT_MS, options = {}) {
+    return (await focusAppAnswer(computerId, app, timeoutMs, options)).verdict;
+}
+
+/**
+ * `focusApp` with the server's refusal kept: `{ verdict, error }`, where
+ * `error` is the 200 body's `error` string or the HTTP error code, bounded to a
+ * short token (anything else is `null`). Never a message, never raw text.
+ */
+export async function focusAppAnswer (computerId, app, timeoutMs = STATUS_TIMEOUT_MS, { url } = {}) {
+    if ( ! computerId || ! app ) return { verdict: false, error: null };
+    const body = { computerId, app };
+    if ( url !== undefined ) body.url = url;
+    const res = await request(endpoint('focus'), { method: 'POST', body, timeoutMs });
     // A transport failure is not an observation of the container.
-    if ( ! res.ok && (res.code === 'TIMEOUT' || res.code === 'NETWORK') ) return undefined;
-    if ( ! res.ok ) return false;
-    return res.data?.ok === true;
+    if ( ! res.ok && (res.code === 'TIMEOUT' || res.code === 'NETWORK') ) return { verdict: undefined, error: null };
+    const token = value => (typeof value === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(value) ? value : null);
+    if ( ! res.ok ) return { verdict: false, error: token(res.code) };
+    if ( res.data?.ok === true ) return { verdict: true, error: null };
+    return { verdict: false, error: token(res.data?.error) };
 }
 
 /**
@@ -1773,7 +1787,7 @@ export default {
     payload, currentComputer, setCurrentComputer,
     readSession, openSession,
     openDesktop, cancelOpenDesktop, cancellableWake, cancelComputerOpens, holdAfterStop, releaseStopHold, stoppedByUser, ensureLocalDesktop, desktopRunning, confirmFrame, observeFrame, confirmDisplay,
-    previewUrl, pendingOrRefused, captureUnavailable, focusApp,
+    previewUrl, pendingOrRefused, captureUnavailable, focusApp, focusAppAnswer,
     restartEndpoint, restartDesktop,
     capacityRetryEndpoint, retryCapacityAttempt, readCapacityResetReply, userRetry,
     activityEndpoint, reportActivity, releaseDesktop,

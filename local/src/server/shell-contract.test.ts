@@ -771,6 +771,25 @@ describe('/api/shell/focus', () => {
         reset();
     });
 
+    it('a `url` is refused as focus_unsupported on a 200 and the container is never touched', async () => {
+        reset();
+        host.calls.length = 0;
+        for (const url of ['http://localhost:3000/a?b=1#c', null, '']) {
+            const res = await post(SHELL_API_ROUTES.focus, { computerId: computerId(), app: 'chromium', url });
+            expect(res.status).toBe(200);
+            const body = (await res.json()) as { ok: boolean; app: string; error: string; correlationId: string };
+            expect(body.ok).toBe(false);
+            expect(body.error).toBe('focus_unsupported');
+            expect(body.app).toBe('chromium');
+            expect(typeof body.correlationId).toBe('string');
+        }
+        expect(host.calls.some((c) => c.startsWith('focusApp:'))).toBe(false);
+        // Positive control: the same request without `url` reaches the container.
+        const ok = await post(SHELL_API_ROUTES.focus, { computerId: computerId(), app: 'chromium' });
+        expect(((await ok.json()) as { ok: boolean }).ok).toBe(true);
+        expect(host.calls).toContain(`focusApp:${computerId()}:chromium`);
+    });
+
     it('rejects an app outside the narrowed enum with a 400', async () => {
         reset();
         // `vscode` is legal in the PRIMITIVE enum (`run-spec.ts`'s FOCUS_APPS)

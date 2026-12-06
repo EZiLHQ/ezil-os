@@ -475,7 +475,7 @@ export function settingsDrawerAction (ctx = {}) {
  * `historyMode: 'replace'` would stop this click from adding its history
  * entry, and Code's `view`/`project`/`folder` mean nothing to another app.
  */
-function gestureContext (ctx = {}) {
+export function gestureContext (ctx = {}) {
     const { historyMode: _mode, view: _view, project: _project, initialTab: _tab, folder: _folder, folderRejected: _rejected, ...rest } = ctx;
     return rest;
 }
