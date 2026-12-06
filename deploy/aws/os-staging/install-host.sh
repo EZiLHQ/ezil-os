@@ -318,7 +318,7 @@ snapshot_web_log() {
 snapshot_web_log
 docker compose --env-file compose.env up -d --force-recreate --wait --wait-timeout 120
 if [[ -n $approved_source ]]; then
-    observed_source=$(docker compose --env-file compose.env exec -T web node -e 'process.stdout.write(process.env.EZIL_GIT_SHA || "")') || observed_source=unavailable
+    observed_source=$(docker compose --env-file compose.env exec -T web node -e 'process.stdout.write(process.env.EZIL_GIT_SHA || "")' </dev/null) || observed_source=unavailable
     if [[ $observed_source != "$approved_source" ]]; then
         echo 'Runtime SHA mismatch; release owner must recover. App replacement already ran; stopped timers remain stopped. No automatic rollback.' >&2
         printf 'Candidate: image=%s:%s source=%s image_id=%s receipt_sha256=%s\n' "$slug" "$tag" "$approved_source" "$verified_image_id" "$receipt_hash" >&2
