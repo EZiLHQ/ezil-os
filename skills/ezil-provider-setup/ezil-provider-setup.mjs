@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { get } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
@@ -137,7 +138,8 @@ function findClaude(path) {
     for (const candidate of candidates) {
         try { accessSync(candidate, constants.X_OK); return realpathSync(candidate); } catch { /* Try the next official installation. */ }
     }
-    throw new Error('Install the official stock Claude CLI, or open a Code boot with its verified Claude binary, and try again.');
+    throw new Error('No official claude CLI is on this terminal’s PATH or EZiL’s verified host path. The Claude Code extension panel is not this managed session. '
+        + 'If the official extension is installed, restart the computer so EZiL can bind its verified CLI, or install the official stable CLI, then run setup again.');
 }
 
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -163,9 +165,7 @@ export function managedEnvironment(config, model, outputCap, processEnv = proces
     };
 }
 
-export function launchClaude({ command, requested, resume, available, defaultModel, outputCap }, {
-    home = homedir(), mount = retainedProfiles, env = process.env, find = findClaude, spawn = spawnSync,
-} = {}) {
+function managedRun({ requested, available, defaultModel, outputCap }, { home, mount, env, find }, run) {
     const model = requested ?? defaultModel;
     if (!available.some(option => option.value === model)) throw new Error('That model is not currently offered. Run list first.');
     const cli = find(env.PATH);
@@ -173,22 +173,69 @@ export function launchClaude({ command, requested, resume, available, defaultMod
     const transient = mkdtempSync(join(tmpdir(), 'ezil-managed-claude-'));
     try {
         const settings = join(transient, 'settings.json');
+        // Stock Claude reads picker rows as { model, label } and honors availableModelsMatch only from managed settings.
         writeFileSync(settings, JSON.stringify({
             apiKeyHelper: `exec ${shellQuote(process.execPath)} ${shellQuote(entry)} api-key`,
             availableModels: available.map(option => option.value),
-            availableModelsMatch: 'exact',
             enforceAvailableModels: true,
-            modelPicker: { options: available, replaceBuiltInOptions: true },
+            modelPicker: { options: available.map(({ value, label }) => ({ model: value, label })), replaceBuiltInOptions: true },
             permissions: { defaultMode: 'default' },
         }), { flag: 'wx', mode: 0o600 });
-        const args = ['--setting-sources', 'user', '--settings', settings, '--model', model];
-        if (command === 'resume') args.push('--resume', resume);
-        const result = spawn(cli, args, { stdio: 'inherit', env: managedEnvironment(profile, model, outputCap, env) });
-        if (result.error) throw new Error('Could not start the official Claude CLI.');
-        return result.status ?? (result.signal === 'SIGINT' ? 130 : 1);
+        return run({ cli, model, settings, transient, env: managedEnvironment(profile, model, outputCap, env) });
     } finally {
         rmSync(transient, { recursive: true, force: true });
     }
+}
+
+export function launchClaude(offer, {
+    home = homedir(), mount = retainedProfiles, env = process.env, find = findClaude, spawn = spawnSync,
+} = {}) {
+    return managedRun(offer, { home, mount, env, find }, ({ cli, model, settings, env: child }) => {
+        const args = ['--setting-sources', 'user', '--settings', settings, '--model', model];
+        if (offer.command === 'resume') args.push('--resume', offer.resume);
+        const result = spawn(cli, args, { stdio: 'inherit', env: child });
+        if (result.error) throw new Error('Could not start the official Claude CLI.');
+        return result.status ?? (result.signal === 'SIGINT' ? 130 : 1);
+    });
+}
+
+// Model or CLI text, quoted on one bounded line with anything token-shaped removed.
+const shown = value => JSON.stringify(String(value ?? '').replace(/[\p{Cc}]+/gu, ' ').replace(/[A-Za-z0-9+/_=-]{32,}/g, '[redacted]').trim().slice(0, 200));
+
+export function setupClaude(offer, {
+    home = homedir(), mount = retainedProfiles, env = process.env, find = findClaude, spawn = spawnSync,
+    nonce = randomBytes(6).toString('hex').toUpperCase(), timeout = 120000,
+} = {}) {
+    return managedRun(offer, { home, mount, env, find }, ({ cli, model, settings, transient, env: managed }) => {
+        const expected = `EZIL-SETUP-${nonce}`;
+        // One tool-free, unsaved turn in a private empty folder, reading user settings only from an empty throwaway
+        // config folder: no project or ancestor settings, hooks, MCP servers or memory files can change its provider or
+        // key, no folder trust is involved, and the retained managed profile and its conversations are left as they were.
+        const cwd = join(transient, 'work');
+        const config = join(transient, 'config');
+        mkdirSync(cwd, { mode: 0o700 });
+        mkdirSync(config, { mode: 0o700 });
+        const result = spawn(cli, ['--bare', '--print', '--setting-sources', 'user', '--output-format', 'json', '--max-turns', '1',
+            '--tools', '', '--permission-prompts', 'none', '--no-session-persistence', '--settings', settings, '--model', model,
+            `Reply with exactly ${expected} and nothing else.`], {
+            cwd, env: { ...managed, CLAUDE_CONFIG_DIR: config, CLAUDE_CODE_MAX_RETRIES: '2' },
+            stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 1 << 20,
+        });
+        if (result.error?.code === 'ETIMEDOUT') throw new Error(`Claude Code did not finish one EZiL turn within ${timeout / 1000} s. No reply was verified.`);
+        if (result.error) throw new Error('Could not start the official Claude CLI. No reply was verified.');
+        let output;
+        try { output = JSON.parse(result.stdout); } catch { /* Reported below without the CLI's raw output. */ }
+        if (output?.type === 'result' && (output.is_error !== false || output.subtype !== 'success')) {
+            throw new Error(`Claude Code reported ${shown(output.result ?? output.subtype)}. No reply was verified.`);
+        }
+        if (result.status !== 0 || result.signal || output?.type !== 'result') {
+            throw new Error(`Claude Code exited (${result.signal ?? result.status}) without a successful result. No reply was verified.`);
+        }
+        if (typeof output.result !== 'string' || output.result.trim() !== expected) {
+            throw new Error(`${model} replied, but not with the requested one-time text. No reply was verified.`);
+        }
+        return { cli, model, reply: expected };
+    });
 }
 
 function invokeApiKeyHelper() {
@@ -205,13 +252,23 @@ function invokeApiKeyHelper() {
 async function main(args) {
     const [command, one, two] = args;
     if (command === 'api-key' && args.length === 1) { invokeApiKeyHelper(); return 0; }
-    if (!(['list', 'launch', 'resume'].includes(command) && args.length <= 3
-        && (command === 'list' ? args.length === 1 : command === 'launch' ? args.length <= 2 : sessionId.test(one ?? '')))) {
-        throw new Error('Usage on c47: node ezil-provider-setup.mjs list | launch [model] | resume SESSION_ID [model]');
+    if (!(['setup', 'list', 'launch', 'resume'].includes(command) && args.length <= 3
+        && (command === 'list' ? args.length === 1 : command !== 'resume' ? args.length <= 2 : sessionId.test(one ?? '')))) {
+        throw new Error('Usage on c47: node ezil-provider-setup.mjs setup [model] | list | launch [model] | resume SESSION_ID [model]');
+    }
+    if ((command === 'launch' || command === 'resume') && !(process.stdin.isTTY && process.stdout.isTTY)) {
+        throw new Error(`${command} is interactive and did not start. Run it yourself in a Code terminal; no managed Claude turn has run.`);
     }
     const catalog = await fetchCatalog();
     if (command === 'list') {
         for (const model of catalog.available) console.log(`${model.value}\t${model.label}`);
+        return 0;
+    }
+    if (command === 'setup') {
+        const verified = setupClaude({ requested: one, ...catalog });
+        console.log(`EZiL managed Claude Code is set up: ${verified.model} replied ${verified.reply} through this computer’s EZiL relay.`);
+        console.log(`Official Claude CLI: ${verified.cli}`);
+        console.log(`EZiL Claude models: ${catalog.available.map(model => model.value).join(', ')}`);
         return 0;
     }
     return launchClaude({ command, requested: command === 'resume' ? two : one, resume: one, ...catalog });

@@ -10,7 +10,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { eligibleModels, fetchCatalog, launchClaude, managedEnvironment, readRelayKey } from './ezil-provider-setup/ezil-provider-setup.mjs';
+import { eligibleModels, fetchCatalog, launchClaude, managedEnvironment, readRelayKey, setupClaude } from './ezil-provider-setup/ezil-provider-setup.mjs';
 
 const HELPER = fileURLToPath(new URL('./ezil-provider-setup/ezil-provider-setup.mjs', import.meta.url));
 const KEY = '0123456789abcdef'.repeat(4);
@@ -248,8 +248,13 @@ test('launch starts the official CLI on the managed profile with per-launch sett
         assert.ok(!call.settings.includes(KEY));
         const settings = JSON.parse(call.settings);
         assert.match(settings.apiKeyHelper, /^exec '.+' '.+ezil-provider-setup\.mjs' api-key$/);
-        assert.deepEqual(settings.modelPicker.options.map(option => option.value).sort(), ALL_CLAUDE);
+        // Stock Claude 2.1.310–2.1.337 picker rows are { model, label? }; availableModelsMatch is managed-only there.
+        assert.deepEqual(settings.modelPicker.options.map(option => option.model).sort(), ALL_CLAUDE);
+        assert.ok(settings.modelPicker.options.every(option => Object.keys(option).join() === 'model,label'));
         assert.equal(settings.modelPicker.replaceBuiltInOptions, true);
+        assert.deepEqual(settings.availableModels.sort(), ALL_CLAUDE);
+        assert.equal(settings.enforceAvailableModels, true);
+        assert.ok(!('availableModelsMatch' in settings));
         assert.ok(!existsSync(call.settingsPath), 'the per-launch settings are removed when the CLI exits');
         assert.ok(!existsSync(dirname(call.settingsPath)));
     } finally { fx.done(); }
@@ -308,13 +313,98 @@ test('a CLI that cannot start is reported, not retried elsewhere', () => {
     } finally { fx.done(); }
 });
 
+// ---- setup: one verified managed turn ---------------------------------------------------------------------------------
+
+const resultOf = (result, extra = {}) => ({ status: 0, signal: null,
+    stdout: JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result, session_id: 'not-kept', ...extra }) });
+
+function setupFixture (reply) {
+    const fx = launchFixture({ mounted: true });
+    const calls = [];
+    const spawn = (cli, args, options) => {
+        const settingsPath = args[args.indexOf('--settings') + 1];
+        calls.push({ cli, args, options, settingsPath, settings: readFileSync(settingsPath, 'utf8'),
+            cwdEntries: readdirSync(options.cwd), cwdMode: statSync(options.cwd).mode & 0o777,
+            configEntries: readdirSync(options.env.CLAUDE_CONFIG_DIR), configMode: statSync(options.env.CLAUDE_CONFIG_DIR).mode & 0o777 });
+        return reply;
+    };
+    const run = (request = {}) => setupClaude({ ...fx.offer, ...request }, { home: fx.home, mount: fx.mount,
+        env: { HOME: fx.home, PATH: '/usr/bin', ANTHROPIC_API_KEY: 'sk-ant-personal' }, find: () => '/opt/official/claude', spawn, nonce: 'A1B2C3' });
+    return { ...fx, calls, run };
+}
+
+test('setup runs one tool-free, unsaved stock --bare --print turn in a private empty folder and needs the exact reply', () => {
+    const fx = setupFixture(resultOf('EZIL-SETUP-A1B2C3\n'));
+    try {
+        const personal = treeDigest(join(fx.home, '.claude'));
+        assert.deepEqual(fx.run(), { cli: '/opt/official/claude', model: 'claude-sonnet-5-5', reply: 'EZIL-SETUP-A1B2C3' });
+        const [call] = fx.calls;
+        // Isolation: user settings only, from an empty throwaway config folder, in a private empty working folder.
+        assert.deepEqual(call.args.filter(arg => arg !== call.settingsPath), ['--bare', '--print', '--setting-sources', 'user',
+            '--output-format', 'json', '--max-turns', '1', '--tools', '', '--permission-prompts', 'none', '--no-session-persistence',
+            '--settings', '--model', 'claude-sonnet-5-5', 'Reply with exactly EZIL-SETUP-A1B2C3 and nothing else.']);
+        assert.equal(call.options.stdio[0], 'ignore');
+        assert.equal(call.options.timeout, 120000);
+        assert.deepEqual(call.cwdEntries, []);
+        assert.equal(call.cwdMode, 0o700);
+        assert.deepEqual(call.configEntries, []);
+        assert.equal(call.configMode, 0o700);
+        for (const folder of [call.options.cwd, call.options.env.CLAUDE_CONFIG_DIR]) assert.equal(dirname(folder), dirname(call.settingsPath));
+        assert.ok(!existsSync(dirname(call.settingsPath)), 'the settings and both private folders are removed afterwards');
+        assert.equal(statSync(join(fx.mount, 'cli', 'claude')).mode & 0o777, 0o700, 'the retained managed profile is still prepared');
+        assert.equal(call.options.env.ANTHROPIC_BASE_URL, 'http://127.0.0.1:47631');
+        assert.equal(call.options.env.CLAUDE_CODE_MAX_RETRIES, '2');
+        assert.equal(call.options.env.ANTHROPIC_API_KEY, undefined);
+        assert.ok(!call.settings.includes(KEY));
+        assert.match(JSON.parse(call.settings).apiKeyHelper, /^exec '.+' '.+ezil-provider-setup\.mjs' api-key$/);
+        assert.equal(treeDigest(join(fx.home, '.claude')), personal);
+        assert.deepEqual(fx.run({ requested: 'claude-haiku-5-5' }).model, 'claude-haiku-5-5');
+        assert.throws(() => fx.run({ requested: 'gpt-6-astra' }), /not currently offered/);
+        assert.equal(fx.calls.length, 2);
+    } finally { fx.done(); }
+});
+
+test('setup reports a concrete blocker and never a success unless the exact reply arrives', () => {
+    const cases = [
+        [resultOf('Sure! EZIL-SETUP-A1B2C3'), /^claude-sonnet-5-5 replied, but not with the requested one-time text\. No reply was verified\.$/],
+        [{ ...resultOf('EZIL-SETUP-A1B2C3'), status: 1 }, /Claude Code exited \(1\) without a successful result\. No reply was verified\./],
+        [{ ...resultOf('EZIL-SETUP-A1B2C3'), status: null, signal: 'SIGTERM' }, /Claude Code exited \(SIGTERM\) without a successful result/],
+        [resultOf('API Error: 403 os_model_not_included', { is_error: true }), /Claude Code reported "API Error: 403 os_model_not_included"\. No reply was verified\./],
+        [resultOf(undefined, { subtype: 'error_max_turns', is_error: true }), /Claude Code reported "error_max_turns"/],
+        [resultOf(`Invalid API key ${KEY}`, { is_error: true }), /reported "Invalid API key \[redacted\]"/],
+        [{ status: 1, signal: null, stdout: 'Error: not JSON' }, /Claude Code exited \(1\) without a successful result\. No reply was verified\./],
+        [{ status: null, signal: 'SIGKILL', stdout: '', error: Object.assign(new Error('spawnSync claude ETIMEDOUT'), { code: 'ETIMEDOUT' }) },
+            /did not finish one EZiL turn within 120 s\. No reply was verified\./],
+        [{ status: null, signal: null, error: Object.assign(new Error('spawnSync claude ENOENT'), { code: 'ENOENT' }) }, /Could not start the official Claude CLI/],
+    ];
+    for (const [reply, message] of cases) {
+        const fx = setupFixture(reply);
+        try {
+            assert.throws(() => fx.run(), error => message.test(error.message) && !error.message.includes(KEY) && !error.message.includes('A1B2C3'),
+                String(message));
+            assert.ok(!existsSync(dirname(fx.calls[0].settingsPath)));
+        } finally { fx.done(); }
+    }
+});
+
 // ---- the command line -----------------------------------------------------------------------------------------------
 
-test('an unknown command prints the usage and exits 1', () => {
-    const result = spawnSync(process.execPath, [HELPER, 'setup'], { encoding: 'utf8', env: { PATH: process.env.PATH } });
-    assert.equal(result.status, 1);
-    assert.match(result.stderr, /Usage/);
-    assert.equal(result.stdout, '');
+test('an unknown command or extra arguments print the usage and exit 1', () => {
+    for (const args of [['install'], ['setup', 'claude-sonnet-5-5', 'more'], ['list', 'claude-sonnet-5-5']]) {
+        const result = spawnSync(process.execPath, [HELPER, ...args], { encoding: 'utf8', env: { PATH: process.env.PATH } });
+        assert.equal(result.status, 1, args.join(' '));
+        assert.match(result.stderr, /Usage on c47: node ezil-provider-setup\.mjs setup \[model\] \|/);
+        assert.equal(result.stdout, '');
+    }
+});
+
+test('launch and resume without a terminal refuse before reading the catalog and say no turn ran', () => {
+    for (const args of [['launch'], ['resume', '01234567-89ab-cdef-0123-456789abcdef']]) {
+        const result = spawnSync(process.execPath, [HELPER, ...args], { encoding: 'utf8', input: '', env: { PATH: process.env.PATH } });
+        assert.equal(result.status, 1, args[0]);
+        assert.match(result.stderr, new RegExp(`${args[0]} is interactive and did not start\\..*no managed Claude turn has run`));
+        assert.equal(result.stdout, '');
+    }
 });
 
 test('the key helper prints nothing outside a managed Claude launch', () => {
