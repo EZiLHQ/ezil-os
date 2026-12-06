@@ -69,6 +69,7 @@ export class BrowserSurface {
                 this.browser = browser;
                 this.refGeneration += 1;
                 this.refs.clear();
+                this.leaveForeignDialogs(browser);
                 browser.on('disconnected', () => {
                     if (this.browser === browser) this.browser = null;
                 });
@@ -81,6 +82,48 @@ export class BrowserSurface {
             const tagged = new Error(err && err.message ? err.message : String(err));
             tagged.code = 'chrome_unreachable';
             throw tagged;
+        }
+    }
+
+    /**
+     * Playwright dismisses every dialog nothing claims, on every page it is attached to, and `connectOverCDP` adopts
+     * into this connection's default context the pages of browser contexts another CDP client created: Code's official
+     * Playwright MCP sessions (`mcp-playwright.mjs`), whose own connection holds each dialog for `browser_handle_dialog`.
+     * So this connection claims its default context's dialogs, settles those of the desktop's own pages exactly as
+     * Playwright did (dismiss; accept a `beforeunload`), and leaves a dialog of another client's context to that client.
+     */
+    leaveForeignDialogs (browser) {
+        const context = browser.contexts()[0];
+        context?.on('dialog', (dialog) => { void this.settleDialog(browser, context, dialog); });
+    }
+
+    async settleDialog (browser, context, dialog) {
+        const page = dialog.page();
+        if (page && await this.foreignPage(browser, context, page)) return;
+        await (dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()).catch(() => undefined);
+    }
+
+    /**
+     * True for a page of a browser context a CDP client created (`Target.createBrowserContext`, which lists every such
+     * context, whichever client made it), not the desktop's own (nor an incognito window Chrome itself opened).
+     */
+    async foreignPage (browser, context, page) {
+        let pageSession;
+        let browserSession;
+        try {
+            pageSession = await context.newCDPSession(page);
+            browserSession = await browser.newBrowserCDPSession();
+            const [{ targetInfo }, { browserContextIds }] = await Promise.all([
+                pageSession.send('Target.getTargetInfo'),
+                browserSession.send('Target.getBrowserContexts'),
+            ]);
+            return typeof targetInfo?.browserContextId === 'string' && browserContextIds.includes(targetInfo.browserContextId);
+        } catch {
+            return false;
+        } finally {
+            // Not awaited: detaching from a page waits for its open dialog to close, and this decides how it closes.
+            void pageSession?.detach().catch(() => undefined);
+            void browserSession?.detach().catch(() => undefined);
         }
     }
 

@@ -20,8 +20,8 @@ import * as app from '../../app/src/server/browser-tools/playwright-mcp.js';
 import { UPSTREAM_TOOLS } from '../../app/src/server/browser-tools/playwright-mcp-catalog.js';
 import { CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
 import {
-    CODE_BROWSER_MCP_PATH, PLAYWRIGHT_MCP_CLOSE_TEXT, PLAYWRIGHT_MCP_CONTRACT_VERSION, PLAYWRIGHT_MCP_MATCHED,
-    PLAYWRIGHT_MCP_NO_TABS_TEXT, PLAYWRIGHT_MCP_OMITTED, PLAYWRIGHT_MCP_OPT_IN, PLAYWRIGHT_MCP_PIN, PLAYWRIGHT_MCP_REFUSALS,
+    CODE_BROWSER_MCP_PATH, PLAYWRIGHT_MCP_CALL_MS, PLAYWRIGHT_MCP_CLOSE_TEXT, PLAYWRIGHT_MCP_CONTRACT_VERSION, PLAYWRIGHT_MCP_MATCHED,
+    PLAYWRIGHT_MCP_MAX_WAIT_SECONDS, PLAYWRIGHT_MCP_NO_TABS_TEXT, PLAYWRIGHT_MCP_OMITTED, PLAYWRIGHT_MCP_OPT_IN, PLAYWRIGHT_MCP_PIN, PLAYWRIGHT_MCP_REFUSALS,
     PLAYWRIGHT_MCP_SCOPED, PLAYWRIGHT_MCP_STRIPPED, createMcpPlaywright, loadPlaywrightMcp, playwrightMcpCall,
     playwrightMcpCapabilities, playwrightMcpServed, playwrightMcpUrl,
 } from './mcp-playwright.mjs';
@@ -76,6 +76,28 @@ test('the sidecar\'s Playwright MCP classes, pin and refusal check are the app\'
     for (const capabilities of [[], ['vision']]) {
         for (const [name, args] of cases) assert.deepEqual(playwrightMcpCall(name, args, capabilities), app.playwrightMcpCall(name, args, capabilities), JSON.stringify([name, args]));
     }
+    // The shared codec refuses `_meta` (upstream reads it before its schema drops unknown keys) ahead of any stripped
+    // property, in its own words (225ae83a8). The sidecar is held to that text; where the app copy has the refusal
+    // too (it predates it on this branch's base, 49c40f856), the two are also compared.
+    const META = { error: '"_meta" is not available in EZiL Browser.' };
+    const sharedRefusesMeta = Boolean(app.playwrightMcpCall('browser_snapshot', { _meta: {} }).error);
+    for (const [name, args] of [['browser_snapshot', { _meta: { json: true } }], ['browser_snapshot', { filename: 'x', _meta: {} }],
+        ['browser_click', { target: 'e1', _meta: { cwd: '/' } }], ['browser_tabs', { action: 'list', _meta: { raw: true } }]]) {
+        assert.deepEqual(playwrightMcpCall(name, args), META, JSON.stringify([name, args]));
+        if (sharedRefusesMeta) assert.deepEqual(playwrightMcpCall(name, args), app.playwrightMcpCall(name, args), JSON.stringify([name, args]));
+    }
+    // An inherited property name is no capability (and no crash).
+    const base = [...PLAYWRIGHT_MCP_MATCHED, ...PLAYWRIGHT_MCP_SCOPED].sort();
+    assert.deepEqual([...playwrightMcpServed(['constructor', 'toString', '__proto__', 'hasOwnProperty'])].sort(), base);
+    assert.equal(playwrightMcpCall('browser_mouse_click_xy', { x: 1, y: 1 }, ['constructor']).error, 'Tool "browser_mouse_click_xy" not found.');
+});
+
+test('every call is answered inside Code\'s 25 s request timeout, and the longest wait EZiL serves fits inside that bound', () => {
+    assert.equal(PLAYWRIGHT_MCP_CALL_MS, 22_000);
+    assert.ok(PLAYWRIGHT_MCP_CALL_MS < 25_000);
+    assert.equal(PLAYWRIGHT_MCP_MAX_WAIT_SECONDS, 15);
+    // The wait, then upstream's post-call snapshot, with seconds to spare.
+    assert.ok(PLAYWRIGHT_MCP_MAX_WAIT_SECONDS * 1000 + 5_000 <= PLAYWRIGHT_MCP_CALL_MS);
 });
 
 test('only `vision` can be opted in, and a list naming anything else turns every opt-in off', () => {
@@ -126,7 +148,17 @@ test('refuses before upstream: omitted, unknown and unopted tools, stripped prop
     }
     await refused('browser_snapshot', { _meta: { json: true } }, errorResult(PLAYWRIGHT_MCP_REFUSALS.meta));
     await refused('browser_click', { target: 'e2', _meta: { cwd: '/' } }, errorResult(PLAYWRIGHT_MCP_REFUSALS.meta));
+    await refused('browser_take_screenshot', { filename: 'x.png', _meta: {} }, errorResult(PLAYWRIGHT_MCP_REFUSALS.meta));
     for (const args of [null, [], 'x', 7]) await refused('browser_snapshot', args, errorResult('Tool arguments must be an object.'));
+    // A wait longer than any call may take (upstream allows 30 s) is refused; one inside the bound is upstream's.
+    for (const time of [15.001, 16, 30, 600, '20']) {
+        await refused('browser_wait_for', { time }, errorResult(PLAYWRIGHT_MCP_REFUSALS.wait));
+        await refused('browser_wait_for', { text: 'Ready', time }, errorResult(PLAYWRIGHT_MCP_REFUSALS.wait));
+    }
+    assert.equal(PLAYWRIGHT_MCP_REFUSALS.wait, 'In EZiL Browser, browser_wait_for waits at most 15 seconds.');
+    for (const args of [{ time: 15 }, { time: 0.5 }, { text: 'Ready' }, { textGone: 'Busy', time: 15 }]) {
+        assert.deepEqual((await call('browser_wait_for', args)).result, NO_TABS_ERROR, JSON.stringify(args));
+    }
     for (const url of ['http://127.0.0.1:47622/', 'ftp://127.0.0.1:47621/', 'javascript:alert(1)', 'data:text/html,x', 'file:///etc/passwd',
         'about:blank', 'chrome://settings', 'http://user:pw@127.0.0.1:47621/', 'http://localhost:47621/', 'localhost:47621/',
         'http://127.0.0.1:47621/a b', 'example.com', 'http://127.0.0.1:47631/', '127.0.0.1:9222/', 'https://127.0.0.1:47621/', 7, null]) {
@@ -280,9 +312,12 @@ test('the HTTP gate: served only with Code sessions on, loopback, no Origin and 
     const on = await sidecar({ allSecrets: () => { throw Error('unexpected page inspection'); } }, options);
     const off = await sidecar({}, { ...options, codeBrowserSessions: false });
     const noCapability = await sidecar({}, { ...options, codeBrowserOpenToken: undefined });
+    // The lane can be turned off where Code sessions stay on: its routes answer 404, as on a sidecar without it.
+    const laneOff = await sidecar({}, { ...options, codePlaywrightMcp: false });
+    const noService = await sidecar({}, { ...options, playwrightMcp: null });
     const send = (server, operation, body, headers = {}, token = codeToken) => fetch(server.endpoint + CODE_BROWSER_MCP_PATH + '/' + operation, {
         method: 'POST', headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), 'content-type': 'application/json', ...headers },
-        body: typeof body === 'string' ? body : JSON.stringify(body),
+        body: typeof body === 'string' || body instanceof Uint8Array ? body : JSON.stringify(body),
     });
     const requestId = randomUUID();
     const body = { requestId, connectionId, name: 'browser_snapshot', arguments: {} };
@@ -303,16 +338,22 @@ test('the HTTP gate: served only with Code sessions on, loopback, no Origin and 
         const peer = await emit(on.server, { url: CODE_BROWSER_MCP_PATH + '/call', remoteAddress: '10.1.2.3',
             headers: { authorization: 'Bearer ' + codeToken, 'content-type': 'application/json' } });
         assert.deepEqual([peer.status, peer.body.error, peer.body.stage], [401, 'browser_unavailable', 'authorization']);
-        for (const operation of ['status', 'call', 'release']) {
-            const response = await send(off, operation, body);
-            assert.deepEqual([response.status, (await response.json()).error], [404, 'browser_unavailable'], operation);
+        for (const server of [off, laneOff, noService]) {
+            for (const operation of ['status', 'call', 'release']) {
+                const response = await send(server, operation, body);
+                assert.deepEqual([response.status, (await response.json()).error], [404, 'browser_unavailable'], operation);
+            }
         }
+        // With only the lane off, Code's session tools still answer (Code falls back to them).
+        const fallback = await fetch(laneOff.endpoint + CODE_BROWSER_SESSION_PATH + '/status', {
+            method: 'POST', headers: { authorization: 'Bearer ' + codeToken, 'content-type': 'application/json' }, body: '{}' });
+        assert.deepEqual([fallback.status, await fallback.json()], [200, { ok: true, enabled: true }]);
         for (const [operation, method] of [['launch', 'POST'], ['call?x=1', 'POST'], ['call/', 'POST'], ['call', 'GET'], ['status', 'PUT']]) {
             const response = await fetch(on.endpoint + CODE_BROWSER_MCP_PATH + '/' + operation, {
                 method, headers: { authorization: 'Bearer ' + codeToken }, ...(method === 'GET' ? {} : { body: JSON.stringify(body) }) });
             assert.equal(response.status, 404, operation + ' ' + method);
         }
-        for (const payload of [{ ...body, binding }, [body], 'null', '{"requestId":', 'ÿ']) {
+        for (const payload of [{ ...body, binding }, [body], 'null', '{"requestId":', new Uint8Array([0x7b, 0xff, 0xfe, 0x7d])]) {
             const response = await send(on, 'call', payload);
             assert.deepEqual([response.status, (await response.json()).error], [400, 'invalid_request'], JSON.stringify(payload));
         }
@@ -336,9 +377,7 @@ test('the HTTP gate: served only with Code sessions on, loopback, no Origin and 
         assert.deepEqual(seen[1][1], { ...body, binding: codeBinding });
         assert.deepEqual(seen[2][1], { requestId, connectionId, binding: codeBinding });
     } finally {
-        await on.close();
-        await off.close();
-        await noCapability.close();
+        for (const server of [on, off, noCapability, laneOff, noService]) await server.close();
     }
 });
 
@@ -451,14 +490,30 @@ function browserProcesses () {
         } catch { /* exited */ }
     }
     const under = (pid, root) => { for (let p = pid; p > 1; p = parents.get(p) ?? 0) if (p === root) return true; return false; };
-    const ours = [...lines.keys()].filter(pid => under(pid, process.pid) && /chrom|headless_shell/i.test(lines.get(pid)));
-    return { ours, under, cached: [...lines.values()].filter(line => line.includes('ms-playwright')) };
+    const chain = pid => { const seen = []; for (let p = pid; p > 1 && seen.length < 16; p = parents.get(p) ?? 0) seen.push(p); return seen; };
+    // Descendants only: run directly, this process's own command line names the Chrome binary.
+    const ours = [...lines.keys()].filter(pid => pid !== process.pid && under(pid, process.pid) && /chrom|headless_shell/i.test(lines.get(pid)));
+    const describe = pids => pids.map(pid => `${chain(pid).join('<')} ${lines.get(pid)?.slice(0, 160)}`).join('\n');
+    return { ours, under, describe, cached: [...lines.values()].filter(line => line.includes('ms-playwright')) };
 }
 const playwrightCache = () => {
     const path = join(homedir(), '.cache', 'ms-playwright');
     return existsSync(path) ? readdirSync(path).sort() : null;
 };
 const sessionDirectories = async root => (await readdir(root)).filter(name => name.startsWith('ezil-playwright-mcp-'));
+/**
+ * The browser contexts CDP clients created on this Chrome (the MCP lane's and the session tools'); the desktop's own
+ * default context is not listed. The legacy connection never lists the MCP lane's contexts: it adopts their pages.
+ */
+async function createdContexts (browser) {
+    const cdp = await browser.newBrowserCDPSession();
+    try { return (await cdp.send('Target.getBrowserContexts')).browserContextIds; } finally { await cdp.detach().catch(() => undefined); }
+}
+/** A session ended by a bound, an expiry or a disconnect answers at once; its context goes a moment later. */
+async function until (check, ms = 3000) {
+    for (const end = Date.now() + ms; Date.now() < end; await delay(50)) if (await check()) return true;
+    return check();
+}
 
 chromeTest('real Chrome: upstream\'s own tools run on a fresh context of this Chrome, write nothing outside a private directory, and close cleanly',
     { timeout: 180_000 }, async () => {
@@ -498,9 +553,12 @@ chromeTest('real Chrome: upstream\'s own tools run on a fresh context of this Ch
             assert.ok(ownerTarget && mcpTarget);
             assert.notEqual(mcpTarget.browserContextId, ownerTarget.browserContextId);
             await cdp.detach();
+            assert.deepEqual(await createdContexts(browser), [mcpTarget.browserContextId]);
             // No second browser: every browser process this test started is the test Chrome or its child; nothing ran from Playwright's cache.
             const processes = browserProcesses();
-            assert.ok(processes.ours.length > 0 && processes.ours.every(pid => processes.under(pid, child.pid)), JSON.stringify(processes.ours));
+            const strays = processes.ours.filter(pid => !processes.under(pid, child.pid));
+            assert.ok(processes.ours.length > 0, 'the test Chrome is found');
+            assert.deepEqual(strays, [], `test ${process.pid}, Chrome ${child.pid}:\n${processes.describe(strays)}`);
             assert.deepEqual(processes.cached, []);
             // Upstream's automatic output is in this session's private directory, nowhere else.
             const [directory] = await sessionDirectories(outputRoot);
@@ -524,9 +582,11 @@ chromeTest('real Chrome: upstream\'s own tools run on a fresh context of this Ch
             assert.match(await snapshot(), /key:q/);
             const asked = textOf(await call('browser_click', { target: ref(page, 'button "Ask"'), element: 'Ask' }));
             assert.match(asked, /### Modal state\n- \["confirm" dialog with message "Proceed\?"\]: can be handled by browser_handle_dialog/);
-            await call('browser_handle_dialog', { accept: true });
+            assert.doesNotMatch(textOf(await call('browser_handle_dialog', { accept: true })), /### Error/);
             assert.match(await snapshot(), /confirmed/);
-            await call('browser_resize', { width: 640, height: 480 });
+            assert.match(textOf(await call('browser_resize', { width: 640, height: 480 })), /await page\.setViewportSize\(\{ width: 640, height: 480 \}\);/);
+            // The page hears its resize event on its next frame: wait for it with upstream's own wait.
+            assert.match(textOf(await call('browser_wait_for', { text: 'width:640', time: 5 })), /Waited for width:640/);
             assert.match(await snapshot(), /width:640/);
             const shot = await call('browser_take_screenshot', { type: 'png' });
             const image = shot.result.content.find(part => part.type === 'image');
@@ -552,10 +612,9 @@ chromeTest('real Chrome: upstream\'s own tools run on a fresh context of this Ch
             const closed = await call('browser_close');
             assert.deepEqual(closed.result, { content: [{ type: 'text', text: PLAYWRIGHT_MCP_CLOSE_TEXT }] });
             assert.equal(service.active(), 0);
-            assert.equal(browser.contexts().length, 1);
+            assert.deepEqual(await createdContexts(browser), []);
             assert.deepEqual(await sessionDirectories(outputRoot), []);
             assert.equal(process.listenerCount('unhandledRejection'), rejectionListeners);
-            assert.deepEqual((await snapshot().catch(() => null)), null);
             assert.deepEqual((await call('browser_snapshot')).result, NO_TABS_ERROR);
 
             // The next navigate launches afresh.
@@ -594,7 +653,7 @@ chromeTest('real Chrome: other origins, redirects, popups and the tab cap stay c
         assert.deepEqual((await call('browser_snapshot', { filename: '/tmp/x.yml' })).result, errorResult('"filename" is not available in EZiL Browser.'));
         assert.deepEqual((await call('browser_tabs', { action: 'new', isolatedContext: 'x' })).result, errorResult('"isolatedContext" is not available in EZiL Browser.'));
         assert.deepEqual((await call('browser_evaluate', { function: '() => document.cookie' })).result, errorResult('Tool "browser_evaluate" is not available in EZiL Browser.'));
-        assert.equal(browser.contexts().length, 1, 'the legacy connection sees no extra context');
+        assert.equal((await createdContexts(browser)).length, 1, 'one context: the session\'s');
 
         // A same-origin URL that redirects elsewhere: the hop is refused by the context proxy; the other server is never reached.
         const redirected = await call('browser_navigate', { url: site.origin + '/redirect' });
@@ -634,7 +693,7 @@ chromeTest('real Chrome: other origins, redirects, popups and the tab cap stay c
     }
 });
 
-chromeTest('real Chrome: a session answers only its own binding and connection; the profile is never seen and stays as it was',
+chromeTest('real Chrome: a session answers only its own binding and connection; the profile is never seen and stays as it was; the desktop\'s own dialogs are settled as before',
     { timeout: 120_000 }, async () => {
         const cleanup = teardown();
         try {
@@ -645,6 +704,13 @@ chromeTest('real Chrome: a session answers only its own binding and connection; 
             await browser.contexts()[0].addCookies([{ name: 'sid', value: 'owner-secret', url: site.origin }]);
             await owned.goto(site.origin + '/next');
             await owned.evaluate(() => localStorage.setItem('owner', 'owner-storage'));
+            // A dialog on the desktop's own page is still dismissed by the legacy connection, as Playwright always did.
+            const ownerDialog = async label => {
+                await owned.evaluate(() => { setTimeout(() => { document.title = confirm('Owner?') ? 'owner accepted' : 'owner dismissed'; }, 0); });
+                assert.ok(await until(async () => (await owned.title().catch(() => '')) === 'owner dismissed'), label);
+                await owned.evaluate(() => { document.title = 'Next'; });
+            };
+            await ownerDialog('dismissed with only the legacy connection attached');
             const service = createMcpPlaywright(surface, { allowedOrigins: site.origin });
             cleanup.add(() => service.closeAll());
             const own = caller(service);
@@ -657,6 +723,7 @@ chromeTest('real Chrome: a session answers only its own binding and connection; 
             assert.match(inline, /no cookie/);
             assert.match(inline, /storage:empty/);
             assert.ok(site.seen.filter(request => request.path === '/fixture').every(request => request.cookie === null));
+            await ownerDialog('dismissed with the MCP lane attached too');
 
             // Under any other key the session does not exist: no tabs, Close and release touch nothing.
             for (const other of [otherConnection, otherBinding]) {
@@ -691,7 +758,7 @@ chromeTest('real Chrome: a session answers only its own binding and connection; 
             assert.equal((await browser.contexts()[0].cookies(site.origin)).find(cookie => cookie.name === 'sid')?.value, 'owner-secret');
             assert.equal(await owned.evaluate(() => localStorage.getItem('owner')), 'owner-storage');
             assert.equal(owned.url(), site.origin + '/next');
-            assert.equal(browser.contexts().length, 1);
+            assert.deepEqual(await createdContexts(browser), []);
         } finally {
             await cleanup.run();
         }
@@ -707,18 +774,20 @@ chromeTest('real Chrome: idle and lifetime expiry, a bounded stuck call, Close a
             const outputRoot = await mkdtemp(join(tmpdir(), 'ezil-mcp-out-'));
             cleanup.add(() => rm(outputRoot, { recursive: true, force: true }));
             let clock = Date.now();
-            const service = createMcpPlaywright(surface, { allowedOrigins: site.origin, now: () => clock, opMs: 1500, outputRoot });
+            const service = createMcpPlaywright(surface, { allowedOrigins: site.origin, now: () => clock, callMs: 3000, outputRoot });
             cleanup.add(() => service.closeAll());
             const call = caller(service);
             const other = caller(service, { binding, connectionId: 'E'.repeat(22) });
             const url = site.origin + '/fixture';
             const failure = reply => [reply.ok, reply.error, reply.stage, reply.retryable];
+            const gone = () => until(async () => service.active() === 0 && (await createdContexts(browser)).length === 0
+                && process.listenerCount('unhandledRejection') === baseline);
 
             // Idle: five minutes without a call ends the session.
             assert.equal((await call('browser_navigate', { url })).ok, true);
             clock += 5 * 60_000;
             assert.deepEqual((await call('browser_snapshot')).result, NO_TABS_ERROR);
-            assert.deepEqual([service.active(), browser.contexts().length, process.listenerCount('unhandledRejection')], [0, 1, baseline]);
+            assert.ok(await gone(), 'the idle session is gone');
             // Lifetime: fifteen minutes end it even while it is in use (each call inside the idle window).
             assert.equal((await call('browser_navigate', { url })).ok, true);
             for (let i = 0; i < 3; i++) {
@@ -727,15 +796,16 @@ chromeTest('real Chrome: idle and lifetime expiry, a bounded stuck call, Close a
             }
             clock += 3 * 60_000 + 1;
             assert.deepEqual((await call('browser_snapshot')).result, NO_TABS_ERROR);
-            assert.deepEqual([service.active(), browser.contexts().length], [0, 1]);
+            assert.ok(await gone(), 'the expired session is gone');
 
             // A call on a page that stops answering ends at its bound, and ends its session.
             assert.equal((await call('browser_navigate', { url: site.origin + '/stuck' })).ok, true);
             await delay(1700);
             let started = Date.now();
             assert.deepEqual(failure(await call('browser_snapshot')), [false, 'connection_lost', 'runtime', false]);
-            assert.ok(Date.now() - started < 1500 + 4000, 'the call ended at its bound');
-            assert.deepEqual([service.active(), browser.contexts().length, process.listenerCount('unhandledRejection')], [0, 1, baseline]);
+            assert.ok(Date.now() - started < 3000 + 500, 'the call was answered at its bound');
+            assert.equal(service.active(), 0);
+            assert.ok(await gone(), 'the stuck session is gone');
 
             // Close never waits behind a busy call: the session goes at once, and the call ends as closed.
             assert.equal((await call('browser_navigate', { url: site.origin + '/stuck' })).ok, true);
@@ -747,7 +817,7 @@ chromeTest('real Chrome: idle and lifetime expiry, a bounded stuck call, Close a
             assert.deepEqual((await call('browser_close')).result, { content: [{ type: 'text', text: PLAYWRIGHT_MCP_CLOSE_TEXT }] });
             assert.ok(Date.now() - started < 1500, 'Close did not wait for the call');
             assert.deepEqual(failure(await stuck), [false, 'target_closed', 'runtime', false]);
-            assert.deepEqual([service.active(), browser.contexts().length], [0, 1]);
+            assert.deepEqual([service.active(), await createdContexts(browser)], [0, []]);
             // Neither does Code's release when its connection ends.
             assert.equal((await call('browser_navigate', { url: site.origin + '/stuck' })).ok, true);
             await delay(1700);
@@ -826,7 +896,7 @@ chromeTest('real Chrome: Code\'s two sessions are shared between the official MC
         assert.equal(v1.active('code') + mcp.held(), 2);
         await mcp.closeAll();
         await v1.closeAll();
-        assert.equal(browser.contexts().length, 1);
+        assert.deepEqual(await createdContexts(browser), []);
     } finally {
         await cleanup.run();
     }
@@ -881,7 +951,7 @@ chromeTest('real Chrome: over HTTP, the default wiring serves status, call and r
             for (const sessionId of [launched.sessionId, again.sessionId]) {
                 assert.equal((await post(CODE_BROWSER_SESSION_PATH + '/close', { requestId: randomUUID(), sessionId }))[1].closed, true);
             }
-            assert.equal(browser.contexts().length, 1);
+            assert.deepEqual(await createdContexts(browser), []);
         } finally {
             await cleanup.run();
         }

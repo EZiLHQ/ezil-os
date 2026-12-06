@@ -98,6 +98,9 @@ export function createSidecarServer (surface, {
         allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS, capabilities: process.env.EZIL_CODE_BROWSER_MCP_CAPS,
         shared: () => (browserSession.active?.('code') ?? 0) + (browserSession.launching?.('code') ?? 0),
     }),
+    // `false` turns the lane off where Code sessions are on (its routes answer 404, as on a sidecar without it), so Code
+    // falls back to its session tools.
+    codePlaywrightMcp = true,
     // Code's session tools are off unless this desktop was started with them on; `browser_open_url` is unaffected.
     codeBrowserSessions = process.env.EZIL_CODE_BROWSER_SESSIONS === 'on',
     workerBrowserOpenToken = process.env.EZIL_WORKER_BROWSER_MCP_TOKEN,
@@ -393,7 +396,8 @@ export function createSidecarServer (surface, {
     async function handlePlaywrightMcp (req, res, method, path) {
         const fail = (status, error, stage) => respond(res, status, browserOpenFailure(null, error, stage), 'browser-open');
         const operation = path.slice(CODE_BROWSER_MCP_PATH.length + 1);
-        if (!codeBrowserSessions || req.url !== path || method !== 'POST' || !PLAYWRIGHT_MCP_OPERATIONS.includes(operation)) {
+        if (!codeBrowserSessions || codePlaywrightMcp !== true || typeof playwrightMcp !== 'function'
+            || req.url !== path || method !== 'POST' || !PLAYWRIGHT_MCP_OPERATIONS.includes(operation)) {
             return fail(404, 'browser_unavailable', 'authorization');
         }
         const loopback = ['127.0.0.1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);

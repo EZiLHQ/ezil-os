@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createBrowserOpenProxy } from './mcp-browser-open-proxy.mjs';
 import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-browser-open.mjs';
@@ -15,9 +16,10 @@ import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-brows
  *
  * What EZiL adds is containment, not behaviour:
  *   - Before upstream: only served tools (the class sets below, a copy of `app/src/server/browser-tools/playwright-mcp.js`),
- *     never a stripped property (`filename`, `isolatedContext`) or `_meta`, and a `browser_navigate` / `browser_tabs`
- *     `new` URL only on an approved test origin (`destination()` and `EZIL_BROWSER_TEST_ALLOWED_ORIGINS`), then only on
- *     the session's own origin. A refusal is an upstream-style error result with fixed text.
+ *     never a stripped property (`filename`, `isolatedContext`) or `_meta`, a `browser_wait_for` of at most
+ *     `MAX_WAIT_SECONDS`, and a `browser_navigate` / `browser_tabs` `new` URL only on an approved test origin
+ *     (`destination()` and `EZIL_BROWSER_TEST_ALLOWED_ORIGINS`), then only on the session's own origin. A refusal is an
+ *     upstream-style error result with fixed text.
  *   - The first approved navigate launches the session: a fresh context on this desktop's Chrome (the same CDP endpoint as
  *     `BrowserSurface`, through playwright-core's own `connectOverCDP`, never a Playwright-managed browser) with the
  *     context-local proxy that serves only that origin, a context route that aborts every other request, no downloads,
@@ -25,14 +27,15 @@ import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-brows
  *     inherit all of it.
  *   - Upstream writes its automatic output (post-action snapshots, console logs, screenshots) only into a per-session
  *     0700 directory, removed on release; WebMCP page tools are off; there is no workspace-roots request.
- *   - One call at a time per session, each inside a hard bound (a call that outlives it ends its session); Close never
- *     waits behind a busy call. Sessions share the Code lane's two-session capacity with `mcp-browser-session.mjs`, end
- *     on close, release, idle (5 min) or lifetime (15 min) expiry, a closed context and a Chrome disconnect.
+ *   - One call at a time per session, each inside one hard bound (`CALL_MS`, a launch included): a call that outlives it
+ *     ends its session and is answered at once, inside Code's own request timeout. Close never waits behind a busy call.
+ *     Sessions share the Code lane's two-session capacity with `mcp-browser-session.mjs`, and end on close, release,
+ *     idle (5 min) or lifetime (15 min) expiry, a closed context and a Chrome disconnect.
  *
  * Sessions are keyed by (binding, lane `code`, connectionId). Anything presented under another key is indistinguishable
  * from a connection that holds no session: `browser_navigate` launches that connection's own session, `browser_close`
  * answers upstream's close text, `browser_tabs` `list` answers upstream's empty tab list, and every other tool answers
- * upstream's "No open tabs" error.
+ * upstream's "No open tabs" error. A connection keeps its key after `browser_close`; its next navigate launches afresh.
  *
  * This module imports no Playwright code: `@playwright/mcp` and the playwright-core it pins are resolved on first use,
  * so the sidecar (and its tests) load where those dependencies are not installed.
@@ -101,10 +104,12 @@ export function playwrightMcpCapabilities (value) {
     return CAPABILITIES.filter(capability => entries.includes(capability));
 }
 
-/** The tool names served for a set of enabled opt-in capabilities. */
+/** The tool names served for a set of enabled opt-in capabilities; an inherited name (`constructor`) is no capability. */
 export function playwrightMcpServed (capabilities = []) {
     const served = new Set([...PLAYWRIGHT_MCP_MATCHED, ...PLAYWRIGHT_MCP_SCOPED]);
-    for (const capability of capabilities) for (const name of PLAYWRIGHT_MCP_OPT_IN[capability] ?? []) served.add(name);
+    for (const capability of capabilities) {
+        if (Object.hasOwn(PLAYWRIGHT_MCP_OPT_IN, capability)) for (const name of PLAYWRIGHT_MCP_OPT_IN[capability]) served.add(name);
+    }
     return served;
 }
 
@@ -115,23 +120,11 @@ export function playwrightMcpCall (name, value, capabilities = []) {
     }
     const args = value === undefined ? {} : value;
     if (args === null || typeof args !== 'object' || Array.isArray(args)) return { error: 'Tool arguments must be an object.' };
-    const refused = (PLAYWRIGHT_MCP_STRIPPED[name] ?? []).find(key => Object.hasOwn(args, key));
+    // Upstream reads `arguments._meta` (cwd, raw and json output) before its schema drops unknown keys.
+    const refused = ['_meta', ...(PLAYWRIGHT_MCP_STRIPPED[name] ?? [])].find(key => Object.hasOwn(args, key));
     if (refused) return { error: `"${refused}" is not available in EZiL Browser.` };
     return { name, arguments: args };
 }
-
-// ── Fixed texts ──────────────────────────────────────────────────────────────────────────────────────────────────
-const NO_TABS = 'No open tabs. Navigate to a URL to create one.';
-/** Upstream's own `browser_close` result, byte for byte (its empty tab list and its code line). */
-export const PLAYWRIGHT_MCP_CLOSE_TEXT = '### Result\n' + NO_TABS + '\n### Ran Playwright code\n```js\nawait browser.close();\n```';
-/** Upstream's `browser_tabs` listing of no tabs. */
-export const PLAYWRIGHT_MCP_NO_TABS_TEXT = '### Result\n' + NO_TABS;
-export const PLAYWRIGHT_MCP_REFUSALS = Object.freeze({
-    meta: '"_meta" is not available in EZiL Browser.',
-    url: 'This URL is not available in EZiL Browser: open an approved http(s) test origin, without credentials.',
-    origin: 'This EZiL Browser session stays on the origin it opened. Call browser_close, then navigate to open another approved origin.',
-    noTabs: NO_TABS,
-});
 
 // ── Limits ───────────────────────────────────────────────────────────────────────────────────────────────────────
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -144,15 +137,16 @@ const MAX_PAGES = 4;
 const IDLE_MS = 5 * 60_000;
 const LIFETIME_MS = 15 * 60_000;
 const SWEEP_MS = 15_000;
-// Upstream's own timeouts: an action ends within 5 s and a navigation within 15 s. Every call also ends inside a hard
-// bound: OP_MS, plus NAVIGATION_SLACK_MS for the tools that navigate, plus the requested time (at most upstream's own
-// 30 s) for browser_wait_for. A call that outlives its bound ends its session, so Close and expiry never wait.
+// Every call, a launch included, is answered within CALL_MS: under Code's 25 s request timeout. Upstream's own timeouts
+// fit inside it: an action ends within 5 s, a navigation within 12 s (then upstream waits at most 5 s for `load`), a
+// click's navigation within its 10 s `load` wait, and a browser_wait_for of at most MAX_WAIT_SECONDS (upstream allows
+// 30; a longer one is refused before upstream). A call that outlives the bound ends its session.
+export const PLAYWRIGHT_MCP_CALL_MS = 22_000;
 const ACTION_TIMEOUT_MS = 5_000;
-const NAVIGATION_TIMEOUT_MS = 15_000;
-const OP_MS = 25_000;
-const NAVIGATION_SLACK_MS = 5_000;
-const MAX_WAIT_SECONDS = 30;
-const ATTACH_MS = 15_000;
+const NAVIGATION_TIMEOUT_MS = 12_000;
+export const PLAYWRIGHT_MCP_MAX_WAIT_SECONDS = 15;
+const ATTACH_MS = 10_000;
+const CLOSE_MS = 5_000;
 const RELEASE_MS = 2_000;
 const MAX_RESULT_BYTES = 4 * 1024 * 1024;
 const MAX_RECORDS = 1024;
@@ -160,6 +154,20 @@ const RECORD_MS = 120_000;
 const TIMED_OUT = Symbol('timed out');
 const ENDED = Symbol('ended');
 const CANCELLED = Symbol('cancelled');
+
+// ── Fixed texts ──────────────────────────────────────────────────────────────────────────────────────────────────
+const NO_TABS = 'No open tabs. Navigate to a URL to create one.';
+/** Upstream's own `browser_close` result, byte for byte (its empty tab list and its code line). */
+export const PLAYWRIGHT_MCP_CLOSE_TEXT = '### Result\n' + NO_TABS + '\n### Ran Playwright code\n```js\nawait browser.close();\n```';
+/** Upstream's `browser_tabs` listing of no tabs. */
+export const PLAYWRIGHT_MCP_NO_TABS_TEXT = '### Result\n' + NO_TABS;
+export const PLAYWRIGHT_MCP_REFUSALS = Object.freeze({
+    meta: '"_meta" is not available in EZiL Browser.',
+    url: 'This URL is not available in EZiL Browser: open an approved http(s) test origin, without credentials.',
+    origin: 'This EZiL Browser session stays on the origin it opened. Call browser_close, then navigate to open another approved origin.',
+    wait: `In EZiL Browser, browser_wait_for waits at most ${PLAYWRIGHT_MCP_MAX_WAIT_SECONDS} seconds.`,
+    noTabs: NO_TABS,
+});
 
 function within (promise, ms) {
     let timeout;
@@ -281,8 +289,8 @@ const NAVIGATING = new Set(['browser_navigate', 'browser_navigate_back']);
 const navigates = (name, args) => NAVIGATING.has(name) || (name === 'browser_tabs' && args.url !== undefined);
 
 export function createMcpPlaywright (surface, {
-    allowedOrigins = '', capabilities = '', now = Date.now, idleMs = IDLE_MS, lifetimeMs = LIFETIME_MS, opMs = OP_MS,
-    navigationSlackMs = NAVIGATION_SLACK_MS, attachMs = ATTACH_MS, maxSessions = MAX_SESSIONS, maxPages = MAX_PAGES,
+    allowedOrigins = '', capabilities = '', now = Date.now, idleMs = IDLE_MS, lifetimeMs = LIFETIME_MS,
+    callMs = PLAYWRIGHT_MCP_CALL_MS, attachMs = ATTACH_MS, closeMs = CLOSE_MS, maxSessions = MAX_SESSIONS, maxPages = MAX_PAGES,
     maxResultBytes = MAX_RESULT_BYTES, shared = () => 0, upstream = loadPlaywrightMcp, outputRoot = tmpdir(),
 } = {}) {
     const origins = browserOpenOrigins(allowedOrigins ?? '');
@@ -312,7 +320,7 @@ export function createMcpPlaywright (surface, {
         if (browser?.isConnected()) return browser;
         if (typeof cdpUrl !== 'string' || !cdpUrl) throw new Error('no CDP endpoint');
         if (!connecting) {
-            connecting = chromium.connectOverCDP(cdpUrl, { timeout: 10_000 }).then(connection => {
+            connecting = chromium.connectOverCDP(cdpUrl, { timeout: attachMs }).then(connection => {
                 browser = connection;
                 connection.on('disconnected', () => { if (browser === connection) browser = null; });
                 return connection;
@@ -326,6 +334,7 @@ export function createMcpPlaywright (surface, {
         for (const [id, record] of records) if (record.expires <= time) records.delete(id);
     }
 
+    /** Ends a session at once (it is gone from the registry and its calls answer); the cleanup it returns may take a moment. */
     function release (session, reason = 'target_closed') {
         if (session.released) return session.released;
         sessions.delete(session.key);
@@ -350,16 +359,16 @@ export function createMcpPlaywright (surface, {
         return session.released;
     }
 
-    async function sweep () {
+    function sweep () {
         const time = now();
         for (const session of [...sessions.values()]) {
             // Lifetime ends a session even mid-call; idle time counts only between calls.
-            if (session.created + lifetimeMs <= time || (!session.busy && session.touched + idleMs <= time)) await release(session);
+            if (session.created + lifetimeMs <= time || (!session.busy && session.touched + idleMs <= time)) void release(session);
         }
     }
 
     /** The launch itself. Once `state.cancelled`, whatever it created is removed instead of kept. */
-    async function start (input, target, state) {
+    async function start (input, target, state, limit) {
         const runId = input.requestId;
         const live = () => { if (state.cancelled) throw CANCELLED; };
         let connection;
@@ -407,7 +416,7 @@ export function createMcpPlaywright (surface, {
             live();
             // Creates upstream's backend now (a call it refuses for its missing URL, before touching the browser), so
             // the process listener the backend adds is attributed to this session.
-            listeners = await attribute(() => transport.request('tools/call', { name: 'browser_navigate', arguments: {} }), attachMs);
+            listeners = await attribute(() => transport.request('tools/call', { name: 'browser_navigate', arguments: {} }), limit);
             live();
             const time = now();
             const session = {
@@ -422,7 +431,7 @@ export function createMcpPlaywright (surface, {
             context.on('close', session.onClose);
             connection.on('disconnected', session.onDisconnect);
             sessions.set(session.key, session);
-            if (!sweeper) { sweeper = setInterval(() => { void sweep(); }, SWEEP_MS); sweeper.unref?.(); }
+            if (!sweeper) { sweeper = setInterval(sweep, SWEEP_MS); sweeper.unref?.(); }
             return { session };
         } catch (error) {
             if (context) await within(context.close().catch(() => undefined), RELEASE_MS);
@@ -435,21 +444,22 @@ export function createMcpPlaywright (surface, {
         }
     }
 
-    async function launch (input, target) {
+    async function launch (input, target, deadline) {
         // Reserved before the first await and released on every path, so concurrent launches can't exceed capacity.
         if (held() + elsewhere() >= maxSessions) return { failure: browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true) };
         const key = keyOf(input);
         const state = { cancelled: false };
         launching.set(key, state);
+        const limit = Math.max(0, Math.min(attachMs, deadline - performance.now()));
         let timer;
         try {
             return await Promise.race([
-                start(input, target, state),
+                start(input, target, state, limit),
                 new Promise(resolve => {
                     timer = setTimeout(() => {
                         state.cancelled = true;
                         resolve({ failure: browserOpenFailure(input.requestId, 'cdp_attach_failed', 'attach', true) });
-                    }, attachMs + RELEASE_MS);
+                    }, limit);
                 }),
             ]);
         } finally {
@@ -458,24 +468,19 @@ export function createMcpPlaywright (surface, {
         }
     }
 
-    function limit (name, args) {
-        if (name === 'browser_wait_for') return opMs + Math.min(MAX_WAIT_SECONDS, Math.max(0, Number(args.time) || 0)) * 1000;
-        if (navigates(name, args)) return opMs + navigationSlackMs;
-        return opMs;
-    }
-
-    /** One upstream call on a session already marked busy, inside its bound. */
-    async function invoke (session, runId, name, args) {
+    /** One upstream call on a session already marked busy, answered by the call's deadline. */
+    async function invoke (session, runId, name, args, deadline) {
         let timer;
         try {
-            const outcome = await Promise.race([
+            const limit = deadline - performance.now();
+            const outcome = limit <= 0 ? TIMED_OUT : await Promise.race([
                 session.transport.request('tools/call', { name, arguments: args }),
                 session.ended,
-                new Promise(resolve => { timer = setTimeout(() => resolve(TIMED_OUT), limit(name, args)); }),
+                new Promise(resolve => { timer = setTimeout(() => resolve(TIMED_OUT), limit); }),
             ]);
             if (outcome === TIMED_OUT) {
-                // A page that stops answering ends its session; its context is removed.
-                await release(session);
+                // A page that stops answering ends its session; the answer does not wait for its context to go.
+                void release(session);
                 return browserOpenFailure(runId, navigates(name, args) ? 'navigation_timeout' : 'connection_lost', 'runtime');
             }
             if (outcome === ENDED || outcome === null) return browserOpenFailure(runId, session.reason ?? 'target_closed', 'runtime');
@@ -503,7 +508,7 @@ export function createMcpPlaywright (surface, {
                 const outcome = await Promise.race([
                     session.transport.request('tools/call', { name: 'browser_close', arguments: {} }),
                     session.ended,
-                    new Promise(resolve => { timer = setTimeout(() => resolve(TIMED_OUT), opMs); }),
+                    new Promise(resolve => { timer = setTimeout(() => resolve(TIMED_OUT), closeMs); }),
                 ]);
                 if (plain(outcome) && plain(outcome.result) && Array.isArray(outcome.result.content)) result = outcome.result;
             } finally {
@@ -515,12 +520,15 @@ export function createMcpPlaywright (surface, {
     }
 
     async function call (input) {
+        const deadline = performance.now() + callMs;
         const runId = input.requestId;
         const checked = playwrightMcpCall(input.name, input.arguments, caps);
         if (checked.error) return reply(runId, errorResult(checked.error));
         const { name } = input;
         const args = checked.arguments;
-        if (Object.hasOwn(args, '_meta')) return reply(runId, errorResult(PLAYWRIGHT_MCP_REFUSALS.meta));
+        if (name === 'browser_wait_for' && Number(args.time) > PLAYWRIGHT_MCP_MAX_WAIT_SECONDS) {
+            return reply(runId, errorResult(PLAYWRIGHT_MCP_REFUSALS.wait));
+        }
         let forwarded = args;
         let target = null;
         if (name === 'browser_navigate' || (name === 'browser_tabs' && args.action === 'new' && args.url !== undefined)) {
@@ -529,7 +537,7 @@ export function createMcpPlaywright (surface, {
             if (!target) return reply(runId, errorResult(PLAYWRIGHT_MCP_REFUSALS.url));
             forwarded = { ...args, url };
         }
-        await sweep();
+        sweep();
         const key = keyOf(input);
         const starting = launching.get(key);
         if (starting) {
@@ -542,9 +550,9 @@ export function createMcpPlaywright (surface, {
             if (name === 'browser_close') return reply(runId, textResult(PLAYWRIGHT_MCP_CLOSE_TEXT));
             if (name === 'browser_tabs' && args.action === 'list') return reply(runId, textResult(PLAYWRIGHT_MCP_NO_TABS_TEXT));
             if (!target) return reply(runId, errorResult(NO_TABS));
-            const launched = await launch(input, target);
+            const launched = await launch(input, target, deadline);
             if (!launched.session) return launched.failure;
-            return invoke(launched.session, runId, name, forwarded);
+            return invoke(launched.session, runId, name, forwarded, deadline);
         }
         if (target && target.origin !== session.origin) return reply(runId, errorResult(PLAYWRIGHT_MCP_REFUSALS.origin));
         if (name === 'browser_close') return close(session, runId);
@@ -553,7 +561,7 @@ export function createMcpPlaywright (surface, {
             return reply(runId, errorResult(tabsRefused));
         }
         session.busy = true;
-        return invoke(session, runId, name, forwarded);
+        return invoke(session, runId, name, forwarded, deadline);
     }
 
     function input (operation, value) {
