@@ -20,6 +20,8 @@
  *
  * Pinning the source allocation makes the permit one-shot: a finished update moves the generation and lease epoch,
  * so the same permit can never start a second job.
+ *
+ * Contract, and same-job reauthorization after an expiry: docs/aws-computers/OWNER-UPDATE-PERMIT-CONTRACT.md.
  */
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
