@@ -51,6 +51,7 @@ import { PUBLIC_WEB_ACTIONS, publicWebPayload } from './public-web-tab.mjs';
 import { browserUiPayload } from './mcp-observation-payload.mjs';
 import { BROWSER_OPEN_PATH, CODE_BROWSER_OPEN_PATH, browserOpenFailure, createMcpBrowserOpen } from './mcp-browser-open.mjs';
 import { BROWSER_SESSION_OPERATIONS, CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
+import { CODE_BROWSER_MCP_PATH, PLAYWRIGHT_MCP_OPERATIONS, createMcpPlaywright } from './mcp-playwright.mjs';
 
 const PORT = Number.parseInt(process.env.EZIL_SIDECAR_PORT ?? '9223', 10) || 9223;
 const HOST = process.env.EZIL_SIDECAR_HOST ?? '0.0.0.0';
@@ -61,6 +62,8 @@ const CDP_URL = process.env.EZIL_CDP_URL ?? `http://127.0.0.1:${CDP_PORT}`;
  *  an attempt to wedge the process. */
 const MAX_BODY_BYTES = 256 * 1024;
 const BROWSER_OPEN_BODY_BYTES = 4096;
+// One official Playwright MCP tools/call (e.g. a browser_fill_form with its fields), with its request ID and connection.
+const PLAYWRIGHT_MCP_BODY_BYTES = 16 * 1024;
 const BOOT_CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
 const APP_BINDING = /^[0-9a-f]{64}$/;
 const APP_REQUEST_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -86,6 +89,14 @@ export function createSidecarServer (surface, {
     // One session service for Code and the EZiL Browser app, each in its own lane.
     browserSession = createMcpBrowserSession(surface, {
         allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS, lanes: { app: APP_BROWSER_LANE },
+        // Code's two-session cap counts its official Playwright MCP sessions too (and that lane counts these).
+        shared: { code: () => playwrightMcp?.held?.() ?? 0 },
+    }),
+    // Code's official Playwright MCP lane: upstream's own tools on a guarded context of this desktop's Chrome. Served
+    // under the same switch and gate as Code's session tools; `EZIL_CODE_BROWSER_MCP_CAPS` may turn on `vision`.
+    playwrightMcp = createMcpPlaywright(surface, {
+        allowedOrigins: process.env.EZIL_BROWSER_TEST_ALLOWED_ORIGINS, capabilities: process.env.EZIL_CODE_BROWSER_MCP_CAPS,
+        shared: () => (browserSession.active?.('code') ?? 0) + (browserSession.launching?.('code') ?? 0),
     }),
     // Code's session tools are off unless this desktop was started with them on; `browser_open_url` is unaffected.
     codeBrowserSessions = process.env.EZIL_CODE_BROWSER_SESSIONS === 'on',
@@ -180,6 +191,9 @@ export function createSidecarServer (surface, {
         }
         if (path.startsWith(CODE_BROWSER_SESSION_PATH + '/')) {
             return handleBrowserSession(req, res, method, path);
+        }
+        if (path.startsWith(CODE_BROWSER_MCP_PATH + '/')) {
+            return handlePlaywrightMcp(req, res, method, path);
         }
         if (req.url === OBSERVE_PATH && method === 'POST') {
             let outcome = { ok: false, error: 'browser_invalid_request' };
@@ -367,6 +381,37 @@ export function createSidecarServer (surface, {
         } finally {
             req.off('aborted', onDisconnect);
             res.off('close', onDisconnect);
+        }
+    }
+
+    /**
+     * Code's official Playwright MCP lane (`status`, `call`, `release`): exactly the gate of Code's session tools above.
+     * Served only where this desktop serves Code sessions; loopback, no Origin, this boot's Code capability; the
+     * binding is derived here from that capability and a body that names one is refused. The reply is the lane's own
+     * bounded receipt (an upstream CallToolResult of at most 4 MiB), so it gets no page-secret pass over the desktop.
+     */
+    async function handlePlaywrightMcp (req, res, method, path) {
+        const fail = (status, error, stage) => respond(res, status, browserOpenFailure(null, error, stage), 'browser-open');
+        const operation = path.slice(CODE_BROWSER_MCP_PATH.length + 1);
+        if (!codeBrowserSessions || req.url !== path || method !== 'POST' || !PLAYWRIGHT_MCP_OPERATIONS.includes(operation)) {
+            return fail(404, 'browser_unavailable', 'authorization');
+        }
+        const loopback = ['127.0.0.1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+        if (req.headers.origin !== undefined || !loopback || !codeBinding
+            || !validBrowserOpenAuthorization(req.headers.authorization, codeBrowserOpenToken)) {
+            return fail(401, 'browser_unavailable', 'authorization');
+        }
+        try {
+            const bytes = await readBody(req, PLAYWRIGHT_MCP_BODY_BYTES);
+            const input = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes));
+            if (!input || typeof input !== 'object' || Array.isArray(input) || Object.hasOwn(input, 'binding')) {
+                return fail(400, 'invalid_request', 'request');
+            }
+            // A call runs to its own bound even when Code's request goes away, so its session stays consistent.
+            const result = await playwrightMcp(operation, { ...input, binding: codeBinding });
+            if (!res.destroyed) return respond(res, 200, result, 'browser-open');
+        } catch (error) {
+            if (!res.destroyed) return fail(error?.httpStatus ?? 400, 'invalid_request', 'request');
         }
     }
 

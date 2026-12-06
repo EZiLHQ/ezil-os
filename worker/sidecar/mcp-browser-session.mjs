@@ -77,10 +77,13 @@ export const BROWSER_SESSION_FIELDS = FIELDS;
  * One session registry serves every entry point. Each entry is a lane (`code`: Code's loopback route; others as
  * configured, e.g. the EZiL Browser app's observe channel) with its own session and request-record caps and its own
  * operation bounds, so one entry can't take the other's capacity, and a lane only ever reaches sessions it launched.
+ * `shared` names, per lane, a count of that lane's sessions held by another service (Code's official Playwright MCP
+ * sessions, `mcp-playwright.mjs`), so the lane's session cap covers both; that service counts this one's the same way.
  */
 export function createMcpBrowserSession (surface, {
     allowedOrigins = '', now = Date.now, idleMs = IDLE_MS, lifetimeMs = LIFETIME_MS, opMs = OP_MS,
     maxSessions = MAX_SESSIONS, launchSlackMs = LAUNCH_SLACK_MS, navigateSlackMs = NAVIGATE_SLACK_MS, lanes: extraLanes = {},
+    shared = {},
 } = {}) {
     const origins = browserOpenOrigins(allowedOrigins);
     const sessions = new Map();
@@ -90,6 +93,9 @@ export function createMcpBrowserSession (surface, {
     const launching = new Map();
     let sweeper = null;
     const held = (lane, map) => [...map.values()].filter(entry => entry.lane === lane).length;
+    const elsewhere = lane => {
+        try { return Number(shared[lane]?.()) || 0; } catch { return 0; }
+    };
 
     const approved = value => {
         const url = destination(value);
@@ -202,7 +208,7 @@ export function createMcpBrowserSession (surface, {
         if (!target) return browserOpenFailure(input.requestId, 'destination_denied', 'destination');
         const limits = lanes.get(lane);
         // Reserved before the first await and released on every path, so concurrent launches can't exceed capacity.
-        if (held(lane, sessions) + (launching.get(lane) ?? 0) >= limits.maxSessions) {
+        if (held(lane, sessions) + (launching.get(lane) ?? 0) + elsewhere(lane) >= limits.maxSessions) {
             return browserOpenFailure(input.requestId, 'browser_busy', 'runtime', true);
         }
         launching.set(lane, (launching.get(lane) ?? 0) + 1);
@@ -395,7 +401,8 @@ export function createMcpBrowserSession (surface, {
     }
 
     browserSession.active = lane => (lane === undefined ? sessions.size : held(lane, sessions));
-    browserSession.launching = () => [...launching.values()].reduce((sum, count) => sum + count, 0);
+    browserSession.launching = lane => (lane === undefined
+        ? [...launching.values()].reduce((sum, count) => sum + count, 0) : launching.get(lane) ?? 0);
     browserSession.closeAll = () => Promise.all([...sessions.values()].map(release));
     return browserSession;
 }
