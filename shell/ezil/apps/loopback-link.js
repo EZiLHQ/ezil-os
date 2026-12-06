@@ -37,7 +37,7 @@ export function classifyCodeLink (value) {
 
 export const LINK_NOTICE = Object.freeze({
     malformed: "This link can't be opened.",
-    reserved_port: 'This port is reserved on your computer. Run your app on another port, from 1024 up.',
+    reserved_port: 'EZiL uses this port on your computer. Run your app on another port, such as 5173 or 8000.',
     external_not_supported: "Links to other sites don't open from Code yet. Copy the address to open it yourself.",
     wrong_computer: 'Browser is open for another computer. Close it, then open the link again.',
     unsupported_provider: "Opening links in Browser isn't available on this computer yet.",
