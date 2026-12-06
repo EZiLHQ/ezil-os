@@ -5,6 +5,7 @@ The generated install and probe payloads really execute here, with subprocess
 replaced by an in-memory host. Passing proves the operator's local decisions,
 not a real IAM, SSM-document or host fence.
 """
+import ast
 import copy
 import hashlib
 import io
@@ -28,8 +29,10 @@ import rebase_app_swap as ops
 import rebase_manifest as manifest
 import rebase_release as release
 import rebase_ssm as ssm
+import release_attestation as attestation
 
 REPO = HERE.parents[3]
+REAL_GITHUB = attestation.github
 JOBS = rebase_app.JOBS
 # The Status filter values AWS ListCommands accepts (aws ssm list-commands help). Cancelling is not one.
 LIST_COMMANDS_STATUS = ('Pending', 'InProgress', 'Success', 'Cancelled', 'Failed', 'TimedOut', 'AccessDenied',
@@ -100,6 +103,7 @@ class Host:
     def __init__(self, app, deployment):
         self.git_sha, self.image_id, self.compose_tag, self.deployment = app.sha, app.image, app.tag, deployment
         self.tags = {app.tag: app.image}
+        self.image_store = 'classic'
         self.timers = {job: {'enabled': 'enabled', 'active': 'active', 'service': 'inactive'} for job in JOBS}
         self.lock_free = True
         # Caddy -> web /api/health: serving, the SHA it reports when not the running app's, or a whole replacement body.
@@ -128,6 +132,11 @@ def execute(payload, host, install):
             return real_run(['node', '-e', namespace['NODE']], capture_output=True, text=True, timeout=10,
                             env={'PATH': os.environ['PATH'], 'EZIL_GIT_SHA': host.git_sha, 'EZIL_AWS_KILL_SWITCH': '1',
                                  'EZIL_AWS_LIFECYCLE_DEPLOYMENTS': json.dumps({TOOL.REGION: host.deployment})})
+        if command[:2] == ['docker', 'info']:
+            return done(0, json.dumps(getattr(host, 'store_info', None) or {
+                'driver': 'overlayfs' if host.image_store == 'containerd' else 'overlay2',
+                'status': [['driver-type', 'io.containerd.snapshotter.v1']] if host.image_store == 'containerd' else []}))
+
         if command[:3] == ['docker', 'container', 'inspect']:
             return done(0, host.image_id + '\n')
         if command[:3] == ['docker', 'image', 'inspect']:
@@ -150,7 +159,13 @@ def execute(payload, host, install):
     with patch('subprocess.run', side_effect=run), patch('sys.stdout', new_callable=io.StringIO) as output, \
             patch('sys.stderr', new_callable=io.StringIO):
         try:
+            store_programs = re.findall(r"<<'EZIL_APP_STORE_PY'\n(.*?)\nEZIL_APP_STORE_PY", payload, re.S)
+            if store_programs:
+                exec(compile(store_programs[0], 'store-before', 'exec'), {})
             exec(compile(script, 'generated-payload', 'exec'), namespace)
+            if store_programs:
+                exec(compile(store_programs[1], 'store-after', 'exec'), {})
+
         except SystemExit:
             return {'Status': 'Failed', 'ResponseCode': 1, 'StandardOutputContent': ''}
     return {'Status': 'Success', 'ResponseCode': 0, 'StandardOutputContent': output.getvalue()}
@@ -187,6 +202,14 @@ class AppSwapTests(unittest.TestCase):
         installer.parent.mkdir(parents=True)
         installer.write_text((REPO / ops.INSTALLER).read_text())
         self.installer_sha = sha256(installer.read_bytes())
+        # The operator checkout is a clean commit, as release attestation requires.
+        self.checkout = checkout
+        git(self.root, 'init', '-q', str(checkout))
+        git(checkout, 'add', '.')
+        git(checkout, 'commit', '-qm', 'operator')
+        self.operator_sha = git(checkout, 'rev-parse', 'HEAD')
+        # Per-SHA GitHub state; an absent SHA is on main with every required check passed.
+        self.github_state, self.github_calls = {}, []
         self.ledger = self.root / 'releases/promotion-ledger.json'
         self.ledger.parent.mkdir()
         record = release_record()
@@ -202,7 +225,8 @@ class AppSwapTests(unittest.TestCase):
         self.listing_extra = {}
         patches = [patch.object(release, 'REPO', checkout), patch.object(release, 'aws', self.aws),
                    patch.object(release.json_tool, 'APP_SECRET_LOCK', str(self.root / 'app-secret.lock')),
-                   patch.object(release.json_tool, 'secret_aws', self.secret_aws), patch('sys.stdout', new_callable=io.StringIO)]
+                   patch.object(release.json_tool, 'secret_aws', self.secret_aws), patch.object(attestation, 'github', self.github),
+                   patch('sys.stdout', new_callable=io.StringIO)]
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -288,6 +312,22 @@ class AppSwapTests(unittest.TestCase):
             return {'Commands': [{'CommandId': c, 'Comment': comment, 'InstanceIds': [ssm.HOST]} for c, comment in self.commands.items()]}
         raise AssertionError(args)
 
+    def github(self, path):
+        """GitHub REST double: compare, commit pulls and check runs, keyed by the SHA in the path."""
+        self.github_calls.append(path)
+        state = self.github_state.get(re.search(r'[0-9a-f]{40}', path).group(0), {})
+        if '/compare/main...' in path:
+            return {'status': 'behind' if state.get('main', True) else 'diverged'}
+        if path.endswith('/pulls'):
+            return copy.deepcopy(state.get('pulls', []))
+        if '/check-runs' in path:
+            sha = re.search(r'commits/([0-9a-f]{40})/', path).group(1)
+            runs = state.get('runs', [{'id': n, 'name': name, 'head_sha': sha, 'status': 'completed', 'conclusion': 'success',
+                                       'app': {'slug': 'github-actions'}, 'html_url': f'https://example.invalid/runs/{n}'}
+                                      for n, name in enumerate(attestation.REQUIRED_CHECKS, 1)])
+            return {'total_count': state.get('total_count', len(runs)), 'check_runs': copy.deepcopy(runs)}
+        raise AssertionError(path)
+
     @staticmethod
     def is_install(comment):
         return comment.startswith(('ezil-rebase-app-swap-g', 'ezil-rebase-app-restore-g'))
@@ -304,6 +344,27 @@ class AppSwapTests(unittest.TestCase):
                           'from': {'tag': source.tag, 'gitSha': source.sha, 'imageId': source.image},
                           'to': {'tag': target.tag, 'gitSha': target.sha, 'imageId': target.image, 'checksumSha256': target.checksum},
                           'undoes': undoes, 'installerSha256': self.installer_sha, **extra})
+        if check:
+            ops.archive_check(path, target.archive, target.marker, target.runtime, self.repo, True)
+        return path
+
+    def v2_plan(self, name, source=None, target=None, store='containerd', check=True, **kwargs):
+        source, target = source or self.old, target or self.new
+        if not hasattr(self, 'v2_store'):
+            self.v2_store = store
+            for app in (self.old, self.new):
+                app.config_image = app.image
+                app.image = app.manifest_digest if store == 'containerd' else app.config_image
+            self.host.image_store = store
+            self.host.image_id = self.old.image
+            self.host.tags[self.old.tag] = self.old.image
+        path = self.plan(name, source, target, check=False, **kwargs)
+        value = manifest.read(path)
+        value.update(schemaVersion=2, imageStore=store)
+        value['from'].update(configId=source.config_image, checksumSha256=source.checksum,
+            archivePath=str(source.archive), checksumPath=str(source.marker), runtimePath=str(source.runtime))
+        value['to']['configId'] = target.config_image
+        TOOL.write(path, value)
         if check:
             ops.archive_check(path, target.archive, target.marker, target.runtime, self.repo, True)
         return path
@@ -439,6 +500,47 @@ class AppSwapTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
         self.assert_refused_before_pending('outside the shell bundle allowlist', self.plan('agent', self.old, self.new, agent=self.worker_sha))
         self.assertEqual(self.calls, [])
+
+    def test_reviewed_source_exception_admits_only_its_exact_commit_bake_and_paths(self):
+        def commit(base, files, message):
+            git(self.repo, 'checkout', '-q', '--detach', base)
+            for name, text in files.items():
+                (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (self.repo / name).write_text(text)
+            git(self.repo, 'add', '.')
+            git(self.repo, 'commit', '-qm', message)
+            return git(self.repo, 'rev-parse', 'HEAD')
+
+        def check(to, agent=None):
+            ops.check_source({'agentCommit': agent or self.agent, 'from': {'gitSha': self.agent}, 'to': {'gitSha': to}}, self.repo)
+
+        paths = frozenset({'app/src/server/lib/compute/status.ts', 'shell/ezil/apps/code.js'})
+        server = commit(self.agent, {'app/src/server/lib/compute/status.ts': 'reviewed\n', 'shell/ezil/apps/code.js': 'link\n'}, 'server')
+        twin = commit(self.agent, {'app/src/server/lib/compute/status.ts': 'other\n', 'shell/ezil/apps/code.js': 'link\n'}, 'twin')
+        wider = commit(server, {'deploy/aws/os-staging/compose.yaml': 'changed\n'}, 'wider')
+        with patch.object(ops, 'REVIEWED_APP_SOURCES', {(self.agent, server): paths}):
+            check(server)
+            check(self.candidate_sha)  # shell-only plans keep the original allowlist
+            for to, agent in ((twin, None), (wider, None), (server, self.worker_sha)):
+                with self.assertRaisesRegex(ValueError, 'outside the shell bundle allowlist'):
+                    check(to, agent)
+        for pinned in (paths - {'shell/ezil/apps/code.js'}, paths | {'worker/bridge.js'}):
+            with patch.object(ops, 'REVIEWED_APP_SOURCES', {(self.agent, server): pinned}):
+                with self.assertRaisesRegex(ValueError, 'differs from its reviewed source exception'):
+                    check(server)
+        with self.assertRaisesRegex(ValueError, 'outside the shell bundle allowlist'):
+            check(server)
+        self.assertEqual(self.calls, [])
+
+    def test_reviewed_source_exceptions_stay_app_and_shell_only(self):
+        self.assertEqual(len(ops.REVIEWED_APP_SOURCES), 1)
+        for (agent, sha), paths in ops.REVIEWED_APP_SOURCES.items():
+            self.assertRegex(agent, r'^[0-9a-f]{40}$')
+            self.assertRegex(sha, r'^[0-9a-f]{40}$')
+            for path in paths:
+                self.assertRegex(path, r'^(?:shell/|app/public/os/bundle\.min\.js$|app/src/(?:server/lib/compute|components/desktop|app/api/shell)/)')
+            self.assertFalse(any(re.search(r'(?:^|/)(?:deploy|infra|worker|drizzle|supabase|migrations?)/|Dockerfile|\.github/', p)
+                                 for p in paths))
 
     def test_installer_drift_stale_generation_and_live_drift_refused(self):
         path = self.plan('installer', self.old, self.new)
@@ -896,6 +998,278 @@ class AppSwapTests(unittest.TestCase):
         self.assertEqual(len(self.installs()), 2)
         with self.assertRaisesRegex(ValueError, 'stale plan'):
             ops.swap(restore, self.repo, True, self.ledger)
+
+    # ---- release attestation ---------------------------------------------------------------
+    def test_forward_swap_records_attestation_and_restore_needs_no_github(self):
+        self.github_state[self.new.sha] = {'main': False, 'pulls': [
+            {'number': 7, 'state': 'open', 'merged_at': None, 'head': {'repo': {'full_name': attestation.REPOSITORY}}}]}
+        swap_path = self.plan('swap', self.old, self.new)
+        ops.swap(swap_path, self.repo, True, self.ledger)
+        evidence = manifest.read(ops.attestation_path(swap_path))
+        self.assertEqual(evidence['planSha256'], release.digest(swap_path))
+        self.assertEqual(evidence['source'], {'commit': self.new.sha, 'onMain': False, 'pullRequests': [7]})
+        self.assertEqual(sorted(evidence['requiredChecks']), sorted(attestation.REQUIRED_CHECKS))
+        self.assertEqual(evidence['operator'], {'commit': self.operator_sha, 'onMain': True, 'pullRequests': []})
+        # The rollback works with GitHub unreachable and the candidate's CI now red: it never asks.
+        self.github_calls.clear()
+        self.github_state[self.new.sha] = {'runs': []}
+        with patch.object(attestation, 'github', side_effect=AssertionError('restore consulted GitHub')):
+            restore = self.plan('restore', self.new, self.old, generation=3, operation='app-restore', undoes=release.digest(swap_path))
+            ops.swap(restore, self.repo, True, self.ledger)
+        self.assertEqual((self.entries()[-1]['operation'], self.entries()[-1]['state']), ('app-restore', 'completed'))
+        self.assertFalse(ops.attestation_path(restore).exists())
+
+    def test_unattested_forward_swap_refused_before_pending(self):
+        sha = self.new.sha
+
+        def runs(**changes):
+            listed = [{'id': n, 'name': name, 'head_sha': sha, 'status': 'completed', 'conclusion': 'success',
+                       'app': {'slug': 'github-actions'}} for n, name in enumerate(attestation.REQUIRED_CHECKS, 1)]
+            for run in listed:
+                if run['name'] == 'DCO':
+                    run.update(changes)
+            return listed
+        fork = {'number': 9, 'state': 'open', 'merged_at': None, 'head': {'repo': {'full_name': 'someone/ezil-os'}}}
+        closed = {'number': 8, 'state': 'closed', 'merged_at': None, 'head': {'repo': {'full_name': attestation.REPOSITORY}}}
+        cases = (
+            # The 7c8406a9 shape: a local-only commit GitHub has never seen on a branch.
+            ({'main': False}, 'is not on main or a same-repository pull request'),
+            ({'main': False, 'pulls': [fork]}, 'is not on main or a same-repository pull request'),
+            ({'main': False, 'pulls': [closed]}, 'is not on main or a same-repository pull request'),
+            ({'runs': []}, 'has no required check run: ' + ', '.join(attestation.REQUIRED_CHECKS)),
+            ({'runs': runs(conclusion='failure')}, 'required checks did not pass: DCO'),
+            ({'runs': runs(status='in_progress', conclusion=None)}, 'required checks did not pass: DCO'),
+            ({'runs': runs(app={'slug': 'some-other-app'})}, 'has no required check run: DCO'),
+            ({'runs': runs(head_sha=self.agent)}, 'has no required check run: DCO'),
+            # A newer rerun that failed outranks the older success.
+            ({'runs': runs() + [{'id': 99, 'name': 'DCO', 'head_sha': sha, 'status': 'completed', 'conclusion': 'failure',
+                                 'app': {'slug': 'github-actions'}}]}, 'required checks did not pass: DCO'),
+            ({'total_count': 200}, 'incomplete check-run listing'))
+        for number, (state, message) in enumerate(cases):
+            self.github_state = {sha: state}
+            with self.subTest(message=message):
+                self.assert_refused_before_pending(re.escape(message), self.plan(f'unattested-{number}', self.old, self.new))
+        # A newer passing rerun after a failure is accepted.
+        self.github_state = {sha: {'runs': runs(conclusion='failure') + [
+            {'id': 99, 'name': 'DCO', 'head_sha': sha, 'status': 'completed', 'conclusion': 'success', 'app': {'slug': 'github-actions'}}]}}
+        ops.swap(self.plan('rerun-passed', self.old, self.new), self.repo, False, self.ledger)
+
+    def test_squashed_main_commit_uses_its_merged_pull_request_head_checks(self):
+        # Live shape: a squash commit on main has CI and CodeQL runs but never DCO, which runs on pull requests only.
+        sha, head = self.new.sha, self.worker_sha
+        on_main = [{'id': n, 'name': name, 'head_sha': sha, 'status': 'completed', 'conclusion': 'success', 'app': {'slug': 'github-actions'}}
+                   for n, name in enumerate(attestation.REQUIRED_CHECKS, 1) if name != 'DCO']
+        merged = {'number': 12, 'state': 'closed', 'merged_at': '2026-12-06T00:00:00Z',
+                  'head': {'sha': head, 'repo': {'full_name': attestation.REPOSITORY}}}
+        # Never for a commit that is not on main, never with an ambiguous, unmerged or failing head.
+        for number, state in enumerate((
+                {'main': False, 'runs': on_main, 'pulls': [merged]},
+                {'runs': on_main, 'pulls': [merged, dict(merged, number=13, head={'sha': self.agent, 'repo': merged['head']['repo']})]},
+                {'runs': on_main, 'pulls': [dict(merged, merged_at=None, state='open')]})):
+            self.github_state = {sha: state}
+            with self.subTest(number=number):
+                self.assert_refused_before_pending(re.escape(sha[:12] + ' has no required check run: DCO'),
+                                                   self.plan(f'squash-refused-{number}', self.old, self.new))
+        self.github_state = {sha: {'runs': on_main, 'pulls': [merged]}, head: {'runs': []}}
+        self.assert_refused_before_pending(re.escape(head[:12] + ' has no required check run'), self.plan('squash-head-red', self.old, self.new))
+        self.github_state = {sha: {'runs': on_main, 'pulls': [merged]}}
+        path = self.plan('squashed', self.old, self.new)
+        ops.swap(path, self.repo, True, self.ledger)
+        evidence = manifest.read(ops.attestation_path(path))
+        self.assertEqual((evidence['source']['onMain'], evidence['checkedCommit']), (True, head))
+
+    def test_operator_checkout_must_be_committed_and_held_by_github(self):
+        # The 2026-12-06 shape: a reviewed-source exception edited into an unpushed operator worktree.
+        installer = self.checkout / ops.INSTALLER
+        installer.write_text(installer.read_text() + '\n')
+        self.installer_sha = sha256(installer.read_bytes())
+        self.assert_refused_before_pending('operator checkout has uncommitted changes', self.plan('dirty', self.old, self.new))
+        git(self.checkout, 'commit', '-qam', 'unpushed operator change')
+        self.github_state[git(self.checkout, 'rev-parse', 'HEAD')] = {'main': False}
+        self.assert_refused_before_pending('is not on main or a same-repository pull request', self.plan('unpushed', self.old, self.new))
+
+    def test_github_unreachable_refuses_forward_swap(self):
+        path = self.plan('unreachable', self.old, self.new)
+        real_run = subprocess.run
+
+        def run(command, **kwargs):
+            # Only gh fails; git (source and receipt checks) keeps running for real.
+            return subprocess.CompletedProcess(command, 1, stdout=b'', stderr=b'HTTP 502') if command[0] == 'gh' else real_run(command, **kwargs)
+        with patch.object(attestation, 'github', REAL_GITHUB), patch.object(attestation.subprocess, 'run', side_effect=run) as gh:
+            self.assert_refused_before_pending(re.escape(attestation.UNATTESTED + 'GitHub read failed for repos/'), path)
+        self.assertEqual([call.args[0][:2] for call in gh.call_args_list if call.args[0][0] == 'gh'], [['gh', 'api']])
+
+    # ---- explicit store/config identity, with real generated probes and ledger transport ----
+    def test_v2_containerd_swap_and_exact_restore(self):
+        path = self.v2_plan('containerd')
+        receipt = manifest.read(ops.receipt_path(path))
+        self.assertEqual(receipt['identity']['runtimeImageId'], self.new.manifest_digest)
+        self.assertEqual(receipt['identity']['configId'], self.new.config_image)
+        self.assertEqual(receipt['fromArtifact']['identity']['configId'], self.old.config_image)
+        ops.swap(path, self.repo, True, self.ledger)
+        self.assertEqual(self.entries()[-1]['appImageId'], self.new.manifest_digest)
+        restore = self.v2_plan('restore-containerd', self.new, self.old, generation=3,
+                               operation='app-restore', undoes=release.digest(path))
+        ops.swap(restore, self.repo, True, self.ledger)
+        self.assertEqual((self.entries()[-1]['appImageId'], self.host.image_id), (self.old.manifest_digest, self.old.manifest_digest))
+        self.assertEqual(len(self.installs()), 2)
+
+    def test_v2_classic_still_uses_only_config_identity(self):
+        path = self.v2_plan('classic', store='classic')
+        receipt = manifest.read(ops.receipt_path(path))
+        self.assertEqual(receipt['identity']['runtimeImageId'], self.new.config_image)
+        ops.swap(path, self.repo, True, self.ledger)
+        self.assertEqual(self.entries()[-1]['appImageId'], self.new.config_image)
+
+    def test_v2_mixed_store_plan_and_live_store_mismatch_refuse_before_pending(self):
+        path = self.v2_plan('mixed')
+        value = manifest.read(path)
+        value['to']['imageId'] = value['to']['configId']
+        TOOL.write(path, value)
+        self.assert_refused_before_pending('mixed app image store', path)
+        value['to']['imageId'] = self.new.manifest_digest
+        TOOL.write(path, value)
+        self.host.image_store = 'classic'
+        self.assert_refused_before_pending('live app differs', path)
+
+    def test_v1_config_identity_cannot_run_on_containerd(self):
+        path = self.plan('v1', self.old, self.new)
+        self.host.image_store = 'containerd'
+        self.assert_refused_before_pending('live app differs', path)
+
+    def test_v2_before_artifacts_reinspected_before_any_aws_call(self):
+        path = self.v2_plan('before-proof')
+        self.old.runtime.write_bytes(b'changed')
+        self.assert_refused_before_pending('archive receipt does not match', path)
+        self.assertEqual(self.calls, [])
+
+    def test_v2_reconcile_requires_source_archive_proofs_and_same_store(self):
+        path = self.v2_plan('reconcile-containerd')
+        self.install_mode = 'failure'
+        with self.assertRaises(ValueError):
+            ops.swap(path, self.repo, True, self.ledger)
+        with self.assertRaisesRegex(ValueError, 'requires --source-repo'):
+            ops.reconcile(path, True, self.ledger)
+        self.host.image_store = 'classic'
+        with self.assertRaisesRegex(ValueError, 'manual reconciliation'):
+            ops.reconcile(path, True, self.ledger, self.repo)
+        self.assertEqual(self.entries()[-1]['state'], 'pending')
+        self.host.image_store = 'containerd'
+        ops.reconcile(path, True, self.ledger, self.repo)
+        self.assertEqual(self.entries()[-1]['state'], 'aborted')
+        self.assertEqual(len(self.installs()), 1)
+
+    def test_v2_archive_identity_rejects_forged_sizes_platform_and_runtime_kind(self):
+        path = self.v2_plan('chain')
+        _, members, _ = ops.scan_archive(self.new.archive)
+        side = manifest.read(path)['to']
+        self.assertEqual(ops.archive_identity(members, side, 'containerd')['configId'], self.new.config_image)
+        for field, value in [('size', 0), ('platform', {'os': 'linux', 'architecture': 'arm64'}),
+                             ('annotations', {'org.opencontainers.image.ref.name': 'unexpected'})]:
+            bad = dict(members); index = json.loads(bad['index.json'])
+            index['manifests'][0][field] = value; bad['index.json'] = json.dumps(index).encode()
+            with self.subTest(field), self.assertRaises(ValueError):
+                ops.archive_identity(bad, side, 'containerd')
+        for store, image in [('classic', side['imageId']), ('containerd', side['configId'])]:
+            with self.subTest(store), self.assertRaises(ValueError):
+                ops.archive_identity(members, dict(side, imageId=image), store)
+        bad = dict(members); bad['blobs/sha256/' + self.new.config_image[7:]] += b'changed'
+        with self.assertRaisesRegex(ValueError, 'config hash/size'):
+            ops.archive_identity(bad, side, 'containerd')
+
+    def test_v2_nested_index_attestation_chain_is_bound_and_unambiguous(self):
+        path = self.v2_plan('nested')
+        _, original, _ = ops.scan_archive(self.new.archive)
+        side = manifest.read(path)['to']
+        image = json.loads(original['index.json'])['manifests'][0]
+        image['platform'] = {'os': 'linux', 'architecture': 'amd64'}
+
+        def graph(variant=None):
+            members = dict(original)
+            def blob(doc):
+                data = json.dumps(doc).encode(); digest = 'sha256:' + sha256(data)
+                members['blobs/sha256/' + digest[7:]] = data
+                return {'digest': digest, 'size': len(data)}
+            cfg = dict(blob({'architecture': 'amd64' if variant == 'attestation executable config' else 'unknown',
+                             'os': 'linux' if variant == 'attestation executable config' else 'unknown'}),
+                       mediaType='application/vnd.oci.image.config.v1+json')
+            layer = dict(blob({'predicateType': 'fixture'}), mediaType='application/vnd.in-toto+json')
+            att = dict(blob({'schemaVersion': 2, 'mediaType': OCI_MANIFEST, 'config': cfg, 'layers': [layer]}),
+                       mediaType=OCI_MANIFEST, platform={'os': 'unknown', 'architecture': 'unknown'},
+                       annotations={'vnd.docker.reference.type': 'attestation-manifest',
+                                    'vnd.docker.reference.digest': image['digest']})
+            children = [copy.deepcopy(image), att]
+            if variant == 'two images': children.append(copy.deepcopy(image))
+            if variant == 'wrong subject': att['annotations']['vnd.docker.reference.digest'] = 'sha256:' + '1' * 64
+            if variant == 'attestation executable platform': att['platform'] = {'os': 'linux', 'architecture': 'amd64'}
+            if variant == 'attestation tagged': att['annotations']['org.opencontainers.image.ref.name'] = 'new-app'
+            if variant == 'attestation bad hash': members['blobs/sha256/' + att['digest'][7:]] += b'changed'
+            if variant == 'attestation content bad hash': members['blobs/sha256/' + layer['digest'][7:]] += b'changed'
+            root = dict(blob({'schemaVersion': 2, 'mediaType': OCI_INDEX, 'manifests': children}),
+                        mediaType=OCI_INDEX, annotations={'io.containerd.image.name': 'docker.io/library/ezil-os-staging:new-app',
+                                                         'org.opencontainers.image.ref.name': 'new-app'})
+            members['index.json'] = json.dumps({'schemaVersion': 2, 'manifests': [root]}).encode()
+            return members, dict(side, imageId=root['digest'])
+        members, expected = graph()
+        ops.archive_tags(members, {k: tarfile.REGTYPE for k in members}, 'new-app', side['configId'], self.candidate_sha)
+        result = ops.archive_identity(members, expected, 'containerd')
+        self.assertEqual(result['manifestDigest'], image['digest'])
+        self.assertNotEqual(result['runtimeImageId'], result['manifestDigest'])
+        for variant in ('two images', 'wrong subject', 'attestation executable platform', 'attestation executable config', 'attestation tagged',
+                        'attestation bad hash', 'attestation content bad hash'):
+            members, expected = graph(variant)
+            with self.subTest(variant), self.assertRaises(ValueError):
+                ops.archive_identity(members, expected, 'containerd')
+
+    def test_probe_unknown_or_ambiguous_store_refuses_before_pending(self):
+        path = self.v2_plan('unknown-store')
+        before = self.ledger.read_bytes()
+        for info in ({'driver': 'overlayfs', 'status': []},
+                     {'driver': 'overlayfs', 'status': [['driver-type', 'io.containerd.snapshotter.v1']] * 2},
+                     {'driver': 'overlay2', 'status': [['driver-type', 'unknown']]},
+                     {'driver': 'overlay2', 'status': ['malformed']}):
+            self.host.store_info = info
+            with self.subTest(info), self.assertRaises(ValueError):
+                ops.swap(path, self.repo, True, self.ledger)
+            self.assertEqual(self.ledger.read_bytes(), before)
+            self.assertEqual(self.installs(), [])
+
+    def test_install_command_checks_store_before_and_after_unchanged_installer(self):
+        path = self.v2_plan('install-store')
+        app = {'tag': self.new.tag, 'gitSha': self.new.sha, 'checksumSha256': self.new.checksum}
+        payload = ops.install_body((release.REPO / ops.INSTALLER).read_text(), app, self.host.deployment, 'containerd')
+        installed = []
+        self.host.image_store = 'classic'
+        result = execute(payload, self.host, lambda ignored: installed.append(True) or True)
+        self.assertEqual((result['Status'], installed), ('Failed', []))
+        self.host.image_store = 'containerd'
+        def change_store(ignored):
+            installed.append(True)
+            self.host.git_sha = self.new.sha
+            self.host.image_store = 'classic'
+            return True
+        result = execute(payload, self.host, change_store)
+        self.assertEqual((result['Status'], installed), ('Failed', [True]))
+
+    def test_generated_install_command_timeout_budget_fits_unchanged_ssm_limit(self):
+        app = {'tag': self.new.tag, 'gitSha': self.new.sha, 'checksumSha256': self.new.checksum}
+        payload = ops.install_body((release.REPO / ops.INSTALLER).read_text(), app, self.host.deployment, 'containerd')
+        stores = re.findall(r"<<'EZIL_APP_STORE_PY'\n(.*?)\nEZIL_APP_STORE_PY", payload, re.S)
+        main = payload.split("<<'EZIL_APP_PY'\n", 1)[1].rsplit('\nEZIL_APP_PY', 1)[0]
+        budgets = []
+        for source in [stores[0], main, stores[1]]:
+            tree = ast.parse(source)
+            constants = {n.targets[0].id: ast.literal_eval(n.value) for n in tree.body
+                         if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant)}
+            times = []
+            for call in ast.walk(tree):
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == 'run':
+                    for k in call.keywords:
+                        if k.arg == 'timeout':
+                            times.append(constants[k.value.id] if isinstance(k.value, ast.Name) else ast.literal_eval(k.value))
+            budgets.append(times)
+        self.assertEqual([sorted(row) for row in budgets], [[10], [60, 750], [10]])
+        self.assertLessEqual(sum(sum(row) for row in budgets), 900 - 60)
 
     # ---- ledger schema ---------------------------------------------------------------------
     def test_ledger_schema_binds_app_operations(self):
