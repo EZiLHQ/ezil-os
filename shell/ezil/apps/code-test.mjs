@@ -1546,6 +1546,81 @@ await settle(4);
     }
     dom.reconfigure({ url: 'https://ezil.local/os' });
 
+    // 8f''. A computer that needs an update (`computer_rebase_required`) offers [Open Settings → Computer]: Settings'
+    //       Computer tab in THIS desktop, through the registry (a pushed /app/settings entry), for Code's own computer.
+    //       Never a link, a new tab or a page load, and never a start, update or computer switch.
+    {
+        const settingsWin = () => qa('.window[data-app="settings"]:not([data-closing="1"])');
+        const closeSettings = async () => { for ( const s of settingsWin() ) await window.$(s).close(); await settle(8); };
+        const viewButton = (w) => w?.querySelector('.ezil-opening-view-status');
+        const computersActive = (s) => !! s?.querySelector('.ezil-settings-pane[data-pane="computers"].active')
+            && !! s?.querySelector('.ezil-settings-tab[data-tab="computers"].active');
+        const tabParam = () => new window.URLSearchParams(window.location.search).get('tab');
+        const writes = (from) => calls.slice(from).filter(c => (c.method === 'POST' && c.url.startsWith('/api/trpc/'))
+            || /\/api\/shell\/(start|stop|restart)\b/.test(c.url));
+        const realOpen = window.open;
+        let popups = 0;
+        window.open = () => { popups++; return null; };
+        await closeSettings();
+        codeMintAnswer = () => ({ payload: { ok: false, errorCode: 'computer_rebase_required' } });
+        await launch();
+        await waitFor(() => spinnerKind(codeWin()) === 'failed', 4000);
+        w = codeWin();
+        const button = viewButton(w);
+        const link = w?.querySelector('.ezil-opening-link');
+        push('8f\'\' 🔴 the update refusal offers [Open Settings → Computer] as a button beside Try again; no link, no address',
+            spinnerTitle(w) === 'Your computer needs an update before it can start' && button?.hidden === false
+            && button.tagName === 'BUTTON' && button.getAttribute('type') === 'button' && button.textContent === 'Open Settings → Computer'
+            && ! button.hasAttribute('href') && link?.hidden === true && ! link.hasAttribute('href') && ! w.querySelector('.ezil-boot-retry')?.hidden,
+            `"${spinnerTitle(w)}" button=${button?.hidden}/"${button?.textContent}" link=${link?.hidden}/${link?.getAttribute('href')}`);
+        const page = window.location.origin;
+        const depth = window.history.length;
+        from = calls.length;
+        click(button);
+        await waitFor(() => computersActive(settingsWin()[0]), 3000);
+        await settle(8);
+        const s1 = settingsWin()[0];
+        push('8f\'\' 🔴 the click opens the shell\'s own Settings window on its Computer tab',
+            settingsWin().length === 1 && computersActive(s1), `settings=${settingsWin().length} computers=${computersActive(s1)}`);
+        push('8f\'\' …as a click\'s launch: one pushed /app/settings entry (tab=computers) in this same page, Code still open',
+            window.location.origin === page && window.location.pathname === '/app/settings' && tabParam() === 'computers'
+            && window.history.length === depth + 1 && !! codeWin(), `${window.location.href} ${window.history.length - depth}`);
+        push('8f\'\' 🔴 no new tab, no start/stop/restart and no tRPC write (no update, no computer.select)',
+            popups === 0 && writes(from).length === 0, `popups=${popups} ${JSON.stringify(writes(from).map(c => c.url))}`);
+        click(s1.querySelector('.ezil-settings-tab[data-tab="account"]'));
+        await settle(4);
+        click(viewButton(codeWin()));
+        await waitFor(() => computersActive(settingsWin()[0]), 3000);
+        await settle(8);
+        push('8f\'\' a second click reuses the open Settings window and brings back its Computer tab',
+            settingsWin().length === 1 && settingsWin()[0] === s1 && computersActive(s1) && popups === 0,
+            `settings=${settingsWin().length} same=${settingsWin()[0] === s1} computers=${computersActive(s1)}`);
+        await closeSettings();
+        // The current computer is another one (as a Switch would leave it): that Computer tab is not Code's, so nothing opens.
+        ezil.session.setCurrentComputer({ ...COMPUTER, id: 'c-2', slot: 2 });
+        const before = [window.location.href, window.history.length];
+        from = calls.length;
+        click(viewButton(codeWin()));
+        await settle(16);
+        push('8f\'\' 🔴 while another computer is current, the click opens nothing, writes no entry and switches nothing back',
+            settingsWin().length === 0 && JSON.stringify([window.location.href, window.history.length]) === JSON.stringify(before)
+            && ezil.session.currentComputer()?.id === 'c-2' && writes(from).length === 0 && popups === 0,
+            `settings=${settingsWin().length} ${window.location.href} current=${ezil.session.currentComputer()?.id}`);
+        ezil.session.setCurrentComputer(null);
+        await closeCode();
+        // While another computer is current, the refusal does not offer it at all.
+        ezil.session.setCurrentComputer({ ...COMPUTER, id: 'c-2', slot: 2 });
+        await launch({ computer: COMPUTER });
+        await waitFor(() => spinnerKind(codeWin()) === 'failed', 4000);
+        push('8f\'\' a refusal painted while another computer is current does not offer the button',
+            viewButton(codeWin())?.hidden === true && spinnerTitle(codeWin()) === 'Your computer needs an update before it can start',
+            `${viewButton(codeWin())?.hidden} "${spinnerTitle(codeWin())}"`);
+        ezil.session.setCurrentComputer(null);
+        await closeCode();
+        window.open = realOpen;
+        codeMintAnswer = null;
+    }
+
     // 8g. IDENTITY_REFRESH_REQUIRED: the tab goes to the silent sign-in, once, coming back to this project.
     const refresh = { status: 409, payload: { error: { code: 'CONFLICT', message: 'IDENTITY_REFRESH_REQUIRED' } } };
     codeMintAnswer = () => refresh;

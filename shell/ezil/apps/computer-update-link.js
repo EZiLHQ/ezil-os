@@ -1,21 +1,24 @@
-// computer-update-link.js — EZiL-authored. The Settings link Code offers when the server refuses an open as
+// computer-update-link.js — EZiL-authored. Code's way to Settings → Computer when the server refuses an open as
 // `computer_rebase_required` (shown as `computer_update_required`): Settings → Computer says whether the update can run.
 
 export const COMPUTER_UPDATE_LABEL = 'Open Settings → Computer';
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** Whether Code's failure `reason` is the one its opening panel answers with [Open Settings → Computer]. */
+export function offersComputerSettings (reason) {
+    return reason === 'computer_update_required';
+}
 
 /**
- * `{label, href}` for that one failure, or null. The href is built on the page's own https origin (never a URL from
- * the server's answer): `/app/settings?tab=computers`, plus `computer=<uuid>` for the computer Code opened when its id
- * is a canonical lowercase UUID (the OS page owner-checks it, app/src/app/os/page.tsx), so Settings checks that
- * computer and not the default one. Anything else falls back to the tab alone.
+ * Open Settings → Computer in this desktop for `computer`, or bring the open Settings window to that tab: a click's
+ * launch, so `../app-history.js` pushes `/app/settings?tab=computers` and Back returns to Code. Never a new browser tab
+ * or a page load. That tab shows the current computer (`launchContext`), so this opens it only while that is still
+ * `computer`, checked once the registry has loaded; it never switches computers, and never starts or updates one.
+ * Resolves to the Settings window, or null. The registry is loaded on use (it imports the Code window's module);
+ * `load` is a seam for tests.
  */
-export function computerUpdateLink ({ origin, reason, computerId } = {}) {
-    if ( reason !== 'computer_update_required' || typeof origin !== 'string' ) return null;
-    let base;
-    try { base = new URL(origin); } catch { return null; }
-    if ( base.protocol !== 'https:' || base.origin !== origin ) return null;
-    const query = new URLSearchParams({ tab: 'computers' });
-    if ( typeof computerId === 'string' && UUID.test(computerId) ) query.set('computer', computerId);
-    return { label: COMPUTER_UPDATE_LABEL, href: new URL(`/app/settings?${query}`, base).href };
+export async function openComputerSettings (ctx, computer, { load = () => import('./registry.js') } = {}) {
+    const { launch, launchContext, gestureContext } = await load();
+    const next = launchContext(ctx);
+    if ( typeof computer?.id !== 'string' || ! computer.id || next.computer?.id !== computer.id ) return null;
+    return launch('settings', { ...gestureContext(next), initialTab: 'computers' });
 }
