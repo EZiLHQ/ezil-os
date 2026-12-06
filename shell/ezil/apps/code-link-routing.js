@@ -127,7 +127,8 @@ export async function launch_browser (ctx, computer, { load = () => import('./re
  * failure — timeout or network — is `open_failed`, never retried: the first request may have opened the tab);
  * on the server's yes, check the owner again, open the Browser, check the stamp of the window it RETURNED (a
  * single-instance launch reuses whatever Browser is open by then, which may be another computer's: `wrong_computer`,
- * Code stays in front), THEN minimise Code. One hand-off at a time: clicks while one is in flight are dropped until it
+ * Code stays in front; with no window back, the open Browser's owner decides `wrong_computer` or `open_failed`), THEN
+ * minimise Code. One hand-off at a time: clicks while one is in flight are dropped until it
  * settles (at the latest when the focus call times out).
  */
 export function create_browser_handoff ({ computer, focus, browserOwner, launchBrowser, minimiseCode, refuse }) {
@@ -149,7 +150,8 @@ export function create_browser_handoff ({ computer, focus, browserOwner, launchB
             }
             if ( foreign() ) { refuse('wrong_computer'); return false; }
             const el_browser = await launchBrowser();
-            if ( ! el_browser ) { refuse('open_failed'); return false; }
+            // Nothing usable back: the open Browser, if another computer's, is why (and is left alone).
+            if ( typeof el_browser?.getAttribute !== 'function' ) { refuse(foreign() ? 'wrong_computer' : 'open_failed'); return false; }
             if ( window_owner(el_browser) !== String(computer.id) ) { refuse('wrong_computer'); return false; }
             minimiseCode();
             return true;

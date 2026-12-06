@@ -248,7 +248,7 @@ await check('hand-off: a slow success (the server answers after 9, 12, 14.9, 15 
 await check('hand-off: a Browser that did not open (or a throw) is open_failed and Code is never minimised', async () => {
     const none = handoff({ browser: () => null });
     assert.equal(await none.run({ computerId: COMPUTER, url: URL_A }), false);
-    assert.deepEqual(none.log, ['owner', 'focus', 'owner', 'launch', 'refuse:open_failed']);
+    assert.deepEqual(none.log, ['owner', 'focus', 'owner', 'launch', 'owner', 'refuse:open_failed']);
     const threw = handoff({ answers: [new Error('boom')] });
     assert.equal(await threw.run({ computerId: COMPUTER, url: URL_A }), false);
     assert.deepEqual(threw.log, ['owner', 'focus', 'refuse:open_failed']);
@@ -320,6 +320,7 @@ await check('hand-off race (d): launch returns null, throws, or the registry fai
     const shell = raceShell();
     const cases = {
         null: () => null,
+        notElement: () => ({}),
         throws: () => { throw new Error('launch threw'); },
         rejects: () => Promise.reject(new Error('launch rejected')),
         load: () => routing.launch_browser({}, { id: COMPUTER }, { load: () => Promise.reject(new Error('chunk')), doc: shell.doc }),
@@ -327,8 +328,21 @@ await check('hand-off race (d): launch returns null, throws, or the registry fai
     for (const [name, browser] of Object.entries(cases)) {
         const h = handoff({ owner: shell.owner, browser });
         assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), false, name);
-        assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', 'refuse:open_failed'], name);
+        // A returned nothing-usable re-reads the open Browser; a throw goes straight to open_failed.
+        const reread = ['null', 'notElement'].includes(name) ? ['owner'] : [];
+        assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', ...reread, 'refuse:open_failed'], name);
         assert.equal(h.focusCalls.length, 1, name);
+    }
+    assert.deepEqual(desktops(shell.doc), [], 'no Browser window was made');
+    // Nothing usable back, but another computer's Browser opened after the second owner check: wrong_computer,
+    // Code stays, that Browser untouched.
+    for (const returned of [null, {}]) {
+        const race = raceShell();
+        const h = handoff({ owner: race.owner, browser: () => { race.other(); return returned; } });
+        assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), false, JSON.stringify(returned));
+        assert.deepEqual(h.log, ['owner', 'focus', 'owner', 'launch', 'owner', 'refuse:wrong_computer'], JSON.stringify(returned));
+        assert.equal(h.focusCalls.length, 1);
+        assert.deepEqual(desktops(race.doc), [OTHER]);
     }
 });
 
