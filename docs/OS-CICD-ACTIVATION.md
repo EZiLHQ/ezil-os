@@ -1,5 +1,16 @@
 # AWS OS staging CI/CD activation proposal
 
+## OS application staging setup on December 6, 2026
+
+`release/os-staging` runs the mapped CI, DCO, CodeQL and Source provenance workflows on push. The checks record the exact checkout, and passing jobs upload their own receipts. The branch was seeded from the canonical staging application revision so subsequent signed pushes have a real ancestor for DCO.
+
+Use the dedicated GitHub environment `os-app-staging`, restricted to `release/os-staging`. The environment holds the three verified staging public build settings. The published SSM document is `EZiL-OS-Staging-InstallVerified-v2`, numeric version `1`. Its canonical source hash is `faff4cbc50fabafbf489663540bf5199c76e6b4ac0e8af1967da95ded3293450`. GitHub Actions observation run `47703979746` recorded the exact OIDC subject for this environment.
+
+Delivery remains disabled pending the independent environment reviewer, the dedicated AWS lease and delivery roles, the default-branch dispatch registration, and successful exact-source checks. The existing Preview deployment uses its own `staging` environment. The owner-specific computer update goes through Twen's paired app and renderer controller, with the permit cleared before any rollback.
+
+The earlier source and review history below describes the original shared environment proposal. The dedicated environment above is the intended destination for new OS application delivery.
+
+
 Read-only evidence collected 2026-11-05 by Codex session
 `01a1ac8e-1555-7752-9cd7-e075a07c92c8`, [task](https://app.notion.com/p/40f7021e76d7811b9892e448dced4ff7),
 [preserved initial PR267](https://github.com/EZiLHQ/ezil-os/pull/267).
