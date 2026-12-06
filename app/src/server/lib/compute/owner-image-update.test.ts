@@ -315,6 +315,20 @@ describe('request (POST): revalidated, then only the guarded engine, mapped onto
         expect(h.plan.mock.invocationCallOrder[0]!).toBeLessThan(h.advance.mock.invocationCallOrder[0]!);
     });
 
+    it('a join (Settings\' update watch) advances the job holding the computer and never starts one', async () => {
+        // No job holds the computer: a join is the status read, for a STOPPED and a RUNNING computer alike.
+        expect(await ownerImageUpdate(db, C, U, 'join', true)).toEqual({ ...base, state: 'available' });
+        h.placement = { ...h.placement, state: 'RUNNING' };
+        expect(await ownerImageUpdate(db, C, U, 'join', true)).toEqual({ ...base, state: 'available', restartRequired: true, reason: 'stop_required' });
+        expect(h.advance).not.toHaveBeenCalled();
+        // A job holds it: the join advances that job only (allowStart false), as the first-party owner.
+        h.readError = new ImageJobConflictError();
+        h.job = { jobId: JOB, ownerUserId: U, phase: 'snapshot_pending', failureCode: null, recoveryDocument: null };
+        h.advance.mockResolvedValue(reply(202, { jobId: JOB, phase: 'launch_pending', eligible: true }));
+        expect(await ownerImageUpdate(db, C, U, 'join', true)).toMatchObject({ state: 'updating', percent: 40 });
+        expect(h.advance).toHaveBeenCalledExactlyOnceWith(db, C, U, false, undefined, true);
+    });
+
     it('a first-party request asks the rollout (and the engine) on the owner\'s behalf; any other request never does', async () => {
         h.advance.mockResolvedValue(reply(202, { jobId: JOB, phase: 'snapshot_pending', eligible: true }));
         await ownerImageUpdate(db, C, U, true, true);

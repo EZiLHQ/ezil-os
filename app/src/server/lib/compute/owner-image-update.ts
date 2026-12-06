@@ -1,7 +1,8 @@
 import { TRPCError } from '@trpc/server';
 
 import { automaticImageUpdateWait, imageUpdateMilestone } from './aws-auto-update-progress';
-import { isPlacementReadEnabled } from './aws-config';
+import { isPlacementReadEnabled, readAwsAdmissionConfig } from './aws-config';
+import { ownerUpdatePermitBindsPlacement } from './aws-owner-update-permit';
 import { LIFECYCLE_DEPLOYMENTS_ENV, readLifecycleDeployments } from './aws-intent';
 import { parseRebaseJson } from './aws-rebase-json';
 import type { ImageRebaseResponse } from './aws-rebase-orchestrator';
@@ -97,6 +98,9 @@ async function updateBlocker(db: PlacementDb, p: Placement, lower: string | null
     // An unrecorded lower proves no older release, and the engine refuses it (`source_digest_unknown`) paused or not:
     // waiting out a pause would never help. Offered, it meets the source check below in its usual order (after busy).
     if (rollout === 'paused') return lower === null ? 'update_unsupported' : 'updates_paused';
+    // Offered under the pause means the owner update permit: only for the exact STOPPED placement it binds, never a Stop.
+    const admission = readAwsAdmissionConfig(process.env);
+    if (admission.enabled && admission.killSwitch && !ownerUpdatePermitBindsPlacement(process.env, p, lower, new Date())) return 'updates_paused';
     // Any lifecycle work on the placement, or a state an owner Stop cannot settle into STOPPED, is busy.
     if (p.lifecycleJobId || (p.state !== 'RUNNING' && p.state !== 'STOPPED')) return 'computer_busy';
     try {
@@ -116,8 +120,13 @@ async function updateBlocker(db: PlacementDb, p: Placement, lower: string | null
     return null;
 }
 
-/** `firstParty`: the owner's own first-party Settings request, computed by the route from the request itself. */
-export async function ownerImageUpdate(db: PlacementDb, computerId: string, ownerUserId: string, request: boolean,
+/**
+ * `request`: false is the read-only status; true may start (a STOPPED eligible computer) or join; `'join'` (Settings'
+ * update watch) only advances this owner's automatic job already holding the computer and never starts one, so a
+ * Settings-only update keeps moving after its snapshot without a Code open. `firstParty`: the owner's own first-party
+ * Settings request, computed by the route from the request itself.
+ */
+export async function ownerImageUpdate(db: PlacementDb, computerId: string, ownerUserId: string, request: boolean | 'join',
     firstParty = false): Promise<ComputerUpdateStatus> {
     const answer = (state: ComputerUpdateState, fields: Partial<ComputerUpdateStatus> = {}): ComputerUpdateStatus => ({
         ok: true, computerId, provider: 'aws-ec2', state, restartRequired: false, reason: null, percent: null, stage: null, ...fields,
@@ -182,6 +191,7 @@ export async function ownerImageUpdate(db: PlacementDb, computerId: string, owne
     // The update snapshots a stopped volume. A RUNNING computer is eligible once stopped; a request for it is the
     // pre-Stop authority check and changes nothing.
     if (p.state !== 'STOPPED') return answer('available', { restartRequired: true, reason: 'stop_required' });
-    if (!request) return answer('available');
+    // A status read, or a join with no job holding the computer: never a start.
+    if (request !== true) return answer('available');
     return settle(await (await engine()).advanceStagingImageJob(db, computerId, ownerUserId, true, undefined, firstParty), false);
 }

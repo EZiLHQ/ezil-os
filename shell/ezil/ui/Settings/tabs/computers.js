@@ -1210,14 +1210,16 @@ async function readUsage () {
 }
 
 /**
- * One `GET /api/shell/computer-update` (read only) or `POST` (start, or join the server's running job: idempotent).
+ * One `GET /api/shell/computer-update` (read only), `POST` (start, or join the server's running job: idempotent) or
+ * `JOIN` (a POST with `join: true`: only advances the job already running, never starts one).
  * Resolves the checked answer (`updateOf`), or null for anything else (not a 200, a network error, another shape).
  */
 async function updateRequest (computerId, method = 'GET') {
     try {
-        const res = method === 'POST'
+        const res = method !== 'GET'
             ? await fetch('/api/shell/computer-update', { method: 'POST', credentials: 'same-origin',
-                headers: { 'content-type': 'application/json' }, body: JSON.stringify({ computerId }) })
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify(method === 'JOIN' ? { computerId, join: true } : { computerId }) })
             : await fetch(`/api/shell/computer-update?computerId=${encodeURIComponent(computerId)}`, { credentials: 'same-origin' });
         if ( res?.status !== 200 ) return null;
         return updateOf(await res.json(), computerId);
@@ -1226,9 +1228,10 @@ async function updateRequest (computerId, method = 'GET') {
 
 /**
  * The main computer's update status, for this activation. `keep`: a failed read keeps the last answer (the watch and
- * the lifecycle re-read), so a dropped poll never takes the progress card away.
+ * the lifecycle re-read), so a dropped poll never takes the progress card away. `join`: the watch's read also advances
+ * the running update (its snapshot, then its start), so it finishes without a Code open; it never starts one.
  */
-async function readUpdate ({ keep = false } = {}) {
+async function readUpdate ({ keep = false, join = false } = {}) {
     // A background re-read never races a foreground check in flight (the first read or a Check again): that check's
     // answer is the one shown.
     if ( keep && updateCheck === 'checking' ) return false;
@@ -1236,7 +1239,7 @@ async function readUpdate ({ keep = false } = {}) {
     const mine = generation;
     const computer = mainComputer();
     if ( ! computer || isNative() ) { if ( ! keep ) { update = null; updateCheck = null; } return true; }
-    const answer = await updateRequest(computer.id);
+    const answer = await updateRequest(computer.id, join ? 'JOIN' : 'GET');
     // A newer read (or a POST's answer) wins; an answer for another computer is never shown for this one.
     if ( seq !== updateSeq || mine !== generation || mainComputer()?.id !== computer.id ) return false;
     if ( answer || ! keep ) { update = answer; updateGen = mine; updateCheck = answer ? null : 'unknown'; }
@@ -1651,7 +1654,8 @@ async function postUpdate ($win, computer) {
 }
 
 /**
- * While the server says `updating`: read it every 5 s (at most UPDATE_WATCH_POLLS), for this activation only. The
+ * While the server says `updating`: read it every 5 s (at most UPDATE_WATCH_POLLS), for this activation only, as a
+ * join so the server advances the running update between its steps (no Code open needed). The
  * watch saw the update finish, so "Updated." is never a stale record; a failure shows its card with Try again.
  */
 async function watchUpdate ($win) {
@@ -1663,7 +1667,7 @@ async function watchUpdate ($win) {
         for ( let polls = 0; polls < UPDATE_WATCH_POLLS; polls++ ) {
             await new Promise(resolve => setTimeout(resolve, 5000));
             if ( ! live() ) return;
-            await readUpdate({ keep: true });
+            await readUpdate({ keep: true, join: true });
             if ( ! live() ) return;
             if ( update?.state === 'updating' ) { if ( ! editingId ) render($win); continue; }
             if ( update?.state === 'up_to_date' ) {

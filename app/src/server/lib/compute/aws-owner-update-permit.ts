@@ -74,6 +74,19 @@ export function ownerUpdatePermitNames(env: Env, computerId: string, ownerUserId
         && windowHolds(permit, now);
 }
 
+/**
+ * Settings' read-only preflight under the pause: does the live permit bind this STOPPED placement's own source allocation
+ * and recorded lower? A RUNNING computer never is (its Stop would move the allocation and the reservation would refuse),
+ * so a Stop is never advised for an update the permit could not carry.
+ */
+export function ownerUpdatePermitBindsPlacement(env: Env, p: { computerId: string; ownerUserId: string; state: string;
+    generation: number; leaseEpoch: number; fenceToken: string | null }, lower: string | null, now: Date): boolean {
+    const permit = readPermit(env);
+    return !!permit && windowHolds(permit, now) && p.state === 'STOPPED' && permit.computerId === p.computerId
+        && permit.ownerUserId === p.ownerUserId && permit.sourceGeneration === p.generation
+        && permit.sourceLeaseEpoch === p.leaseEpoch && permit.sourceFenceToken === p.fenceToken && permit.sourceLowerDigest === lower;
+}
+
 export interface OwnerUpdatePermitJob {
     jobId: string;
     computerId: string;

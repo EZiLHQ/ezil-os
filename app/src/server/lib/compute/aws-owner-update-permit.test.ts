@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleImageRebase } from './aws-rebase-orchestrator';
 import { nonceHashOf } from './aws-enroll';
 import { automaticImageUpdateRollout } from './aws-auto-update';
-import { OWNER_UPDATE_PERMIT_ENV, ownerUpdatePermitNames } from './aws-owner-update-permit';
+import { OWNER_UPDATE_PERMIT_ENV, ownerUpdatePermitBindsPlacement, ownerUpdatePermitNames } from './aws-owner-update-permit';
 import { parseEnrollmentUserData } from './aws-rebase-lease';
 import { rebaseManifestSha256, rebaseReleaseCandidates } from './aws-rebase-release';
 import { createImageJobStore } from './aws-rebase-store';
@@ -211,6 +211,24 @@ describe('staging owner update permit: the automatic job under the AWS pause', (
         await s.advance();
         expect((await s.advance()).body.phase).toBe('launch_pending');
         expect(ownerUpdatePermitNames(s.env, OTHER, s.owner, s.deps.now())).toBe(false);
+    });
+});
+
+describe('staging owner update permit: Settings\' preflight never advises a Stop the permit could not carry', () => {
+    it('binds only the exact STOPPED placement: its allocation and recorded lower, live', () => {
+        const s = permitSetup();
+        const p = { computerId: s.source.computerId, ownerUserId: s.owner, state: 'STOPPED', generation: s.source.sourceGeneration,
+            leaseEpoch: s.source.sourceLeaseEpoch, fenceToken: s.source.sourceFenceToken as string | null };
+        const now = s.deps.now();
+        expect(ownerUpdatePermitBindsPlacement(s.env, p, s.source.fromDigest, now)).toBe(true);
+        for (const drift of [{ state: 'RUNNING' }, { ownerUserId: OTHER }, { computerId: OTHER }, { generation: p.generation + 1 },
+            { leaseEpoch: p.leaseEpoch + 1 }, { fenceToken: OTHER }, { fenceToken: null }])
+            expect(ownerUpdatePermitBindsPlacement(s.env, { ...p, ...drift }, s.source.fromDigest, now)).toBe(false);
+        expect(ownerUpdatePermitBindsPlacement(s.env, p, `sha256:${'e'.repeat(64)}`, now)).toBe(false);
+        expect(ownerUpdatePermitBindsPlacement(s.env, p, null, now)).toBe(false);
+        expect(ownerUpdatePermitBindsPlacement(s.env, p, s.source.fromDigest, new Date(now.getTime() + 3_600_000))).toBe(false);
+        s.env.EZIL_AWS_KILL_SWITCH = '0';
+        expect(ownerUpdatePermitBindsPlacement(s.env, p, s.source.fromDigest, now)).toBe(false);
     });
 });
 
