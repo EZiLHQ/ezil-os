@@ -82,11 +82,19 @@ export function ownerUpdatePermitNames(env: Env, computerId: string, ownerUserId
  * so a Stop is never advised for an update the permit could not carry.
  */
 export function ownerUpdatePermitBindsPlacement(env: Env, p: { computerId: string; ownerUserId: string; state: string;
-    generation: number; leaseEpoch: number; fenceToken: string | null }, lower: string | null, now: Date): boolean {
+    generation: number; leaseEpoch: number; fenceToken: string | null; region: string | null }, lower: string | null, now: Date): boolean {
     const permit = readPermit(env);
-    return !!permit && windowHolds(permit, now) && p.state === 'STOPPED' && permit.computerId === p.computerId
-        && permit.ownerUserId === p.ownerUserId && permit.sourceGeneration === p.generation
-        && permit.sourceLeaseEpoch === p.leaseEpoch && permit.sourceFenceToken === p.fenceToken && permit.sourceLowerDigest === lower;
+    if (!permit || !windowHolds(permit, now) || p.state !== 'STOPPED' || permit.computerId !== p.computerId
+        || permit.ownerUserId !== p.ownerUserId || permit.sourceGeneration !== p.generation
+        || permit.sourceLeaseEpoch !== p.leaseEpoch || permit.sourceFenceToken !== p.fenceToken
+        || permit.sourceLowerDigest !== lower || !p.region) return false;
+    // The live registry must still resolve this lower to the permit's pinned target.
+    try {
+        const map = parseRebaseJson(env[LIFECYCLE_DEPLOYMENTS_ENV] ?? '{}', 65536) as Record<string, unknown>;
+        return rebaseManifestSha256(rebaseReleaseCandidates(map[p.region], lower).target) === permit.targetManifestSha256;
+    } catch {
+        return false;
+    }
 }
 
 export interface OwnerUpdatePermitJob {
