@@ -270,14 +270,13 @@ describe('focusApp against the Worker\'s answer (the real provider, a stubbed Wo
     }
     const workerBody = (worker: ReturnType<typeof vi.fn>) => (worker.mock.calls[0] as unknown as [string, RequestInit])[1].body;
 
-    it.each([
-        ['a Cloudflare computer', [] as Record<string, unknown>[]],
-        ['an AWS computer', [placementRow({ computer_id: computerId, owner_user_id: userId, generation: 4, lease_epoch: 7, state: 'RUNNING' })]],
-    ])('%s: an older Worker\'s url-blind {ok:true} (no `opened`) is focus_unsupported, so the shell keeps Code', async (_, rows) => {
+    const awsRows = () => [placementRow({ computer_id: computerId, owner_user_id: userId, generation: 4, lease_epoch: 7, state: 'RUNNING' })];
+
+    it('an AWS computer: an older Worker\'s url-blind {ok:true} (no `opened`) is focus_unsupported, so the shell keeps Code', async () => {
         vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
         vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
         for (const answer of [{ ok: true, sandboxId: 'guac-x', app: 'chromium' }, { ok: true, opened: false }, { ok: true, opened: 'true' }]) {
-            const { api, worker } = realCaller(answer, rows);
+            const { api, worker } = realCaller(answer, awsRows());
             const result = await api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3002/a' });
             expect(result).toMatchObject({ ok: false, app: 'chromium', error: 'focus_unsupported', provider: 'cloudflare-guacamole' });
             expect(worker).toHaveBeenCalledTimes(1);
@@ -285,13 +284,34 @@ describe('focusApp against the Worker\'s answer (the real provider, a stubbed Wo
         }
     });
 
-    it('positive control: a Worker that says `opened: true` is ok', async () => {
+    it.each([
+        ['placement reads off', undefined, [] as Record<string, unknown>[]],
+        ['no row', '1', [] as Record<string, unknown>[]],
+        ['a cloudflare row', '1', [placementRow({ computer_id: computerId, owner_user_id: userId, provider: 'cloudflare', workspace_store: 'r2' })]],
+    ])('a Cloudflare computer (v1, %s): a url is focus_unsupported with NO Worker call (the Worker requires v2)', async (_, reads, rows) => {
         vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
-        const { api } = realCaller({ ok: true, sandboxId: 'guac-x', app: 'chromium', opened: true });
-        const result = await api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3002/a' });
-        expect(result).toMatchObject({ ok: true, app: 'chromium', provider: 'cloudflare-guacamole' });
-        expect(result.error).toBeUndefined();
+        if (reads) vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', reads);
+        for (const url of ['http://localhost:3002/a', 'http://localhost:4173/']) {
+            const { api, worker } = realCaller({ ok: true, sandboxId: 'guac-x', app: 'chromium', opened: true }, rows);
+            const result = await api.focusApp({ computerId, app: 'chromium', url });
+            expect(result).toMatchObject({ ok: false, app: 'chromium', error: 'focus_unsupported', provider: 'cloudflare-guacamole' });
+            expect(worker).not.toHaveBeenCalled();
+        }
     });
+
+    it.each(['http://localhost:3002/a', 'http://localhost:3000/', 'http://localhost:4173/'])(
+        'positive control: an AWS computer (v2) forwards %s and a Worker that says `opened: true` is ok',
+        async (url) => {
+            vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+            vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
+            const { api, worker } = realCaller({ ok: true, sandboxId: 'guac-x', app: 'chromium', opened: true }, awsRows());
+            const result = await api.focusApp({ computerId, app: 'chromium', url });
+            expect(result).toMatchObject({ ok: true, app: 'chromium', provider: 'cloudflare-guacamole' });
+            expect(result.error).toBeUndefined();
+            expect(worker).toHaveBeenCalledTimes(1);
+            expect(workerBody(worker)).toBe(JSON.stringify({ app: 'chromium', url }));
+        },
+    );
 
     it('without a url: unchanged, the bare {ok:true} is ok and the body is exactly {"app":"chromium"}', async () => {
         vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
@@ -305,8 +325,9 @@ describe('focusApp against the Worker\'s answer (the real provider, a stubbed Wo
 
     it('a Worker refusal keeps its own error (focus_unsupported from an AWS host without the op, browser_open_failed)', async () => {
         vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
         for (const error of ['focus_unsupported', 'browser_open_failed']) {
-            const { api } = realCaller({ ok: false, error });
+            const { api } = realCaller({ ok: false, error }, awsRows());
             expect(await api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3002/' })).toMatchObject({ ok: false, error });
         }
     });

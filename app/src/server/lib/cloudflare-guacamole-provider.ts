@@ -914,7 +914,9 @@ export interface GuacamoleFocusResult {
  * in the visible Chromium before raising it. Absent, the body is exactly
  * `{"app":…}`, byte for byte what it was. With a url, success also needs the
  * Worker's `opened: true`; an older Worker's bare `{ok:true}` (it ignored the
- * url) is `{ ok: false, error: 'focus_unsupported' }`.
+ * url) is `{ ok: false, error: 'focus_unsupported' }`. A url is only sent
+ * under v2 (`auth.kind === 'v2'`); with a v1 target it is `focus_unsupported`
+ * without calling the Worker, which would refuse it as `hmac_v2_required`.
  */
 export async function requestGuacamoleFocusApp(
     config: CloudflareGuacamoleConfig,
@@ -928,6 +930,9 @@ export async function requestGuacamoleFocusApp(
     if (!config.isConfigured) {
         return { ok: false, error: 'provider_not_configured' };
     }
+    // The Worker opens a url only under a v2 envelope bound to this sandbox (401 hmac_v2_required
+    // otherwise): a v1 target is answered here as the same honest `focus_unsupported`, with no call.
+    if (url !== undefined && auth.kind !== 'v2') return { ok: false, error: 'focus_unsupported' };
     if (auth.kind === 'v2' && !hmacSecret.trim()) return { ok: false, error: V2_SECRET_MISSING };
 
     const endpoint = `${config.workerUrl.replace(/\/$/, '')}/sandbox/${encodeURIComponent(sandboxName)}/focus`;
