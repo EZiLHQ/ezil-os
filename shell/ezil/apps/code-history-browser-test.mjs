@@ -30,9 +30,10 @@
 //   repo        a folder beside a repository is refused (repository opens; no own-files ask).
 //   unsaved     a dirty editor's veto ("Stay") stops a Back: address and editor stay together; "Leave" proceeds.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readFileSync, existsSync, statSync } from 'node:fs';
-import { createRequire, stripTypeScriptTypes } from 'node:module';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -41,9 +42,6 @@ let chromium;
 try { ({ chromium } = require('playwright')); } catch { console.log('SKIP playwright not resolvable (set PLAYWRIGHT_REQUIRE_DIR)'); process.exit(2); }
 const assets = process.env.EZIL_SHELL_OUT_DIR || fileURLToPath(new URL('../../../app/public/os/', import.meta.url));
 if ( ! existsSync(path.join(assets, 'bundle.min.js')) ) { console.log(`SKIP missing ${assets}bundle.min.js (run shell/build-shell.sh)`); process.exit(2); }
-// The Worker's own bridge (TypeScript, no imports). CI's Node 22 does not load .ts by default, so strip the types here.
-const bridgeSource = stripTypeScriptTypes(readFileSync(new URL('../../../worker/src/code-folder-bridge.ts', import.meta.url), 'utf8'));
-const { codeFolderBridgeScript } = await import(`data:text/javascript,${encodeURIComponent(bridgeSource)}`);
 
 let checks = 0;
 const ok = (cond, msg) => { assert.ok(cond, msg); checks += 1; console.log(`PASS  ${msg}`); };
@@ -58,6 +56,8 @@ const docs = []; // every editor document the browser loaded, by query, in order
 const events = []; // [{ e: 'beforeunload' | 'pagehide', doc }] the documents reported about themselves
 let shellOrigin = '';
 let editorOrigin = '';
+/** The Worker's own folder bridge, rendered once for `shellOrigin` (below, once the shell is listening). */
+let bridgeScript = '';
 const shell = createServer((req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const json = (body) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(body)); };
@@ -105,7 +105,7 @@ const shell = createServer((req, res) => {
     res.end('<!doctype html><html><head><link rel="stylesheet" href="/os/bundle.min.css"></head><body><div id="ezil-os-root"></div><script src="/os/icons.js"></script><script src="/os/bundle.min.js"></script></body></html>');
 });
 // The editor: the Worker's bridge, then VS Code's own behaviour where it matters (a folder switch PUSHES).
-const editorHtml = (doc) => `<!doctype html><html><head><script>${codeFolderBridgeScript([shellOrigin])}</script></head><body><pre id="doc"></pre><script>
+const editorHtml = (doc) => `<!doctype html><html><head><script>${bridgeScript}</script></head><body><pre id="doc"></pre><script>
 document.getElementById('doc').textContent = location.search;
 const DOC = ${doc};
 let dirty = false;
@@ -142,6 +142,14 @@ await new Promise(r => shell.listen(0, '127.0.0.1', r));
 await new Promise(r => editor.listen(0, '127.0.0.1', r));
 shellOrigin = `http://127.0.0.1:${shell.address().port}`;
 editorOrigin = `http://localhost:${editor.address().port}`; // another origin, as the code host is
+// The Worker's real `codeFolderBridgeScript`, loaded the way the Worker build loads it (TypeScript and its own imports, run
+// by Bun), as the frame-cues and Code-link fixtures do; never a copy.
+{
+    const module = fileURLToPath(new URL('../../../worker/src/code-folder-bridge.ts', import.meta.url));
+    bridgeScript = execFileSync(process.env.EZIL_BUN ?? 'bun', ['-e', `import { codeFolderBridgeScript } from ${JSON.stringify(module)};`
+        + `process.stdout.write(codeFolderBridgeScript([${JSON.stringify(shellOrigin)}]));`], { encoding: 'utf8' });
+    assert.ok(bridgeScript.length > 0, 'the Worker\'s folder bridge rendered');
+}
 
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'],
     ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE } : {}) });
@@ -333,6 +341,8 @@ const lastAsk = () => asks.at(-1);
     const t = await tab(`/app/code?folder=${enc('/workspace/c')}`);
     ok(await t.waitEditor('/workspace/c'), 'close: starts at /workspace/c');
     await t.waitAddress('/app/code?folder=/workspace/c');
+    // The first open's own history settles before Close Folder's entry is counted from it.
+    await t.quiet();
     const lenC = await t.len();
     await t.editorFrame().evaluate(() => window.closeFolder());
     ok(await t.waitAddress('/app/code'), `close: Close Folder leaves a bare /app/code [${await t.address()}]`);
