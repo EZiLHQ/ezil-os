@@ -234,7 +234,7 @@ await check('hand-off: focus_unsupported (app on v1, older host) opens Code\'s o
         computer: { id: COMPUTER }, focus: async () => ({ verdict: false, error: 'reserved_port' }), browserOwner: () => null,
         launchBrowser: async () => null, minimiseCode: () => {}, refuse: () => {}, openFallback: () => { throw new Error('no fallback'); },
     });
-    assert.equal(await other.run({ computerId: COMPUTER, url: URL_A, origin: CODE }), false);
+    assert.equal(await other({ computerId: COMPUTER, url: URL_A, origin: CODE }), false);
     // The proxy address: exact port/path/query/hash on the Code origin; nothing without an explicit port or non-loopback.
     assert.equal(routing.proxy_fallback_url(CODE, 'http://127.0.0.1:5173/x/y?z=1#h'), CODE + '/proxy/5173/x/y?z=1#h');
     assert.equal(routing.proxy_fallback_url(CODE, 'http://[::1]:8080/'), CODE + '/proxy/8080/');
