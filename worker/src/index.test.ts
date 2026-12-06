@@ -1281,6 +1281,16 @@ describe('POST /sandbox/:id/focus wiring', () => {
     expect(src).not.toMatch(/exec\(`[^`]*json\/new/);
   });
 
+  it('a url-bearing focus is refused without bound v2 claims AFTER auth and BEFORE either provider branch', () => {
+    const focusBlock = src.match(/const focusMatch[\s\S]*?\n {4}\}\n/)?.[0] ?? '';
+    const auth = focusBlock.indexOf('await authorizeSignedControlRequest(request, env, url);');
+    const guard = focusBlock.indexOf('await refuseFocusUrlWithoutV2(request, name);');
+    expect(auth).toBeGreaterThan(-1);
+    expect(guard).toBeGreaterThan(auth);
+    expect(guard).toBeLessThan(focusBlock.indexOf('awsControlTarget('));
+    expect(guard).toBeLessThan(focusBlock.indexOf('handleFocus('));
+  });
+
   it('Env carries SANDBOX_FOCUS as a non-secret, optional string', () => {
     expect(src).toContain('SANDBOX_FOCUS?: string;');
   });

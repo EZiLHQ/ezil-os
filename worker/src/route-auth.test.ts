@@ -1265,16 +1265,98 @@ describe('POST /sandbox/:name/focus with a loopback `url`', () => {
     return { ...fake, commands };
   }
 
-  async function focusWith(binding: unknown, body: unknown, env: Record<string, unknown> = {}, signed = true) {
+  /** v2 claims for a Cloudflare computer, the sandbox the token is minted for. */
+  const focusClaims = (sandboxId: string): PreviewTokenV2Claims => ({
+    ts: Date.now(), sandboxId, computerId: 'proj-1', userId: 'user-1',
+    provider: 'cloudflare', store: '', generation: 0, leaseEpoch: 0,
+  });
+
+  /**
+   * A url-bearing focus is v2-only (bound to this sandbox), so the default is a v2 token for
+   * SANDBOX_NAME over the exact body sent. `v1` is the legacy bearer, `none` unsigned,
+   * `{ v2For }` a valid v2 token minted for another sandbox (signed over the same path).
+   */
+  async function focusWith(
+    binding: unknown,
+    body: unknown,
+    env: Record<string, unknown> = {},
+    auth: 'v2' | 'v1' | 'none' | { v2For: string } = 'v2',
+    path = `/sandbox/${SANDBOX_NAME}/focus`,
+  ) {
+    const sent = JSON.stringify(body);
+    const headers: Record<string, string> = {};
+    if (auth === 'v1') headers.authorization = `Bearer ${await mintToken()}`;
+    else if (auth !== 'none') {
+      const claims = focusClaims(auth === 'v2' ? SANDBOX_NAME : auth.v2For);
+      headers['x-ezil-auth'] = await mintPreviewTokenV2(SECRET, claims, { method: 'POST', path, body: sent });
+    }
     return worker.fetch(
-      new Request(`https://api-desktop.ezil.org/sandbox/${SANDBOX_NAME}/focus`, {
-        method: 'POST',
-        headers: signed ? { authorization: `Bearer ${await mintToken()}` } : {},
-        body: JSON.stringify(body),
-      }),
+      new Request(`https://api-desktop.ezil.org${path}`, { method: 'POST', headers, body: sent }),
       { Sandbox: binding, SANDBOX_HMAC_SECRET: SECRET, ...env },
     );
   }
+
+  it('a LEGACY v1 token with a url is 401 hmac_v2_required: no exec, so no CDP call', async () => {
+    for (const url of ['http://localhost:3002/a', 'http://localhost:4173/', 'http://localhost:3000/', null]) {
+      const { binding, commands, calls } = recording();
+      const res = await focusWith(binding, { app: 'chromium', url }, {}, 'v1');
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ ok: false, error: 'hmac_v2_required' });
+      expect(commands).toEqual([]);
+      expect(calls.exec).toBe(0);
+    }
+  });
+
+  it('keyless local dev (no secret) with a url is also hmac_v2_required: v2 has no unsigned mode', async () => {
+    const { binding, commands } = recording();
+    const res = await worker.fetch(
+      new Request(`https://api-desktop.ezil.org/sandbox/${SANDBOX_NAME}/focus`, {
+        method: 'POST',
+        body: JSON.stringify({ app: 'chromium', url: 'http://localhost:4173/' }),
+      }),
+      { Sandbox: binding },
+    );
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: 'hmac_v2_required' });
+    expect(commands).toEqual([]);
+  });
+
+  it('a v2 token minted for ANOTHER sandbox with a url is 401 before any exec (preauthorizeV2 names it)', async () => {
+    const { binding, commands, calls } = recording();
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:4173/' }, {}, { v2For: 'guac-0000000000000000-1111111111111111' });
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: 'hmac_v2_sandbox_mismatch' });
+    expect(commands).toEqual([]);
+    expect(calls.exec).toBe(0);
+  });
+
+  it('a v2 token for SANDBOX_NAME aimed at /sandbox/preview/focus (no path target for preauthorizeV2) is hmac_v2_required', async () => {
+    const { binding, commands, calls } = recording();
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:4173/' }, {}, { v2For: SANDBOX_NAME }, '/sandbox/preview/focus');
+    expect(res.status).toBe(401);
+    expect(await res.json()).toEqual({ ok: false, error: 'hmac_v2_required' });
+    expect(commands).toEqual([]);
+    expect(calls.exec).toBe(0);
+  });
+
+  it('positive control: a LEGACY v1 focus-only call (no url) is still 200, one exec, no `opened`', async () => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'chromium' }, {}, 'v1');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, sandboxId: SANDBOX_NAME, app: 'chromium' });
+    expect(commands).toEqual(['/usr/local/bin/neko-switch-app.sh chromium']);
+  });
+
+  it('a second ordinary dev port (4173, no proxy config) opens with v2 on Cloudflare', async () => {
+    const { binding, commands } = recording();
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:4173/' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, sandboxId: SANDBOX_NAME, app: 'chromium', opened: true });
+    expect(commands).toEqual([
+      `${OPEN_PREFIX}http%3A%2F%2Flocalhost%3A4173%2F'`,
+      '/usr/local/bin/neko-switch-app.sh chromium',
+    ]);
+  });
 
   it('opens the canonical URL in a new tab, THEN raises Chromium: two execs, in that order', async () => {
     const { binding, commands } = recording();
@@ -1368,7 +1450,7 @@ describe('POST /sandbox/:name/focus with a loopback `url`', () => {
 
   it('an unsigned `url` request is 401 and never execs', async () => {
     const { binding, commands } = recording();
-    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3002/' }, {}, false);
+    const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3002/' }, {}, 'none');
     expect(res.status).toBe(401);
     expect(commands).toEqual([]);
   });

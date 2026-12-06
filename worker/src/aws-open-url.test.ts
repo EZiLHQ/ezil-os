@@ -49,6 +49,12 @@ describe('shared vectors (host twin parity)', () => {
     expect(checkAwsLoopbackUrl('http://localhost:3002/').ok).toBe(true);
   });
 
+  it('4173, a second ordinary dev port (no proxy config), is accepted on AWS and Cloudflare alike', () => {
+    expect(checkAwsLoopbackUrl('http://localhost:4173/')).toEqual({ ok: true, href: 'http://localhost:4173/' });
+    expect(hostAcceptsOpenUrl('http://127.0.0.1:4173/a?b=1#c')).toBe(true);
+    expect(checkCloudflareLoopbackUrl('http://localhost:4173/')).toEqual({ ok: true, href: 'http://localhost:4173/' });
+  });
+
   it('bounds the length at 2048', () => {
     const base = 'http://localhost:3000/';
     expect(hostAcceptsOpenUrl(base + 'a'.repeat(2048 - base.length))).toBe(true);

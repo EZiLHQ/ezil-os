@@ -29,6 +29,9 @@ const LONG_PATH = 'a'.repeat(LOOPBACK_URL_MAX_LENGTH);
 const FIXTURES: Array<[unknown, Expect]> = [
   // Accepted, canonical href preserved: scheme, host, port, path, query, hash.
   ['http://localhost:3000/a?b=1#c', 'http://localhost:3000/a?b=1#c'],
+  // A second ordinary dev port (vite preview's 4173), no proxy config anywhere.
+  ['http://localhost:4173/', 'http://localhost:4173/'],
+  ['http://127.0.0.1:4173/a?b=1#c', 'http://127.0.0.1:4173/a?b=1#c'],
   ['http://localhost:3002/', 'http://localhost:3002/'],
   ['http://localhost:3002', 'http://localhost:3002/'],
   ['https://localhost:5173/x/y?z=%2F#frag', 'https://localhost:5173/x/y?z=%2F#frag'],
@@ -161,6 +164,11 @@ describe('checkCloudflareLoopbackUrl: the shared rules plus the sandbox SDK port
 
   it('positive control: 3002 (the app preview port) is accepted on Cloudflare', () => {
     expect(checkCloudflareLoopbackUrl('http://localhost:3002/')).toEqual({ ok: true, href: 'http://localhost:3002/' });
+  });
+
+  it('positive control: 4173, a second ordinary dev port, is accepted on Cloudflare and by the shared (AWS) rules', () => {
+    expect(checkCloudflareLoopbackUrl('http://localhost:4173/')).toEqual({ ok: true, href: 'http://localhost:4173/' });
+    expect(checkLoopbackUrl('http://localhost:4173/')).toEqual({ ok: true, href: 'http://localhost:4173/' });
   });
 });
 

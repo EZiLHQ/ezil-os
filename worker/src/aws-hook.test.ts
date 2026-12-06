@@ -595,6 +595,67 @@ describe('AWS desktop relay through the hook (aws-ice)', () => {
     expect(host.bad).toEqual([]);
   });
 
+  it('a second ordinary dev port (4173, no proxy config) is delivered on AWS too', async () => {
+    const rec = sandboxRecorder();
+    const e = relayEnv({ Sandbox: rec.ns });
+    await withTunnel(e);
+    const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied', browserOpenUrl: true });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
+    host.paths.length = 0;
+    const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, JSON.stringify({ app: 'chromium', url: 'http://localhost:4173/' })), e);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, sandboxId: SID, app: 'chromium', opened: true });
+    expect(host.openUrlBodies).toEqual([JSON.stringify({ v: 1, url: 'http://localhost:4173/' })]);
+    expect(host.bad).toEqual([]);
+  });
+
+  it('a LEGACY v1 token with a url is 401 hmac_v2_required before the status read or any delivery', async () => {
+    const rec = sandboxRecorder();
+    const e = relayEnv({ Sandbox: rec.ns });
+    await withTunnel(e);
+    const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied', browserOpenUrl: true });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
+    const v1 = async () => {
+      const ts = Date.now();
+      return `t=${ts},v1=${await hmacSha256Hex(SECRET, PREVIEW_TOKEN_PAYLOAD(ts))}`;
+    };
+    for (const url of ['http://localhost:4173/', 'http://localhost:3000/a?b=1#c']) {
+      host.paths.length = 0;
+      const res = await worker.fetch(new Request(`https://api.ezil.work/sandbox/${SID}/focus`, {
+        method: 'POST', headers: { authorization: `Bearer ${await v1()}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ app: 'chromium', url }),
+      }), e);
+      expect(res.status).toBe(401);
+      expect(await res.json()).toEqual({ ok: false, error: 'hmac_v2_required' });
+      expect(host.paths).toEqual([]);
+    }
+    expect(host.openUrlBodies).toBeUndefined();
+    // Positive control: the same legacy token, focus-only, is the unchanged AWS answer (no host call).
+    const res = await worker.fetch(new Request(`https://api.ezil.work/sandbox/${SID}/focus`, {
+      method: 'POST', headers: { authorization: `Bearer ${await v1()}` }, body: JSON.stringify({ app: 'chromium' }),
+    }), e);
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ ok: false, error: 'focus_unsupported' });
+    expect(host.paths).toEqual([]);
+    expect(rec.opened).toEqual([]);
+    expect(host.bad).toEqual([]);
+  });
+
+  it('a v2 url focus for ANOTHER sandbox is refused before the status read', async () => {
+    const rec = sandboxRecorder();
+    const e = relayEnv({ Sandbox: rec.ns });
+    await withTunnel(e);
+    const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied', browserOpenUrl: true });
+    expect((await worker.fetch(await signed('POST', '/sandbox/preview', previewBody), e)).status).toBe(200);
+    host.paths.length = 0;
+    const other = claims({ sandboxId: 'guac-u0a0a0a0a0a0a0a0-1b0b0b0b0b0b4b0b' });
+    const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, JSON.stringify({ app: 'chromium', url: 'http://localhost:4173/' }), other), e);
+    expect(res.status).toBe(401);
+    expect(host.paths).toEqual([]);
+    expect(host.openUrlBodies).toBeUndefined();
+    expect(rec.opened).toEqual([]);
+  });
+
   it('Code\'s workbench through the whole Worker: the link bridge only when the host\'s signed status advertises browserOpenUrl', async () => {
     const e = relayEnv();
     await withTunnel(e);

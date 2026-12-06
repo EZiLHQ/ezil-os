@@ -6590,6 +6590,32 @@ async function handleTwen(request: Request, env: Env, sandboxName: string): Prom
 //
 // Response: { ok, sandboxId, app } on success, plus `opened: true` when a
 // `url` was opened; { ok: false, error } otherwise.
+
+/**
+ * A focus whose body carries `url` (a JSON object with `url !== undefined`, the exact test
+ * `handleFocus` and `awsFocus` apply, so `url: null` counts) is accepted only with verified v2
+ * claims whose `sandboxId` is the path's sandbox: the legacy v1 envelope binds neither the body nor
+ * the target, so a captured v1 token could otherwise open any link on any computer. 401
+ * `hmac_v2_required` otherwise. A body that is not a JSON object names no url and is left to the
+ * route's own handling, so a focus-only call is byte-for-byte what it was (v1 or v2). Runs after
+ * `authorizeSignedControlRequest`; `preauthorizeV2` already refuses a mismatched target where the
+ * path names one, the equality here also holds where it does not (`/sandbox/preview/focus`).
+ */
+async function refuseFocusUrlWithoutV2(request: Request, sandboxName: string): Promise<Response | null> {
+  let body: unknown;
+  try {
+    const raw = await request.clone().text();
+    body = raw.trim() === '' ? {} : JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+  if ((body as Record<string, unknown>).url === undefined) return null;
+  const claims = verifiedV2Claims.get(request);
+  if (!claims || claims.sandboxId !== sandboxName) return json({ ok: false, error: 'hmac_v2_required' }, 401);
+  return null;
+}
+
 async function handleFocus(request: Request, env: Env, sandboxName: string): Promise<Response> {
   let body: unknown = {};
   try {
@@ -8668,6 +8694,10 @@ const worker = {
       const unauthorized = await authorizeSignedControlRequest(request, env, url);
       if (unauthorized) return unauthorized;
       const name = decodeURIComponent(focusMatch[1]);
+      // A body `url` opens something on the computer: v2 bound to THIS sandbox only, before either
+      // provider branch reads the body (no AWS status read, no Cloudflare exec). Focus-only is unchanged.
+      const unboundUrl = await refuseFocusUrlWithoutV2(request, name);
+      if (unboundUrl) return unboundUrl;
       // An AWS computer has no host-side app switch, so a plain focus is refused as unsupported,
       // like `focus_disabled`: never via a Cloudflare Sandbox. Only a checked loopback `url`, on a
       // host that advertises `browserOpenUrl`, is opened in its Chromium and raised (./aws-open-url).
