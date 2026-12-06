@@ -12,12 +12,28 @@ import { plusPlanIds, resolveEntitlement, tierForEntitlement } from './tier';
 
 const isStaging = () => readAwsEnrollUrl(process.env) === 'https://os-staging.ezil.work/api/compute/aws/enroll';
 
+/**
+ * The one rollout classification for automatic image updates, read once per decision so the engine's dispatch gate and
+ * Settings' status can never drift apart:
+ * - `not_offered`: not staging, not opted in (`EZIL_AWS_AUTO_REBASE`), this computer outside the cohort, or no valid
+ *   enabled admission config (`aws_disabled`, or `aws_config_invalid`: malformed config is never a known pause);
+ * - `paused`: all of the above hold and the admission config is valid and enabled, with its explicit kill switch on
+ *   (staging pauses admission between maintenance windows). It says nothing about the computer's release or plan,
+ *   which are checked later;
+ * - `offered`: all of the above and admission open.
+ */
+export type AutomaticImageUpdateRollout = 'offered' | 'paused' | 'not_offered';
+export function automaticImageUpdateRollout(computerId: string): AutomaticImageUpdateRollout {
+    const env = process.env;
+    if (!isStaging() || env.EZIL_AWS_AUTO_REBASE !== '1' || !automaticImageUpdateCohortIncludes(computerId, env)) return 'not_offered';
+    const admission = readAwsAdmissionConfig(env);
+    if (!admission.enabled) return 'not_offered';
+    return admission.killSwitch ? 'paused' : 'offered';
+}
+
 /** The one rollout gate for automatic image updates: staging, opted in, this computer in the cohort, admission open. */
 export function automaticImageUpdateOffered(computerId: string): boolean {
-    const env = process.env;
-    if (!isStaging()) return false;
-    const admission = readAwsAdmissionConfig(env);
-    return env.EZIL_AWS_AUTO_REBASE === '1' && automaticImageUpdateCohortIncludes(computerId, env) && admission.enabled && !admission.killSwitch;
+    return automaticImageUpdateRollout(computerId) === 'offered';
 }
 
 /**

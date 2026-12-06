@@ -702,11 +702,11 @@ export const BOOT_FAILURE_COPY = {
     },
     // Acceptance 1.0.34: the computer's files were last used on a different system image than new hosts run, or on one
     // never recorded. Such a host refuses them, so the server refuses the open before any host starts
-    // (`computer_rebase_required`). Only an operator update moves them across, so the copy names Send feedback,
-    // like the hour limits, and never promises a button.
+    // (`computer_rebase_required`). Settings → Computer says whether the update can run now (it offers Update only
+    // after a fresh full preflight), so the copy points there and never promises a button.
     computer_update_required: {
         title: 'Your computer needs an update before it can start',
-        body: "Your files are kept. They were last used with a different version of EZiL's computer system and have to be moved to the current one before this computer can start again. That isn't automatic yet: use Send feedback to ask for the update. Try again only checks whether it is done.",
+        body: "Your files are kept. This computer has to be moved to the current version of EZiL's computer system before it can start again. Settings → Computer shows whether that update can run now. Try again checks whether your computer can open.",
     },
     operations_paused: {
         title: 'Your AWS computer is paused by operations',

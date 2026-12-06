@@ -87,8 +87,14 @@ function assertReleaseSupported(region: string, lower: string | null): void {
  */
 async function updateBlocker(db: PlacementDb, p: Placement, lower: string | null, ownerUserId: string): Promise<string | null> {
     const auto = await engine();
-    // Staging, opt-in, cohort, admission enabled and kill switch off: the engine's own rollout gate.
-    if (!auto.automaticImageUpdateOffered(p.computerId)) return 'update_not_offered';
+    // The engine's own rollout classification, read once (staging, opt-in, cohort, then admission and the kill switch).
+    // `paused` (a lower mismatch already brought us here) is checked before predecessor and plan, so it never claims
+    // those passed.
+    const rollout = auto.automaticImageUpdateRollout(p.computerId);
+    if (rollout === 'not_offered') return 'update_not_offered';
+    // An unrecorded lower proves no older release, and the engine refuses it (`source_digest_unknown`) paused or not:
+    // waiting out a pause would never help. Offered, it meets the source check below in its usual order (after busy).
+    if (rollout === 'paused') return lower === null ? 'update_unsupported' : 'updates_paused';
     // Any lifecycle work on the placement, or a state an owner Stop cannot settle into STOPPED, is busy.
     if (p.lifecycleJobId || (p.state !== 'RUNNING' && p.state !== 'STOPPED')) return 'computer_busy';
     try {
@@ -160,7 +166,8 @@ export async function ownerImageUpdate(db: PlacementDb, computerId: string, owne
     if (!p || p.provider !== 'aws-ec2') return cloudflare();
 
     const target = deploymentLower(p.region);
-    if (target === null) return unavailable('update_not_offered');
+    // An unreadable deployment proves nothing either way: say the status is unknown (Settings offers a read-only re-check).
+    if (target === null) return unavailable('update_status_unknown');
     // The same comparison aws-ec2.ts makes before any lease (`computer_rebase_required`).
     const lower = await readRecordedLowerDigest(db, computerId);
     if (!target || lower === target) return answer('up_to_date');

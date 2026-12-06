@@ -19,6 +19,7 @@ const h = vi.hoisted(() => ({
     recorded: null as string | null,
     deployments: { ok: true, deployments: {} } as unknown,
     offered: true,
+    paused: false,
     plan: vi.fn(),
     release: vi.fn(),
     meta: vi.fn(),
@@ -53,6 +54,7 @@ vi.mock('@/server/lib/compute/progress', async original => ({
 vi.mock('@/server/lib/compute/aws-auto-update', () => ({
     advanceStagingImageJob: h.advance,
     automaticImageUpdateOffered: () => h.offered,
+    automaticImageUpdateRollout: () => (h.offered ? 'offered' : h.paused ? 'paused' : 'not_offered'),
     automaticImageUpdatePlanAllows: h.plan,
 }));
 vi.mock('@/server/lib/compute/aws-rebase-store', () => ({ createImageJobStore: () => ({ inspect: h.inspect }) }));
@@ -74,7 +76,7 @@ const RUNNING_TRANSITION = { v: 1, transitionId: JOB, requestId: 'restart-0001',
 
 beforeEach(() => {
     vi.stubEnv('EZIL_AWS_COMPUTERS_ENABLED', '1');
-    h.provider = 'aws-ec2'; h.readError = null; h.recorded = OLD; h.offered = true; h.job = null; h.automatic = true;
+    h.provider = 'aws-ec2'; h.readError = null; h.recorded = OLD; h.offered = true; h.paused = false; h.job = null; h.automatic = true;
     h.placement = { computerId: C, ownerUserId: U, provider: 'aws-ec2', state: 'STOPPED', region: 'ap-south-1', lifecycleJobId: null,
         instanceType: 'm6i.large', generation: 3, leaseEpoch: 7, instanceId: 'i-0123456789abcdef0', volumeId: 'vol-0123456789abcdef0',
         fsUuid: '44444444-4444-4444-8444-444444444444', fenceToken: '55555555-5555-4555-8555-555555555555' };
@@ -137,14 +139,55 @@ describe('fail-closed preflight: never available (and never a Stop advertised) u
         expect(h.advance).not.toHaveBeenCalled();
     };
 
-    it('rollout gates closed (not staging, not opted in, not in the cohort, admission off or kill switch): update_not_offered', async () => {
+    it('rollout gates closed (not staging, not opted in, not in the cohort): update_not_offered', async () => {
         h.offered = false;
         await blocked('update_not_offered');
     });
 
-    it('an unreadable deployment: update_not_offered', async () => {
+    it('only the kill switch closed after a lower mismatch: updates_paused, before predecessor or plan', async () => {
+        h.offered = false; h.paused = true;
+        await blocked('updates_paused');
+        // Admission is checked first: a pause never says the release or the plan passed.
+        expect(h.release).not.toHaveBeenCalled();
+        expect(h.plan).not.toHaveBeenCalled();
+    });
+
+    it('a pause is never reported for a computer that needs no update (no proven mismatch): up_to_date', async () => {
+        h.offered = false; h.paused = true; h.recorded = NEW;
+        expect(await ownerImageUpdate(db, C, U, false)).toEqual({ ...base, state: 'up_to_date' });
+    });
+
+    it('the pause discriminator never makes an update offered: paused with the gate otherwise open is still never available', async () => {
+        h.offered = false; h.paused = true;
+        for (const request of [false, true]) expect(await ownerImageUpdate(db, C, U, request)).toMatchObject({ state: 'unavailable', reason: 'updates_paused' });
+        expect(h.advance).not.toHaveBeenCalled();
+    });
+
+    it('an unrecorded lower proves no older release: paused, update_unsupported (never updates_paused), never available', async () => {
+        h.recorded = null; h.offered = false; h.paused = true;
+        await blocked('update_unsupported');
+        expect(h.release).not.toHaveBeenCalled();
+        expect(h.plan).not.toHaveBeenCalled();
+    });
+
+    it('an unrecorded lower, offered: busy keeps its precedence, then the source check refuses it (update_unsupported)', async () => {
+        // The real candidates rule (aws-rebase-release.ts) throws source_digest_unknown for a null lower.
+        h.release.mockImplementation((kind: string, _entry: unknown, lower: unknown) => {
+            if (kind === 'candidates' && lower === null) throw new Error('source_digest_unknown');
+            return kind === 'candidates' ? { sources: [{ amiId: 'ami-1' }] } : {};
+        });
+        h.recorded = null;
+        h.placement = { ...h.placement, lifecycleJobId: JOB };
+        for (const request of [false, true]) expect(await ownerImageUpdate(db, C, U, request)).toEqual({ ...base, state: 'unavailable', reason: 'computer_busy' });
+        expect(h.release).not.toHaveBeenCalled();
+        h.placement = { ...h.placement, lifecycleJobId: null };
+        await blocked('update_unsupported');
+        expect(h.plan).not.toHaveBeenCalled();
+    });
+
+    it('an unreadable deployment proves nothing: update_status_unknown (read-only re-check), never available', async () => {
         h.deployments = { ok: false, invalid: ['EZIL_AWS_LIFECYCLE_DEPLOYMENTS'] };
-        await blocked('update_not_offered');
+        await blocked('update_status_unknown');
     });
 
     it.each(['source_digest_unknown', 'unsupported_predecessor', 'release_mismatch'])('a %s release: update_unsupported', async code => {

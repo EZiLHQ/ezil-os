@@ -154,6 +154,7 @@ import { browser_owner, create_browser_handoff, launch_browser, link_notice, ope
 import { computeBootUiState, FRAME_CONFIRM_DEADLINE_MS } from '../boot-phases.js';
 import AppSpinner, { computerUpdateMilestone } from '../ui/app-spinner.js';
 import { legacyWorkLink } from './legacy-work-link.js';
+import { computerUpdateLink } from './computer-update-link.js';
 import { TRANSITION_EVENT, watchComputerTransition } from '../ui/computer-progress.js';
 import attach_app_drawer from '../ui/app-drawer.js';
 import { createFullView, is_minimized } from '../ui/full-view.js';
@@ -1195,7 +1196,9 @@ export async function openCodeWindow (ctx = {}) {
             const timed_out = failed.kind === 'failed' && failed.reason === 'timeout';
             const shown = timed_out ? code_timeout(failed) : failed;
             generic_timeout = timed_out && ! shown.copy ? failed : null;
-            progress.render(shown);
+            // A computer that needs an update: Settings → Computer says whether that update can run now.
+            const update_link = computerUpdateLink({ origin: globalThis.location?.origin, reason: shown.reason, computerId: computer.id });
+            progress.render(update_link ? { ...shown, link: update_link } : shown);
             // Terminal: the mint failed for real.
             trace.step('mint_error');
             trace.end('error');

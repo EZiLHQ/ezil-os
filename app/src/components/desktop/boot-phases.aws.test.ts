@@ -70,8 +70,9 @@ describe.each([['app', app], ['shell', shell]] as const)('%s stop-hold copy', (_
 });
 
 // Acceptance 1.0.34: the server refuses an open whose volume is on another lower (`computer_rebase_required`)
-// instead of spending a host that refuses it. The answer is the same on every re-ask until an operator update,
-// so it is never retried silently, and the copy names the real route (Send feedback), never a button or a retry.
+// instead of spending a host that refuses it. The answer is the same on every re-ask until the computer is updated,
+// so it is never retried silently, and the copy names the real route (Settings → Computer, which says whether the
+// update can run now), never a button or a promise that trying again fixes it.
 describe.each([['app', app], ['shell', shell]] as const)('%s computer update copy', (_name, boot) => {
     it('computer_rebase_required is terminal, keeps files and names the update route', () => {
         expect(boot.computeBootUiState({ requestStatus: 'error', elapsedMs: 0, errorCode: 'computer_rebase_required' }))
@@ -80,9 +81,14 @@ describe.each([['app', app], ['shell', shell]] as const)('%s computer update cop
         const copy = boot.BOOT_FAILURE_COPY.computer_update_required;
         expect(copy.title).toBe('Your computer needs an update before it can start');
         expect(copy.body).toContain('Your files are kept.');
-        expect(copy.body).toContain('Send feedback');
-        expect(copy.body).toContain('Try again only checks');
-        expect(copy.body).not.toMatch(/retrying usually fixes|something went wrong|upgrade your plan|buy more/i);
+        expect(copy.body).toContain('Settings → Computer shows whether that update can run now.');
+        // A signed open retry may start the guarded update once a pause clears: Try again never claims it only checks.
+        expect(copy.body).toContain('Try again checks whether your computer can open.');
+        expect(copy.body).not.toMatch(/only checks|isn't automatic|keeps working|retrying usually fixes|something went wrong|upgrade your plan|buy more/i);
+    });
+
+    it('both copies are identical (app and shell parity)', () => {
+        expect(boot.BOOT_FAILURE_COPY.computer_update_required).toEqual(app.BOOT_FAILURE_COPY.computer_update_required);
     });
 });
 

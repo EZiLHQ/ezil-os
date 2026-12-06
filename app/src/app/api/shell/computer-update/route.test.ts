@@ -49,7 +49,7 @@ vi.mock('@/server/lib/compute/progress', async original => ({
     readComputerMeta: async () => ({ transition: null, opening: null }),
 }));
 vi.mock('@/server/lib/compute/aws-auto-update', () => ({
-    advanceStagingImageJob: state.advance, automaticImageUpdateOffered: () => true,
+    advanceStagingImageJob: state.advance, automaticImageUpdateOffered: () => true, automaticImageUpdateRollout: () => 'offered',
     automaticImageUpdatePlanAllows: async () => state.planAllows,
 }));
 

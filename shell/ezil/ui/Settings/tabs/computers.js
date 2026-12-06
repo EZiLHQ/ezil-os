@@ -361,6 +361,10 @@ let update = null;
 let updateGen = -1;
 let updateSeq = 0;
 let updateBusy = null;
+// The read-only check's own state: 'checking' (a read is in flight: the first one or a Check again), 'unknown' (this
+// activation's read got no usable answer), 'current' (a Check again confirmed the latest version), or null. It never
+// offers or starts an update.
+let updateCheck = null;
 let updateWatch = null;
 const seenInFlight = new Set(); // transition ids this page saw in flight, so "Done" is never a stale record
 const dismissed = new Set();
@@ -461,7 +465,7 @@ export function monthLeft (period) {
  * `usage` is `billing.usage` (read only under the hold, for the hours left); `now` dates the deadline.
  */
 export function computerModel ({ computer, data = null, prog = null, pending = null, refusedSizes = new Set(), streaming = false, stopping = false, usage = null, now = Date.now(), deadlineStale = false,
-    update = null, updateFlow = null }) {
+    update = null, updateFlow = null, updateCheck = null }) {
     // Round 4 (STANDING-CONTRACT): the standing decides what opens; an unknown or missing one keeps the
     // plan-only model. The plan block may still describe a past_due paid subscription after grace.
     const standing = standingOf(data);
@@ -550,7 +554,7 @@ export function computerModel ({ computer, data = null, prog = null, pending = n
         moveOnOpen: data?.computer?.moveOnOpen === true && ! heldClosed,
         // Round 6 (R1-11): one provider string everywhere, "AWS (India)" (never a city or a region code).
         provider: data ? free && ! held ? 'Cloudflare' : 'AWS (India)' : null, chip, current, nextStart, switching,
-        running, stopped, cards, done, failed, disk, sessionEnds, holdLine, update: upd, updating, updateFlow,
+        running, stopped, cards, done, failed, disk, sessionEnds, holdLine, update: upd, updating, updateFlow, updateCheck,
         busy: !! (switching || flying || stopping || prog?.operation === 'opening' || prog?.operation === 'stopping' || moving || blocked || updating || updateFlow) };
 }
 
@@ -822,15 +826,28 @@ const UPDATE_STAGES = {
     checking_computer: { text: 'Checking the computer', percent: 60 },
     opening_code: { text: 'Almost ready', percent: 80 },
 };
-/** Why an update can't run here, by the server's reason; an unknown reason shows nothing. */
+/**
+ * Why an update can't run here, by the server's reason; an unknown reason shows nothing. The AWS reasons that say an
+ * update is needed are answered only after the server found the recorded system version differs from the current one
+ * (or was never recorded), which the next start refuses (`computer_rebase_required`); so none of them says the
+ * computer keeps working. `update_status_unknown` claims nothing.
+ */
 export const UPDATE_UNAVAILABLE_COPY = {
     cloudflare_current_on_start: 'Your computer gets the latest version each time it starts.',
-    update_not_offered: "An update isn't available for this computer yet. It keeps working on its current version.",
-    plan_not_eligible: 'Updating needs an active Standard or Premium plan.',
-    computer_busy: 'Your computer is busy. Try updating again in a moment.',
+    update_not_offered: "Your computer needs an update before it can start again, and automatic updates aren't offered for it yet. Send feedback to ask for the update.",
+    updates_paused: 'Your computer needs an update before it can start again. Updates are paused right now. Check again later.',
+    update_status_unknown: "We couldn't check your computer's update right now.",
+    plan_not_eligible: 'Your computer needs an update before it can start again. Updating needs an active Standard or Premium plan.',
+    computer_busy: 'Your computer is busy. Check again in a moment.',
     operator_required: 'This update needs help from EZiL. Send feedback from Settings.',
-    update_unsupported: "This computer can't be updated automatically yet. It keeps working on its current version.",
+    update_unsupported: "Your computer needs an update before it can start again, and this one can't run automatically yet. Send feedback to ask for the update.",
 };
+/** Reasons that can change on their own: a read-only Check again (GET only; it never starts anything). */
+const UPDATE_RECHECK_REASONS = new Set(['updates_paused', 'update_status_unknown', 'computer_busy']);
+/** No usable answer at all (not a 200 with the contract's shape): nothing is claimed, only a read-only Check again. */
+const UPDATE_UNKNOWN_COPY = "We couldn't check your computer's update right now.";
+/** A read in flight with nothing known yet: neutral (no Update until a fresh answer says one is available). */
+const UPDATE_CHECKING_COPY = 'Checking for updates…';
 /** A pre-stop check answering up_to_date: the click gets an answer, never silence. */
 const UPDATE_CURRENT_COPY = 'Your computer is already on the latest version.';
 export const UPDATE_DONE_COPY = 'Updated. Your computer is on the latest version.';
@@ -874,7 +891,21 @@ function updateHtml (model) {
             ${feedback_enabled() ? `<button type="button" class="ezil-settings-btn" data-action="update-feedback" data-code="${html_encode(upd.reason ?? 'update_failed')}">Send feedback</button>` : ''}</div></div>`;
     }
     const why = upd?.state === 'unavailable' && Object.hasOwn(UPDATE_UNAVAILABLE_COPY, upd.reason ?? '') ? UPDATE_UNAVAILABLE_COPY[upd.reason] : '';
-    return why ? `<p class="ezil-settings-muted" data-role="update-unavailable">${html_encode(why)}</p>` : '';
+    if ( why ) {
+        return `<p class="ezil-settings-muted" data-role="update-unavailable">${html_encode(why)}</p>${UPDATE_RECHECK_REASONS.has(upd.reason) ? recheckHtml(model) : ''}`;
+    }
+    // A check in flight with nothing known yet (the first read, or a Check again after a failed read): neutral, never Update.
+    if ( ! upd && model.updateCheck === 'checking' ) return `<p class="ezil-settings-muted" data-role="update-checking" role="status" aria-live="polite">${html_encode(UPDATE_CHECKING_COPY)}</p>`;
+    if ( ! upd && model.updateCheck === 'unknown' ) return `<p class="ezil-settings-muted" data-role="update-unknown">${html_encode(UPDATE_UNKNOWN_COPY)}</p>${recheckHtml(model)}`;
+    // A Check again that confirmed the latest version says so, instead of the answer disappearing.
+    if ( upd?.state === 'up_to_date' && model.updateCheck === 'current' ) return `<p class="ezil-settings-muted" data-role="update-current" role="status" aria-live="polite">${html_encode(UPDATE_CURRENT_COPY)}</p>`;
+    return '';
+}
+
+/** The read-only Check again (one GET; never a POST, never an Update). Disabled while a check or an update flow runs. */
+function recheckHtml (model) {
+    const checking = model.updateCheck === 'checking';
+    return `<div class="ezil-settings-row-actions"><button type="button" class="ezil-settings-btn" data-action="update-recheck"${checking || model.updateFlow || model.busy ? ' disabled' : ''}>${checking ? 'Checking…' : 'Check again'}</button></div>`;
 }
 
 /**
@@ -1104,7 +1135,8 @@ function webModel () {
         refusedSizes: unavailable, streaming: desktopStreams(computer.id) === true, stopping: stopBusy, deadlineStale,
         usage: usage?.session?.computerId == null || usage.session.computerId === computer.id ? usage : null,
         // Like `progress`: only an answer read during this activation is painted.
-        update: updateGen === generation ? update : null, updateFlow: updateBusy });
+        update: updateGen === generation ? update : null, updateFlow: updateBusy,
+        updateCheck: updateGen === generation || updateCheck === 'checking' ? updateCheck : null });
 }
 
 function renderWeb ($list) {
@@ -1197,13 +1229,35 @@ async function updateRequest (computerId, method = 'GET') {
  * the lifecycle re-read), so a dropped poll never takes the progress card away.
  */
 async function readUpdate ({ keep = false } = {}) {
+    // A background re-read never races a foreground check in flight (the first read or a Check again): that check's
+    // answer is the one shown.
+    if ( keep && updateCheck === 'checking' ) return false;
     const seq = ++updateSeq;
     const mine = generation;
     const computer = mainComputer();
-    if ( ! computer || isNative() ) { if ( ! keep ) update = null; return; }
+    if ( ! computer || isNative() ) { if ( ! keep ) { update = null; updateCheck = null; } return true; }
     const answer = await updateRequest(computer.id);
-    if ( seq !== updateSeq || mine !== generation ) return; // a newer read (or a POST's answer) wins
-    if ( answer || ! keep ) { update = answer; updateGen = mine; }
+    // A newer read (or a POST's answer) wins; an answer for another computer is never shown for this one.
+    if ( seq !== updateSeq || mine !== generation || mainComputer()?.id !== computer.id ) return false;
+    if ( answer || ! keep ) { update = answer; updateGen = mine; updateCheck = answer ? null : 'unknown'; }
+    return true;
+}
+
+/**
+ * Check again: one read-only GET, then a repaint. Never a POST; ignored while an update flow or a check runs. A late
+ * answer for a closed window or an older activation writes nothing (the newer pane keeps its own state).
+ */
+async function recheckUpdate ($win) {
+    if ( updateBusy || updateCheck === 'checking' ) return;
+    const mine = generation;
+    updateCheck = 'checking';
+    render($win);
+    const applied = await readUpdate();
+    if ( mine !== generation || ! $win.get(0)?.isConnected ) return;
+    // A dropped answer (the main computer changed) claims nothing; a confirmed latest version says so.
+    if ( ! applied ) { if ( updateCheck === 'checking' ) updateCheck = null; }
+    else if ( update?.state === 'up_to_date' ) updateCheck = 'current';
+    render($win);
 }
 
 async function refreshProgress ($win) {
@@ -1757,7 +1811,9 @@ async function load ($win) {
     // Phase B: a refusal card answers one click; a fresh activation shows the move's state from the server again.
     sawRunning = null; deadlineRetries = DEADLINE_RETRIES; moveSummaryReads = 0; moveNotice = null;
     // Round 6: the hold's hours left (billing.usage) once the summary says the files are held.
-    // The update status is read with them (read only); an update already running is watched from here.
+    // The update status is read with them (read only); an update already running is watched from here. The read is
+    // shown as a neutral check until it answers (no Update until a fresh answer says one is available).
+    if ( mainComputer() ) { updateCheck = 'checking'; if ( ! editingId ) render($win); }
     await Promise.all([readSummary().then(readUsage), refreshProgress($win), readUpdate()]);
     if ( mine !== generation ) return;
     if ( ! editingId ) render($win); // the summary may have answered after progress painted
@@ -1948,6 +2004,7 @@ function bind ($win, ctx) {
     // The update: [Update] confirms; a failed update's Try again asks again (the server joins or revalidates).
     $list.on('click', '[data-action="update"]', function () { if ( ! this.disabled ) void requestUpdate($win); });
     $list.on('click', '[data-action="update-retry"]', function () { if ( ! this.disabled ) void requestUpdate($win, { confirm: false }); });
+    $list.on('click', '[data-action="update-recheck"]', function () { if ( ! this.disabled ) void recheckUpdate($win); });
     $list.on('click', '[data-action="update-feedback"]', function () {
         if ( feedback_enabled() ) open_feedback_dialog({ source: 'settings-computer', errorCode: this.dataset.code });
     });
@@ -2026,7 +2083,7 @@ export default {
         moveNotice = null;
         moveBusy = false;
         moveSummaryReads = 0;
-        update = null; updateBusy = null; updateWatch = null;
+        update = null; updateBusy = null; updateWatch = null; updateCheck = null;
         progress = null; // never paint lifecycle from a previous window's life
         unavailable = new Set();
         // The fallback hint only — `openDesktopComputerId()` prefers the

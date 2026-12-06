@@ -58,18 +58,22 @@ const running = (extra = {}) => ({ version: 2, computerId: 'c-1', operation: 'no
 const stopped = () => running({ lifecycleState: 'STOPPED', stage: 'stopped' });
 const premium = () => ({ ...summaryV3('premium'), computer: { ...summaryV3('premium').computer, disk: { provisionedGiB: 50, usedBytes: null } } });
 const answer = (state, extra = {}) => ({ ok: true, computerId: 'c-1', provider: 'aws-ec2', state, restartRequired: false, reason: null, percent: null, stage: null, ...extra });
-const rendered = (upd, { prog = running(), updateFlow = null } = {}) => {
-    const model = computerModel({ computer: me, data: premium(), prog, update: upd ? updateOf(upd, 'c-1') : null, updateFlow });
+const rendered = (upd, { prog = running(), updateFlow = null, updateCheck = null } = {}) => {
+    const model = computerModel({ computer: me, data: premium(), prog, update: upd ? updateOf(upd, 'c-1') : null, updateFlow, updateCheck });
     return { model, html: scan(computerHtml(model, prog, [])) };
 };
+// No line says the computer "keeps working": a blocked old computer can't start again until it is updated.
 const UNAVAILABLE = {
     cloudflare_current_on_start: 'Your computer gets the latest version each time it starts.',
-    update_not_offered: "An update isn't available for this computer yet. It keeps working on its current version.",
-    plan_not_eligible: 'Updating needs an active Standard or Premium plan.',
-    computer_busy: 'Your computer is busy. Try updating again in a moment.',
+    update_not_offered: "Your computer needs an update before it can start again, and automatic updates aren't offered for it yet. Send feedback to ask for the update.",
+    updates_paused: 'Your computer needs an update before it can start again. Updates are paused right now. Check again later.',
+    update_status_unknown: "We couldn't check your computer's update right now.",
+    plan_not_eligible: 'Your computer needs an update before it can start again. Updating needs an active Standard or Premium plan.',
+    computer_busy: 'Your computer is busy. Check again in a moment.',
     operator_required: 'This update needs help from EZiL. Send feedback from Settings.',
-    update_unsupported: "This computer can't be updated automatically yet. It keeps working on its current version.",
+    update_unsupported: "Your computer needs an update before it can start again, and this one can't run automatically yet. Send feedback to ask for the update.",
 };
+const RECHECK = new Set(['updates_paused', 'update_status_unknown', 'computer_busy']);
 
 await check('updateOf accepts the contract shape and refuses every other one (malformed => unknown)', () => {
     assert.deepEqual(updateOf(answer('available', { restartRequired: true, reason: 'stop_required' }), 'c-1'),
@@ -144,9 +148,32 @@ await check('every unavailable reason renders its own quiet line; an unknown rea
         const line = html.match(/<p class="ezil-settings-muted" data-role="update-unavailable">([^<]*)<\/p>/);
         assert.equal(text(line?.[1] ?? ''), words, reason);
         assert.doesNotMatch(html, /data-action="update"/);
+        assert.doesNotMatch(text(html), /keeps working/, reason);
+        // Only a reason that can change on its own offers the read-only Check again.
+        assert.equal(/data-action="update-recheck"/.test(html), RECHECK.has(reason), reason);
     }
     assert.doesNotMatch(rendered(answer('unavailable', { reason: 'something_new' })).html, /data-role="update-/);
     assert.doesNotMatch(rendered(answer('up_to_date')).html, /data-role="update-|Up to date/);
+});
+
+await check('the read-only check: checking is a polite neutral status; unknown offers Check again; never an Update', () => {
+    const checking = rendered(null, { updateCheck: 'checking' }).html;
+    assert.match(checking, /<p class="ezil-settings-muted" data-role="update-checking" role="status" aria-live="polite">Checking for updates…<\/p>/);
+    const unknown = rendered(null, { updateCheck: 'unknown' }).html;
+    assert.equal(text(unknown.match(/data-role="update-unknown">([^<]*)</)?.[1] ?? ''), "We couldn't check your computer's update right now.");
+    assert.match(unknown, /<button type="button" class="ezil-settings-btn" data-action="update-recheck">Check again<\/button>/);
+    // A Check again in flight over a known answer: the answer stays, its button says Checking… and is disabled.
+    const rechecking = rendered(answer('unavailable', { reason: 'updates_paused' }), { updateCheck: 'checking' }).html;
+    assert.match(rechecking, /data-action="update-recheck" disabled>Checking…</);
+    assert.match(rendered(answer('unavailable', { reason: 'computer_busy' }), { updateFlow: { confirmed: false } }).html, /data-action="update-recheck" disabled>/);
+    for ( const html of [checking, unknown, rechecking] ) assert.doesNotMatch(html, /data-action="update"/);
+});
+
+await check('a Check again that confirmed the latest version says so; otherwise up_to_date stays silent', () => {
+    const current = rendered(answer('up_to_date'), { updateCheck: 'current' }).html;
+    assert.match(current, /data-role="update-current" role="status" aria-live="polite">Your computer is already on the latest version\.</);
+    assert.doesNotMatch(current, /data-action="update"/);
+    assert.doesNotMatch(rendered(answer('available'), { updateCheck: 'current' }).html, /data-role="update-current"/);
 });
 
 await check('the confirmations: "Restart and update?" for a running computer, "Update your computer?" for a stopped one', () => {
@@ -190,7 +217,8 @@ if ( haveBundle ) {
     const calls = [];
     let progressOf = () => running();
     // GET answers `getReply` (an answer, 'malformed', 'http500' or 'network'); each POST takes the next `postReplies`.
-    let getReply = 'http500', postReplies = [], stopReply = () => ({ ok: true, terminated: true });
+    // `getGate`: while set, a GET waits on it (a read in flight).
+    let getReply = 'http500', postReplies = [], stopReply = () => ({ ok: true, terminated: true }), getGate = null;
     const special = (reply, json) => {
         if ( reply === 'network' ) throw new window.TypeError('Failed to fetch');
         if ( reply === 'http500' ) return json({ error: 'boom' }, 500);
@@ -203,6 +231,7 @@ if ( haveBundle ) {
         calls.push(call);
         const json = (body, status = 200) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) });
         const pathname = new URL(u, 'https://ezil.local').pathname;
+        if ( pathname === '/api/shell/computer-update' && call.method === 'GET' && getGate ) await getGate;
         if ( pathname === '/api/shell/computer-update' ) return special(call.method === 'POST' ? postReplies.shift() ?? 'http500' : getReply, json);
         if ( u.includes('/api/trpc/computer.list') ) return json({ result: { data: { json: [me] } } });
         if ( u.includes('/api/trpc/billing.summary') ) return json({ result: { data: { json: premium() } } });
@@ -253,6 +282,49 @@ if ( haveBundle ) {
             assert.equal(updateBtn(), null);
             assert.equal(role('computer-chip')?.textContent.trim(), 'Running');
             assert.ok(pane()?.querySelector('[data-action="stop"]'), 'Stop still offered');
+            // Nothing is claimed: the neutral line and a read-only Check again.
+            assert.equal(role('update-unknown')?.textContent, "We couldn't check your computer's update right now.");
+            assert.equal(pane()?.querySelector('[data-action="update-recheck"]')?.textContent, 'Check again');
+        });
+    }
+
+    // 1b. The first read is a visible polite check; Check again is GET only, and says when the latest is confirmed.
+    {
+        let open;
+        getGate = new Promise(resolve => { open = resolve; });
+        getReply = answer('unavailable', { reason: 'updates_paused' });
+        await reopen();
+        await check('bundle: the first status read shows a polite "Checking for updates…" and no Update until it answers', () => {
+            assert.equal(role('update-checking')?.textContent, 'Checking for updates…');
+            assert.equal(role('update-checking')?.getAttribute('role'), 'status');
+            assert.equal(updateBtn(), null);
+        });
+        getGate = null; open();
+        await settle();
+        await check('bundle: a paused answer shows the paused line with Check again (no Update)', () => {
+            assert.equal(role('update-unavailable')?.textContent, UNAVAILABLE.updates_paused);
+            assert.equal(pane()?.querySelector('[data-action="update-recheck"]')?.disabled, false);
+            assert.equal(updateBtn(), null);
+        });
+        const from = calls.length;
+        getGate = new Promise(resolve => { open = resolve; });
+        getReply = answer('up_to_date');
+        click(pane()?.querySelector('[data-action="update-recheck"]'));
+        click(pane()?.querySelector('[data-action="update-recheck"]'));
+        await settle(3);
+        await check('bundle: Check again (clicked twice) is one GET in flight, its button disabled as Checking…', () => {
+            assert.equal(pane()?.querySelector('[data-action="update-recheck"]')?.textContent, 'Checking…');
+            assert.equal(pane()?.querySelector('[data-action="update-recheck"]')?.disabled, true);
+            assert.equal(gets(from).length, 1);
+        });
+        getGate = null; open();
+        await settle();
+        await check('🔴 bundle: Check again never POSTs or stops; a confirmed latest version says so', () => {
+            assert.equal(gets(from).length, 1);
+            assert.equal(posts(from).length, 0);
+            assert.equal(stops(from).length, 0);
+            assert.equal(role('update-current')?.textContent, 'Your computer is already on the latest version.');
+            assert.equal(updateBtn(), null);
         });
     }
     getReply = AVAILABLE_RUNNING;
