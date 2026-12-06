@@ -3,7 +3,10 @@
 ARG DESKTOP_IMAGE
 FROM ${DESKTOP_IMAGE}
 COPY worker/scripts/start-neko.sh worker/scripts/start-codeserver.sh worker/scripts/editor-state.sh /usr/local/bin/
+# editor-state.sh runs this helper from its own directory (worker/Dockerfile installs it the same way).
+COPY worker/scripts/profile-workbench-request.cjs /usr/local/bin/profile-workbench-request.cjs
 COPY worker/assets/neko-branding/www/ezil-mobile.js /var/www/ezil-mobile.js
 RUN chmod +x /usr/local/bin/start-neko.sh /usr/local/bin/start-codeserver.sh /usr/local/bin/editor-state.sh \
+ && test -s /usr/local/bin/profile-workbench-request.cjs \
  && test -s /var/www/ezil-mobile.js \
  && grep -q 'src="ezil-mobile.js"' /var/www/index.html
