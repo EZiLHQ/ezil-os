@@ -48,10 +48,17 @@ def render(root, ref):
     for workflow in sorted({v[0] for v in CHECK_ORIGINS.values()}):
         text = (root / '.github/workflows' / workflow).read_text()
         if workflow in ('ci.yml', 'codeql.yml'):
-            require(text.count('    branches: [main]') == 1, 'Push trigger changed; review generator')
-            text = text.replace('    branches: [main]', '    branches: [main, ' + json.dumps(branch) + ']')
+            branches = r'^    branches: \[main(?:, "[A-Za-z0-9][A-Za-z0-9_./-]*")?\]$'
+            text, count = re.subn(branches, '    branches: [main, ' + json.dumps(branch) + ']', text, flags=re.M)
+            require(count == 1, 'Push trigger changed; review generator')
         elif workflow == 'dco.yml':
-            text = text.replace('\non:\n', '\non:\n  push:\n    branches: [' + json.dumps(branch) + ']\n', 1)
+            push = '  push:\n    branches: [' + json.dumps(branch) + ']\n'
+            if '\non:\n  push:\n' in text:
+                text, count = re.subn(r'(?<=\non:\n)  push:\n    branches: \["[A-Za-z0-9][A-Za-z0-9_./-]*"\]\n',
+                                      lambda _: push, text)
+                require(count == 1, 'DCO push trigger changed; review generator')
+            else:
+                text = text.replace('\non:\n', '\non:\n' + push, 1)
             text = text.replace('group: dco-${{ github.event.pull_request.number }}',
                                 'group: dco-${{ github.event.pull_request.number || github.ref }}')
             text = text.replace('BASE_SHA: ${{ github.event.pull_request.base.sha }}',
@@ -63,6 +70,11 @@ def render(root, ref):
             match = pattern.search(text)
             require(match is not None, 'Missing mapped job: ' + job)
             body = match[2]
+            if 'check_evidence.py' in body or 'os-check-${{ github.job }}' in body:
+                require(body.count(RECORD) == 1 and body.count(UPLOAD) == 1
+                        and body.count(DCO_PUSH) == (1 if workflow == 'dco.yml' else 0),
+                        'Existing checkout evidence changed: ' + job)
+                continue
             checkout = re.search(r'^      - uses: actions/checkout@v7\n(?:        with:\n(?:          [^\n]*\n)*)?', body, re.M)
             require(checkout is not None and body.count('uses: actions/checkout@') == 1, 'Checkout contract changed: ' + job)
             replacement = ('      - uses: actions/checkout@v7\n        with:\n'
@@ -74,7 +86,7 @@ def render(root, ref):
             # emit a successful receipt. Existing test commands remain unchanged.
             body = body.rstrip() + '\n' + UPLOAD + '\n'
             text = text[:match.start()] + match[1] + body + text[match.end():]
-        output['.github/workflows/' + workflow] = text
+        output['.github/workflows/' + workflow] = text.rstrip() + '\n'
     # Existing semantic triage tests intentionally pin this exact paragraph.
     # Keep their citation accurate in the proposed activation patch as well.
     lines = output['.github/workflows/ci.yml'].splitlines()

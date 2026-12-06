@@ -79,6 +79,8 @@
 name: DCO
 
 on:
+  push:
+    branches: ["release/os-staging"]
   pull_request:
     # `ready_for_review` is here so a draft that gets promoted is re-checked.
     # Note that draft PRs still fire `opened` and `synchronize` and are still
@@ -91,7 +93,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: dco-${{ github.event.pull_request.number }}
+  group: dco-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -107,6 +109,19 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
+      - name: Validate push DCO range
+        if: github.event_name == 'push'
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != 0000000000000000000000000000000000000000 ]]
+          git merge-base --is-ancestor "$BASE_SHA" "$HEAD_SHA"
+          [[ $(git rev-list --count "$BASE_SHA..$HEAD_SHA") -gt 0 ]]
 
       - name: Check sign-off on every commit
         shell: bash
@@ -115,8 +130,8 @@ jobs:
         # this script byte-identical to the one that can be extracted and run
         # locally, so what is tested is what ships.
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
@@ -294,3 +309,9 @@ jobs:
             echo "DCO: ${skipped_merge} merge commit(s) skipped (trap 3 in this file's header)"
           fi
           echo "DCO: ${checked} commits checked, ${skipped_bot} bot commits skipped, 0 failures"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error

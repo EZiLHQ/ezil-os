@@ -5,7 +5,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/os-staging"]
   pull_request:
   workflow_dispatch:
 
@@ -28,6 +28,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - name: Verify Linux editor state locking and checkpoint restoration
         if: runner.os == 'Linux'
         run: bash worker/scripts/test-editor-state-linux.sh
@@ -59,12 +65,24 @@ jobs:
           # shellcheck disable=SC2016
           grep -oE '<testcase name="[^"]*parses under `bash -n`"' worker-junit.xml \
             | sed -E 's/^<testcase name="//; s/"$//'
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
 
   ezil-models:
     name: ezil-models (EZiL Chat provider + committed VSIX)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: actions/setup-node@v7
         with: { node-version: '22.16.0' }
       - uses: oven-sh/setup-bun@v2
@@ -89,6 +107,12 @@ jobs:
         run: node --test worker/copilot-chat/context-patch.test.cjs
       - name: EZiL provider setup skill
         run: node --test skills/ezil-provider-setup.test.mjs worker/claude-code/ezil-skill-seed.test.mjs
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
 
   app:
     name: app (typecheck + unit)
@@ -112,6 +136,12 @@ jobs:
           --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: actions/setup-node@v7
         with:
           node-version: '22.16.0'
@@ -155,6 +185,12 @@ jobs:
           EZIL_PG_TEST_DISPOSABLE: '1'
           EZIL_ALERT_CHAIN_REQUIRED: '1'
         run: bun run test src/server/telemetry/terminal-alert-ingestion.pg.test.ts
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
 
   connectors:
     name: sdk + mcp (typecheck + unit)
@@ -165,6 +201,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.14'
@@ -201,6 +243,12 @@ jobs:
         shell: bash
         working-directory: mcp
         run: bun test
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
 
   shell:
     # Keep the protected main check name stable while pinning its actual runner to the AMI's Ubuntu base.
@@ -212,6 +260,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: actions/setup-node@v7
         with:
           node-version: '22.16.0'
@@ -361,11 +415,24 @@ jobs:
   # build-host-ami.sh), and test-units.sh checks against the runner's own systemd and
   # <asm/unistd_64.h>. On ubuntu-26.04 the runner's units warn under systemd-analyze and
   # gen-seccomp.py sees newer syscalls, so both checks failed for reasons outside this repo.
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
+
   computer-infrastructure:
     name: computer infrastructure (typecheck + test + synth)
     runs-on: ubuntu-24.04 # Host unit/security inputs target noble, not 26.04.
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: actions/setup-node@v7
         with:
           node-version: '24.15.0'
@@ -385,12 +452,24 @@ jobs:
         env:
           EZIL_HOST_TEST_DIR: ${{ runner.temp }}/ezil-host-units
         run: sudo -E bash infra/host-agent/test/test-units.sh
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
 
   tools:
     name: tools (typecheck + unit)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.14'
@@ -463,6 +542,13 @@ jobs:
   # below would then be permanently red for a reason that has nothing to do
   # with the image this job exists to validate. So: install it here too,
   # even though it changes nothing about today's (pre-M1) red result.
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
+
   container:
     name: container (real image)
     runs-on: ubuntu-24.04
@@ -474,6 +560,12 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.14'
@@ -549,6 +641,13 @@ jobs:
           fi
 
   # ── local (typecheck + unit + smoke) — pulls the real image too ────────────
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
+
   local:
     name: local (typecheck + unit + smoke)
     runs-on: ubuntu-24.04
@@ -557,6 +656,12 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.3.14'
@@ -706,6 +811,12 @@ jobs:
             echo "::error::a container named ezil-os-* is still present after the suite run above - teardown did not happen. See the docker ps -a output above."
             exit 1
           fi
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error
 
   cloud-release-contract:
     name: OS cloud release contracts
@@ -713,8 +824,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # Historical host-ABI and capacity-source proofs read reviewed Git objects, not a shallow tip.
           fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
       - uses: actions/setup-node@v7
         with: { node-version: '22.16.0' }
       - name: Cloud identity, admission and rollback tests
@@ -745,3 +859,9 @@ jobs:
           curl --fail --silent --show-error --location https://github.com/rhysd/actionlint/releases/download/v1.7.7/actionlint_1.7.7_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
           tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes= .github/workflows/ci.yml .github/workflows/preview.yml .github/workflows/image.yml .github/workflows/deploy.yml .github/workflows/deploy-app.yml
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error

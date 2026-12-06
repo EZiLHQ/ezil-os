@@ -372,10 +372,14 @@ class DeliveryProvenanceTests(SandboxTestCase):
 
     def test_activation_bundle_has_real_push_checks_and_preserves_dco_script_and_test_commands(self):
         before = {str(p): p.read_bytes() for p in (ROOT / '.github/workflows').glob('*.yml')}
+        contract = ROOT / 'deploy/aws/os-staging/pipeline.json'
+        prior_contract = contract.read_bytes()
         bundle = render(ROOT, 'refs/heads/fixture-only')
         for workflow in ('ci.yml', 'codeql.yml', 'dco.yml'):
             self.assertIn('"fixture-only"', bundle['.github/workflows/' + workflow])
-        original_dco = (ROOT / '.github/workflows/dco.yml').read_text().split('        run: |\n', 1)[1].rstrip()
+        signoff = (ROOT / '.github/workflows/dco.yml').read_text().split(
+            '      - name: Check sign-off on every commit\n', 1)[1]
+        original_dco = signoff.split('        run: |\n', 1)[1].split('\n      - ', 1)[0].rstrip()
         self.assertIn(original_dco, bundle['.github/workflows/dco.yml'])
         self.assertIn('github.event.pull_request.base.sha || github.event.before', bundle['.github/workflows/dco.yml'])
         for workflow, job in CHECK_ORIGINS.values():
@@ -389,7 +393,7 @@ class DeliveryProvenanceTests(SandboxTestCase):
         self.assertIn('bare docker exit code.', paragraph[-1])
         for name, data in before.items():
             self.assertEqual(Path(name).read_bytes(), data)
-        self.assertIsNone(json.loads((ROOT / 'deploy/aws/os-staging/pipeline.json').read_text())['release_ref'])
+        self.assertEqual(contract.read_bytes(), prior_contract)
         for ref in ('', 'refs/heads/main', 'refs/heads/preview'):
             with self.assertRaises(ValueError):
                 render(ROOT, ref)

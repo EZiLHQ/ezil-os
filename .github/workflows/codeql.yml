@@ -29,7 +29,7 @@ name: CodeQL
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/os-staging"]
   pull_request:
   schedule:
     # Weekly, independent of any push — catches newly-published CodeQL query
@@ -56,6 +56,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record mapped checkout before checks
+        if: github.event_name == 'push'
+        run: python3 -B deploy/aws/os-staging/check_evidence.py > "$RUNNER_TEMP/checkout.json"
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v3
@@ -64,3 +70,9 @@ jobs:
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: os-check-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/checkout.json
+          if-no-files-found: error

@@ -1,0 +1,21 @@
+# OFFLINE PROPOSAL ONLY. Requires separate source/security/build-window approval.
+name: Approved AWS staging entry
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Reviewed exact candidate/previous app and retained Worker pins
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+jobs:
+  release:
+    uses: ./.github/workflows/staging-release.yml
+    with:
+      candidate: ${{ inputs.candidate }}
+      public_supabase_url: ${{ vars.OS_STAGING_PUBLIC_SUPABASE_URL }}
+      public_supabase_anon_key: ${{ vars.OS_STAGING_PUBLIC_SUPABASE_ANON_KEY }}
+      stripe_publishable_key: ${{ vars.OS_STAGING_STRIPE_PUBLISHABLE_KEY }}
