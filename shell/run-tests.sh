@@ -338,13 +338,13 @@ GEOMETRY_SUITES=(
     "shell/ezil/apps/resize-test.mjs"
     "shell/ezil/apps/code-full-view-browser-test.mjs"
     "shell/ezil/assignment-video/status-control-browser-test.mjs"
+    "shell/ezil/assignment-video/tab-browser-test.mjs"
 )
 PORTABLE_SUITES=(
     "shell/touch-focus-browser-test.mjs"
     "shell/ezil/context-menu-stack-browser-test.mjs"
     "shell/ezil/app-link-browser-test.mjs"
     "shell/ezil/browser-route-browser-test.mjs"
-    "shell/ezil/assignment-video/tab-browser-test.mjs"
     "shell/ezil/assignment-video/wrong-tab-browser-test.mjs"
     "shell/ezil/assignment-video/work-reopen-browser-test.mjs"
     "shell/ezil/assignment-video/upgrade-browser-test.mjs"

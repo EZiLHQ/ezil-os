@@ -295,6 +295,20 @@ jobs:
             # strips by default and accepts the flag; .mjs suites ignore it.
             node --experimental-strip-types "$t"
           done
+      # Computer update suites are mandatory wherever their source ships: once the
+      # source exists, a missing or failing suite fails this job. A tree without
+      # that source (main, until the update lands) has nothing to run.
+      - name: Shell source-gated unit suites
+        shell: bash
+        run: |
+          set -e
+          run_if_source() {
+            if [ ! -e "$1" ]; then echo "── skip $2 ($1 is not in this tree)"; return 0; fi
+            echo "── $2"
+            node --experimental-strip-types "$2"
+          }
+          run_if_source app/src/app/api/shell/computer-update/route.ts shell/ezil/ui/Settings/computer-update-test.mjs
+          run_if_source shell/ezil/apps/computer-update-link.js shell/ezil/apps/computer-update-link.test.mjs
       # tab-browser-test.mjs decodes the real tab capture and its reference
       # screenshots with FFmpeg, which the runner image does not ship.
       - name: Install FFmpeg for the assignment capture decode
@@ -314,7 +328,6 @@ jobs:
                    shell/ezil/context-menu-stack-browser-test.mjs \
                    shell/ezil/app-link-browser-test.mjs \
                    shell/ezil/browser-route-browser-test.mjs \
-                   shell/ezil/assignment-video/tab-browser-test.mjs \
                    shell/ezil/assignment-video/wrong-tab-browser-test.mjs \
                    shell/ezil/assignment-video/work-reopen-browser-test.mjs \
                    shell/ezil/assignment-video/upgrade-browser-test.mjs \
@@ -354,7 +367,8 @@ jobs:
                    shell/ezil/display-notice-browser-test.mjs \
                    shell/ezil/apps/resize-test.mjs \
                    shell/ezil/apps/code-full-view-browser-test.mjs \
-                   shell/ezil/assignment-video/status-control-browser-test.mjs; do
+                   shell/ezil/assignment-video/status-control-browser-test.mjs \
+                   shell/ezil/assignment-video/tab-browser-test.mjs; do
             echo "── $t"
             node "$t"
           done
