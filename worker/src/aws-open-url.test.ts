@@ -35,7 +35,7 @@ describe('shared vectors (host twin parity)', () => {
   it('hostile hosts, credentials, reserved ports and unsafe characters are refused by the Worker check itself', () => {
     for (const raw of ['http://localhost.evil.com:3000/', 'http://127.0.0.1.nip.io:3000/', 'http://169.254.169.254:3000/',
       'http://user:pw@localhost:3000/', 'http://localhost:3000@evil.com/', 'http://localhost:3000/?q=`id`',
-      'http://localhost:3000/?q={x}', 'http://localhost:3000/a[0]', 'http://localhost:3000/a\nb', 'http://localhost/']) {
+      'http://localhost:3000/?q={x}', 'http://localhost:3000/?q=a^b', 'http://localhost:3000/a\nb', 'http://localhost/']) {
       expect(checkAwsLoopbackUrl(raw).ok).toBe(false);
     }
     for (const port of [4243, 5679, 8080, 8181, 8443, 9090, 9222, 9223, 47631]) {

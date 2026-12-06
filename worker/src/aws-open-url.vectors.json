@@ -12,7 +12,9 @@
     "http://localhost:4000/a/b;c=d,e!*+&@:~",
     "http://localhost:3000/#a#b?c",
     "http://127.0.0.1:5173/?",
-    "http://localhost:3000/%E2%82%AC?x=%22"
+    "http://localhost:3000/%E2%82%AC?x=%22",
+    "http://localhost:3000/a[0]",
+    "http://localhost:3000/items?filter[status]=open&ids[]=1#[x]"
   ],
   "refuse": [
     "http://localhost:4243/",
@@ -63,7 +65,8 @@
     "http://localhost:3000/?q={x}",
     "http://localhost:3000/a|b",
     "http://localhost:3000/a^b",
-    "http://localhost:3000/a[0]",
+    "http://localhost:3000/?q=a^b",
+    "http://[::1]]:3000/",
     "http://localhost:３０００/",
     " http://localhost:3000/",
     "http://localhost:3000/ ",

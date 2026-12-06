@@ -38,11 +38,11 @@ export const AWS_OPEN_URL_DELIVERY_TIMEOUT_MS = 11_000;
 
 /**
  * The host's check of a canonical href (desktop.py OPEN_URL_RE): scheme, exact loopback host, an
- * explicit port, then path/query/fragment from RFC 3986's printable set. Anything the WHATWG
- * serializer leaves literal outside that set (a backtick, `{}|^[]` in the query or path) is refused.
+ * explicit port, then path/query/fragment from RFC 3986's printable set (`[]` included: `?ids[]=1`).
+ * Anything the WHATWG serializer leaves literal outside that set (a backtick, `{}|^` in the query) is refused.
  */
 export const AWS_OPEN_URL_RE =
-  /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})\/(?!\/)[A-Za-z0-9\-._~!$&'()*+,;=:@%/]*(?:\?[A-Za-z0-9\-._~!$&'()*+,;=:@%/?]*)?(?:#[A-Za-z0-9\-._~!$&'()*+,;=:@%/?#]*)?$/;
+  /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})\/(?!\/)[A-Za-z0-9\-._~!$&'()*+,;=:@%[\]/]*(?:\?[A-Za-z0-9\-._~!$&'()*+,;=:@%[\]/?]*)?(?:#[A-Za-z0-9\-._~!$&'()*+,;=:@%[\]/?#]*)?$/;
 
 export function hostAcceptsOpenUrl(href: string): boolean {
   if (typeof href !== 'string' || href.length > LOOPBACK_URL_MAX_LENGTH) return false;

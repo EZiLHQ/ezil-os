@@ -1066,7 +1066,7 @@ def exec_(cfg, argv, **kw):
 # controls and non-ASCII are refused. The vectors are shared with the Worker (aws-open-url.vectors.json).
 OPEN_URL_MAX = 2048
 OPEN_URL_RESERVED_PORTS = frozenset((4243, 5679, 8080, 8181, 8443, 9090, 9222, 9223, 47631))
-_URL_SAFE = r"A-Za-z0-9\-._~!$&'()*+,;=:@%"
+_URL_SAFE = r"A-Za-z0-9\-._~!$&'()*+,;=:@%\[\]"     # [] stay literal in WHATWG paths/queries (?ids[]=1)
 OPEN_URL_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|\[::1\]):([1-9][0-9]{3,4})"
                          r"/(?!/)[" + _URL_SAFE + r"/]*"
                          r"(?:\?[" + _URL_SAFE + r"/?]*)?"
