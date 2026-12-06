@@ -537,10 +537,15 @@ test('editor-state.sh replaces exact releases in the opened folder by default; E
             'for (let i = 0; i < args.length; i += 2) options[args[i].slice(2)] = args[i + 1];',
             "seed({ ...options, source: process.env.SEED_SOURCE, releases: JSON.parse(process.env.SEED_RELEASES), now: new Date('2026-12-06T07:00:00Z') });",
             ''].join('\n'));
+        // editor-state.sh runs `node` from PATH. Under bun, process.execPath is bun, so find the real node first.
+        const probe = spawnSync('node', ['-p', 'process.execPath'], { encoding: 'utf8' });
+        assert.equal(probe.status, 0, `node must be on PATH: ${probe.error ?? probe.stderr}`);
+        const node = probe.stdout.trim();
+        assert.ok(node.startsWith('/') && existsSync(node), node);
         const start = (flag, seedPath = wrapper) => spawnSync('bash', ['-c', '. "$1"\nezil_editor_seed_skills "$2" "$3" "$4"', 'seed-test', EDITOR_STATE, fx.workspace, fx.home, seedPath], {
             encoding: 'utf8',
             env: {
-                PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, SEED_MODULE: new URL('./ezil-skill-seed.mjs', import.meta.url).href, SEED_ARGS: argsLog,
+                PATH: `${dirname(node)}:/usr/bin:/bin`, SEED_MODULE: new URL('./ezil-skill-seed.mjs', import.meta.url).href, SEED_ARGS: argsLog,
                 SEED_SOURCE: SOURCE, SEED_RELEASES: JSON.stringify(RELEASES_WITH_OLD), ...(flag === undefined ? {} : { EZIL_SKILL_SEED_WORKSPACE: flag }),
             },
         });

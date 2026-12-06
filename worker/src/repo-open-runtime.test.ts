@@ -13,8 +13,16 @@ const sha = (data: Uint8Array) => createHash('sha256').update(data).digest('hex'
 
 describe('ephemeral standalone CLI source pin', () => {
   it('agrees with the host pin and derives the asset name from its version', () => {
-    const host = JSON.parse(readFileSync(new URL('../../infra/host-agent/lib/ezil_host/standalone_git_assets/pin.json', import.meta.url), 'utf8'));
-    expect(STANDALONE_CLI_CANDIDATE).toEqual(host);
+    const hostAssets = new URL('../../infra/host-agent/lib/ezil_host/standalone_git_assets/', import.meta.url);
+    const host = JSON.parse(readFileSync(new URL('pin.json', hostAssets), 'utf8'));
+    // The public release fields are shared. supervisorSha256 names each runtime's own supervise.py, which stage()
+    // receives separately (not from the archive); the AWS host copy adds the assignment terminal check (fc07190ec).
+    const { supervisorSha256: hostSupervisor, ...hostRelease } = host;
+    const { supervisorSha256: workerSupervisor, ...workerRelease } = STANDALONE_CLI_CANDIDATE;
+    expect(workerRelease).toEqual(hostRelease);
+    expect(Object.keys(workerRelease).sort()).toEqual(['archiveSha256', 'cliSha256', 'sourceCommit', 'url', 'version']);
+    expect(hostSupervisor).toBe(sha(readFileSync(new URL('supervise.py', hostAssets))));
+    expect(workerSupervisor).toBe(sha(source('supervise.py')));
     const version = STANDALONE_CLI_CANDIDATE.version;
     const release = version.split('-standalone.')[1];
     expect(STANDALONE_CLI_CANDIDATE.url).toBe(`https://github.com/EZiLHQ/ezil-cli/releases/download/standalone-${release}/ezil-cli-${version}.tar.gz`);
