@@ -50,8 +50,8 @@ const {
     feedback: HOSTED_FEEDBACK_ROUTE,
     // Configuration switching is hosted-only (AWS sizes); local has one fixed machine.
     switch: HOSTED_SWITCH_ROUTE,
-    // AWS-only: the guarded image update, the managed Claude Code panel and the Browser tools all refuse any computer
-    // that is not a hosted AWS placement.
+    // Hosted-placement only: the image update answers for `aws-ec2` and `cloudflare` placements; the managed Claude
+    // Code panel and the Browser tools need a hosted AWS computer. A local-vm computer has none of these.
     computerUpdate: HOSTED_COMPUTER_UPDATE_ROUTE,
     claudePanelIntent: HOSTED_CLAUDE_PANEL_ROUTE,
     browserTools: HOSTED_BROWSER_TOOLS_ROUTE,
@@ -168,7 +168,7 @@ describe('the published endpoint map and the served paths are the same nine', ()
         expect((await post(HOSTED_CAPACITY_RETRY_ROUTE, { computerId: computerId(), attemptId: computerId() })).status).toBe(404);
     });
 
-    it('does not advertise or serve the AWS-only switch, update, Claude panel or Browser tools', async () => {
+    it('does not advertise or serve the hosted switch, update, Claude panel or Browser tools', async () => {
         const res = await post(SHELL_API_ROUTES.session, {});
         const body = (await res.json()) as { desktopState: { endpoints: Record<string, string> } };
         const hosted = {

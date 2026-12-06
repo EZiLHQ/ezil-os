@@ -57,9 +57,10 @@ const {
     feedback: HOSTED_FEEDBACK_ROUTE,
     // Configuration switching moves a hosted AWS computer between sizes; local has one fixed machine.
     switch: HOSTED_SWITCH_ROUTE,
-    // AWS-only operations, each refused by its app handler for any other computer: the guarded image update reads
-    // the hosted placement and AWS lower; the managed Claude Code panel needs an AWS control target; Browser tools
-    // bind to a live AWS placement through the signed EZiL ID login. Local serves none of them.
+    // Hosted-placement operations. The image update reads the hosted placement and answers only for `aws-ec2` or
+    // `cloudflare` computers (owner-image-update.ts); the managed Claude Code panel needs an AWS control target; Browser
+    // tools bind to a live AWS placement through the signed EZiL ID login. A local-vm computer has no hosted
+    // placement, so local serves none of them.
     computerUpdate: HOSTED_COMPUTER_UPDATE_ROUTE,
     claudePanelIntent: HOSTED_CLAUDE_PANEL_ROUTE,
     browserTools: HOSTED_BROWSER_TOOLS_ROUTE,
@@ -121,7 +122,7 @@ describe('the route table has not drifted from the app', () => {
         expect('feedback' in LOCAL_ROUTES).toBe(false);
     });
 
-    it('does not advertise the AWS-only update, Claude panel or Browser tools operations', () => {
+    it('does not advertise the hosted switch, update, Claude panel or Browser tools operations', () => {
         for (const key of ['switch', 'computerUpdate', 'claudePanelIntent', 'browserTools']) {
             expect(key in LOCAL_ROUTES).toBe(false);
         }
