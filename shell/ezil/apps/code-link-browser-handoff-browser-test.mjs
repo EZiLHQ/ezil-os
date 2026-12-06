@@ -77,9 +77,17 @@ const workbenchPage = `<!doctype html><html><head><meta charset="utf-8"><script 
     + `<script nonce="${NONCE}">for (const b of document.querySelectorAll("button")) b.addEventListener("click", () => {`
     + 'window.__opened = window.open(b.dataset.url.replace("__CODE__", location.origin), "_blank", "noopener"); });</script></body></html>';
 let workbench = '';
+/** Requests for code-server's own port proxy (path and query, as the editor origin received them). */
+const proxyRequests = [];
 const editor = createServer((req, res) => {
     const url = new URL(req.url, editorOrigin);
     if (url.pathname === '/preview-bootstrap') { res.writeHead(302, { location: '/?folder=/workspace' }); res.end(); return; }
+    // The app behind code-server's /proxy/3000/, as the fallback tab loads it: an inert page (a zero-byte 404 would leave
+    // the tab on Chromium's error page, not at this address).
+    if (url.pathname === '/proxy/3000/a') {
+        proxyRequests.push(req.url);
+        res.writeHead(200, { 'content-type': 'text/html' }); res.end('<!doctype html><title>Proxied app</title><p>fixture app</p>'); return;
+    }
     if (url.pathname === '/') {
         editorLoads++;
         res.writeHead(200, { 'content-type': 'text/html', 'content-security-policy': `script-src 'nonce-${NONCE}'` });
@@ -106,8 +114,12 @@ const pass = name => { passed++; console.log('PASS ' + name); };
 const CODE = '.window[data-app="code"]';
 const BROWSER = '.window[data-app="desktop"]';
 
-async function boot () {
+/** `popupBlocked`: the shell document's own window.open answers null, as a browser blocking the popup does. */
+async function boot ({ popupBlocked = false } = {}) {
     const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
+    if (popupBlocked) await context.addInitScript(shellOrigin => {
+        if (location.origin === shellOrigin && window === window.top) window.open = () => null;
+    }, shellOrigin);
     const blocked = [];
     const newPages = [];
     await context.route('**/*', route => {
@@ -255,12 +267,41 @@ try {
         await context.close();
     }
 
-    // ── Refused by the server: focus_unsupported keeps Code in front, opens nothing ───────────────────────────────
+    // ── Refused by the server: focus_unsupported opens Code's own /proxy/<port>/ tab, as before the bridge ──────────
     {
-        const { context, page, code, blocked, newPages } = await boot();
+        const { context, page, code, blocked, newPages, errors } = await boot();
         const before = await markCode(page, code);
         focusReply = { ok: false, app: 'chromium', error: 'focus_unsupported', correlationId: 'fixture' };
-        const focusBefore = focusCalls.length;
+        const focusBefore = focusCalls.length, proxyBefore = proxyRequests.length;
+        await clickLink(page, code, 'raw');
+        for (let i = 0; i < 50 && newPages.length === 0; i++) await page.waitForTimeout(100);
+        assert.equal(newPages.length, 1, 'one new tab');
+        const tab = newPages[0];
+        await tab.waitForLoadState('load');
+        assert.equal(tab.url(), `${editorOrigin}/proxy/3000/a?b=1#c`, 'Code\'s proxy address: the link\'s port, path, query and fragment');
+        assert.deepEqual(proxyRequests.slice(proxyBefore), ['/proxy/3000/a?b=1'], 'the editor origin served that path and query once');
+        assert.equal(await tab.evaluate(() => window.opener), null, 'the tab has no opener');
+        await page.waitForTimeout(500);
+        assert.deepEqual(focusCalls.slice(focusBefore), [{ computerId, app: 'chromium', url: LINKS.raw }], 'one focus, for this computer and link');
+        assert.equal(await page.locator(BROWSER).count(), 0, 'no Browser window opened');
+        assert.equal(await minimized(page, CODE), false);
+        assert.deepEqual(await codeState(page), before);
+        assert.equal(await code.locator('#draft').inputValue(), 'unsaved words');
+        assert.equal(await page.locator(`${CODE} .ezil-code-link-notice:not([hidden])`).count(), 0, 'no notice when the tab opened');
+        assert.equal(newPages.length, 1);
+        assert.deepEqual(blocked, []);
+        assert.deepEqual(errors, []);
+        focusReply = { ok: true, app: 'chromium', correlationId: 'fixture' };
+        pass(`focus_unsupported: one tab at <code origin>/proxy/3000/a?b=1#c with no opener, one focus, no Browser, Code unchanged, no notice`);
+        await context.close();
+    }
+
+    // ── focus_unsupported with the popup blocked: the notice says so, Code stays in front, nothing opens ───────────
+    {
+        const { context, page, code, blocked, newPages, errors } = await boot({ popupBlocked: true });
+        const before = await markCode(page, code);
+        focusReply = { ok: false, app: 'chromium', error: 'focus_unsupported', correlationId: 'fixture' };
+        const focusBefore = focusCalls.length, proxyBefore = proxyRequests.length;
         await clickLink(page, code, 'raw');
         await waitNotice(page, 'unsupported_provider');
         await page.waitForTimeout(500);
@@ -271,9 +312,11 @@ try {
         assert.equal(await page.locator(`${CODE} .ezil-code-link-notice`).getAttribute('role'), 'status');
         assert.deepEqual(await codeState(page), before);
         assert.deepEqual(newPages, []);
+        assert.deepEqual(proxyRequests.slice(proxyBefore), [], 'no proxy request');
         assert.deepEqual(blocked, []);
+        assert.deepEqual(errors, []);
         focusReply = { ok: true, app: 'chromium', correlationId: 'fixture' };
-        pass(`focus_unsupported: "${LINK_NOTICE.unsupported_provider}" (role=status), Code in front, no Browser, no tab`);
+        pass(`focus_unsupported, popup blocked: "${LINK_NOTICE.unsupported_provider}" (role=status), Code in front, no Browser, no tab`);
         await context.close();
     }
 
