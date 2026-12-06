@@ -12,7 +12,11 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from fixed_document import definition, document_digest
+import os
+import shutil
+import subprocess
+import staging_delivery
+from fixed_document import TIMERS, definition, document_digest, verified_marker
 from release_admission import BUILD_JOB, CHECK_ORIGINS, RELEASE_PATH, REPO, REPO_ID, REQUIRED_CHECKS, admit_remote, bind_source
 from check_evidence import record
 from staging_candidate import PINNED
@@ -177,6 +181,8 @@ class FakeAWS:
         self.permissions = PermissionModel(proposed_policy(contract["ssm_document_name"]))
         self.bad = None
         self.on_upload = None
+        # The invocation's stdout and exit code as get-command-invocation reports them.
+        self.stdout, self.code = None, 0
 
     def __call__(self, service, operation, *args, **kwargs):
         self.permissions.authorize(service, operation, args, kwargs.get("region", PINNED["region"]))
@@ -214,7 +220,8 @@ class FakeAWS:
                 raise RuntimeError('transport lost after possible execution')
             return {'Command': {'CommandId': 'fixture-command'}}
         if operation == 'get-command-invocation':
-            return {'Status': self.bad if self.bad in ('Failed', 'TimedOut', 'Cancelled') else 'Success'}
+            return {'Status': self.bad if self.bad in ('Failed', 'TimedOut', 'Cancelled') else 'Success',
+                    'ResponseCode': self.code, 'StandardOutputContent': self.stdout}
         raise AssertionError((service, operation, args))
 
 
@@ -231,8 +238,14 @@ class DeliveryProvenanceTests(SandboxTestCase):
         self.request = {**fixture.request, 'source': self.box.sha, 'tag': 'v1'}
         self.request['receipt_sha256'] = installer_tests.VerifiedInstallTests.prepare(self, public_config=self.contract['public_config'])
         self.api = FakeGitHub(self.contract, self.request)
-        self.aws = FakeAWS(self.contract)
+        self.footer = f'KEY_A\nInstalled TAG: v1\nDeployed SHA: {self.box.sha}\n{verified_marker("v1", self.box.sha)}\n'
+        self.aws = self.fake_aws()
         self.saved = []
+
+    def fake_aws(self):
+        aws = FakeAWS(self.contract)
+        aws.stdout = self.footer
+        return aws
 
     def run_delivery(self, **kw):
         return deliver(self.contract, self.request, self.directory, 'github-os-app-99-1',
@@ -278,6 +291,99 @@ class DeliveryProvenanceTests(SandboxTestCase):
                                     FAKE_INSPECT_JSON=json.dumps(self.loaded), FAKE_SHA=self.box.sha)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Installed TAG: v1', result.stdout)
+        self.assertEqual(result.stdout.rstrip('\n').split('\n')[-3:],
+                         ['Installed TAG: v1', 'Deployed SHA: ' + self.box.sha, verified_marker('v1', self.box.sha)])
+
+    def run_document(self, doc=None, shell='sh', **env):
+        """The document's one command as the agent runs it: a file under /bin/sh, host paths rewritten to the sandbox."""
+        path = self.box.root / 'fixed.sh'
+        path.write_text((doc or definition())['mainSteps'][0]['inputs']['runCommand'][0])
+        _, host = self.box.host_script([], script=path)
+        environment = self.box.environment(SSM_Tag='v1', SSM_SourceSha=self.box.sha,
+                                           SSM_ReceiptSha256=self.request['receipt_sha256'],
+                                           FAKE_INSPECT_JSON=json.dumps(self.loaded), FAKE_SHA=self.box.sha, **env)
+        return subprocess.run([shell, str(host)], capture_output=True, text=True, cwd=self.box.root, env=environment,
+                              stdin=subprocess.DEVNULL, timeout=60)
+
+    def test_fixed_document_is_posix_and_file_launched_so_draining_children_cannot_end_it(self):
+        command = definition()['mainSteps'][0]['inputs']['runCommand'][0]
+        self.assertFalse(command.startswith('bash <<'))
+        self.assertIn('bash "$work/install.sh" </dev/null >"$work/stdout" || rc=$?', command)
+        self.assertNotIn('pipefail', command.split("<<'OS_FIXED_INSTALLER'")[0] + command.rsplit('\nOS_FIXED_INSTALLER\n', 1)[1])
+        result = self.run_document(FAKE_EXEC_CONSUMES_STDIN='1', FAKE_UP_CONSUMES_STDIN='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.rstrip('\n').split('\n')
+        self.assertEqual(lines[-3:], ['Installed TAG: v1', 'Deployed SHA: ' + self.box.sha, verified_marker('v1', self.box.sha)])
+        enabled = {c[3] for c in self.box.calls() if c[:3] == ['systemctl', 'enable', '--now']}
+        self.assertEqual(enabled, {f'ezil-os-staging-{job}.timer' for job in TIMERS})
+        checked = [c[1:3] for c in self.box.calls() if c[:2] in (['systemctl', 'is-enabled'], ['systemctl', 'is-active'])]
+        self.assertEqual(len(checked), 12)
+        # The real document output is exactly what the delivery adapter accepts.
+        self.aws.stdout = result.stdout
+        self.assertEqual(self.run_delivery()['state'], 'installed_health_verified')
+
+    def test_fixed_document_emits_no_marker_for_a_stuck_timer_or_another_host(self):
+        for env, message in (({'FAKE_TIMER_STUCK': 'ezil-os-staging-pool-replenish.timer'}, 'not enabled and active after install: pool-replenish'),
+                             ({'FAKE_INSTANCE_IDENTITY_LATER': json.dumps({'instanceId': 'i-0aaaaaaaaaaaaaaaa',
+                               'accountId': PINNED['account'], 'region': PINNED['region']})}, 'refused instance/account/region')):
+            for name in ('log', 'identity-reads'):
+                (self.box.state / name).unlink(missing_ok=True)
+            with self.subTest(env=sorted(env)):
+                result = self.run_document(**env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Installed TAG: v1', result.stdout)
+                self.assertNotIn('OS_STAGING_VERIFIED', result.stdout)
+                self.assertIn(message, result.stderr)
+
+    def test_fixed_document_requires_the_installer_footer_before_the_marker(self):
+        stub = self.box.root / 'stub-document'
+        stub.mkdir()
+        shutil.copyfile(Path(__file__).with_name('install_receipt.py'), stub / 'install_receipt.py')
+        # A stand-in installer that restores every timer and exits 0; FOOTER picks what it prints at the end.
+        (stub / 'install-host.sh').write_text('[[ $EUID == 0 && $(uname -m) == x86_64 ]]\nfor job in ' + ' '.join(TIMERS) +
+            '; do systemctl enable --now "ezil-os-staging-$job.timer"; done\n'
+            'case $FOOTER in\n  exact) printf "Installed TAG: %s\\nDeployed SHA: %s\\n" "$1" "$3";;\n'
+            '  duplicate) printf "Installed TAG: %s\\nInstalled TAG: %s\\nDeployed SHA: %s\\n" "$1" "$1" "$3";;\n'
+            '  wrong) printf "Installed TAG: %s\\nDeployed SHA: %s\\n" "$1" undefined;;\n'
+            '  reversed) printf "Deployed SHA: %s\\nInstalled TAG: %s\\n" "$3" "$1";;\n  *) echo KEY_A;;\nesac\n')
+        doc = definition(stub)
+        result = self.run_document(doc, FOOTER='exact')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.rstrip('\n').split('\n')[-1], verified_marker('v1', self.box.sha))
+        for footer in ('missing', 'duplicate', 'wrong', 'reversed'):
+            (self.box.state / 'log').unlink(missing_ok=True)
+            with self.subTest(footer=footer):
+                result = self.run_document(doc, FOOTER=footer)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('OS_STAGING_VERIFIED', result.stdout)
+                self.assertIn('without its exact footer', result.stderr)
+
+    def test_ssm_success_without_exact_footer_and_marker_retains_the_lease(self):
+        sha, marker = self.box.sha, verified_marker('v1', self.box.sha)
+        footer = f'Installed TAG: v1\nDeployed SHA: {sha}\n'
+        cases = {'no output': (None, 0), 'empty': ('', 0), 'footer only': (footer, 0), 'marker only': (marker + '\n', 0),
+                 'cut short': ('KEY_A\nWeb log snapshot: x\n', 0), 'marker before footer': (marker + '\n' + footer, 0),
+                 'duplicate marker': (footer + marker + '\n' + marker + '\n', 0),
+                 'other tag': (footer + verified_marker('v2', sha) + '\n', 0),
+                 'other source': (footer + verified_marker('v1', 'f' * 40) + '\n', 0),
+                 'nonzero code': (self.footer, 1), 'boolean code': (self.footer, False), 'text code': (self.footer, '0')}
+        for case, (stdout, code) in cases.items():
+            self.aws = self.fake_aws()
+            self.aws.stdout, self.aws.code = stdout, code
+            health = []
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, 'without the exact installer footer'):
+                self.run_delivery(health=lambda: health.append(1) or {'ok': True, 'sha': sha})
+            self.assertEqual((self.saved[-1]['state'], self.saved[-1]['lease_release_allowed'], health),
+                             ('recovery_required', False, []))
+            self.assertEqual(len([c for c in self.aws.calls if c[1] == 'send-command']), 1)
+
+    def test_owner_permit_artifact_is_refused_before_any_aws_call(self):
+        # The fixture runtime renderer stands in for an owner-permit renderer by its own declaration line.
+        with patch.object(staging_delivery, 'OWNER_PERMIT_MARKER', b'SHIM_STATE'):
+            with self.assertRaisesRegex(ValueError, 'paired app-swap controller'):
+                self.run_delivery()
+        self.assertEqual(self.aws.calls, [])
+        self.assertTrue(self.saved[-1]['lease_release_allowed'])
 
     def test_fixed_document_missing_agent_interpolation_fails_before_host_changes(self):
         path = self.box.root / 'fixed.sh'
@@ -422,7 +528,7 @@ class DeliveryProvenanceTests(SandboxTestCase):
 
     def test_role_target_document_version_and_lease_mismatch_refuse_before_writes(self):
         for case in ('role', 'host', 'document', 'version', 'lease'):
-            self.aws = FakeAWS(self.contract)
+            self.aws = self.fake_aws()
             self.aws.bad = case
             with self.subTest(case=case), self.assertRaises(ValueError):
                 self.run_delivery()
@@ -445,7 +551,7 @@ class DeliveryProvenanceTests(SandboxTestCase):
 
     def test_terminal_install_or_health_failure_records_owner_recovery(self):
         for failure in ('Failed', 'TimedOut', 'Cancelled', 'health'):
-            self.aws = FakeAWS(self.contract)
+            self.aws = self.fake_aws()
             self.aws.bad = failure
             with self.subTest(failure=failure), self.assertRaises(ValueError):
                 self.run_delivery(health=lambda: {'ok': True, 'sha': '0' * 40})

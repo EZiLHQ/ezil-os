@@ -12,16 +12,20 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 from urllib.request import urlopen
 import zipfile
 
-from fixed_document import document_digest
+from fixed_document import document_digest, verified_marker
 from install_receipt import require, sha256, verify_archive
 from release_admission import BUILD_JOB, RELEASE_PATH, REPO, GitHub, REPO_ID, admit_remote, bind_source, delivery_contract
-from staging_candidate import PINNED, prepare
+from staging_candidate import OWNER_PERMIT_MARKER, PAIRED_ONLY, PINNED, prepare, require_legacy_graph
 from public_config import approved
+
+NOT_PROVEN = ('SSM reported success without the exact installer footer and hosted timer verification; '
+              'retain lease, release owner must inspect')
 
 
 def aws(service, operation, *args, region=PINNED['region']):
@@ -135,6 +139,27 @@ def validate_target_and_document(call, contract):
     return description['Hash']
 
 
+def require_legacy_renderer(directory, request):
+    """The artifact's own runtime renderer: an owner-permit app is refused before any AWS call or upload."""
+    with tarfile.open(directory / (request['tag'] + '.runtime.tar.gz')) as bundle:
+        renderers = [m for m in bundle.getmembers() if m.name == 'render-env.py' and m.isfile()]
+        require(len(renderers) == 1 and renderers[0].size <= 1 << 20, 'Artifact runtime renderer is not inspectable')
+        require(OWNER_PERMIT_MARKER not in bundle.extractfile(renderers[0]).read(), PAIRED_ONLY)
+
+
+def require_completed(result, request):
+    """SSM Success alone is not completion: exit code 0 and the output's last three lines exactly the installer footer
+    and the hosted verification marker, each once. Truncated or missing output stays unproven."""
+    output = result.get('StandardOutputContent')
+    code = result.get('ResponseCode')
+    require(type(code) is int and code == 0 and isinstance(output, str), NOT_PROVEN)
+    lines = output.rstrip('\n').split('\n')
+    expected = ['Installed TAG: ' + request['tag'], 'Deployed SHA: ' + request['source'],
+                verified_marker(request['tag'], request['source'])]
+    counts = [sum(line.startswith(prefix) for line in lines) for prefix in ('Installed TAG:', 'Deployed SHA:', 'OS_STAGING_VERIFIED ')]
+    require(lines[-3:] == expected and counts == [1, 1, 1], NOT_PROVEN)
+
+
 def read_health():
     with urlopen(PINNED['app_origin'] + '/api/health', timeout=10) as response:
         return json.load(response)
@@ -154,6 +179,7 @@ def deliver(contract, request, directory, owner, save, *, call=aws, now=time.tim
             for name in artifact_files(request):
                 shutil.copyfile(directory / name, snapshot / name)
             receipt['image_id'] = validate_artifacts(snapshot, request)
+            require_legacy_renderer(snapshot, request)
             public = json.loads((snapshot / (request['tag'] + '.source.json')).read_text()).get('public_config')
             require(public == approved(contract), 'Artifact public configuration is not approved for staging')
             receipt['public_config'] = public
@@ -187,6 +213,9 @@ def deliver(contract, request, directory, owner, save, *, call=aws, now=time.tim
                 require(status in ('Success', 'Cancelled', 'TimedOut', 'Failed'), 'Unknown SSM outcome; retain lease')
                 receipt.update(ssm_status=status)
                 require(status == 'Success', 'SSM failed; app/timers may be changed; release owner must recover')
+                require_completed(result, request)
+                receipt.update(state='installed_timers_verified')
+                save(receipt)
                 break
             else:
                 raise ValueError('SSM outcome still uncertain; retain lease and inspect command ID')
@@ -232,7 +261,9 @@ if __name__ == '__main__':
     prepare(contract, request)
     delivery_contract(contract)
     api = GitHub()
-    admit_remote(contract, request, bind_source(request), api)
+    tree = bind_source(request)
+    require_legacy_graph(Path.cwd(), request)
+    admit_remote(contract, request, tree, api)
     with tempfile.TemporaryDirectory() as temporary:
         directory = Path(temporary)
         download_artifact(api, args.artifact_id, args.artifact_run, args.artifact_digest, request, directory,

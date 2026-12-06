@@ -14,7 +14,7 @@ import zipfile
 from fixed_document import definition, document_digest
 from install_receipt import require
 from source_provenance import git, source
-from staging_candidate import validate_identity
+from staging_candidate import require_legacy_graph, validate_identity
 from public_config import approved
 
 REPO = 'EZiLHQ/ezil-os'
@@ -173,4 +173,6 @@ if __name__ == '__main__':
     request = json.loads(args.request.read_text())
     contract = json.loads(Path(__file__).with_name('pipeline.json').read_text())
     validate_identity(contract, request)
-    print(json.dumps(admit_remote(contract, request, bind_source(request), GitHub()), indent=2))
+    tree = bind_source(request)
+    require_legacy_graph(Path.cwd(), request)
+    print(json.dumps(admit_remote(contract, request, tree, GitHub()), indent=2))

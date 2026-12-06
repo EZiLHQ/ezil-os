@@ -98,12 +98,30 @@ elif name == "docker":
             sys.stdout.write(os.environ.get('FAKE_RUNNING_CAPACITY', 'unavailable'))
         else:
             print(os.environ['FAKE_SHA'] if 'process.stdout.write' in args[-1] else "Deployed SHA: " + os.environ["FAKE_SHA"])
+elif name == "systemctl" and args[:1] in (["is-enabled"], ["is-active"]):
+    # Unit state as the logged stop/enable/disable calls left it; FAKE_TIMER_STUCK names a unit that never starts.
+    enabled = active = False
+    for call in [json.loads(line) for line in (state / "log").read_text().splitlines()]:
+        if call[:3] == ["systemctl", "enable", "--now"] and call[3] == args[1]:
+            enabled = active = True
+        elif call[:3] == ["systemctl", "disable", "--now"] and call[3] == args[1]:
+            enabled = active = False
+        elif call[:2] == ["systemctl", "stop"] and args[1] in call[2:]:
+            active = False
+    active = active and os.environ.get("FAKE_TIMER_STUCK") != args[1]
+    print(("enabled" if enabled else "disabled") if args[0] == "is-enabled" else ("active" if active else "inactive"))
+    sys.exit(0 if (enabled if args[0] == "is-enabled" else active) else 3)
 elif name == "curl":
     if args[-1] == 'http://169.254.169.254/latest/api/token':
         print('fixture-imds-token')
         sys.exit(0)
     if args[-1] == 'http://169.254.169.254/latest/dynamic/instance-identity/document':
-        print(os.environ.get('FAKE_INSTANCE_IDENTITY', json.dumps({'instanceId': 'i-014810524754b9ed0',
+        reads = state / "identity-reads"
+        count = int(reads.read_text()) + 1 if reads.exists() else 1
+        reads.write_text(str(count))
+        # FAKE_INSTANCE_IDENTITY_LATER: what the host reports from its second identity read on.
+        late = os.environ.get('FAKE_INSTANCE_IDENTITY_LATER') if count > 1 else None
+        print(late or os.environ.get('FAKE_INSTANCE_IDENTITY', json.dumps({'instanceId': 'i-014810524754b9ed0',
               'accountId': '452630323510', 'region': 'ap-south-1'})))
         sys.exit(0)
     pathlib.Path(after("--output")).write_text(os.environ.get("FAKE_HEALTH", ""))
