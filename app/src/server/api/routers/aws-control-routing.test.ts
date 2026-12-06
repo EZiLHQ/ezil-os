@@ -7,7 +7,18 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { initTRPC, TRPCError } from '@trpc/server';
 
-const spies = vi.hoisted(() => ({ relay: vi.fn(), focus: vi.fn(), read: vi.fn(), set: vi.fn() }));
+const spies = vi.hoisted(() => ({ relay: vi.fn(), focus: vi.fn(), read: vi.fn(), set: vi.fn(), target: vi.fn() }));
+// The real controlTargetFor, observed: a refused url must be answered before the placement is resolved.
+vi.mock('@/server/lib/compute/aws-control-auth', async (importOriginal) => {
+    const actual = await importOriginal<typeof import('@/server/lib/compute/aws-control-auth')>();
+    return {
+        ...actual,
+        controlTargetFor: (...args: Parameters<typeof actual.controlTargetFor>) => {
+            spies.target();
+            return actual.controlTargetFor(...args);
+        },
+    };
+});
 // Billing effects are exercised in compute-dispatch.test.ts.
 vi.mock('@/server/billing/deps', () => ({ getBillingDeps: () => ({ now: () => new Date() }) }));
 vi.mock('@/server/billing/v2/compute-access', () => ({
@@ -199,18 +210,21 @@ describe('focusApp with a loopback url (Code localhost link -> Browser)', () => 
         vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
         vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
         const row = () => [placementRow({ computer_id: computerId, owner_user_id: userId })];
-        // Positive control: what a VALID url reads (the owner check AND controlTarget's placement read).
+        // Positive control: a VALID url resolves the control target exactly once and reaches the Worker.
+        spies.target.mockReset();
         const valid = caller(row());
         await valid.api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3000/' });
         expect(spies.focus).toHaveBeenCalledTimes(1);
+        expect(spies.target).toHaveBeenCalledTimes(1);
+        spies.target.mockReset();
         const { api, statements } = caller(row());
         const result = await api.focusApp({ computerId, app: 'chromium', url });
         expect(result).toMatchObject({ ok: false, app: 'chromium', error, provider: 'cloudflare-guacamole' });
         expect(typeof (result as { correlationId?: unknown }).correlationId).toBe('string');
         expect(spies.focus).not.toHaveBeenCalled();
-        // The owner check ran (it reads the placement); controlTarget's read never did.
+        // The owner check ran (it reads the placement); the control target was never resolved.
         expect(statements.length).toBeGreaterThan(0);
-        expect(statements.length).toBeLessThan(valid.statements.length);
+        expect(spies.target).not.toHaveBeenCalled();
     });
 
     it('a url over 2048 characters, or not a string, is a zod BAD_REQUEST with no Worker call', async () => {
