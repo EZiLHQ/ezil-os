@@ -115,14 +115,16 @@ process.exit(3);' "$extensions/extensions.json" "$version" "${also:-$version}" "
     --install-extension "anthropic.claude-code@$version" --force || true
 }
 
-# Keep the EZiL Claude Code setup skill current in HOME from the image's pinned copy (claude-code/ezil-skill-seed.mjs);
-# copies in the opened folder and its direct sub-folders only on a computer started with EZIL_SKILL_SEED_WORKSPACE=on.
-# Files only, at most 20 seconds, and never a reason for the desktop not to start: Code opens with what is there.
+# Keep the EZiL Claude Code setup skill current in HOME from the image's pinned copy (claude-code/ezil-skill-seed.mjs).
+# Exact published copies in the opened folder, its direct sub-folders and its Open-in-OS checkouts are replaced too
+# (a workspace copy hides the user one), unless the computer is started with EZIL_SKILL_SEED_WORKSPACE=off; nothing is
+# ever installed into a workspace. Files only, at most 20 seconds, and never a reason for the desktop not to start:
+# Code opens with what is there. The optional third argument (the seed's path) exists for tests.
 ezil_editor_seed_skills() {
-  local workspace="$1" home="$2" seed=/usr/local/lib/ezil/ezil-skill-seed.mjs status=0
+  local workspace="$1" home="$2" seed="${3:-/usr/local/lib/ezil/ezil-skill-seed.mjs}" status=0
   local args=(--home "$home")
   [ -f "$seed" ] || return 0
-  [ "${EZIL_SKILL_SEED_WORKSPACE:-off}" != on ] || args+=(--workspace "$workspace")
+  [ "${EZIL_SKILL_SEED_WORKSPACE:-on}" = off ] || [ -z "$workspace" ] || args+=(--workspace "$workspace")
   timeout 20 node "$seed" "${args[@]}" || status=$?
   [ "$status" = 0 ] || echo "editor-state: the EZiL skill seed did not finish (exit $status); Code starts with the copies already there"
   return 0

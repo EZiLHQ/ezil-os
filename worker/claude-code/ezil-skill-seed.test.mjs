@@ -1,6 +1,7 @@
 // node --test worker/claude-code/ezil-skill-seed.test.mjs
 // The desktop-start seed of the EZiL Claude Code setup skill (ezil-skill-seed.mjs), against the image's own skill
-// folder (worker/claude-code/skills). Older releases are synthetic stand-ins registered in an injected release table.
+// folder (worker/claude-code/skills). Older releases (r1-r3, d1: SKILL.md plus the helper) are synthetic stand-ins
+// registered in an injected release table; the current ones (r4, d2: SKILL.md only) are the real image bytes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -8,19 +9,31 @@ import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { RELEASES, readManaged, seed } from './ezil-skill-seed.mjs';
+import { RELEASES, readManaged, seed, workspaces } from './ezil-skill-seed.mjs';
 
 const SEED = fileURLToPath(new URL('./ezil-skill-seed.mjs', import.meta.url));
 const SOURCE = fileURLToPath(new URL('./skills', import.meta.url));
 const CANONICAL = fileURLToPath(new URL('../../skills/ezil-provider-setup', import.meta.url));
+const DOCKERFILE = fileURLToPath(new URL('../Dockerfile', import.meta.url));
+const EDITOR_STATE = fileURLToPath(new URL('../scripts/editor-state.sh', import.meta.url));
 const P = 'ezil-provider-setup', D = 'ezil-claude-code', HELPER = 'ezil-provider-setup.mjs';
+// The EZiL CLI's skills/ezil-provider-setup/SKILL.md at 5689e8ecc61a18b8097bfdce1dc6cfeade3f3938 (r4), and d2.
+const R4_SHA256 = '72e757519551aaa9bf216a3dba4b5c1228cdf6d9024d14caf5ba023e45adb5b4';
+const D2_SHA256 = '0d654063b8f98750c2f56c0aff29dc9157c25d4d25bfa0b12520cf8eee406af1';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const OLD = { 'SKILL.md': 'old skill\n', [HELPER]: 'old helper\n' };
-const RELEASES_WITH_OLD = { ...RELEASES, [P]: { ...RELEASES[P], r2: { 'SKILL.md': sha(OLD['SKILL.md']), [HELPER]: sha(OLD[HELPER]) } } };
-const current = name => Object.fromEntries(['SKILL.md', HELPER].map(file => [file, readFileSync(join(SOURCE, name === D && file === HELPER ? P : name, file))]));
+const standIn = tag => ({ 'SKILL.md': `${tag} skill\n`, [HELPER]: `${tag} helper\n` });
+const OLD = standIn('r2');
+const STAND_INS = { r1: standIn('r1'), r2: OLD, r3: standIn('r3'), d1: standIn('d1') };
+const pinsOf = files => Object.fromEntries(Object.entries(files).map(([file, bytes]) => [file, sha(bytes)]));
+const RELEASES_WITH_OLD = {
+    [P]: { ...RELEASES[P], r1: pinsOf(STAND_INS.r1), r2: pinsOf(OLD), r3: pinsOf(STAND_INS.r3) },
+    [D]: { ...RELEASES[D], d1: pinsOf(STAND_INS.d1) },
+};
+const current = name => ({ 'SKILL.md': readFileSync(join(SOURCE, name, 'SKILL.md')) });
 const SUFFIX = '0123456789abcdef';
+const UUID_A = '0f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a', UUID_B = 'a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d';
 
 function fixture () {
     const dir = mkdtempSync(join(tmpdir(), 'ezil-skill-seed-test-'));
@@ -68,17 +81,48 @@ const statuses = results => results.map(result => `${result.status} ${result.tar
 const journals = home => readdirSync(join(home, '.ezil-skill-backups')).filter(name => name.startsWith('journal-'));
 const kept = home => readdirSync(join(home, '.ezil-skill-backups')).filter(name => name !== 'seed.lock' && !name.startsWith('journal-'));
 
-test('the image copy is the published r3 byte for byte and matches the seed pins', () => {
-    for (const file of ['SKILL.md', HELPER]) assert.deepEqual(readFileSync(join(SOURCE, P, file)), readFileSync(join(CANONICAL, file)), file);
-    assert.deepEqual(readdirSync(join(SOURCE, P)).sort(), ['SKILL.md', HELPER]);
+test('the image copy is the EZiL CLI r4 SKILL.md byte for byte, d2 differs only in its name, and both match the seed pins', () => {
+    assert.deepEqual(readdirSync(join(SOURCE, P)), ['SKILL.md']);
     assert.deepEqual(readdirSync(join(SOURCE, D)), ['SKILL.md']);
+    assert.deepEqual(readdirSync(CANONICAL), ['SKILL.md']);
+    const r4 = readFileSync(join(SOURCE, P, 'SKILL.md')), d2 = readFileSync(join(SOURCE, D, 'SKILL.md'));
+    assert.deepEqual(r4, readFileSync(join(CANONICAL, 'SKILL.md')));
+    assert.equal(sha(r4), R4_SHA256);
+    assert.equal(sha(d2), D2_SHA256);
+    assert.equal(d2.toString(), r4.toString().replace(/^---\nname: ezil-provider-setup\n/, '---\nname: ezil-claude-code\n'));
+    assert.notEqual(d2.toString(), r4.toString());
+    assert.deepEqual(RELEASES[P][RELEASES[P].current], { 'SKILL.md': R4_SHA256 });
+    assert.deepEqual(RELEASES[D][RELEASES[D].current], { 'SKILL.md': D2_SHA256 });
+    assert.deepEqual([RELEASES[P].current, RELEASES[D].current], ['r4', 'd2']);
     const files = readManaged(SOURCE);
-    assert.equal(sha(files[P][HELPER]), RELEASES[P].r3[HELPER]);
-    assert.match(files[D]['SKILL.md'].toString(), /^---\nname: ezil-claude-code\n/);
-    assert.match(files[P]['SKILL.md'].toString(), /^---\nname: ezil-provider-setup\n/);
+    assert.deepEqual(Object.keys(files[P]), ['SKILL.md']);
+    assert.deepEqual(Object.keys(files[D]), ['SKILL.md']);
+    // Every earlier release is the two-file layout, so an exact copy of one is replaced and its helper dropped.
+    for (const key of ['r1', 'r2', 'r3']) assert.deepEqual(Object.keys(RELEASES[P][key]), ['SKILL.md', HELPER], key);
+    assert.deepEqual(Object.keys(RELEASES[D].d1), ['SKILL.md', HELPER]);
 });
 
-test('by default only HOME is written: the distinct entry is installed, and a second start changes nothing', () => {
+test('the Dockerfile pins exactly the current release files of both names', () => {
+    const dockerfile = readFileSync(DOCKERFILE, 'utf8');
+    const pinned = [...dockerfile.matchAll(/^ {4}([0-9a-f]{64}) \/usr\/local\/lib\/ezil\/skills\/([a-z-]+)\/([A-Za-z.-]+) \\$/gm)]
+        .map(([, hash, name, file]) => `${name}/${file} ${hash}`).sort();
+    const expected = [P, D].flatMap(name => Object.entries(RELEASES[name][RELEASES[name].current]).map(([file, hash]) => `${name}/${file} ${hash}`)).sort();
+    assert.deepEqual(pinned, expected);
+    assert.ok(dockerfile.includes(`test "$(find /usr/local/lib/ezil/skills -type f | wc -l)" = ${expected.length}\n`));
+    assert.equal(expected.length, 2);
+});
+
+test('an image copy that still carries the r3 helper refuses the run', () => {
+    const fx = fixture();
+    try {
+        const source = join(fx.dir, 'source');
+        cpSync(SOURCE, source, { recursive: true });
+        writeFileSync(join(source, P, HELPER), 'old helper\n');
+        assert.throws(() => fx.run({ source }), /do not match their pins/);
+    } finally { fx.done(); }
+});
+
+test('without --workspace only HOME is written: the distinct entry is installed, and a second start changes nothing', () => {
     const fx = fixture();
     try {
         place(join(fx.workspace, '.github/skills', P), OLD);
@@ -95,7 +139,7 @@ test('by default only HOME is written: the distinct entry is installed, and a se
     } finally { fx.done(); }
 });
 
-test('opted in: exact earlier releases in the folder, a sub-folder checkout and HOME are backed up and replaced; nothing else moves', () => {
+test('with --workspace: exact earlier releases in the folder, a sub-folder checkout and HOME are backed up and replaced; nothing else moves', () => {
     const fx = fixture();
     try {
         const copies = [join(fx.workspace, '.github/skills', P), join(fx.workspace, 'checkout/.claude/skills', P), join(fx.home, '.agents/skills', P)];
@@ -107,8 +151,11 @@ test('opted in: exact earlier releases in the folder, a sub-folder checkout and 
         const homeBefore = tree(fx.home, ['.agents/skills/ezil-provider-setup']);
         const results = fx.run({ workspace: fx.workspace });
         assert.deepEqual(statuses(results), [...copies.map(skill => `upgraded ${skill}`), `installed ${join(fx.home, '.copilot/skills', D)}`].sort());
-        assert.ok(results.every(result => result.status !== 'upgraded' || (result.from === 'r2' && result.release === 'r3')));
-        for (const skill of copies) assert.deepEqual(read(skill), current(P), skill);
+        assert.ok(results.every(result => result.status !== 'upgraded' || (result.from === 'r2' && result.release === 'r4')));
+        for (const skill of copies) {
+            assert.deepEqual(read(skill), current(P), skill);
+            assert.ok(!existsSync(join(skill, HELPER)), `${skill}: the r2 helper is gone`);
+        }
         const backups = kept(fx.home);
         assert.equal(backups.length, 3, 'one backup per replaced copy');
         assert.deepEqual(journals(fx.home), []);
@@ -352,12 +399,171 @@ test('the command line prints one JSON line per copy, refuses bad arguments, and
         const ok = spawnSync(process.execPath, [SEED, '--source', SOURCE, '--home', fx.home], { encoding: 'utf8' });
         assert.equal(ok.status, 0, ok.stdout);
         assert.deepEqual(ok.stdout.trim().split('\n').map(line => JSON.parse(line)),
-            [{ event: 'ezil_skill_seed', target: join(fx.home, '.copilot/skills', D), status: 'installed', release: 'd1' }]);
+            [{ event: 'ezil_skill_seed', target: join(fx.home, '.copilot/skills', D), status: 'installed', release: 'd2' }]);
         const opted = spawnSync(process.execPath, [SEED, '--source', SOURCE, '--home', fx.home, '--workspace', fx.workspace], { encoding: 'utf8' });
         assert.equal(opted.status, 0);
         assert.ok(opted.stdout.includes('"status":"customized"'));
         const bad = spawnSync(process.execPath, [SEED, '--workspace', fx.workspace], { encoding: 'utf8' });
         assert.equal(bad.status, 1);
         assert.match(JSON.parse(bad.stdout).error, /^usage:/);
+    } finally { fx.done(); }
+});
+
+test('r1, r2 and r3 become r4 in the folder, a sub-folder, an Open-in-OS checkout, its clone and HOME; the helper goes and each backup keeps both old files', () => {
+    const fx = fixture();
+    try {
+        const copies = {
+            [join(fx.workspace, '.github/skills', P)]: 'r2',
+            [join(fx.workspace, 'notes/.agents/skills', P)]: 'r1',
+            [join(fx.workspace, 'projects', UUID_A, '.github/skills', P)]: 'r3',
+            [join(fx.workspace, 'projects', UUID_A, 'repository/.claude/skills', P)]: 'r1',
+            [join(fx.workspace, 'projects', UUID_B, 'repository/.github/skills', P)]: 'r2',
+            [join(fx.home, '.copilot/skills', P)]: 'r3',
+        };
+        for (const [skill, key] of Object.entries(copies)) place(skill, STAND_INS[key]);
+        const results = fx.run({ workspace: fx.workspace });
+        for (const [skill, key] of Object.entries(copies)) {
+            assert.deepEqual(results.find(result => result.target === skill), { target: skill, status: 'upgraded', from: key, release: 'r4' });
+            assert.deepEqual(readdirSync(skill), ['SKILL.md'], skill);
+            assert.deepEqual(read(skill), current(P), skill);
+            assert.deepEqual(leftovers(dirname(dirname(skill))), [], skill);
+        }
+        const backups = kept(fx.home);
+        assert.equal(backups.length, Object.keys(copies).length, 'one backup per replaced copy');
+        for (const name of backups) {
+            const [, key] = name.match(/^ezil-provider-setup-(r[123])-20261206T070000Z-[0-9a-f]{16}$/);
+            assert.deepEqual(text(join(fx.home, '.ezil-skill-backups', name)), STAND_INS[key], name);
+        }
+        assert.deepEqual(backups.map(name => name.split('-')[3]).sort(), Object.values(copies).sort());
+        assert.deepEqual(journals(fx.home), []);
+        const after = tree(fx.dir);
+        assert.ok(fx.run({ workspace: fx.workspace }).every(result => result.status === 'current'));
+        assert.deepEqual(tree(fx.dir), after, 'a second start writes nothing');
+    } finally { fx.done(); }
+});
+
+test('an exact d1 distinct entry is backed up and replaced by d2, dropping its helper', () => {
+    const fx = fixture();
+    try {
+        const skill = join(fx.home, '.copilot/skills', D);
+        place(skill, STAND_INS.d1);
+        assert.deepEqual(fx.run(), [{ target: skill, status: 'upgraded', from: 'd1', release: 'd2' }]);
+        assert.deepEqual(read(skill), current(D));
+        const [backup, ...more] = kept(fx.home);
+        assert.deepEqual(more, []);
+        assert.match(backup, /^ezil-claude-code-d1-20261206T070000Z-[0-9a-f]{16}$/);
+        assert.deepEqual(text(join(fx.home, '.ezil-skill-backups', backup)), STAND_INS.d1);
+    } finally { fx.done(); }
+});
+
+test('an edited r2, an extra or missing file, and a link anywhere in the path are left exactly as they are', () => {
+    const fx = fixture();
+    try {
+        const skills = join(fx.workspace, 'projects', UUID_A, 'repository/.github/skills');
+        const edited = join(fx.workspace, '.github/skills', P);
+        place(edited, { ...OLD, 'SKILL.md': `${OLD['SKILL.md']} ` });
+        const extra = join(fx.workspace, '.agents/skills', P);
+        place(extra, { ...OLD, 'notes.txt': 'mine\n' });
+        const missing = join(fx.workspace, '.claude/skills', P);
+        place(missing, { 'SKILL.md': OLD['SKILL.md'] });
+        // The current SKILL.md next to an old helper is not a release either.
+        const mixed = join(skills, P);
+        place(mixed, { 'SKILL.md': current(P)['SKILL.md'], [HELPER]: OLD[HELPER] });
+        // A linked skill folder, a linked member file, a linked projects folder and a linked checkout.
+        const elsewhere = join(fx.dir, 'elsewhere');
+        place(join(elsewhere, 'skill'), OLD);
+        place(join(elsewhere, 'projects', UUID_B, '.github/skills', P), OLD);
+        place(join(elsewhere, 'checkout/.github/skills', P), OLD);
+        const linkedSkill = join(fx.workspace, 'notes/.github/skills', P);
+        mkdirSync(dirname(linkedSkill), { recursive: true });
+        symlinkSync(join(elsewhere, 'skill'), linkedSkill);
+        const linkedFile = join(fx.workspace, 'notes/.agents/skills', P);
+        place(linkedFile, { [HELPER]: OLD[HELPER] });
+        symlinkSync(join(elsewhere, 'skill', 'SKILL.md'), join(linkedFile, 'SKILL.md'));
+        const other = join(fx.dir, 'other');
+        mkdirSync(other);
+        symlinkSync(join(elsewhere, 'projects'), join(other, 'projects'));
+        symlinkSync(join(elsewhere, 'checkout'), join(fx.workspace, 'projects', UUID_B));
+        const before = { workspace: tree(fx.workspace), elsewhere: tree(elsewhere), other: tree(other) };
+        const results = [...fx.run({ workspace: fx.workspace }), ...fx.run({ workspace: other })];
+        for (const skill of [edited, extra, missing, mixed, linkedSkill, linkedFile]) {
+            assert.ok(results.some(result => result.status === 'customized' && result.target === skill), skill);
+        }
+        assert.ok(results.every(result => ['customized', 'installed', 'current'].includes(result.status)), JSON.stringify(results));
+        assert.deepEqual({ workspace: tree(fx.workspace), elsewhere: tree(elsewhere), other: tree(other) }, before);
+        assert.deepEqual(kept(fx.home), []);
+    } finally { fx.done(); }
+});
+
+test('the workspace scan covers the folder, its direct sub-folders and projects/<uuid>/<name> only, real folders only, at most 64', () => {
+    const fx = fixture();
+    try {
+        const root = fx.workspace, projects = join(root, 'projects');
+        for (const dir of ['alpha', '.hidden', `projects/${UUID_A}/repository/deeper`, `projects/${UUID_A}/.cache`, `projects/${UUID_B}`,
+            'projects/not-a-uuid/repository', `projects/${UUID_A.toUpperCase()}/repository`]) mkdirSync(join(root, dir), { recursive: true });
+        writeFileSync(join(projects, UUID_A, 'file'), '');
+        symlinkSync(join(root, 'alpha'), join(projects, UUID_A, 'linked'));
+        assert.deepEqual(workspaces(root), [root, join(root, 'alpha'), projects, join(projects, UUID_A), join(projects, UUID_A, 'repository'), join(projects, UUID_B)]);
+        // Exact releases outside those bases are never touched.
+        const outside = [join(projects, 'not-a-uuid/repository/.github/skills', P), join(projects, UUID_A, 'repository/deeper/.github/skills', P),
+            join(projects, UUID_A, '.cache/.github/skills', P), join(projects, UUID_A.toUpperCase(), 'repository/.github/skills', P)];
+        for (const skill of outside) place(skill, OLD);
+        fx.run({ workspace: root });
+        for (const skill of outside) assert.deepEqual(text(skill), OLD, skill);
+        // The cap holds across both levels.
+        for (let i = 0; i < 70; i++) mkdirSync(join(root, `child-${String(i).padStart(2, '0')}`));
+        const capped = workspaces(root);
+        assert.equal(capped.length, 64);
+        assert.equal(capped[0], root);
+        assert.equal(workspaces(root, 70).length, 70);
+        assert.ok(workspaces(root, 80).includes(join(projects, UUID_A, 'repository')));
+        assert.deepEqual(workspaces(join(root, 'missing')), []);
+    } finally { fx.done(); }
+});
+
+test('editor-state.sh replaces exact releases in the opened folder by default; EZIL_SKILL_SEED_WORKSPACE=off leaves it alone', () => {
+    const fx = fixture();
+    try {
+        const skill = join(fx.workspace, 'projects', UUID_A, '.github/skills', P);
+        place(skill, OLD);
+        // Stands in for the image's seed: the real module, with the image's skill folder and the stand-in release table.
+        const wrapper = join(fx.dir, 'seed-wrapper.mjs'), argsLog = join(fx.dir, 'args.json');
+        writeFileSync(wrapper, [
+            "import { writeFileSync } from 'node:fs';",
+            'const { seed } = await import(process.env.SEED_MODULE);',
+            'const args = process.argv.slice(2);',
+            'writeFileSync(process.env.SEED_ARGS, JSON.stringify(args));',
+            'const options = {};',
+            'for (let i = 0; i < args.length; i += 2) options[args[i].slice(2)] = args[i + 1];',
+            "seed({ ...options, source: process.env.SEED_SOURCE, releases: JSON.parse(process.env.SEED_RELEASES), now: new Date('2026-12-06T07:00:00Z') });",
+            ''].join('\n'));
+        const start = (flag, seedPath = wrapper) => spawnSync('bash', ['-c', '. "$1"\nezil_editor_seed_skills "$2" "$3" "$4"', 'seed-test', EDITOR_STATE, fx.workspace, fx.home, seedPath], {
+            encoding: 'utf8',
+            env: {
+                PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, SEED_MODULE: new URL('./ezil-skill-seed.mjs', import.meta.url).href, SEED_ARGS: argsLog,
+                SEED_SOURCE: SOURCE, SEED_RELEASES: JSON.stringify(RELEASES_WITH_OLD), ...(flag === undefined ? {} : { EZIL_SKILL_SEED_WORKSPACE: flag }),
+            },
+        });
+        const before = tree(fx.workspace);
+        const off = start('off');
+        assert.equal(off.status, 0, off.stderr);
+        assert.deepEqual(JSON.parse(readFileSync(argsLog, 'utf8')), ['--home', fx.home]);
+        assert.deepEqual(tree(fx.workspace), before);
+        assert.deepEqual(kept(fx.home), []);
+        const byDefault = start(undefined);
+        assert.equal(byDefault.status, 0, byDefault.stderr);
+        assert.deepEqual(JSON.parse(readFileSync(argsLog, 'utf8')), ['--home', fx.home, '--workspace', fx.workspace]);
+        assert.deepEqual(read(skill), current(P));
+        assert.equal(kept(fx.home).length, 1);
+        assert.equal(start('on').status, 0);
+        assert.deepEqual(JSON.parse(readFileSync(argsLog, 'utf8')), ['--home', fx.home, '--workspace', fx.workspace]);
+        // A missing or failing seed never stops the desktop.
+        const missing = start(undefined, join(fx.dir, 'no-such-seed.mjs'));
+        assert.deepEqual([missing.status, missing.stdout], [0, '']);
+        const failing = join(fx.dir, 'failing-seed.mjs');
+        writeFileSync(failing, 'process.exit(3);\n');
+        const failed = start(undefined, failing);
+        assert.equal(failed.status, 0);
+        assert.match(failed.stdout, /the EZiL skill seed did not finish \(exit 3\)/);
     } finally { fx.done(); }
 });

@@ -3,13 +3,16 @@
 // (/usr/local/lib/ezil/skills, byte-pinned at build and again here). It never runs the skill and sends nothing.
 //
 // Code 1.141 reads skills from <folder>/{.agents,.github,.claude}/skills and ~/{.agents,.copilot,.claude}/skills, and a
-// workspace copy of a name hides the user one. So, by default (HOME only, never the personal ~/.claude):
+// workspace copy of a name hides the user one. So, in HOME (never the personal ~/.claude):
 //   - the current skill is kept under the distinct name ezil-claude-code in ~/.copilot/skills, which no copy named
 //     ezil-provider-setup can hide;
-//   - a copy of ezil-provider-setup in ~/.agents or ~/.copilot whose two files are exactly a published release (r1, r2)
-//     is backed up under ~/.ezil-skill-backups and replaced by the current one (r3).
-// With --workspace (a computer that opted in), the same exact-release replacement also covers the opened folder and
-// its direct sub-folders. Any other copy (edited, extra files, a link) is left exactly as it is.
+//   - a copy of ezil-provider-setup in ~/.agents or ~/.copilot whose files are exactly a published release (r1, r2, r3:
+//     SKILL.md and ezil-provider-setup.mjs) is backed up under ~/.ezil-skill-backups and replaced by the current one
+//     (r4: SKILL.md only, which runs the EZiL CLI's `ezil setup claude`; the replacement drops the old helper file).
+// With --workspace (editor-state.sh passes it unless EZIL_SKILL_SEED_WORKSPACE=off), the same exact-release replacement
+// also covers the opened folder, its direct sub-folders and the Open-in-OS checkouts <folder>/projects/<uuid> and their
+// direct sub-folders. Nothing is ever installed there. Any other copy (edited, extra or missing files, a link) is left
+// exactly as it is.
 //
 // Each replacement is a journaled transaction: the journal in ~/.ezil-skill-backups names the staging and set-aside
 // folders it allocated next to skills/ (never inside, so Code never sees two copies). A later start repairs an
@@ -24,38 +27,47 @@ import { fileURLToPath } from 'node:url';
 const PRIMARY = 'ezil-provider-setup';
 const DISTINCT = 'ezil-claude-code';
 const HELPER = 'ezil-provider-setup.mjs';
-const FILES = ['SKILL.md', HELPER];
 const MAX_FILE = 256 * 1024;
 const JOURNAL = /^journal-([0-9a-f]{16})\.json$/;
+// Open-in-OS checkouts live at <folder>/projects/<repositoryId> (worker/src/repo-open.ts), a lowercase UUID.
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
-const release = (skill, helper) => ({ 'SKILL.md': skill, [HELPER]: helper });
+const release = (skill, helper) => helper === undefined ? { 'SKILL.md': skill } : { 'SKILL.md': skill, [HELPER]: helper };
 const R3_HELPER = 'a1c38e8303899ff06f32579d6bd2c1b9f738645e90d8ce8b2dd65f9758cd1374';
-/** Every published release of each name, by member SHA-256; `current` is the one this image installs. */
+/**
+ * Every published release of each name, by member SHA-256: a release is exactly these files, no more and no fewer.
+ * `current` is the one this image installs. r4 is the EZiL CLI's skills/ezil-provider-setup/SKILL.md at 5689e8ec, and
+ * d2 is the same bytes with only the frontmatter name changed to ezil-claude-code.
+ */
 export const RELEASES = {
     [PRIMARY]: {
-        current: 'r3',
+        current: 'r4',
         r1: release('d8546980c8a5199e5fa380bf190e89f6e4162ce223e8099d2838e790b5e9d440', '174c793ef64b7dba51917c9282d512cdc195c141d480f32ca58137b44c821d45'),
         r2: release('d8546980c8a5199e5fa380bf190e89f6e4162ce223e8099d2838e790b5e9d440', '60396976d86e9455a1a52f3fed17fa29248337ad50cc73e04ffca2a2393a298a'),
         r3: release('2f00eecfa599df5cc13f8cf0fcc6ef2ee17e4cf34e61725c3b513d9f9c6b3590', R3_HELPER),
+        r4: release('72e757519551aaa9bf216a3dba4b5c1228cdf6d9024d14caf5ba023e45adb5b4'),
     },
     [DISTINCT]: {
-        current: 'd1',
+        current: 'd2',
         d1: release('77706383e1c1767f36136e4324e1fe204ce1c55e3e7f233f1c6a8a28e0b3920d', R3_HELPER),
+        d2: release('0d654063b8f98750c2f56c0aff29dc9157c25d4d25bfa0b12520cf8eee406af1'),
     },
 };
+const sameFiles = (a, b) => a.length === b.length && [...a].sort().every((file, i) => file === [...b].sort()[i]);
 const WORKSPACE_OWNERS = ['.agents', '.github', '.claude'];
 // Never ~/.claude: that is the member's personal Claude, which also reads its skills folder.
 const USER_OWNERS = ['.agents', '.copilot'];
 
-/** The current bytes of both names from the image, each checked against its pin; anything else refuses the run. */
+/** The current files of both names from the image, exactly the current release's set, each checked against its pin. */
 export function readManaged(source, releases = RELEASES) {
-    const helper = readFileSync(join(source, PRIMARY, HELPER));
     const files = {};
     for (const name of [PRIMARY, DISTINCT]) {
-        files[name] = { 'SKILL.md': readFileSync(join(source, name, 'SKILL.md')), [HELPER]: helper };
         const pins = releases[name][releases[name].current];
-        if (FILES.some(file => files[name][file].length > MAX_FILE || sha(files[name][file]) !== pins[file])) {
-            throw new Error(`the image's ${name} files do not match their pins`);
+        if (!sameFiles(readdirSync(join(source, name)), Object.keys(pins))) throw new Error(`the image's ${name} files do not match their pins`);
+        files[name] = {};
+        for (const file of Object.keys(pins)) {
+            files[name][file] = readFileSync(join(source, name, file));
+            if (files[name][file].length > MAX_FILE || sha(files[name][file]) !== pins[file]) throw new Error(`the image's ${name} files do not match their pins`);
         }
     }
     return files;
@@ -64,19 +76,26 @@ export function readManaged(source, releases = RELEASES) {
 const lstatOrNull = path => { try { return lstatSync(path); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
 const realDirectory = path => lstatOrNull(path)?.isDirectory() === true;
 
-/** The release an installed copy is, 'customized' for anything else, or null when there is none. */
+/**
+ * The release an installed copy is (its files are exactly that release's set, each byte-identical), 'customized' for
+ * anything else, or null when there is none. `files` lists what a backup of it has to keep.
+ */
 export function classify(skill, releases) {
     const stat = lstatOrNull(skill);
     if (stat === null) return null;
-    if (!stat.isDirectory() || readdirSync(skill).sort().join('\0') !== [...FILES].sort().join('\0')) return { release: 'customized' };
+    if (!stat.isDirectory()) return { release: 'customized' };
+    const entries = readdirSync(skill).sort();
+    const candidates = Object.keys(releases).filter(key => key !== 'current' && sameFiles(Object.keys(releases[key]), entries));
+    if (candidates.length === 0) return { release: 'customized' };
     const hashes = {};
-    for (const file of FILES) {
+    for (const file of entries) {
         const entry = lstatSync(join(skill, file));
         if (!entry.isFile() || entry.size > MAX_FILE) return { release: 'customized' };
         hashes[file] = sha(readFileSync(join(skill, file)));
     }
-    const match = Object.keys(releases).find(key => key !== 'current' && FILES.every(file => releases[key][file] === hashes[file]));
-    return { release: match ?? 'customized', mode: stat.mode & 0o777, fileMode: lstatSync(join(skill, 'SKILL.md')).mode & 0o777 };
+    const match = candidates.find(key => entries.every(file => releases[key][file] === hashes[file]));
+    if (match === undefined) return { release: 'customized' };
+    return { release: match, files: entries, mode: stat.mode & 0o777, fileMode: lstatSync(join(skill, 'SKILL.md')).mode & 0o777 };
 }
 
 function writeDurable(path, bytes, mode) {
@@ -115,11 +134,11 @@ export function lockProfile(backups) {
     }
 }
 
-/** A staging folder holds only this transaction's writes: skill files that are the start of the managed bytes. */
+/** A staging folder holds only this transaction's writes: current release files that are the start of the managed bytes. */
 function ownStage(stage, files) {
     return readdirSync(stage).every(file => {
         const stat = lstatSync(join(stage, file));
-        return FILES.includes(file) && stat.isFile() && stat.size <= files[file].length
+        return Object.hasOwn(files, file) && stat.isFile() && stat.size <= files[file].length
             && readFileSync(join(stage, file)).equals(files[file].subarray(0, stat.size));
     });
 }
@@ -188,10 +207,12 @@ export function updateCopy(base, owner, name, files, { releases = RELEASES, back
                 // The replaced release is kept outside every skills folder; without a backup nothing is replaced.
                 const kept = join(backups, `${name}-${found.release}-${stamp}-${suffix}`);
                 mkdirSync(kept, { mode: 0o700 });
-                for (const file of FILES) writeDurable(join(kept, file), readFileSync(join(skill, file)), 0o600);
+                for (const file of found.files) writeDurable(join(kept, file), readFileSync(join(skill, file)), 0o600);
             }
+            // Exactly the current release's files: a member file an older release had and this one does not (the r1-r3
+            // helper) leaves with the set-aside folder.
             mkdirSync(stage, { mode: found?.mode ?? 0o755 });
-            for (const file of FILES) writeDurable(join(stage, file), files[file], found?.fileMode ?? 0o644);
+            for (const file of Object.keys(files)) writeDurable(join(stage, file), files[file], found?.fileMode ?? 0o644);
             if (found === null) {
                 rename(stage, skill);
                 return { ...result('installed'), release: current };
@@ -213,12 +234,25 @@ export function updateCopy(base, owner, name, files, { releases = RELEASES, back
     }
 }
 
-/** The folder Code opens and its direct, non-hidden sub-folders (Open-in-OS checkouts), capped. */
+/** Direct, non-hidden sub-folders that are real directories (never a link), sorted. */
+const subfolders = dir => readdirSync(dir).filter(name => !name.startsWith('.')).sort().map(name => join(dir, name)).filter(realDirectory);
+
+/**
+ * The folder Code opens, its direct non-hidden sub-folders, and each Open-in-OS checkout <folder>/projects/<uuid> with
+ * its direct non-hidden sub-folders (such as the clone at <uuid>/repository). Every level is a real directory, never a
+ * link, and the total is capped.
+ */
 export function workspaces(root, limit = 64) {
     if (!root || !realDirectory(root)) return [];
-    const children = readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
-        .map(entry => join(root, entry.name)).sort().slice(0, limit);
-    return [root, ...children];
+    const bases = [root, ...subfolders(root)];
+    const projects = join(root, 'projects');
+    if (realDirectory(projects)) {
+        for (const checkout of subfolders(projects).filter(path => UUID.test(basename(path)))) {
+            if (bases.length >= limit) break;
+            bases.push(checkout, ...subfolders(checkout));
+        }
+    }
+    return [...new Set(bases)].slice(0, limit);
 }
 
 export function seed({ source = '/usr/local/lib/ezil/skills', workspace, home, releases = RELEASES, rename = renameSync, now = new Date() }) {
