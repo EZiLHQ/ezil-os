@@ -107,6 +107,18 @@ Use a new, empty, absolute release directory for this operation. `REPO` is a che
     - Check workspace persistence across a restart.
     - Check cache revalidation separately: `max-age=0` is not proof that open tabs refreshed.
 
+## Release attestation (forward swaps only)
+
+Before a forward `app-swap` writes its pending row, in dry run and apply, `release_attestation.py` reads GitHub with the operator's `gh` login and refuses (`unattested release source: ...`) unless:
+
+- `to.gitSha` is on `main`, or is in an open or merged pull request whose head branch is in this repository (not a fork);
+- every required check of the `main` ruleset (`REQUIRED_CHECKS`) has, as its latest run on exactly that SHA, `completed`/`success`, reported by `github-actions` or `github-advanced-security`;
+- the operator checkout running the tool has no uncommitted tracked changes and its HEAD is held the same way. A reviewed-source exception therefore takes effect only after it is pushed and reviewed.
+
+The evidence (pull requests, check run IDs and the operator commit) is written to `app-release-attestation.json` beside the plan, bound by `planSha256`, just before the pending row. Plan and ledger shapes are unchanged.
+
+`app-restore` is exempt and never contacts GitHub: it can only undo the latest completed swap to its recorded before-state, and a rollback must work while GitHub is unreachable or the candidate's CI is red. Like the ledger, this is cooperative: `deploy.sh install` and raw SSM can still bypass it.
+
 ## Rollback
 
 - **Before the pending row:** nothing to undo.

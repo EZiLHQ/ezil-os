@@ -22,6 +22,7 @@ import rebase_app
 import rebase_manifest as manifest
 import rebase_release as release
 import rebase_ssm
+import release_attestation
 
 need = manifest.need
 # Same image identity rules as the reviewed install-verified path.
@@ -135,6 +136,10 @@ def check_source(plan, source_repo):
 
 def receipt_path(plan_path):
     return Path(plan_path).parent / 'app-archive-receipt.json'
+
+
+def attestation_path(plan_path):
+    return Path(plan_path).parent / 'app-release-attestation.json'
 
 
 def scan_archive(path):
@@ -532,6 +537,8 @@ def swap(plan_path, source_repo, apply, ledger_path=None):
                      undone.get('state') == 'pending' and undone['planSha256'] == plan['undoes'] and
                      (undone['before']['appGitSha'], undone['before']['appImageId']) == (dst['gitSha'], dst['imageId']),
                      'app-restore must undo the latest completed app-swap')
+            # A forward swap needs GitHub custody and passed required checks; a restore must work offline.
+            attestation = release_attestation.attest(plan, release.REPO) if plan['operation'] == 'app-swap' else None
             pending = {'generation': latest['generation'] + 1, 'planSha256': plan_sha, 'operation': plan['operation'], 'state': 'pending',
                        'before': {**release.observed_state(envelope, d, src['gitSha']), 'appImageId': src['imageId']},
                        'expected': {**release.release_state(d, dst['gitSha']), 'appImageId': dst['imageId']}}
@@ -541,6 +548,8 @@ def swap(plan_path, source_repo, apply, ledger_path=None):
                 return
             admit_before(plan_path, plan, pending['generation'], deployment)
             need(read_secret(fd) == envelope, 'app secret changed during admission')
+            if attestation is not None:
+                release.json_tool.write(attestation_path(plan_path), {'planSha256': plan_sha, **attestation})
             ledger = release.write_ledger_append(ledger_path, ledger, pending)
             admitted = True
         if not apply:

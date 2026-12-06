@@ -29,8 +29,10 @@ import rebase_app_swap as ops
 import rebase_manifest as manifest
 import rebase_release as release
 import rebase_ssm as ssm
+import release_attestation as attestation
 
 REPO = HERE.parents[3]
+REAL_GITHUB = attestation.github
 JOBS = rebase_app.JOBS
 # The Status filter values AWS ListCommands accepts (aws ssm list-commands help). Cancelling is not one.
 LIST_COMMANDS_STATUS = ('Pending', 'InProgress', 'Success', 'Cancelled', 'Failed', 'TimedOut', 'AccessDenied',
@@ -200,6 +202,14 @@ class AppSwapTests(unittest.TestCase):
         installer.parent.mkdir(parents=True)
         installer.write_text((REPO / ops.INSTALLER).read_text())
         self.installer_sha = sha256(installer.read_bytes())
+        # The operator checkout is a clean commit, as release attestation requires.
+        self.checkout = checkout
+        git(self.root, 'init', '-q', str(checkout))
+        git(checkout, 'add', '.')
+        git(checkout, 'commit', '-qm', 'operator')
+        self.operator_sha = git(checkout, 'rev-parse', 'HEAD')
+        # Per-SHA GitHub state; an absent SHA is on main with every required check passed.
+        self.github_state, self.github_calls = {}, []
         self.ledger = self.root / 'releases/promotion-ledger.json'
         self.ledger.parent.mkdir()
         record = release_record()
@@ -215,7 +225,8 @@ class AppSwapTests(unittest.TestCase):
         self.listing_extra = {}
         patches = [patch.object(release, 'REPO', checkout), patch.object(release, 'aws', self.aws),
                    patch.object(release.json_tool, 'APP_SECRET_LOCK', str(self.root / 'app-secret.lock')),
-                   patch.object(release.json_tool, 'secret_aws', self.secret_aws), patch('sys.stdout', new_callable=io.StringIO)]
+                   patch.object(release.json_tool, 'secret_aws', self.secret_aws), patch.object(attestation, 'github', self.github),
+                   patch('sys.stdout', new_callable=io.StringIO)]
         for patcher in patches:
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -300,6 +311,22 @@ class AppSwapTests(unittest.TestCase):
                 return {'Commands': [{'CommandId': c, 'InstanceIds': ids} for c, ids in listed], **self.listing_extra}
             return {'Commands': [{'CommandId': c, 'Comment': comment, 'InstanceIds': [ssm.HOST]} for c, comment in self.commands.items()]}
         raise AssertionError(args)
+
+    def github(self, path):
+        """GitHub REST double: compare, commit pulls and check runs, keyed by the SHA in the path."""
+        self.github_calls.append(path)
+        state = self.github_state.get(re.search(r'[0-9a-f]{40}', path).group(0), {})
+        if '/compare/main...' in path:
+            return {'status': 'behind' if state.get('main', True) else 'diverged'}
+        if path.endswith('/pulls'):
+            return copy.deepcopy(state.get('pulls', []))
+        if '/check-runs' in path:
+            sha = re.search(r'commits/([0-9a-f]{40})/', path).group(1)
+            runs = state.get('runs', [{'id': n, 'name': name, 'head_sha': sha, 'status': 'completed', 'conclusion': 'success',
+                                       'app': {'slug': 'github-actions'}, 'html_url': f'https://example.invalid/runs/{n}'}
+                                      for n, name in enumerate(attestation.REQUIRED_CHECKS, 1)])
+            return {'total_count': state.get('total_count', len(runs)), 'check_runs': copy.deepcopy(runs)}
+        raise AssertionError(path)
 
     @staticmethod
     def is_install(comment):
@@ -971,6 +998,82 @@ class AppSwapTests(unittest.TestCase):
         self.assertEqual(len(self.installs()), 2)
         with self.assertRaisesRegex(ValueError, 'stale plan'):
             ops.swap(restore, self.repo, True, self.ledger)
+
+    # ---- release attestation ---------------------------------------------------------------
+    def test_forward_swap_records_attestation_and_restore_needs_no_github(self):
+        self.github_state[self.new.sha] = {'main': False, 'pulls': [
+            {'number': 7, 'state': 'open', 'merged_at': None, 'head': {'repo': {'full_name': attestation.REPOSITORY}}}]}
+        swap_path = self.plan('swap', self.old, self.new)
+        ops.swap(swap_path, self.repo, True, self.ledger)
+        evidence = manifest.read(ops.attestation_path(swap_path))
+        self.assertEqual(evidence['planSha256'], release.digest(swap_path))
+        self.assertEqual(evidence['source'], {'commit': self.new.sha, 'onMain': False, 'pullRequests': [7]})
+        self.assertEqual(sorted(evidence['requiredChecks']), sorted(attestation.REQUIRED_CHECKS))
+        self.assertEqual(evidence['operator'], {'commit': self.operator_sha, 'onMain': True, 'pullRequests': []})
+        # The rollback works with GitHub unreachable and the candidate's CI now red: it never asks.
+        self.github_calls.clear()
+        self.github_state[self.new.sha] = {'runs': []}
+        with patch.object(attestation, 'github', side_effect=AssertionError('restore consulted GitHub')):
+            restore = self.plan('restore', self.new, self.old, generation=3, operation='app-restore', undoes=release.digest(swap_path))
+            ops.swap(restore, self.repo, True, self.ledger)
+        self.assertEqual((self.entries()[-1]['operation'], self.entries()[-1]['state']), ('app-restore', 'completed'))
+        self.assertFalse(ops.attestation_path(restore).exists())
+
+    def test_unattested_forward_swap_refused_before_pending(self):
+        sha = self.new.sha
+
+        def runs(**changes):
+            listed = [{'id': n, 'name': name, 'head_sha': sha, 'status': 'completed', 'conclusion': 'success',
+                       'app': {'slug': 'github-actions'}} for n, name in enumerate(attestation.REQUIRED_CHECKS, 1)]
+            for run in listed:
+                if run['name'] == 'DCO':
+                    run.update(changes)
+            return listed
+        fork = {'number': 9, 'state': 'open', 'merged_at': None, 'head': {'repo': {'full_name': 'someone/ezil-os'}}}
+        closed = {'number': 8, 'state': 'closed', 'merged_at': None, 'head': {'repo': {'full_name': attestation.REPOSITORY}}}
+        cases = (
+            # The 7c8406a9 shape: a local-only commit GitHub has never seen on a branch.
+            ({'main': False}, 'is not on main or a same-repository pull request'),
+            ({'main': False, 'pulls': [fork]}, 'is not on main or a same-repository pull request'),
+            ({'main': False, 'pulls': [closed]}, 'is not on main or a same-repository pull request'),
+            ({'runs': []}, 'has no required check run: ' + ', '.join(attestation.REQUIRED_CHECKS)),
+            ({'runs': runs(conclusion='failure')}, 'required checks did not pass: DCO'),
+            ({'runs': runs(status='in_progress', conclusion=None)}, 'required checks did not pass: DCO'),
+            ({'runs': runs(app={'slug': 'some-other-app'})}, 'has no required check run: DCO'),
+            ({'runs': runs(head_sha=self.agent)}, 'has no required check run: DCO'),
+            # A newer rerun that failed outranks the older success.
+            ({'runs': runs() + [{'id': 99, 'name': 'DCO', 'head_sha': sha, 'status': 'completed', 'conclusion': 'failure',
+                                 'app': {'slug': 'github-actions'}}]}, 'required checks did not pass: DCO'),
+            ({'total_count': 200}, 'incomplete check-run listing'))
+        for number, (state, message) in enumerate(cases):
+            self.github_state = {sha: state}
+            with self.subTest(message=message):
+                self.assert_refused_before_pending(re.escape(message), self.plan(f'unattested-{number}', self.old, self.new))
+        # A newer passing rerun after a failure is accepted.
+        self.github_state = {sha: {'runs': runs(conclusion='failure') + [
+            {'id': 99, 'name': 'DCO', 'head_sha': sha, 'status': 'completed', 'conclusion': 'success', 'app': {'slug': 'github-actions'}}]}}
+        ops.swap(self.plan('rerun-passed', self.old, self.new), self.repo, False, self.ledger)
+
+    def test_operator_checkout_must_be_committed_and_held_by_github(self):
+        # The 2026-12-06 shape: a reviewed-source exception edited into an unpushed operator worktree.
+        installer = self.checkout / ops.INSTALLER
+        installer.write_text(installer.read_text() + '\n')
+        self.installer_sha = sha256(installer.read_bytes())
+        self.assert_refused_before_pending('operator checkout has uncommitted changes', self.plan('dirty', self.old, self.new))
+        git(self.checkout, 'commit', '-qam', 'unpushed operator change')
+        self.github_state[git(self.checkout, 'rev-parse', 'HEAD')] = {'main': False}
+        self.assert_refused_before_pending('is not on main or a same-repository pull request', self.plan('unpushed', self.old, self.new))
+
+    def test_github_unreachable_refuses_forward_swap(self):
+        path = self.plan('unreachable', self.old, self.new)
+        real_run = subprocess.run
+
+        def run(command, **kwargs):
+            # Only gh fails; git (source and receipt checks) keeps running for real.
+            return subprocess.CompletedProcess(command, 1, stdout=b'', stderr=b'HTTP 502') if command[0] == 'gh' else real_run(command, **kwargs)
+        with patch.object(attestation, 'github', REAL_GITHUB), patch.object(attestation.subprocess, 'run', side_effect=run) as gh:
+            self.assert_refused_before_pending(re.escape(attestation.UNATTESTED + 'GitHub read failed for repos/'), path)
+        self.assertEqual([call.args[0][:2] for call in gh.call_args_list if call.args[0][0] == 'gh'], [['gh', 'api']])
 
     # ---- explicit store/config identity, with real generated probes and ledger transport ----
     def test_v2_containerd_swap_and_exact_restore(self):
