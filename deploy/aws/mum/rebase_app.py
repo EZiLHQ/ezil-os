@@ -17,7 +17,7 @@ NODE="""const e=process.env;if(e.EZIL_AWS_KILL_SWITCH!=='1')process.exit(1);cons
 # Must equal install-host.sh's jobs; the installer stops and re-enables all six.
 JOBS=('telemetry-maintenance','sandbox-reap','billing-session-sweep','aws-stop-settle','pool-replenish','aws-reconcile')
 PROBE=r"""
-import json, subprocess, sys
+import hashlib, json, subprocess, sys
 def run(*command):
     return subprocess.run(list(command),cwd=APP_DIR,text=True,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
 try:
@@ -48,6 +48,11 @@ try:
                            'service':run('systemctl','is-active','ezil-os-staging-'+job+'.service').stdout.strip()} for job in JOBS}
     # Evidence, not proof: no install-host.sh holds the host deploy lock at this instant.
     result['lockFree']=run('flock','-n','deploy.lock','true').returncode==0
+    # The runtime render-env.py install-host.sh extracted and runs: what the next render of app.env will execute.
+    try:
+        with open(APP_DIR+'/render-env.py','rb') as renderer: result['rendererSha256']=hashlib.sha256(renderer.read()).hexdigest()
+    except OSError:
+        result['rendererSha256']=None
     print(json.dumps(result,separators=(',',':')))
 except Exception:
     print('staging app probe refused',file=sys.stderr);sys.exit(1)

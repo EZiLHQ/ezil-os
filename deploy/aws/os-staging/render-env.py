@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Fetch the environment's JSON using the EC2 role; emit key names only.
 
-Usage: render-env.py [staging|production]; no argument means staging.
+Usage: render-env.py [staging|production [--output-dir DIR]]; no argument means staging. --output-dir writes
+app.env and cron.env into an existing absolute directory (not a symlink) instead of the environment's /etc directory.
 """
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -71,6 +74,35 @@ STAGING_BROWSER_OBSERVE = "EZIL_DELEGATED_BROWSER_OBSERVE"
 STAGING_BROWSER_OPEN = "EZIL_DELEGATED_BROWSER_OPEN_URL"
 STAGING_BROWSER_CONTROL = "EZIL_DELEGATED_BROWSER_CONTROL"
 LIFECYCLE_DEPLOYMENTS_KEY = "EZIL_AWS_LIFECYCLE_DEPLOYMENTS"
+# Release registry at-rest codecs this renderer expands (deploy/aws/mum/REGISTRY-CODEC.md), staging only: production
+# refuses an envelope. Only the secret's EZIL_AWS_LIFECYCLE_DEPLOYMENTS.<region>.releases may hold one; app.env always
+# carries the exact legacy list, so the app is unchanged. Self-contained on purpose: the runtime bundle ships this
+# file alone, without deploy/aws/mum.
+RELEASE_REGISTRY_CODECS = ("release-registry/compact-1",)
+# Docker Compose 2.40.3 `format: raw` refuses an env line of 65,536 bytes or more (newline excluded), so the longest
+# EZIL_AWS_LIFECYCLE_DEPLOYMENTS value is 65,535 - len("EZIL_AWS_LIFECYCLE_DEPLOYMENTS=") = 65,504 bytes, in legacy and
+# expanded form alike (below the app's own 65,536-byte parse limit). Every other app.env line has the same bound.
+ENV_LINE_MAX_BYTES = 65535
+LIFECYCLE_DEPLOYMENTS_MAX_BYTES = ENV_LINE_MAX_BYTES - len("EZIL_AWS_LIFECYCLE_DEPLOYMENTS=")
+COMPACT_ENVELOPE_KEYS = ("codec", "accountId", "region", "namespace", "launchTemplateId", "repository", "records")
+COMPACT_HEADER = {"accountId": re.compile(r"[0-9]{12}"), "region": re.compile(r"[a-z]{2}-[a-z]+-[0-9]"),
+                  "namespace": re.compile(r"[a-z][a-z0-9]{0,20}"), "launchTemplateId": re.compile(r"lt-[0-9a-f]{17}")}
+COMPACT_REPOSITORY_PATH = re.compile(r"[a-z0-9][a-z0-9._/-]*")
+_POSITIVE = re.compile(r"[1-9][0-9]*")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+# The ten tuple elements in order: (pattern, null allowed).
+COMPACT_RECORD = (
+    (re.compile(r"[0-9a-f]{17}"), False),  # amiId without ami-
+    (re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"), False),  # recipeVersion
+    (_HEX64, False),  # lowerImageDigest without sha256:
+    (_HEX64, True),  # previousLowerImageDigest without sha256:
+    (re.compile(r"[0-9a-f]{40}"), False),  # agentCommit
+    (_POSITIVE, False),  # lifecycle state machine version
+    (_POSITIVE, True),  # rebase-preparation state machine version
+    (_POSITIVE, True),  # recovery state machine version
+    (re.compile(r"[1-9][0-9]{0,9}"), False),  # launchTemplateVersion
+    (re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z"), False),  # createdAt
+)
 ASSIGNMENT_RECEIPT_KEY = "UNIVERSE_ASSIGNMENT_REPO_OPEN_SECRET"
 ASSIGNMENT_PILOT_JOBS = "EZIL_ASSIGNMENT_ENROLLMENT_PILOT_JOB_IDS"
 STAGING_BROWSER_ORIGINS = "EZIL_BROWSER_TEST_ALLOWED_ORIGINS"
@@ -186,6 +218,162 @@ def staging_public_profile_restore(values, keys=STAGING_PUBLIC_PROFILE_JWKS):
     return result
 
 
+def expand_release_registry(envelope):
+    """The exact legacy release list a release-registry/compact-1 envelope encodes, or RenderError (no value echoed).
+
+    Strict: exact keys in order, exact codec, ten-element tuples, every pattern, and the one canonical form (the
+    envelope must be byte-identical, as compact JSON, to the encoding of what it decodes to). Representation only:
+    the app still runs every record, ordering and capacity rule on the decoded list.
+    """
+    def refuse():
+        raise RenderError("Invalid release registry envelope")
+
+    if type(envelope) is not dict or list(envelope) != list(COMPACT_ENVELOPE_KEYS) \
+            or envelope["codec"] != RELEASE_REGISTRY_CODECS[0]:
+        refuse()
+    if any(type(envelope[key]) is not str or not pattern.fullmatch(envelope[key]) for key, pattern in COMPACT_HEADER.items()):
+        refuse()
+    account, region, namespace, template = (envelope[key] for key in COMPACT_HEADER)
+    repository, records = envelope["repository"], envelope["records"]
+    host = account + ".dkr.ecr." + region + ".amazonaws.com/"
+    if type(repository) is not str or not repository.startswith(host) or repository.count(".amazonaws.com/") != 1 \
+            or not COMPACT_REPOSITORY_PATH.fullmatch(repository[len(host):]):
+        refuse()
+    if type(records) is not list or not records:
+        refuse()
+    machine = "arn:aws:states:" + region + ":" + account + ":stateMachine:ezil-" + namespace + "-"
+    legacy = []
+    for item in records:
+        if type(item) is not list or len(item) != len(COMPACT_RECORD):
+            refuse()
+        for value, (pattern, nullable) in zip(item, COMPACT_RECORD):
+            if not (value is None and nullable or type(value) is str and pattern.fullmatch(value)):
+                refuse()
+        ami, recipe, lower, previous, agent, lifecycle, preparation, recovery, template_version, created = item
+        lower = "sha256:" + lower
+        previous = None if previous is None else "sha256:" + previous
+        legacy.append({
+            "schemaVersion": 1, "accountId": account, "region": region, "namespace": namespace,
+            "amiId": "ami-" + ami, "recipeVersion": recipe,
+            "lowerImageDigest": lower, "lowerImageRef": repository + "@" + lower,
+            "previousLowerImageDigest": previous,
+            "previousLowerImageRef": None if previous is None else repository + "@" + previous,
+            "agentCommit": agent,
+            "stateMachineVersionArn": machine + "lifecycle:" + lifecycle,
+            "preparationStateMachineVersionArn": None if preparation is None else machine + "rebase-preparation:" + preparation,
+            "recoveryStateMachineVersionArn": None if recovery is None else machine + "recovery:" + recovery,
+            "launchTemplateId": template, "launchTemplateVersion": template_version, "createdAt": created,
+        })
+    # One canonical form, as the spec defines it: re-encode the decoded list and compare compact JSON.
+    tuples = [[r["amiId"][len("ami-"):], r["recipeVersion"], r["lowerImageDigest"][len("sha256:"):],
+               None if r["previousLowerImageDigest"] is None else r["previousLowerImageDigest"][len("sha256:"):],
+               r["agentCommit"]] + [None if r[key] is None else r[key].rsplit(":", 1)[1] for key in
+                                    ("stateMachineVersionArn", "preparationStateMachineVersionArn", "recoveryStateMachineVersionArn")]
+              + [r["launchTemplateVersion"], r["createdAt"]] for r in legacy]
+    again = {"codec": RELEASE_REGISTRY_CODECS[0], "accountId": account, "region": region, "namespace": namespace,
+             "launchTemplateId": template, "repository": repository, "records": tuples}
+    if json.dumps(again, separators=(",", ":")) != json.dumps(envelope, separators=(",", ":")):
+        refuse()
+    return legacy
+
+
+def expand_lifecycle_deployments(deployments):
+    """The map with each <region>.releases envelope replaced in place (same key order) by its exact legacy list.
+
+    None when nothing is encoded, so a legacy map is never rebuilt and keeps its exact rendered bytes. A releases
+    object is always an envelope attempt (the app accepts only a list there), so an invalid one is refused here.
+    """
+    if type(deployments) is not dict:
+        return None
+    expanded, changed = {}, False
+    for region, deployment in deployments.items():
+        if type(deployment) is dict and type(deployment.get("releases")) is dict:
+            deployment = {key: expand_release_registry(value) if key == "releases" else value
+                          for key, value in deployment.items()}
+            changed = True
+        expanded[region] = deployment
+    return expanded if changed else None
+
+
+def utf8_length(text):
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise RenderError("Value is not valid UTF-8 text") from None
+
+
+def strict_json(raw):
+    """The secret's JSON as the operator tooling reads it (rebase_manifest.loads): no duplicate keys, finite numbers."""
+    def unique(pairs):
+        result = {}
+        for name, value in pairs:
+            if name in result:
+                raise RenderError("Duplicate JSON key refused")
+            result[name] = value
+        return result
+
+    def non_finite(_):
+        raise RenderError("Non-finite JSON number refused")
+
+    def finite(text):
+        value = float(text)
+        if not math.isfinite(value):
+            non_finite(text)
+        return value
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=non_finite, parse_float=finite)
+
+
+def holds_release_registry_envelope(deployments):
+    """Whether any <region>.releases is an object, i.e. an envelope attempt (valid or not)."""
+    return type(deployments) is dict and any(
+        type(deployment) is dict and type(deployment.get("releases")) is dict for deployment in deployments.values())
+
+
+def render_lifecycle_deployments(deployments, environment="staging"):
+    """EZIL_AWS_LIFECYCLE_DEPLOYMENTS as the one-line string app.env carries; the app only ever sees legacy lists.
+
+    An object renders as compact JSON (envelopes expanded first). A string is forwarded verbatim unless it parses
+    to a map holding an envelope; then it renders exactly as the equivalent object form would. The codec is
+    staging-only: production refuses any envelope, valid or not, before decoding it.
+    """
+    if isinstance(deployments, str):
+        flawed = []
+
+        def pairs(items):
+            if len({name for name, _ in items}) != len(items):
+                flawed.append(True)  # the app's parser refuses duplicate members
+            return dict(items)
+
+        def constant(_):
+            flawed.append(True)  # and non-JSON numbers
+            return None
+
+        try:
+            parsed = json.loads(deployments, object_pairs_hook=pairs, parse_constant=constant)
+        except (ValueError, RecursionError):
+            return deployments  # not JSON: forwarded as before; the app and the rendered-env guard refuse it
+        if environment != "staging" and holds_release_registry_envelope(parsed):
+            raise RenderError("compact release registry is staging-only")
+        expanded = expand_lifecycle_deployments(parsed)
+        if expanded is None:
+            return deployments  # legacy string form: byte-for-byte unchanged
+        if flawed:
+            raise RenderError("Invalid lifecycle deployments JSON")
+    elif isinstance(deployments, dict):
+        if environment != "staging" and holds_release_registry_envelope(deployments):
+            raise RenderError("compact release registry is staging-only")
+        expanded = expand_lifecycle_deployments(deployments)
+        if expanded is None:
+            expanded = deployments
+    else:
+        return deployments
+    try:
+        return json.dumps(expanded, separators=(",", ":"), allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        raise RenderError("Invalid lifecycle deployments JSON") from None
+
+
 def validate(values, environment="staging"):
     if not isinstance(values, dict):
         raise RenderError("Expected a JSON object")
@@ -202,18 +390,20 @@ def validate(values, environment="staging"):
         raise RenderError("Unknown key refused")
     if REQUIRED - values.keys():
         raise RenderError("Missing required key")
-    deployments = values.get(LIFECYCLE_DEPLOYMENTS_KEY)
-    if isinstance(deployments, dict):
-        try:
-            encoded = json.dumps(deployments, separators=(",", ":"), allow_nan=False)
-        except (TypeError, ValueError, RecursionError):
-            raise RenderError("Invalid lifecycle deployments JSON") from None
-        values = {**values, LIFECYCLE_DEPLOYMENTS_KEY: encoded}
+    if LIFECYCLE_DEPLOYMENTS_KEY in values:
+        # Same position in the dict; an object or an envelope-bearing string becomes the legacy one-line JSON.
+        encoded = render_lifecycle_deployments(values[LIFECYCLE_DEPLOYMENTS_KEY], environment)
+        if isinstance(encoded, str) and utf8_length(encoded) > LIFECYCLE_DEPLOYMENTS_MAX_BYTES:
+            raise RenderError("Lifecycle deployments exceed the Compose env line byte limit")
+        if encoded is not values[LIFECYCLE_DEPLOYMENTS_KEY]:
+            values = {**values, LIFECYCLE_DEPLOYMENTS_KEY: encoded}
     for value in values.values():
         if not isinstance(value, str) or not value or value != value.strip():
             raise RenderError("Expected nonempty strings without surrounding whitespace")
         if any(c in value for c in "\r\n\0"):
             raise RenderError("Newline or NUL refused")
+    if any(utf8_length(f"{key}={value}") > ENV_LINE_MAX_BYTES for key, value in values.items()):
+        raise RenderError("An app.env line exceeds the Compose env line byte limit")
     if ASSIGNMENT_RECEIPT_KEY in values or ASSIGNMENT_PILOT_JOBS in values:
         if (values.get("BILLING_FUNDING_URL") != STAGING_FUNDING_URL
                 or values.get("UNIVERSE_PROJECT_REPO_ORIGIN") != "https://universe-staging.ezil.work"):
@@ -493,7 +683,7 @@ def fetch_secret(secret_id=SECRET_ID):
     )
     if result.returncode:
         raise RenderError("Secrets Manager read failed")
-    return json.loads(json.loads(result.stdout)["SecretString"])
+    return strict_json(json.loads(result.stdout)["SecretString"])
 
 
 def atomic_write(path, content):
@@ -529,12 +719,28 @@ def render(values, directory=Path("/etc/ezil-os-staging"), environment="staging"
     print("\n".join(sorted(values)))
 
 
+def output_directory(raw):
+    """--output-dir: an existing absolute directory, itself not a symlink (render() then makes it 0700 root)."""
+    path = Path(raw)
+    try:
+        real = path.is_absolute() and stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        real = False
+    if not real:
+        raise RenderError("--output-dir must be an existing absolute directory")
+    return path
+
+
 def main(argv=()):
     try:
-        if len(argv) > 1 or (argv and argv[0] not in ENVIRONMENTS):
-            raise RenderError("Usage: render-env.py [staging|production]")
+        argv = list(argv)
+        if len(argv) not in (0, 1, 3) or (argv and argv[0] not in ENVIRONMENTS) \
+                or (len(argv) == 3 and argv[1] != "--output-dir"):
+            raise RenderError("Usage: render-env.py [staging|production [--output-dir DIR]]")
         environment = argv[0] if argv else "staging"
         secret_id, directory = ENVIRONMENTS[environment]
+        if len(argv) == 3:
+            directory = output_directory(argv[2])
         if os.geteuid() != 0:
             raise RenderError("Run as root on the staging host")
         render(fetch_secret(secret_id), directory, environment)

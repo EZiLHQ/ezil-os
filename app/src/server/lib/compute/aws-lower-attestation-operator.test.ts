@@ -214,6 +214,23 @@ describe('runOperator', () => {
         }
     });
 
+    it('a compact secret envelope or unreadable registry refuses reserve and adopt before any store write', async () => {
+        const envelope = { codec: 'release-registry/compact-1', records: [] };
+        for (const releases of [envelope, [], undefined]) {
+            for (const argv of [['reserve', ...BASE, '--request', 'request.json', '--journal', 'j', '--apply'],
+                ['adopt', ...BASE, ...IDS, '--command-id', COMMAND_ID, '--journal', 'j', '--apply']]) {
+                const { events, deps } = harness();
+                const files: Record<string, string> = { 'request.json': JSON.stringify(RESERVE),
+                    'deployments.json': JSON.stringify({ 'ap-south-1': { ...registryEntry(), releases } }) };
+                const read = deps.readFile;
+                deps.readFile = path => files[path] ?? read(path);
+                await expect(runOperator(argv, deps)).rejects.toThrow('release_mismatch');
+                expect(mutations(events)).toEqual([]);
+                expect(events.some(e => e.startsWith('journal:'))).toBe(false);
+            }
+        }
+    });
+
     it('an apply without a journal directory is refused before anything is read', async () => {
         const { events, deps } = harness();
         await expect(runOperator(['abort', ...BASE, ...IDS, '--apply'], deps)).rejects.toThrow('missing_journal');

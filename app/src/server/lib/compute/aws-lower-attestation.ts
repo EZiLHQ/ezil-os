@@ -30,7 +30,7 @@ import { readIdentityCertificate, verifyIdentitySignature } from './aws-identity
 import { LIFECYCLE_DEPLOYMENTS_ENV, LifecycleDeploymentSchema, type LifecycleDeployment } from './aws-intent';
 import type { RebaseSnapshotView } from './aws-rebase-evidence';
 import { parseRebaseJson, RebaseCounter, RebaseDigest, RebaseHash, RebaseSnapshot, RebaseTime, RebaseUuid, RebaseVolume } from './aws-rebase-json';
-import { REBASE_RELEASE_REGISTRY_CAPACITY, RebaseSourceReleaseSchema, type RebaseSourceRelease } from './aws-rebase-release';
+import { rebaseRegistryCapacity, RebaseSourceReleaseSchema, type RebaseSourceRelease } from './aws-rebase-release';
 import type { Env } from './aws-config';
 import { adoptAttestedLower, assertNoImageReservation, ImageJobConflictError, lockImagePlacement, lockLatestUsageSessions, releaseOwnAttestationReservation,
     setImageReservation, withAdmission, type AdmissionLock, type ImagePlacement, type PlacementDb, type PlacementExecutor } from './placement';
@@ -250,7 +250,7 @@ export function attestationRegistry(entry: unknown): { deployment: LifecycleDepl
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) refuse('release_mismatch');
     const { releases, ...raw } = entry as Record<string, unknown>;
     const deployment = LifecycleDeploymentSchema.safeParse(raw);
-    const records = z.array(RebaseSourceReleaseSchema).min(1).max(REBASE_RELEASE_REGISTRY_CAPACITY).safeParse(releases);
+    const records = z.array(RebaseSourceReleaseSchema).min(1).max(rebaseRegistryCapacity(raw.namespace)).safeParse(releases);
     if (!deployment.success || !records.success) return refuse('release_mismatch');
     return { deployment: deployment.data, releases: records.data };
 }

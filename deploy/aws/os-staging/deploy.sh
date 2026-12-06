@@ -175,10 +175,13 @@ case "$command_name" in
         # Dockerfile-specific ignore applies the allowlist without editing root.
         # The release-registry limit this exact source's parsers enforce; install-host.sh refuses an image
         # whose label cannot read a registry past its environment's legacy limit (staging 32, production 26).
-        registry_capacity=$(python3 - "$build_root/app/src/server/lib/compute/aws-rebase-release.ts" <<'PY'
+        registry_capacity=$(python3 - "$build_root/app/src/server/lib/compute/aws-rebase-release.ts" "$environment" <<'PY'
 import re, sys
-found = re.findall(r"^export const REBASE_RELEASE_REGISTRY_CAPACITY = ([1-9][0-9]{0,3});$",
-                   open(sys.argv[1], encoding="utf-8").read(), re.M)
+source = open(sys.argv[1], encoding="utf-8").read()
+# The 52-record limit is staging-only: a production build carries the production declaration when the source has one.
+production = (re.findall(r"^export const PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY = ([1-9][0-9]{0,3});$", source, re.M)
+              if sys.argv[2:] == ["production"] else [])
+found = production or re.findall(r"^export const REBASE_RELEASE_REGISTRY_CAPACITY = ([1-9][0-9]{0,3});$", source, re.M)
 if len(found) != 1:
     raise SystemExit("Registry capacity declaration must appear exactly once")
 print(found[0])

@@ -396,6 +396,9 @@ def verify_backup(directory, snapshot):
 
 def edit(envelope, snapshot, after):
     outer, d = release.secret_deployment(envelope)
+    # This legacy 32-record GC writes the legacy list back; it never converts or prunes a compact-1 registry.
+    # main and commit both reach this check before any directory, backup, ledger or secret write.
+    need(not tool.registry_compact(outer), 'GC refuses a release-registry/compact-1 registry')
     need(envelope['VersionId'] == snapshot['VersionId'] and d == snapshot['deployment'], 'GC stale CAS')
     before_records, after_records = d['releases'], after['releases']
     need({k: v for k, v in d.items() if k != 'releases'} == {k: v for k, v in after.items() if k != 'releases'}

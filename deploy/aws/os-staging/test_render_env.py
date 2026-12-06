@@ -988,5 +988,489 @@ class StagingPublicProfileTests(unittest.TestCase):
         self.assertNotIn(b"EZIL_CLAUDE_PANEL", with_profile[0])
 
 
+# Release registry at-rest codec (deploy/aws/mum/REGISTRY-CODEC.md): the shared golden fixture, and a synthetic
+# registry at the live staging record widths replicated from deploy/aws/mum/tests/registry_fixture.py (render-env.py
+# imports nothing from deploy/aws/mum, so neither does its test). Every value is synthetic.
+MUM = Path(__file__).resolve().parents[1] / "mum"
+CODEC_FIXTURE = json.loads((MUM / "fixtures/registry-codec-compact-1.json").read_text())
+SCHEMA_ORDER = tuple(json.loads((MUM / "rebase-source-release.schema.json").read_text())["properties"])
+LIVE_ACCOUNT, LIVE_REGION, LIVE_TEMPLATE = "452630323510", "ap-south-1", "lt-06f691fc1e4dfe3cc"
+LIVE_REPOSITORY = f"{LIVE_ACCOUNT}.dkr.ecr.{LIVE_REGION}.amazonaws.com/ezil-mum-foundation-applicationimages439f25f1-milwdio3nbs6"
+LIVE_RECORDS, LIVE_SECRET_BYTES, LIVE_RECORD_BYTES = 47, 64247, 1232
+ARNS = ("stateMachineVersionArn", "preparationStateMachineVersionArn", "recoveryStateMachineVersionArn")
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+def live_record(n, previous_digest=None):
+    """registry_fixture.record: the n-th synthetic release at live widths (n < 80 keeps versions two digits)."""
+    lower = "sha256:" + format(n + 1, "064x")
+    previous = previous_digest or "sha256:" + format(n + 4096, "064x")
+    value = {"schemaVersion": 1, "accountId": LIVE_ACCOUNT, "region": LIVE_REGION, "namespace": "mum",
+             "amiId": "ami-" + format(n + 1, "017x"), "recipeVersion": "1.0." + str(20 + n),
+             "lowerImageDigest": lower, "lowerImageRef": LIVE_REPOSITORY + "@" + lower,
+             "previousLowerImageDigest": previous, "previousLowerImageRef": LIVE_REPOSITORY + "@" + previous,
+             "agentCommit": format(n + 1, "040x")}
+    for key, machine in zip(ARNS, ("lifecycle", "rebase-preparation", "recovery")):
+        value[key] = f"arn:aws:states:{LIVE_REGION}:{LIVE_ACCOUNT}:stateMachine:ezil-mum-{machine}:{10 + n}"
+    value.update(launchTemplateId=LIVE_TEMPLATE, launchTemplateVersion=str(10 + n),
+                 createdAt="2026-11-%02dT%02d:00:00.000Z" % (1 + n // 24, n % 24))
+    return value
+
+
+def live_history(count):
+    records = []
+    for n in range(count):
+        records.append(live_record(n, records[-1]["lowerImageDigest"] if records else None))
+    return records
+
+
+def live_deployment(releases, newest):
+    """registry_fixture.deployment: live-width network fields, the newest record's tuple, then the registry."""
+    tuple_ = {k: newest[k] for k in ("amiId", "launchTemplateVersion", "stateMachineVersionArn", "lowerImageDigest",
+                                     "previousLowerImageDigest", "preparationStateMachineVersionArn", "recoveryStateMachineVersionArn")}
+    return {"accountId": LIVE_ACCOUNT, "region": LIVE_REGION, "namespace": "mum", "zoneId": "aps1-az1",
+            "subnetId": "subnet-" + "1" * 17, "securityGroupId": "sg-" + "2" * 17,
+            "instanceTypes": ["m6i.large", "m6i.xlarge", "m6i.2xlarge"],
+            "storage": {"rootDeviceName": "/dev/sda1", "rootGiB": 30, "dataMinGiB": 20, "dataMaxGiB": 100},
+            "dataKeyArn": f"arn:aws:kms:{LIVE_REGION}:{LIVE_ACCOUNT}:key/" + "3" * 8 + "-3333-3333-3333-" + "3" * 12,
+            "launchTemplateId": LIVE_TEMPLATE, **tuple_, "releases": releases}
+
+
+def live_secret(records, releases=None):
+    """registry_fixture.secret: the pad holds the 47-record legacy secret at exactly the receipted live size."""
+    key = renderer.LIFECYCLE_DEPLOYMENTS_KEY
+    outer = {"EZIL_AWS_KILL_SWITCH": "1", "PAD": "", key: {LIVE_REGION: live_deployment(live_history(LIVE_RECORDS),
+                                                                                       live_history(LIVE_RECORDS)[-1])}}
+    outer["PAD"] = "x" * (LIVE_SECRET_BYTES - len(compact(outer).encode()))
+    outer[key] = {LIVE_REGION: live_deployment(records if releases is None else releases, records[-1])}
+    return outer
+
+
+def encode(records):
+    """A test-side compact-1 encoder written from the spec; lossless or refused (checked by the golden fixture)."""
+    first = records[0]
+    repository = first["lowerImageRef"].split("@", 1)[0]
+    tuples = []
+    for record in records:
+        assert list(record) == list(SCHEMA_ORDER) and record["schemaVersion"] == 1
+        assert all(record[key] == first[key] for key in ("accountId", "region", "namespace", "launchTemplateId"))
+        previous = record["previousLowerImageDigest"]
+        tuples.append([record["amiId"].removeprefix("ami-"), record["recipeVersion"],
+                       record["lowerImageDigest"].removeprefix("sha256:"),
+                       None if previous is None else previous.removeprefix("sha256:"), record["agentCommit"],
+                       *(None if record[key] is None else record[key].split(":")[-1] for key in ARNS),
+                       record["launchTemplateVersion"], record["createdAt"]])
+    envelope = {"codec": "release-registry/compact-1", "accountId": first["accountId"], "region": first["region"],
+                "namespace": first["namespace"], "launchTemplateId": first["launchTemplateId"],
+                "repository": repository, "records": tuples}
+    assert compact(renderer.expand_release_registry(envelope)) == compact(records), "encoding would lose information"
+    return envelope
+
+
+class ReleaseRegistryCodecTests(unittest.TestCase):
+    """compact-1 at rest, legacy when rendered: app.env bytes are those of the equivalent legacy secret."""
+
+    KEY = renderer.LIFECYCLE_DEPLOYMENTS_KEY
+
+    def setUp(self):
+        self.values = {key: "synthetic-value-never-log-1234567890" for key in renderer.REQUIRED}
+
+    def rendered(self, values, environment="staging"):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary, contextlib.ExitStack() as stack:
+            if os.geteuid() != 0:
+                stack.enter_context(patch.object(renderer.os, "geteuid", return_value=0))
+                stack.enter_context(patch.object(renderer.os, "chown"))
+                stack.enter_context(patch.object(renderer.os, "fchown"))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            renderer.render(values, Path(temporary), environment)
+            return tuple((Path(temporary) / name).read_bytes() for name in ("app.env", "cron.env"))
+
+    def assertRefusedWithoutOutput(self, values, message="Invalid release registry envelope", environment="staging"):
+        with self.assertRaisesRegex(renderer.RenderError, message) as caught:
+            renderer.validate(values, environment)
+        self.assertNotIn("synthetic-value", str(caught.exception))
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary, contextlib.ExitStack() as stack:
+            if os.geteuid() != 0:
+                stack.enter_context(patch.object(renderer.os, "geteuid", return_value=0))
+                stack.enter_context(patch.object(renderer.os, "chown"))
+                stack.enter_context(patch.object(renderer.os, "fchown"))
+            printed = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            with self.assertRaises(renderer.RenderError):
+                renderer.render(values, Path(temporary), environment)
+            self.assertEqual(list(Path(temporary).iterdir()), [])  # no partial output: neither file is written
+            self.assertEqual(printed.getvalue(), "")
+
+    def rendered_registry(self, app):
+        """The rendered map exactly as the app reads it, and the running-app releasesSha256 basis (rendered key order)."""
+        lines = [line for line in app.decode().splitlines() if line.startswith(self.KEY + "=")]
+        self.assertEqual(len(lines), 1)
+        raw = lines[0][len(self.KEY) + 1:]
+        return raw, json.loads(raw)
+
+    def fixture_deployment(self, releases):
+        # The registry sits mid-object, so an expansion that moved it would change the rendered bytes.
+        return {LIVE_REGION: {"accountId": LIVE_ACCOUNT, "region": LIVE_REGION, "namespace": "mum",
+                              "releases": releases, "launchTemplateId": LIVE_TEMPLATE, "launchTemplateVersion": "53"},
+                "us-east-1": {"region": "us-east-1", "releases": [{"synthetic": "untouched-é"}]}}
+
+    def test_declares_exactly_the_compact_codec_on_one_line(self):
+        self.assertEqual(renderer.RELEASE_REGISTRY_CODECS, ("release-registry/compact-1",))
+        source = Path(renderer.__file__).read_text().splitlines()
+        self.assertEqual([line for line in source if line.startswith("RELEASE_REGISTRY_CODECS")],
+                         ['RELEASE_REGISTRY_CODECS = ("release-registry/compact-1",)'])
+        self.assertFalse(any(re.match(r"\s*(from|import)\s.*(rebase|json_tool|registry)", line) for line in source))
+
+    def test_golden_fixture_expands_to_the_exact_legacy_list(self):
+        legacy = renderer.expand_release_registry(CODEC_FIXTURE["compact"])
+        self.assertEqual(compact(legacy), CODEC_FIXTURE["legacyCompactJson"])
+        self.assertEqual(legacy, CODEC_FIXTURE["legacy"])
+        self.assertTrue(all(list(record) == list(SCHEMA_ORDER) for record in legacy))
+        self.assertEqual(SCHEMA_ORDER[-3:], ("launchTemplateId", "launchTemplateVersion", "createdAt"))
+        # The test encoder matches the fixture both ways, so the synthetic registries below are canonical too.
+        self.assertEqual(compact(encode(CODEC_FIXTURE["legacy"])), CODEC_FIXTURE["compactJson"])
+        self.assertEqual(json.loads(CODEC_FIXTURE["compactJson"]), CODEC_FIXTURE["compact"])
+
+    def test_every_invalid_fixture_envelope_is_refused_with_no_output(self):
+        self.assertEqual(len(CODEC_FIXTURE["invalid"]), 12)
+        for name, envelope in CODEC_FIXTURE["invalid"].items():
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(renderer.RenderError, "Invalid release registry envelope"):
+                    renderer.expand_release_registry(envelope)
+                for form in (self.fixture_deployment(envelope), compact(self.fixture_deployment(envelope))):
+                    self.assertRefusedWithoutOutput({**self.values, self.KEY: form})
+
+    def test_further_noncanonical_envelopes_are_refused(self):
+        good = CODEC_FIXTURE["compact"]
+
+        def with_record(index, value, at=0):
+            records = [list(record) for record in good["records"]]
+            records[at][index] = value
+            return {**good, "records": records}
+
+        cases = {
+            "missing key": {k: v for k, v in good.items() if k != "repository"},
+            "codec type": {**good, "codec": ["release-registry/compact-1"]},
+            "account width": {**good, "accountId": "45263032351"},
+            "account digits only": {**good, "accountId": "45263032351a"},
+            "region shape": {**good, "region": "ap-south-10"},
+            "foreign region repository": {**good, "region": "us-east-1"},
+            "namespace hyphen": {**good, "namespace": "mum-x"},
+            "namespace length": {**good, "namespace": "m" * 22},
+            "template uppercase": {**good, "launchTemplateId": "lt-06F691FC1E4DFE3CC"},
+            "repository twice amazonaws": {**good, "repository": good["repository"] + "/x.amazonaws.com/y"},
+            "repository uppercase": {**good, "repository": good["repository"].upper()},
+            "repository empty path": {**good, "repository": f"{LIVE_ACCOUNT}.dkr.ecr.{LIVE_REGION}.amazonaws.com/"},
+            "repository digest": {**good, "repository": good["repository"] + "@sha256:" + "0" * 64},
+            "records object": {**good, "records": {"0": good["records"][0]}},
+            "record object": {**good, "records": [dict(enumerate(good["records"][0]))]},
+            "record string": {**good, "records": ["x" * 10]},
+            "non-ascii": with_record(1, "1.0.６0"),
+            "digest prefix kept": with_record(2, "sha256:" + good["records"][0][2]),
+            "previous prefix kept": with_record(3, "sha256:" + "0" * 64, at=1),
+            "digest short": with_record(2, "0" * 63),
+            "commit long": with_record(4, "0" * 41),
+            "zero version": with_record(5, "0"),
+            "arn kept": with_record(6, "arn:aws:states:ap-south-1:452630323510:stateMachine:ezil-mum-rebase-preparation:30"),
+            "template version too wide": with_record(8, "1" * 11),
+            "created without millis": with_record(9, "2026-12-01T00:00:00Z"),
+            "boolean element": with_record(7, True),
+            "empty string": with_record(7, ""),
+            "trailing newline": with_record(0, "0000000000000b000\n"),
+        }
+        for index in (0, 1, 2, 4, 8, 9):  # only previous digest and the two optional machine versions may be null
+            cases[f"null element {index}"] = with_record(index, None)
+        for name, envelope in cases.items():
+            with self.subTest(name=name), self.assertRaisesRegex(renderer.RenderError, "Invalid release registry envelope"):
+                renderer.expand_release_registry(envelope)
+        for index, field in ((3, "previousLowerImageDigest"), (6, "preparationStateMachineVersionArn"),
+                             (7, "recoveryStateMachineVersionArn")):
+            with self.subTest(nullable=field):
+                self.assertIsNone(renderer.expand_release_registry(with_record(index, None, at=2))[2][field])
+
+    def test_legacy_lists_and_strings_pass_through_byte_for_byte(self):
+        legacy = self.fixture_deployment(CODEC_FIXTURE["legacy"])
+        rendered = renderer.validate({**self.values, self.KEY: legacy})[self.KEY]
+        self.assertEqual(rendered, json.dumps(legacy, separators=(",", ":"), allow_nan=False))  # the pre-codec encoding
+        for raw in (compact(legacy), json.dumps(legacy, indent=None), json.dumps(legacy, ensure_ascii=False),
+                    '{"ap-south-1":{"releases":[]},"ap-south-1":{"releases":[1]}}', "{not json", '{"ap-south-1":{}}'):
+            with self.subTest(raw=raw[:40]):
+                self.assertIs(renderer.validate({**self.values, self.KEY: raw})[self.KEY], raw)
+        self.assertEqual(self.rendered({**self.values, self.KEY: legacy}),
+                         self.rendered({**self.values, self.KEY: compact(legacy)}))
+
+    def test_compact_secret_renders_the_legacy_secret_bytes(self):
+        legacy_secret = {**self.values, self.KEY: self.fixture_deployment(CODEC_FIXTURE["legacy"])}
+        compact_secret = {**self.values, self.KEY: self.fixture_deployment(CODEC_FIXTURE["compact"])}
+        frozen = json.loads(json.dumps(compact_secret))
+        legacy_app = self.rendered(legacy_secret)
+        for form in (compact_secret, {**self.values, self.KEY: compact(compact_secret[self.KEY])},
+                     {**self.values, self.KEY: json.dumps(compact_secret[self.KEY])}):
+            with self.subTest(form=type(form[self.KEY]).__name__):
+                self.assertEqual(self.rendered(form), legacy_app)
+        self.assertEqual(compact_secret, frozen)  # the secret value is never modified
+        raw, rendered = self.rendered_registry(legacy_app[0])
+        self.assertEqual(list(rendered), [LIVE_REGION, "us-east-1"])
+        self.assertEqual(list(rendered[LIVE_REGION]), ["accountId", "region", "namespace", "releases",
+                                                      "launchTemplateId", "launchTemplateVersion"])
+        self.assertEqual(compact(rendered[LIVE_REGION]["releases"]), CODEC_FIXTURE["legacyCompactJson"])
+        self.assertNotIn("release-registry/compact-1", legacy_app[0].decode())
+        # The legacy JSON-string form of the same map renders the same bytes as well.
+        self.assertEqual(self.rendered({**self.values, self.KEY: compact(legacy_secret[self.KEY])}), legacy_app)
+
+    def test_production_refuses_the_compact_registry_in_either_form(self):
+        production = {**self.values, "NEXT_PUBLIC_SUPABASE_URL": "https://db.ezil.work", "SUPABASE_DATABASE_URL": PRODUCTION_DB,
+                      "STRIPE_PUBLISHABLE_KEY": "pk_live_synthetic", "STRIPE_SECRET": "sk_live_synthetic"}
+        envelopes = (CODEC_FIXTURE["compact"], CODEC_FIXTURE["invalid"]["unknown-codec"], {})  # valid or not: never decoded
+        for envelope in envelopes:
+            deployment = self.fixture_deployment(envelope)
+            for form in (deployment, compact(deployment), json.dumps(deployment)):
+                with self.subTest(envelope=compact(envelope)[:40], form=type(form).__name__):
+                    self.assertRefusedWithoutOutput({**production, self.KEY: form}, "^compact release registry is staging-only$",
+                                                    "production")
+        # Staging is unchanged: the same secret expands there.
+        self.assertEqual(self.rendered({**self.values, self.KEY: self.fixture_deployment(CODEC_FIXTURE["compact"])}),
+                         self.rendered({**self.values, self.KEY: self.fixture_deployment(CODEC_FIXTURE["legacy"])}))
+
+    def test_production_legacy_output_is_byte_identical(self):
+        production = {**self.values, "NEXT_PUBLIC_SUPABASE_URL": "https://db.ezil.work", "SUPABASE_DATABASE_URL": PRODUCTION_DB,
+                      "STRIPE_PUBLISHABLE_KEY": "pk_live_synthetic", "STRIPE_SECRET": "sk_live_synthetic"}
+        legacy = self.fixture_deployment(CODEC_FIXTURE["legacy"])
+
+        def pre_codec(deployments, environment="staging"):  # the renderer's lifecycle encoding before the codec
+            return json.dumps(deployments, separators=(",", ":"), allow_nan=False) if isinstance(deployments, dict) else deployments
+
+        for form in (legacy, compact(legacy), json.dumps(legacy), "{not json", '{"ap-south-1":{"releases":[]}}'):
+            with self.subTest(form=str(form)[:30]):
+                values = {**production, self.KEY: form}
+                self.assertEqual(renderer.validate(values, "production")[self.KEY], pre_codec(form))
+                current = self.rendered(values, "production")
+                with patch.object(renderer, "render_lifecycle_deployments", pre_codec):
+                    self.assertEqual(current, self.rendered(values, "production"))
+        # Live-width legacy registry in production: the same bytes the staging environment renders for the map.
+        _, _, live = self.live_values(26, False)
+        raw, _ = self.rendered_registry(self.rendered({**production, self.KEY: live[self.KEY]}, "production")[0])
+        self.assertEqual(raw, compact(live[self.KEY]))
+
+    def test_live_width_calibration_matches_the_receipted_secret(self):
+        self.assertEqual(len(compact(live_secret(live_history(47))).encode()), LIVE_SECRET_BYTES)
+        self.assertEqual(len(compact(live_secret(live_history(48))).encode()), 65480)
+        self.assertEqual(len(compact(live_history(48)[-1]).encode()), LIVE_RECORD_BYTES)
+        self.assertGreater(len(compact(live_secret(live_history(49))).encode()), 65536)  # why the codec exists
+
+    def live_values(self, count, encoded):
+        records = live_history(count)
+        secret = live_secret(records, encode(records) if encoded else None)
+        return records, secret, {**self.values, self.KEY: secret[self.KEY]}
+
+    def test_live_width_48_record_registry_renders_identical_bytes(self):
+        records, legacy_secret, legacy = self.live_values(48, False)
+        _, compact_secret, compacted = self.live_values(48, True)
+        self.assertLess(len(compact(compact_secret).encode()), len(compact(legacy_secret).encode()))
+        legacy_app = self.rendered(legacy)
+        for form in (compacted, {**self.values, self.KEY: compact(compacted[self.KEY])}):
+            self.assertEqual(self.rendered(form), legacy_app)
+        raw, rendered = self.rendered_registry(legacy_app[0])
+        # The running-app probe hashes JSON.stringify(d.releases) in rendered key order: unchanged by the encoding.
+        self.assertEqual(json.dumps(rendered[LIVE_REGION]["releases"], separators=(",", ":"), ensure_ascii=False),
+                         compact(records))
+        self.assertEqual(list(rendered[LIVE_REGION])[-1], "releases")
+
+    def test_49_record_compact_secret_fits_and_renders_49_legacy_records(self):
+        records, legacy_secret, _ = self.live_values(49, False)
+        _, compact_secret, compacted = self.live_values(49, True)
+        self.assertGreater(len(compact(legacy_secret).encode()), 65536)
+        self.assertLessEqual(len(compact(compact_secret).encode()), 65536)
+        raw, rendered = self.rendered_registry(self.rendered(compacted)[0])
+        self.assertEqual(rendered[LIVE_REGION]["releases"], records)
+        self.assertEqual(len(rendered[LIVE_REGION]["releases"]), 49)
+        self.assertLessEqual(len(raw.encode()), 65536)  # the app's readLifecycleDeployments limit
+        self.assertEqual(raw, compact({LIVE_REGION: live_deployment(records, records[-1])}))
+
+    def test_expanded_map_past_the_app_byte_limit_is_refused(self):
+        _, _, at_52 = self.live_values(52, True)
+        raw, _ = self.rendered_registry(self.rendered(at_52)[0])
+        self.assertLessEqual(len(raw.encode()), 65536)
+        _, compact_secret, at_53 = self.live_values(53, True)
+        self.assertLessEqual(len(compact(compact_secret).encode()), 65536)
+        for form in (at_53, {**self.values, self.KEY: compact(at_53[self.KEY])}):
+            self.assertRefusedWithoutOutput(form, "^Lifecycle deployments exceed")
+
+    def test_json_string_map_with_an_envelope_is_strict(self):
+        deployment = self.fixture_deployment(CODEC_FIXTURE["compact"])
+        text = compact(deployment)
+        self.assertEqual(renderer.validate({**self.values, self.KEY: text})[self.KEY],
+                         compact(self.fixture_deployment(CODEC_FIXTURE["legacy"])))
+        duplicate = text[:-1] + ',"us-east-1":{"region":"us-east-1"}}'
+        constant = text[:-1] + ',"eu-west-1":{"x":NaN}}'
+        for raw in (duplicate, constant):
+            with self.subTest(raw=raw[-30:]):
+                self.assertRefusedWithoutOutput({**self.values, self.KEY: raw}, "Invalid lifecycle deployments JSON")
+        duplicate_envelope = text.replace('"codec":"release-registry/compact-1",',
+                                          '"codec":"release-registry/compact-1","codec":"release-registry/compact-1",')
+        self.assertNotEqual(duplicate_envelope, text)
+        self.assertRefusedWithoutOutput({**self.values, self.KEY: duplicate_envelope}, "Invalid lifecycle deployments JSON")
+
+    def test_errors_do_not_echo_values(self):
+        secret_like = "synthetic-secret-never-log-" + "9" * 20
+        envelope = {**CODEC_FIXTURE["compact"], "namespace": secret_like}
+        with self.assertRaises(renderer.RenderError) as caught:
+            renderer.validate({**self.values, self.KEY: self.fixture_deployment(envelope)})
+        self.assertNotIn(secret_like, str(caught.exception))
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary, \
+                patch.dict(renderer.ENVIRONMENTS, staging=(renderer.SECRET_ID, Path(temporary) / "env")), \
+                patch.object(renderer, "fetch_secret", return_value={**self.values, self.KEY: self.fixture_deployment(envelope)}), \
+                patch.object(renderer.os, "geteuid", return_value=0), contextlib.redirect_stderr(stderr):
+            self.assertEqual(renderer.main(()), 1)
+            self.assertFalse((Path(temporary) / "env").exists())
+        self.assertNotIn(secret_like, stderr.getvalue())
+
+
+class ComposeLineStrictSecretAndOutputDirTests(unittest.TestCase):
+    """Docker Compose's raw env line bound, the strict SecretString parse, and the installer's --output-dir render."""
+
+    KEY = renderer.LIFECYCLE_DEPLOYMENTS_KEY
+
+    def setUp(self):
+        self.values = {key: "synthetic-value-never-log-1234567890" for key in renderer.REQUIRED}
+
+    @staticmethod
+    def padded(size):
+        """A legacy lifecycle map whose compact JSON is exactly `size` bytes."""
+        base = {"ap-south-1": {"releases": [], "pad": ""}}
+        base["ap-south-1"]["pad"] = "x" * (size - len(compact(base)))
+        assert len(compact(base).encode()) == size
+        return base
+
+    @contextlib.contextmanager
+    def as_root(self):
+        with contextlib.ExitStack() as stack:
+            if os.geteuid() != 0:
+                stack.enter_context(patch.object(renderer.os, "geteuid", return_value=0))
+                stack.enter_context(patch.object(renderer.os, "chown"))
+                stack.enter_context(patch.object(renderer.os, "fchown"))
+            yield
+
+    def test_lifecycle_value_bound_is_65504_bytes_in_every_form(self):
+        self.assertEqual((renderer.ENV_LINE_MAX_BYTES, renderer.LIFECYCLE_DEPLOYMENTS_MAX_BYTES), (65535, 65504))
+        at, over = self.padded(65504), self.padded(65505)
+        for form in (at, compact(at)):
+            with self.subTest(form=type(form).__name__):
+                value = renderer.validate({**self.values, self.KEY: form})[self.KEY]
+                self.assertEqual(len(value.encode()), 65504)
+                self.assertEqual(len(f"{self.KEY}={value}".encode()), 65535)
+        for form in (over, compact(over), json.dumps(at)):  # a spaced legacy string over the bound is refused as is
+            with self.subTest(form=str(form)[:20]), self.assertRaisesRegex(renderer.RenderError, "^Lifecycle deployments exceed"):
+                renderer.validate({**self.values, self.KEY: form})
+        # Expanded: 52 live-width records render 65,174 bytes; 53 render 66,407 and are refused.
+        cases = ReleaseRegistryCodecTests("test_declares_exactly_the_compact_codec_on_one_line")
+        cases.setUp()
+        for count, ok in ((52, True), (53, False)):
+            _, _, values = cases.live_values(count, True)
+            with self.subTest(count=count):
+                if ok:
+                    self.assertLessEqual(len(renderer.validate(values)[self.KEY].encode()), 65504)
+                else:
+                    with self.assertRaisesRegex(renderer.RenderError, "^Lifecycle deployments exceed"):
+                        renderer.validate(values)
+
+    def test_every_app_env_line_is_below_65536_bytes(self):
+        key = "STRIPE_WEBHOOK_SECRET"
+        room = renderer.ENV_LINE_MAX_BYTES - len(key + "=")
+        values = {**self.values, key: "w" * room}
+        with self.as_root(), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary, \
+                contextlib.redirect_stdout(io.StringIO()):
+            renderer.render(values, Path(temporary))
+            lines = (Path(temporary) / "app.env").read_bytes().split(b"\n")
+        self.assertEqual(max(len(line) for line in lines), 65535)
+        with self.assertRaisesRegex(renderer.RenderError, "^An app.env line exceeds"):
+            renderer.validate({**self.values, key: "w" * (room + 1)})
+        with self.assertRaisesRegex(renderer.RenderError, "^An app.env line exceeds"):
+            renderer.validate({**self.values, key: "é" * ((room + 2) // 2)})  # bytes, not characters
+
+    def fetch(self, secret_string):
+        response = type("Response", (), {"returncode": 0, "stdout": json.dumps({"SecretString": secret_string})})()
+        with patch.object(renderer.subprocess, "run", return_value=response):
+            return renderer.fetch_secret()
+
+    def test_fetch_secret_refuses_duplicate_keys_and_non_finite_numbers(self):
+        envelope = self.fixture_secret()
+        self.assertEqual(self.fetch(envelope), json.loads(envelope))
+        cases = {
+            "top level": envelope.replace("{", '{"CRON_SECRET": "synthetic-duplicate-1234567890", ', 1),
+            "records in the envelope": envelope.replace('"records": [', '"records": [], "records": [', 1),
+            "NaN": envelope.replace("{", '{"N": NaN, ', 1),
+            "Infinity": envelope.replace("{", '{"N": Infinity, ', 1),
+            "overflowing float": envelope.replace("{", '{"N": 1e400, ', 1),
+        }
+        for name, secret in cases.items():
+            with self.subTest(case=name):
+                self.assertNotEqual(secret, envelope)
+                with self.assertRaisesRegex(renderer.RenderError, "Duplicate JSON key|Non-finite JSON number") as caught:
+                    self.fetch(secret)
+                self.assertNotIn("synthetic", str(caught.exception))
+        self.assertEqual(self.fetch('{"N": 1.5}'), {"N": 1.5})
+
+    def fixture_secret(self):
+        deployment = {"ap-south-1": {"region": "ap-south-1", "releases": CODEC_FIXTURE["compact"]}}
+        return json.dumps({**self.values, self.KEY: deployment})
+
+    def test_duplicate_secret_keys_fail_main_before_anything_is_written(self):
+        secret = self.fixture_secret().replace('"records": [', '"records": [], "records": [', 1)
+        response = type("Response", (), {"returncode": 0, "stdout": json.dumps({"SecretString": secret})})()
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary, self.as_root(), \
+                patch.object(renderer.subprocess, "run", return_value=response), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(renderer.main(["staging", "--output-dir", temporary]), 1)
+            self.assertEqual(list(Path(temporary).iterdir()), [])
+        self.assertEqual(printed.getvalue(), "")
+
+    def test_output_dir_renders_the_same_files_into_an_existing_absolute_directory(self):
+        values = {**self.values, self.KEY: {"ap-south-1": {"region": "ap-south-1", "releases": CODEC_FIXTURE["compact"]}}}
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary, self.as_root():
+            target, reference = Path(temporary) / "out", Path(temporary) / "reference"
+            target.mkdir()
+            with patch.object(renderer, "fetch_secret", return_value=values) as fetch, \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                self.assertEqual(renderer.main(["staging", "--output-dir", str(target)]), 0)
+            fetch.assert_called_once_with("ezil-os/billing-staging/app")
+            with contextlib.redirect_stdout(io.StringIO()) as expected:
+                renderer.render(values, reference)
+            self.assertEqual(printed.getvalue(), expected.getvalue())
+            for name in ("app.env", "cron.env"):
+                self.assertEqual((target / name).read_bytes(), (reference / name).read_bytes())
+                self.assertEqual(stat.S_IMODE((target / name).stat().st_mode), 0o600)
+            self.assertEqual(sorted(p.name for p in target.iterdir()), ["app.env", "cron.env"])
+            # Production selects its own secret with the same option.
+            production = {**values, "NEXT_PUBLIC_SUPABASE_URL": "https://db.ezil.work", "SUPABASE_DATABASE_URL": PRODUCTION_DB,
+                          "STRIPE_PUBLISHABLE_KEY": "pk_live_synthetic", "STRIPE_SECRET": "sk_live_synthetic",
+                          self.KEY: {"ap-south-1": {"releases": []}}}
+            with patch.object(renderer, "fetch_secret", return_value=production) as fetch, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(renderer.main(["production", "--output-dir", str(target)]), 0)
+            fetch.assert_called_once_with("ezil-os/production/app")
+
+    def test_output_dir_option_is_strict(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as temporary:
+            directory, file, link = Path(temporary) / "dir", Path(temporary) / "file", Path(temporary) / "link"
+            directory.mkdir()
+            file.write_text("x")
+            link.symlink_to(directory)
+            for argv in (["staging", "--output-dir", "relative/dir"], ["staging", "--output-dir", str(directory / "missing")],
+                         ["staging", "--output-dir", str(file)], ["staging", "--output-dir", str(link)],
+                         ["staging", "--output-dir", str(link) + "/"], ["staging", "--output-dir", ""],
+                         ["staging", "--output-dir"], ["staging", "--out", str(directory)], ["--output-dir", str(directory)],
+                         ["staging", "--output-dir", str(directory), "extra"], ["prod", "--output-dir", str(directory)],
+                         ["staging", str(directory)]):
+                with self.subTest(argv=argv), self.as_root(), patch.object(renderer, "fetch_secret") as fetch, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(renderer.main(argv), 1)
+                    fetch.assert_not_called()
+            self.assertEqual(list(directory.iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

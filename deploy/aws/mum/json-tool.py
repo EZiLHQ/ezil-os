@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -15,6 +16,8 @@ import tempfile
 import rebase_app
 import rebase_namespace as context
 import rebase_manifest as release
+import registry_codec as codec
+import secret_cas
 
 ACCOUNT = "452630323510"
 REGION = "ap-south-1"
@@ -28,10 +31,51 @@ RELEASE_REGISTRY_CAPACITY = LEGACY_REGISTRY_CAPACITY["mum"]
 # Every active operator reader and the normal append, in both namespaces. It equals the app's
 # REBASE_RELEASE_REGISTRY_CAPACITY (app/src/server/lib/compute/aws-rebase-release.ts); records past the
 # namespace legacy limit may only be appended once the running app proves it reads them (rebase_release.py,
-# normal apply-app then promote). At 48 the compact secret is exactly 65,480 bytes (the receipted
-# 64,247-byte 47-record secret plus one 1,232-byte record and its comma), for promotion and rollback alike;
-# a 49th record exceeds the 65,536-byte limit, which the writer refuses before any put.
-ACTIVE_REGISTRY_CAPACITY = 48
+# normal apply-app then promote). Bytes, not this count, bind the legacy at-rest encoding: at 48 the legacy
+# secret is exactly 65,480 bytes (the receipted 64,247-byte 47-record secret plus one 1,232-byte record and its
+# comma) and a 49th legacy record exceeds the 65,536-byte SecretString limit, which the writer refuses before any
+# put. Records 49-52 need the registry at rest as release-registry/compact-1 (registry_codec.py,
+# secret-registry-encoding); the rendered app view stays legacy and must fit the app's 65,536-byte parse limit.
+ACTIVE_REGISTRY_CAPACITY = 52
+# Secrets Manager's SecretString cap. The rendered deployment map is bound tighter than the app's 65,536-byte parse
+# limit (aws-intent.ts readLifecycleDeployments): Docker Compose 2.40.3 `format: raw` refuses an app.env line of
+# 65,536 bytes or more, so `EZIL_AWS_LIFECYCLE_DEPLOYMENTS=<value>` caps the value at 65,536 - 31 - 1 = 65,504 bytes.
+SECRET_STRING_BYTES = 65536
+APP_DEPLOYMENTS_BYTES = 65504
+# Fixed, nonsecret refusals a secret operation may print (main); every other secret error stays generic.
+LEGACY_REGISTRY_FULL = ("app SecretString exceeds Secrets Manager 65536-byte limit; the legacy release registry "
+                        "encoding is full: convert it with json-tool.py secret-registry-encoding compact first")
+EXPANDED_REGISTRY_FULL = "expanded release registry deployment map exceeds the 65504-byte app.env value limit"
+# The compact-1 registry, its encoding change and its conditional commit exist for billing staging (mum) only.
+COMPACT_NAMESPACES = frozenset({"mum"})
+COMPACT_STAGING_ONLY = "compact release registry is staging-only (namespace mum)"
+EXACT_RESTORE_REFUSED = "exact restore refused"
+# Production keeps the existing 48-record rule: no codec, so its legacy registry never passes 48 records.
+PRODUCTION_REGISTRY_CAPACITY = 48
+LEGACY_ENCODING_TOO_LARGE = "legacy release registry encoding would exceed the 65536-byte SecretString limit"
+PUBLIC_SECRET_REASONS = {LEGACY_REGISTRY_FULL, EXPANDED_REGISTRY_FULL, LEGACY_ENCODING_TOO_LARGE,
+                         "release registry full; retained placement/job evidence must never be dropped",
+                         "secret changed during registry encoding change; rerun after review",
+                         "registry encoding change would alter registry identity",
+                         "compact release registry requires the native-object deployment map",
+                         "compact encoding requires --running-app-sha of the running app",
+                         "target app renderer cannot expand the compact release registry",
+                         "compact release registry is staging-only (namespace mum)",
+                         "secret changed before conditional commit; outside write preserved",
+                         "conditional commit refused; AWSCURRENT unchanged",
+                         "private staging label is attached to another secret version; inspect it, no label was changed",
+                         "--restore-exact applies to the legacy direction only",
+                         "exact restore refused: not AWSPREVIOUS",
+                         "exact restore refused: AWSCURRENT is not the compaction of it",
+                         "exact restore refused: its bytes differ from the current secret's legacy form",
+                         "conditional restore refused; AWSCURRENT unchanged",
+                         "secret changed before conditional restore; outside write preserved",
+                         "release window open: a ledger operation is pending",
+                         "admission must remain gated by the existing kill switch",
+                         "compact encoding requires --running-app-tag and --evidence-dir",
+                         "running app is not the --running-app-sha build",
+                         "installed runtime renderer is not the --running-app-sha codec renderer",
+                         "running app reader capacity is below the live release registry"}
 BASE_ALLOWED = {"DesktopImageDigest", "DesktopImageId", "AgentSrcS3Uri"}
 PREVIOUS = {"PreviousDesktopImageDigest", "PreviousDesktopImageId"}
 ALLOWED = BASE_ALLOWED | PREVIOUS
@@ -77,6 +121,13 @@ def need(ok, message):
 
 
 use_namespace("mum")
+
+
+def registry_write_capacity():
+    """The selected namespace's registry limit for validation and every append: staging (mum) reaches the app reader's
+    ACTIVE_REGISTRY_CAPACITY through compact-1; production (prd) keeps its existing 48-record rule and no codec."""
+    need(NAMESPACE in PROFILES, "unknown operator namespace")
+    return ACTIVE_REGISTRY_CAPACITY if NAMESPACE in COMPACT_NAMESPACES else PRODUCTION_REGISTRY_CAPACITY
 
 
 def legacy_registry_capacity():
@@ -160,7 +211,7 @@ def pair(config):
 
 def validate_registry(d):
     records = d['releases']
-    need(isinstance(records, list) and len(records) <= ACTIVE_REGISTRY_CAPACITY, 'invalid release registry')
+    need(isinstance(records, list) and len(records) <= registry_write_capacity(), 'invalid release registry')
     need(records or not set(release.TUPLE) & d.keys(), 'tuple requires a retained registry')
     for record in records:
         release.validate(record, source=True, repository=REPOSITORY)
@@ -986,9 +1037,36 @@ def secret_aws(args, payload=None, lock_fd=None):
     return json.loads(result.stdout)
 
 
+def secret_deployments(outer):
+    """The secret's deployment map as every reader sees it: a private copy whose regional registry is the legacy
+    list. Returns (deployments, compact). A release-registry/compact-1 registry is decoded (canonical or refused);
+    only the native-object map may hold one, because render-env.py expands only that form before app.env."""
+    raw = outer[KEY]
+    deployments = release.loads(raw) if isinstance(raw, str) else copy.deepcopy(raw)
+    need(isinstance(deployments, dict) and isinstance(deployments.get(REGION), dict), "regional deployments missing")
+    d = deployments[REGION]
+    compact = "releases" in d and codec.is_envelope(d["releases"])
+    if compact:
+        need(NAMESPACE in COMPACT_NAMESPACES, COMPACT_STAGING_ONLY)
+        need(not isinstance(raw, str), "compact release registry requires the native-object deployment map")
+        d["releases"] = codec.decode(d["releases"])  # in place: key position is kept
+    return deployments, compact
+
+
+def registry_compact(outer):
+    """Whether the secret's regional registry is stored as release-registry/compact-1 (decoded and checked)."""
+    return secret_deployments(outer)[1]
+
+
+def compact_bytes(value):
+    return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+
+
 def edit_secret(envelope, before, after):
     outer = release.loads(envelope["SecretString"])
     need(isinstance(outer, dict), "app secret must be an object")
+    # A compact registry must decode before any edit; this edit never touches it, so its encoding is kept.
+    secret_deployments(outer)
     raw = outer[KEY]
     deployments = release.loads(raw) if isinstance(raw, str) else copy.deepcopy(raw)
     need(isinstance(deployments, dict) and isinstance(deployments.get(REGION), dict), "regional deployments missing")
@@ -1011,13 +1089,15 @@ def edit_release_secret(envelope, before, after, records):
 
     Retaining ALL records satisfies placement/job retention without racing the DB.
     All ACTIVE_REGISTRY_CAPACITY slots full needs a separately reviewed successor; nothing is ever dropped.
+    The write keeps the encoding it found (string or object map; legacy or compact-1 registry): validation,
+    the readback and the app's parse limit see the decoded legacy list, and only the stored value is re-encoded.
     """
     updated = edit_secret(envelope, before, after)
     raw = updated[KEY]
-    deployments = release.loads(raw) if isinstance(raw, str) else copy.deepcopy(raw)
+    deployments, compact = secret_deployments(updated)
     d = deployments[REGION]
     retained = d.get("releases", [])
-    need(isinstance(retained, list) and len(retained) <= ACTIVE_REGISTRY_CAPACITY, "invalid release registry")
+    need(isinstance(retained, list) and len(retained) <= registry_write_capacity(), "invalid release registry")
     for record in retained:
         release.validate(record, source=True, repository=REPOSITORY)
         need(all(record[k] == d[k] for k in ("accountId", "region", "namespace", "launchTemplateId")), "foreign registry record")
@@ -1029,7 +1109,7 @@ def edit_release_secret(envelope, before, after, records):
         need(all(identity(r) != identity(record) or r == record for r in retained), "immutable release pair rewrite refused")
         if record not in retained:
             retained.append(copy.deepcopy(record))
-    need(1 <= len(retained) <= ACTIVE_REGISTRY_CAPACITY, "release registry full; retained placement/job evidence must never be dropped")
+    need(1 <= len(retained) <= registry_write_capacity(), "release registry full; retained placement/job evidence must never be dropped")
     retained.sort(key=lambda r: r["createdAt"])
     targets = [r for r in retained if all(r[k] == after.get(k) for k in release.PROMOTION)]
     # Legacy rollback remains a source-only deployment, never a rebase target.
@@ -1041,10 +1121,26 @@ def edit_release_secret(envelope, before, after, records):
                 "readerCapacity": ACTIVE_REGISTRY_CAPACITY}
     need(len(json.dumps(readback, separators=(",", ":")).encode("utf-8")) <= 24000,
          'release registry readback exceeds SSM 24000-byte limit')
+    # What render-env.py writes to app.env (the legacy map, compact separators) must fit the app's parse limit.
+    need(compact_bytes(deployments) <= APP_DEPLOYMENTS_BYTES, EXPANDED_REGISTRY_FULL)
+    if compact:
+        d["releases"] = codec.encode(retained)
     updated[KEY] = json.dumps(deployments, separators=(",", ":")) if isinstance(raw, str) else deployments
-    need(len(json.dumps(updated, separators=(",", ":")).encode("utf-8")) <= 65536,
+    size = len(json.dumps(updated, separators=(",", ":")).encode("utf-8"))
+    need(size <= 65536, LEGACY_REGISTRY_FULL if not compact and conversion_fits(raw, retained, size) else
          "app SecretString exceeds Secrets Manager 65536-byte limit")
     return updated
+
+
+def conversion_fits(raw, records, size):
+    """Whether the compact-1 form of this legacy registry would bring the SecretString within its limit (the hint
+    names the encoding change only when it would help; a native-object map and representable records only)."""
+    if isinstance(raw, str) or not records:
+        return False
+    try:
+        return size - compact_bytes(records) + compact_bytes(codec.encode(records)) <= SECRET_STRING_BYTES
+    except ValueError:
+        return False
 
 
 @contextmanager
@@ -1079,7 +1175,9 @@ def _secret_update(before_path, after_path, apply, lock_fd):
         updated = edit_release_secret(envelope, before, after, records)
     else:
         updated = edit_secret(envelope, before, after)
-    if apply:
+    if apply and compact_write(outer, updated):
+        conditional_commit(aws, envelope, updated)
+    elif apply:
         request = {"SecretId": SECRET, "SecretString": json.dumps(updated, separators=(",", ":"))}
         payload = json.dumps(request)
         check = aws(["get-secret-value", "--secret-id", SECRET, "--output", "json"])
@@ -1088,6 +1186,144 @@ def _secret_update(before_path, after_path, apply, lock_fd):
         verify = aws(["get-secret-value", "--secret-id", SECRET, "--output", "json"])
         need(verify["VersionId"] == written["VersionId"] and json.loads(verify["SecretString"]) == updated, "secret verification failed")
     print("App deployment fields verified" if not apply else "App deployment fields updated and verified")
+
+
+def compact_write(outer, updated):
+    """Whether a secret write touches a compact-1 registry (before or after): those writes are staging-only and
+    commit through secret_cas; every legacy write keeps the existing VersionId check, put and readback."""
+    return registry_compact(outer) or registry_compact(updated)
+
+
+def conditional_commit(aws, envelope, updated):
+    """Commit `updated` iff AWSCURRENT is still exactly envelope['VersionId'] (secret_cas); verify the decoded state."""
+    need(NAMESPACE in COMPACT_NAMESPACES, COMPACT_STAGING_ONLY)
+    if release.loads(envelope["SecretString"]) == updated:
+        return {"versionId": envelope["VersionId"], "outcome": "unchanged"}  # a retry after a verified commit
+    result = secret_cas.conditional_put(aws, SECRET, envelope, json.dumps(updated, separators=(",", ":")))
+    current = aws(["get-secret-value", "--secret-id", SECRET, "--output", "json"])
+    need(current["VersionId"] == result["versionId"] and release.loads(current["SecretString"]) == updated and
+         secret_cas.committed_by_protocol(current, envelope["VersionId"]), "secret verification failed")
+    return result
+
+
+def registry_identity(outer):
+    """Encoding-independent registry identity: (compact, identity). The identity is the decoded records, the
+    promotion tuple, the ledger registrySha256 (rebase_release.release_state: sorted keys) and the running-app
+    releasesSha256 (rebase_app.public_deployment: rendered key order). An encoding change alone changes none."""
+    deployments, compact = secret_deployments(outer)
+    d = deployments[REGION]
+    records = d.get("releases")
+    need(isinstance(records, list) and bool(records), "release registry required")
+    registry = json.dumps(records, sort_keys=True, separators=(",", ":"))
+    return compact, {"records": records, "tuple": {k: d.get(k) for k in release.PROMOTION},
+                     "registrySha256": hashlib.sha256(registry.encode()).hexdigest(),
+                     "releasesSha256": rebase_app.public_deployment(d)["releasesSha256"]}
+
+
+def convert_registry_encoding(outer, encoding, require_renderer=None):
+    """Pure: the app secret object with ONLY the regional registry's at-rest encoding changed.
+
+    Returns (converted, before, after) identities; converted == outer when it is already in that encoding.
+    The compact direction runs require_renderer() first (the running app's render-env.py must expand it).
+    Refused unless every other secret byte, the decoded records, the tuple, registrySha256 and releasesSha256
+    are identical before and after, and unless the result fits both 65,536-byte limits.
+    """
+    need(encoding in ("compact", "legacy"), "unknown registry encoding")
+    need(isinstance(outer, dict), "app secret must be an object")
+    compact, before = registry_identity(outer)
+    deployments, _ = secret_deployments(outer)
+    d = deployments[REGION]
+    context.scope(d)
+    need(d.get("launchTemplateId") == LAUNCH_TEMPLATE, "secret launch-template identity mismatch")
+    release.deployment_tuple(d)
+    validate_registry(d)
+    if compact == (encoding == "compact"):
+        return outer, before, before
+    need(not isinstance(outer[KEY], str), "compact release registry requires the native-object deployment map")
+    if encoding == "compact":
+        need(callable(require_renderer), "compact encoding requires --running-app-sha of the running app")
+        require_renderer()
+    converted = copy.deepcopy(outer)
+    # Replace the value in place: key order and every other byte of the secret stay as they were.
+    converted[KEY][REGION]["releases"] = codec.encode(d["releases"]) if encoding == "compact" else d["releases"]
+    converted_compact, after = registry_identity(converted)
+    need(converted_compact == (encoding == "compact") and after == before and
+         secret_deployments(converted)[0] == deployments and
+         {k: v for k, v in converted.items() if k != KEY} == {k: v for k, v in outer.items() if k != KEY},
+         "registry encoding change would alter registry identity")
+    need(compact_bytes(deployments) <= APP_DEPLOYMENTS_BYTES, EXPANDED_REGISTRY_FULL)
+    need(compact_bytes(converted) <= SECRET_STRING_BYTES,
+         LEGACY_ENCODING_TOO_LARGE if encoding == "legacy" else "app SecretString exceeds Secrets Manager 65536-byte limit")
+    return converted, before, after
+
+
+def registry_encoding(encoding, running_app_sha, apply, require_renderer=None, *, running_app_tag=None, evidence_dir=None,
+                      restore_exact=None, fence=None):
+    """CLI: change only the registry's at-rest encoding under the app-secret lock. Prints sizes and hashes only.
+
+    Staging-only, gated (kill switch closed) and between windows (no pending ledger operation). The compact direction
+    binds --running-app-sha to the running build and its INSTALLED runtime renderer (rebase_release.bind_running_app).
+    The legacy direction writes a new legacy version from the CURRENT secret (later approved changes are kept), or,
+    with --restore-exact VERSION, makes that exact original version current again: only while AWSCURRENT is this
+    protocol's compaction of it and its bytes equal the legacy form of the current secret. Never a silent substitute.
+    """
+    need(NAMESPACE in COMPACT_NAMESPACES, COMPACT_STAGING_ONLY)
+    need(restore_exact is None or encoding == "legacy", "--restore-exact applies to the legacy direction only")
+    if encoding == "compact":
+        need(release.matches(r"[0-9a-f]{40}", running_app_sha), "compact encoding requires --running-app-sha of the running app")
+    if fence is None or (encoding == "compact" and require_renderer is None):
+        import rebase_release  # deferred: rebase_release loads this module itself
+        fence = fence or rebase_release.require_closed_window
+    with app_secret_lock() as fd:
+        def aws(args, payload=None):
+            return secret_aws(args, payload, lock_fd=fd)
+
+        fence()
+        envelope = aws(["get-secret-value", "--secret-id", SECRET, "--output", "json"])
+        outer = release.loads(envelope["SecretString"])
+        rebase_app.gate(outer)
+        count = len(secret_deployments(outer)[0][REGION].get("releases") or [])
+        if encoding == "compact":
+            binder = require_renderer or (lambda sha: rebase_release.bind_running_app(sha, running_app_tag, evidence_dir, count))
+            check_renderer = lambda: binder(running_app_sha)
+        else:
+            check_renderer = None
+        converted, before, after = convert_registry_encoding(outer, encoding, check_renderer)
+        deployments, _ = secret_deployments(outer)
+        print(json.dumps({"encoding": encoding, "records": len(before["records"]),
+                          "secretBytes": {"before": compact_bytes(outer), "after": compact_bytes(converted)},
+                          "expandedMapBytes": compact_bytes(deployments),
+                          "registrySha256": after["registrySha256"], "releasesSha256": after["releasesSha256"]}, sort_keys=True))
+        if converted == outer:
+            print("Registry already " + encoding + "; no write")
+            return
+        restore = restore_exact and exact_previous(aws, envelope, converted, restore_exact)
+        if not apply:
+            print("DRY RUN: registry encoding change verified under the app-secret lock; add --apply to write")
+            return
+        if restore:
+            # Rollback before any append: AWSCURRENT returns to the exact original version, conditionally.
+            secret_cas.conditional_restore(aws, SECRET, envelope, restore)
+            verify = aws(["get-secret-value", "--secret-id", SECRET, "--output", "json"])
+            need(verify["VersionId"] == restore, "secret verification failed")
+        else:
+            verify = aws(["get-secret-value", "--secret-id", SECRET, "--version-id",
+                          conditional_commit(aws, envelope, converted)["versionId"], "--output", "json"])
+        observed = release.loads(verify["SecretString"])
+        need(observed == converted and registry_identity(observed) == (encoding == "compact", before), "secret verification failed")
+        print("Registry encoding " + encoding + (" restored as the exact previous version" if restore else " written") + " and verified")
+
+
+def exact_previous(aws, envelope, converted, version_id):
+    """The exact original version to make current again, or a refusal (never a substitute):
+    it is AWSPREVIOUS, AWSCURRENT is this protocol's compaction of exactly it (secret_cas.committed_by_protocol), and
+    its SecretString is byte-identical to the legacy form of the current secret, so no later change is dropped."""
+    previous = aws(["get-secret-value", "--secret-id", SECRET, "--version-stage", secret_cas.PREVIOUS, "--output", "json"])
+    need(previous["VersionId"] == version_id and version_id != envelope["VersionId"], EXACT_RESTORE_REFUSED + ": not AWSPREVIOUS")
+    need(secret_cas.committed_by_protocol(envelope, version_id), EXACT_RESTORE_REFUSED + ": AWSCURRENT is not the compaction of it")
+    need(previous["SecretString"] == json.dumps(converted, separators=(",", ":")),
+         EXACT_RESTORE_REFUSED + ": its bytes differ from the current secret's legacy form")
+    return version_id
 
 
 def namespace_config(kind, path):
@@ -1190,7 +1426,7 @@ def main(args):
             with app_secret_lock() as fd:
                 envelope = secret_aws(["get-secret-value", "--secret-id", SECRET, "--output", "json"], lock_fd=fd)
                 outer = release.loads(envelope["SecretString"])
-                deployments = release.loads(outer[KEY]) if isinstance(outer[KEY], str) else outer[KEY]
+                deployments, _ = secret_deployments(outer)  # the legacy list, whatever the at-rest encoding
                 d = deployments[REGION]
                 context.scope(d)
                 need(d.get("launchTemplateId") == LAUNCH_TEMPLATE, "secret launch-template identity mismatch")
@@ -1398,6 +1634,17 @@ def main(args):
         print("Rollback stack already matches the previous configuration; restoring app deployment fields")
     elif op in ("secret-check", "secret-update"):
         secret_update(*a, apply=op == "secret-update")
+    elif op == "secret-registry-encoding":
+        parser = argparse.ArgumentParser(prog="json-tool.py secret-registry-encoding")
+        parser.add_argument("encoding", choices=("compact", "legacy"))
+        parser.add_argument("--running-app-sha")
+        parser.add_argument("--running-app-tag")
+        parser.add_argument("--evidence-dir")
+        parser.add_argument("--restore-exact")
+        parser.add_argument("--apply", action="store_true")
+        options = parser.parse_args(a)
+        registry_encoding(options.encoding, options.running_app_sha, options.apply, running_app_tag=options.running_app_tag,
+                          evidence_dir=options.evidence_dir, restore_exact=options.restore_exact)
     elif op == "with-app-secret-lock":
         need(bool(a), "Usage: with-app-secret-lock.sh <cmd> [args...]")
         with app_secret_lock() as fd:
@@ -1416,5 +1663,7 @@ if __name__ == "__main__":
         # Never include data/exception values on the secret path.
         operation = sys.argv[3:4] if sys.argv[1:2] == ["--namespace"] else sys.argv[1:2]
         secret_op = bool(operation) and operation[0].startswith("secret-")
-        print("ERROR: secret operation refused; inspect deployment alignment and AWS access" if secret_op else f"ERROR: {error}", file=sys.stderr)
+        # A fixed, nonsecret reason from PUBLIC_SECRET_REASONS is named; any other secret error stays generic.
+        reason = f" ({error})" if isinstance(error, ValueError) and str(error) in PUBLIC_SECRET_REASONS else ""
+        print("ERROR: secret operation refused; inspect deployment alignment and AWS access" + reason if secret_op else f"ERROR: {error}", file=sys.stderr)
         sys.exit(1)

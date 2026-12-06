@@ -36,7 +36,8 @@ SLUG = 'ezil-os-staging'
 SMALL = 1024 * 1024
 SECRET_DRIFT = 'app secret changed while pending; manual reconciliation required'
 RECEIPT_UNVERIFIED = 'archive receipt does not match the inspected artifacts; run app-archive-check'
-PROBE_KEYS = {'gitSha', 'killSwitch', 'deployment', 'readerCapacity', 'imageId', 'tagImageId', 'composeTag', 'composeImageId', 'servedSha', 'timers', 'lockFree'}
+PROBE_KEYS = {'gitSha', 'killSwitch', 'deployment', 'readerCapacity', 'imageId', 'tagImageId', 'composeTag', 'composeImageId', 'servedSha', 'timers', 'lockFree',
+              'rendererSha256'}
 METADATA = ('manifest.json', 'repositories', 'index.json')
 OCI_MANIFESTS = ('application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json')
 OCI_INDEXES = ('application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json')
@@ -305,11 +306,14 @@ def swap(plan_path, source_repo, apply, ledger_path=None):
     require_receipt(plan_path, plan, source_repo)
     with release.json_tool.app_secret_lock() as fd:
         envelope = read_secret(fd)
-        _, d = release.secret_deployment(envelope)
+        outer, d = release.secret_deployment(envelope)
         deployment = rebase_app.public_deployment(d)
         # Swap and restore may not install a source that cannot read the current immutable registry.
         count = release.registry_count(d)
         release.require_reader_capacity(count, dst['gitSha'], source_repo)
+        # Nor one whose runtime renderer cannot expand a compact-1 registry (reader count alone is not enough).
+        if release.json_tool.registry_compact(outer):
+            release.require_renderer_codec(dst['gitSha'], source_repo)
         ledger = release.load_ledger(ledger_path)
         latest = ledger['entries'][-1]
         admitted = False

@@ -110,13 +110,23 @@ elif name == "curl":
 RENDER_ENV_STUB = r'''import json, os, pathlib, sys
 with open(os.path.join(os.environ["SHIM_STATE"], "log"), "a") as log:
     log.write(json.dumps(["render-env.py"] + sys.argv[1:]) + "\n")
-# As render-env.py does: write the environment's app.env (the installer's registry guard rereads it);
-# <host>/opt/<slug> is the cwd, so <host>/etc/<slug>/app.env is the rendered file.
-rendered = pathlib.Path.cwd().parents[1] / "etc" / pathlib.Path.cwd().name / "app.env"
-rendered.parent.mkdir(parents=True, exist_ok=True)
-rendered.write_text("EZIL_AWS_LIFECYCLE_DEPLOYMENTS=" + os.environ.get("FAKE_DEPLOYMENTS", '{"ap-south-1":{"releases":[]}}') + "\n")
+# As render-env.py does: write app.env and cron.env (the installer's registry guard rereads app.env) into
+# --output-dir (the installer's private pre-render directory) or, without it, the environment's directory:
+# <host>/opt/<slug> is the cwd, so <host>/etc/<slug> is that directory.
+directory = (pathlib.Path(sys.argv[sys.argv.index("--output-dir") + 1]) if "--output-dir" in sys.argv
+             else pathlib.Path.cwd().parents[1] / "etc" / pathlib.Path.cwd().name)
+directory.mkdir(parents=True, exist_ok=True)
+(directory / "app.env").write_text("EZIL_AWS_LIFECYCLE_DEPLOYMENTS=" + os.environ.get("FAKE_DEPLOYMENTS", '{"ap-south-1":{"releases":[]}}') + "\n")
+(directory / "cron.env").write_text('CRON_SECRET="synthetic"\n')
 print("\n".join(sorted(os.environ.get("FAKE_KEYS", "").split())))
 '''
+
+
+def rendered_once(calls):
+    """The installer renders exactly once, into its private pre-render directory: returns that render's environment."""
+    renders = [call for call in calls if call[:1] == ["render-env.py"]]
+    assert len(renders) == 1 and len(renders[0]) == 4 and renders[0][2] == "--output-dir", renders
+    return renders[0][1]
 
 
 class Sandbox:
@@ -463,7 +473,7 @@ class InstallHostTests(SandboxTestCase):
         self.assertIn("AWS computer timers stay disabled", result.stdout)
         self.assertEqual(self.timers(), [("disable" if job in AWS_JOBS else "enable", f"ezil-os-production-{job}.timer")
                                          for job in JOBS])
-        self.assertIn(["render-env.py", "production"], self.box.calls())
+        self.assertEqual(rendered_once(self.box.calls()), "production")
         self.assertIn(["compose.env", "OS_PRODUCTION_TAG=v1\n"], self.box.calls())
         self.assertEqual(sorted(p.name for p in (host / "etc/systemd/system").iterdir()),
                          sorted(f"ezil-os-production-{job}.{kind}" for job in JOBS for kind in ("service", "timer")))
@@ -505,7 +515,7 @@ class InstallHostTests(SandboxTestCase):
         host, result = self.box.install(["v1", "b-staging", "staging"], FAKE_KEYS="CRON_SECRET")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.timers(), [("enable", f"ezil-os-staging-{job}.timer") for job in JOBS])
-        self.assertIn(["render-env.py", "staging"], self.box.calls())
+        self.assertEqual(rendered_once(self.box.calls()), "staging")
         self.assertIn(["compose.env", "OS_STAGING_TAG=v1\n"], self.box.calls())
         (host / "var/lib/ezil-os-production").mkdir()
         _, result = self.box.install(["v1", "b-staging", "staging"])
@@ -526,7 +536,7 @@ class LegacyStagingTests(SandboxTestCase):
         _, result = self.box.install([], script=path)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Installed TAG: old', result.stdout)
-        self.assertIn(['render-env.py', 'staging'], self.box.calls())
+        self.assertEqual(rendered_once(self.box.calls()), 'staging')
         enabled = [c[3] for c in self.box.calls() if c[:3] == ['systemctl', 'enable', '--now']]
         self.assertEqual(enabled, [f'ezil-os-staging-{j}.timer' for j in JOBS])
         self.assertFalse(any('.source.json' in ' '.join(c) for c in self.box.calls()))

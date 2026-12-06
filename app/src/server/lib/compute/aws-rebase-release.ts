@@ -4,8 +4,26 @@ import { LifecycleDeploymentSchema, SourceLifecycleDeploymentSchema, type Source
 import { AWS_REGION_PATTERN } from './aws-config';
 import { parseRebaseJson, RebaseDigest, RebaseTime } from './aws-rebase-json';
 
-/** The release registry's capacity, shared with the NULL-lower attestation reader. */
-export const REBASE_RELEASE_REGISTRY_CAPACITY = 48;
+/** The release registry's capacity in billing staging (namespace mum), where the secret may hold it as compact-1. */
+export const REBASE_RELEASE_REGISTRY_CAPACITY = 52;
+/** Every other namespace (production prd) keeps the existing 48-record legacy limit: the codec is staging-only. */
+export const PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY = 48;
+/** The limit this build enforces for a deployment's namespace, shared with the NULL-lower attestation reader. */
+export function rebaseRegistryCapacity(namespace: unknown): number {
+    return namespace === 'mum' ? REBASE_RELEASE_REGISTRY_CAPACITY : PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY;
+}
+/** The limit for the configured deployments map: staging's only when every namespaced entry is mum, else 48. */
+export function deployedRegistryCapacity(raw: string | undefined): number {
+    try {
+        const parsed = raw === undefined ? undefined : parseRebaseJson(raw, 65536);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY;
+        const namespaces = Object.values(parsed as Record<string, unknown>).flatMap(entry =>
+            entry && typeof entry === 'object' && 'namespace' in entry ? [(entry as { namespace: unknown }).namespace] : []);
+        return namespaces.length > 0 && namespaces.every(n => n === 'mum') ? REBASE_RELEASE_REGISTRY_CAPACITY : PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY;
+    } catch {
+        return PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY;
+    }
+}
 const version = z.string().max(300).regex(/^arn:aws:states:[a-z0-9-]+:[0-9]{12}:stateMachine:[A-Za-z0-9_-]{1,80}:[1-9][0-9]*$/);
 const ref = z.string().max(512).regex(/^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com\/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$/);
 const releaseObject = z.object({
@@ -82,7 +100,7 @@ export function rebaseReleaseCandidates(entry: unknown, lowerImageDigest: string
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('release_mismatch');
     const { releases, ...rawDeployment } = entry as Record<string, unknown>;
     const deployment = LifecycleDeploymentSchema.parse(rawDeployment);
-    const records = z.array(RebaseSourceReleaseSchema).min(1).max(REBASE_RELEASE_REGISTRY_CAPACITY).parse(releases);
+    const records = z.array(RebaseSourceReleaseSchema).min(1).max(rebaseRegistryCapacity(deployment.namespace)).parse(releases);
     if (records.some((r, i) => i > 0 && Date.parse(r.createdAt) < Date.parse(records[i - 1]!.createdAt))) throw new Error('release_mismatch');
     const targets = records.filter(r => TUPLE.every(k => r[k] === deployment[k]));
     const sources = records.filter(r => r.lowerImageDigest === lowerImageDigest);

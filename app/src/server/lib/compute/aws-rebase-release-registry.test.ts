@@ -1,9 +1,40 @@
 import { describe, expect, it } from 'vitest';
 import { readLifecycleDeployments } from './aws-intent';
 import { attestationRegistry } from './aws-lower-attestation';
-import { parseRebaseRelease, parseRebaseSourceRelease, REBASE_RELEASE_REGISTRY_CAPACITY, RebaseReleaseSchema, RebaseSourceReleaseSchema,
-    resolveRebaseReleases, sourceDeploymentFor } from './aws-rebase-release';
-import { fixtureReleaseRegistry106, fixtureReleaseRegistry16, fixtureReleaseRegistry26, fixtureReleaseRegistry32, fixtureReleaseRegistry36, fixtureReleaseRegistry37, fixtureReleaseRegistry38, fixtureReleaseRegistry39, fixtureReleaseRegistry40, fixtureReleaseRegistry41, fixtureReleaseRegistry42, fixtureReleaseRegistry43, fixtureReleaseRegistry44, fixtureReleaseRegistry45, fixtureReleaseRegistry46, fixtureReleaseRegistry47, fixtureReleaseRegistry48, fixtureSharedLowerSuccessor, LOWER_102, LOWER_105, PREMIUM_LOWER } from './aws-rebase-release-registry.test-support';
+import { parseRebaseRelease, parseRebaseSourceRelease, PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY, REBASE_RELEASE_REGISTRY_CAPACITY, RebaseReleaseSchema,
+    RebaseSourceReleaseSchema, rebaseRegistryCapacity, rebaseReleaseCandidates, resolveRebaseReleases, sourceDeploymentFor } from './aws-rebase-release';
+import { fixtureReleaseRegistry32 as fixtureReleaseRegistry32Pilot, fixtureReleaseRegistry36 as fixtureReleaseRegistry36Pilot,
+    fixtureReleaseRegistry37 as fixtureReleaseRegistry37Pilot, fixtureReleaseRegistry38 as fixtureReleaseRegistry38Pilot,
+    fixtureReleaseRegistry39 as fixtureReleaseRegistry39Pilot, fixtureReleaseRegistry40 as fixtureReleaseRegistry40Pilot,
+    fixtureReleaseRegistry41 as fixtureReleaseRegistry41Pilot, fixtureReleaseRegistry42 as fixtureReleaseRegistry42Pilot,
+    fixtureReleaseRegistry43 as fixtureReleaseRegistry43Pilot, fixtureReleaseRegistry44 as fixtureReleaseRegistry44Pilot,
+    fixtureReleaseRegistry45 as fixtureReleaseRegistry45Pilot, fixtureReleaseRegistry46 as fixtureReleaseRegistry46Pilot,
+    fixtureReleaseRegistry47 as fixtureReleaseRegistry47Pilot, fixtureReleaseRegistry48 as fixtureReleaseRegistry48Pilot } from './aws-rebase-release-registry.test-support';
+import { fixtureLiveWidthRegistry, fixtureRegistryCodecCompact1, fixtureReleaseRegistry106,fixtureReleaseRegistry16, fixtureReleaseRegistry26, fixtureReleaseRegistry32, fixtureReleaseRegistry36, fixtureReleaseRegistry37, fixtureReleaseRegistry38, fixtureReleaseRegistry39, fixtureReleaseRegistry40, fixtureReleaseRegistry41, fixtureReleaseRegistry42, fixtureReleaseRegistry43, fixtureReleaseRegistry44, fixtureReleaseRegistry45, fixtureReleaseRegistry46, fixtureReleaseRegistry47, fixtureReleaseRegistry48, fixtureReleaseRegistry52, fixtureSharedLowerSuccessor, LOWER_102, LOWER_105, PREMIUM_LOWER } from './aws-rebase-release-registry.test-support';
+
+describe('staging-only 52-record capacity', () => {
+    it('production (any namespace but mum) keeps the existing 48-record limit in all three readers; staging reads 52', () => {
+        expect([rebaseRegistryCapacity('mum'), rebaseRegistryCapacity('prd'), rebaseRegistryCapacity(undefined)]).toEqual([52, 48, 48]);
+        expect([REBASE_RELEASE_REGISTRY_CAPACITY, PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY]).toEqual([52, 48]);
+        const production = (count: number) => (JSON.parse(fixtureLiveWidthRegistry(count).rendered
+            .replaceAll('ezil-mum-', 'ezil-prd-').replaceAll('"namespace":"mum"', '"namespace":"prd"')) as Record<string, any>)['ap-south-1'];
+        for (const [count, readable] of [[48, true], [49, false]] as const) {
+            const entry = production(count);
+            const lower = entry.releases[0].lowerImageDigest;
+            expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ 'ap-south-1': entry }) }, ['ap-south-1']).ok).toBe(readable);
+            if (readable) {
+                expect(() => rebaseReleaseCandidates(entry, lower)).not.toThrow();
+                expect(attestationRegistry(entry).releases).toHaveLength(48);
+            } else {
+                expect(() => rebaseReleaseCandidates(entry, lower)).toThrow();
+                expect(() => attestationRegistry(entry)).toThrow('release_mismatch');
+            }
+        }
+        const staging = fixtureLiveWidthRegistry(49);
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: staging.rendered }, [staging.region]).ok).toBe(true);
+        expect(attestationRegistry(staging.entry).releases).toHaveLength(49);
+    });
+});
 
 describe('B2/B4/B5 retained 1.0.6 release registry', () => {
     it('resolves 8dbc to 1.0.6 while preserving the entire legacy 1.0.2 source deployment', () => {
@@ -196,20 +227,37 @@ describe('sixteen-record registry capacity and rollback compatibility', () => {
         expect(f.retained.slice(0, 3)).toEqual(f.releases);
     });
 
-    it('accepts twenty-five through forty-eight records including maintenance and refuses forty-nine in all three app readers even when all identities are valid', () => {
-        const f = fixtureReleaseRegistry48();
-        expect(REBASE_RELEASE_REGISTRY_CAPACITY).toBe(48);
+    it('accepts twenty-five through fifty-two records including maintenance and refuses fifty-three in all three app readers even when all identities are valid', () => {
+        // 52 is the staging (mum) limit: the synthetic pilot fixtures run as mum here, and stop at 48 under any other namespace.
+        const staging = <T,>(value: T): T => JSON.parse(JSON.stringify(value).replaceAll('ezil-pilot-', 'ezil-mum-').replaceAll('"namespace":"pilot"', '"namespace":"mum"'));
+        const pilot = fixtureReleaseRegistry52();
+        const pilot49 = { ...pilot.deployment118, releases: pilot.retained.slice(0, 49) };
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ [pilot49.region]: pilot49 }) }, [pilot49.region]).ok).toBe(false);
+        expect(() => attestationRegistry(pilot49)).toThrow('release_mismatch');
+        const f = staging(pilot);
+        const fixtureReleaseRegistry32 = () => staging(fixtureReleaseRegistry32Pilot()), fixtureReleaseRegistry36 = () => staging(fixtureReleaseRegistry36Pilot());
+        const fixtureReleaseRegistry37 = () => staging(fixtureReleaseRegistry37Pilot()), fixtureReleaseRegistry38 = () => staging(fixtureReleaseRegistry38Pilot());
+        const fixtureReleaseRegistry39 = () => staging(fixtureReleaseRegistry39Pilot()), fixtureReleaseRegistry40 = () => staging(fixtureReleaseRegistry40Pilot());
+        const fixtureReleaseRegistry41 = () => staging(fixtureReleaseRegistry41Pilot()), fixtureReleaseRegistry42 = () => staging(fixtureReleaseRegistry42Pilot());
+        const fixtureReleaseRegistry43 = () => staging(fixtureReleaseRegistry43Pilot()), fixtureReleaseRegistry44 = () => staging(fixtureReleaseRegistry44Pilot());
+        const fixtureReleaseRegistry45 = () => staging(fixtureReleaseRegistry45Pilot()), fixtureReleaseRegistry46 = () => staging(fixtureReleaseRegistry46Pilot());
+        const fixtureReleaseRegistry47 = () => staging(fixtureReleaseRegistry47Pilot()), fixtureReleaseRegistry48 = () => staging(fixtureReleaseRegistry48Pilot());
+        expect(REBASE_RELEASE_REGISTRY_CAPACITY).toBe(52);
         expect(f.release125).toMatchObject({ previousLowerImageDigest: null, previousLowerImageRef: null });
         expect(RebaseSourceReleaseSchema.parse(f.release125)).toEqual(f.release125);
         const all = f.retained;
-        expect(all).toHaveLength(48);
-        for (let count = 25; count <= 48; count++) {
+        expect(all).toHaveLength(52);
+        for (let count = 25; count <= 52; count++) {
             const full = { ...f.deployment118, releases: all.slice(0, count) };
             expect(full.releases).toHaveLength(count);
-            expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ [full.region]: full }) }, [full.region]).ok).toBe(true);
+            expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ [full.region]: full }) }, [full.region]))
+                .toEqual({ ok: true, deployments: { [full.region]: f.deployment118 } });
+            expect(rebaseReleaseCandidates(full, LOWER_102).deployment).toEqual(f.deployment118);
             expect(() => resolveRebaseReleases(full, LOWER_102)).not.toThrow();
             expect(attestationRegistry(full).releases).toEqual(full.releases);
         }
+        // The forty-eight-record registry stays the immutable prefix of the fifty-two.
+        expect(JSON.stringify(all.slice(0, 48))).toBe(JSON.stringify(fixtureReleaseRegistry48().retained));
         // The thirty-two historical records and every later append stay byte-identical (immutable prefix, no history drop).
         expect(JSON.stringify(all.slice(0, 32))).toBe(JSON.stringify(fixtureReleaseRegistry32().retained));
         expect(all.slice(0, 35)).toEqual([...fixtureReleaseRegistry32().retained, f.release139, f.release140, f.release141]);
@@ -226,18 +274,23 @@ describe('sixteen-record registry capacity and rollback compatibility', () => {
         expect(JSON.stringify(all.slice(0, 46))).toBe(JSON.stringify(fixtureReleaseRegistry46().retained));
         expect(JSON.stringify(all.slice(0, 47))).toBe(JSON.stringify(fixtureReleaseRegistry47().retained));
         // Every append preserves earlier records and the deployed tuple's lookup for rollback.
-        for (let count = 36; count <= 48; count++) {
+        for (let count = 36; count <= 52; count++) {
             const prior = { ...f.deployment118, releases: all.slice(0, count - 1) };
             const next = { ...f.deployment118, releases: all.slice(0, count) };
             expect(next.releases.slice(0, -1)).toEqual(prior.releases);
             expect(resolveRebaseReleases(next, LOWER_102)).toEqual(resolveRebaseReleases(prior, LOWER_102));
         }
-        const entry = { ...f.deployment118, releases: [...all, { ...f.release154, amiId: 'ami-ccccccccccccccccc', recipeVersion: '1.0.55',
-            createdAt: '2026-11-15T12:00:00.000Z' }] };
-        expect(entry.releases).toHaveLength(49);
+        const entry = { ...f.deployment118, releases: [...all, { ...f.release158, amiId: 'ami-ccccccccccccccccc', recipeVersion: '1.0.59',
+            createdAt: '2026-11-15T16:00:00.000Z' }] };
+        expect(entry.releases).toHaveLength(53);
         entry.releases.forEach(r => expect(RebaseSourceReleaseSchema.safeParse(r).success).toBe(true));
-        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ [entry.region]: entry }) }, [entry.region]).ok).toBe(false);
-        expect(() => resolveRebaseReleases(entry, LOWER_102)).toThrow();
+        // The capacity guard refuses the region (not the byte ceiling, which refuses the whole variable): the map still fits.
+        const raw = JSON.stringify({ [entry.region]: entry });
+        expect(Buffer.byteLength(raw)).toBeLessThanOrEqual(65536);
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: raw }, [entry.region]))
+            .toEqual({ ok: false, invalid: [`EZIL_AWS_LIFECYCLE_DEPLOYMENTS.${entry.region}`] });
+        expect(() => rebaseReleaseCandidates(entry, LOWER_102)).toThrow(/too_big/);
+        expect(() => resolveRebaseReleases(entry, LOWER_102)).toThrow(/too_big/);
         expect(() => attestationRegistry(entry)).toThrow('release_mismatch');
     });
 
@@ -327,5 +380,76 @@ describe('sixteen-record registry capacity and rollback compatibility', () => {
         const atLimit = raw + ' '.repeat(65536 - Buffer.byteLength(raw));
         expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: atLimit }, [entry.region]).ok).toBe(true);
         expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: atLimit + ' ' }, [entry.region]).ok).toBe(false);
+    });
+});
+
+describe('rendered legacy registry at live staging widths (compact at rest, legacy when rendered)', () => {
+    // registry_fixture.py measures the same rendered maps; equal byte counts prove this port has the live widths.
+    it.each([[48, 60242], [49, 61475], [52, 65174], [53, 66407]] as const)('renders %i records as a %i-byte legacy map', (count, bytes) => {
+        const f = fixtureLiveWidthRegistry(count);
+        expect(f.releases).toHaveLength(count);
+        expect(Buffer.byteLength(f.rendered)).toBe(bytes);
+    });
+
+    it.each([49, 52])('reads %i live-width records through every app reader under the unchanged 65,536-byte parse limit', count => {
+        const f = fixtureLiveWidthRegistry(count);
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: f.rendered }, [f.region]))
+            .toEqual({ ok: true, deployments: { [f.region]: f.deployment } });
+        const previous = f.releases.at(-2)!;
+        const candidates = rebaseReleaseCandidates(f.entry, previous.lowerImageDigest);
+        expect(candidates.sources).toEqual([previous]);
+        expect(candidates.target).toEqual(f.releases.at(-1));
+        expect(resolveRebaseReleases(f.entry, previous.lowerImageDigest).source).toEqual(previous);
+        expect(attestationRegistry(f.entry).releases).toEqual(f.releases);
+    });
+
+    it('refuses 53 live-width records at the 65,536-byte parse limit before any registry validation', () => {
+        const f = fixtureLiveWidthRegistry(53);
+        expect(Buffer.byteLength(f.rendered)).toBeGreaterThan(65536);
+        // The whole variable is refused (byte ceiling), not only the region (capacity).
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: f.rendered }, [f.region]))
+            .toEqual({ ok: false, invalid: ['EZIL_AWS_LIFECYCLE_DEPLOYMENTS'] });
+        // Its first 52 records alone fit and parse, so the byte ceiling and the capacity bind at the same count.
+        const fits = fixtureLiveWidthRegistry(52);
+        expect(fits.releases).toEqual(f.releases.slice(0, 52));
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: fits.rendered }, [f.region]).ok).toBe(true);
+    });
+});
+
+describe('compact-1 envelope is never decoded by the app (a raw-rendered envelope fails closed)', () => {
+    it('reads the golden legacy list as a control', () => {
+        const f = fixtureRegistryCodecCompact1();
+        const previous = f.legacy.at(-2)!;
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ [f.region]: f.legacyEntry }) }, [f.region]))
+            .toEqual({ ok: true, deployments: { [f.region]: f.deployment } });
+        expect(rebaseReleaseCandidates(f.legacyEntry, previous.lowerImageDigest).sources).toEqual([previous]);
+        expect(attestationRegistry(f.legacyEntry).releases).toEqual(f.legacy);
+    });
+
+    it('refuses the golden envelope object in releases in every app reader, never as an empty registry', () => {
+        const f = fixtureRegistryCodecCompact1();
+        expect(f.compact).toMatchObject({ codec: 'release-registry/compact-1' });
+        expect(Array.isArray(f.compact)).toBe(false);
+        const previous = f.legacy.at(-2)!;
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ [f.region]: f.envelopeEntry }) }, [f.region]))
+            .toEqual({ ok: false, invalid: [`EZIL_AWS_LIFECYCLE_DEPLOYMENTS.${f.region}`] });
+        expect(() => rebaseReleaseCandidates(f.envelopeEntry, previous.lowerImageDigest)).toThrow(/invalid_type/);
+        expect(() => resolveRebaseReleases(f.envelopeEntry, previous.lowerImageDigest)).toThrow(/invalid_type/);
+        expect(() => attestationRegistry(f.envelopeEntry)).toThrow('release_mismatch');
+        // Contrast: an entry with no releases key reads as no registry, and an empty list is refused. The envelope is neither.
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ [f.region]: f.deployment }) }, [f.region]).ok).toBe(true);
+        expect(() => rebaseReleaseCandidates({ ...f.deployment, releases: [] }, previous.lowerImageDigest)).toThrow(/too_small/);
+    });
+
+    it.each([
+        ['an empty object', () => ({})],
+        ['an object wrapping the valid legacy list', (legacy: unknown[]) => ({ records: legacy })],
+        ['an index-keyed object of the valid legacy records', (legacy: unknown[]) => ({ ...legacy })],
+    ] as const)('refuses %s in releases', (_label, shape) => {
+        const f = fixtureRegistryCodecCompact1();
+        const entry = { ...f.deployment, releases: shape(f.legacy) };
+        expect(readLifecycleDeployments({ EZIL_AWS_LIFECYCLE_DEPLOYMENTS: JSON.stringify({ [f.region]: entry }) }, [f.region]).ok).toBe(false);
+        expect(() => rebaseReleaseCandidates(entry, f.legacy.at(-2)!.lowerImageDigest)).toThrow();
+        expect(() => attestationRegistry(entry)).toThrow('release_mismatch');
     });
 });

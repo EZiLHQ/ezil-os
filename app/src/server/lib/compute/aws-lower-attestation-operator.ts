@@ -249,6 +249,9 @@ export async function runOperator(argv: readonly string[], deps: OperatorDeps): 
     const accountId = (JSON.parse(await deps.aws(['sts', 'get-caller-identity'])) as { Account?: string }).Account ?? '';
     assertOperatorPins(p, { accountId, dbRole: identity.role, dbSystemIdentifier: identity.systemIdentifier, source,
         head: head.toString('utf8'), trackedChanges: trackedChanges.toString('utf8'), registry });
+    // The rendered (legacy-list) registry only: the secret's compact envelope, or any registry the verifier cannot read,
+    // refuses here, before a reservation is written or an adopt seals the row refused.
+    if (op === 'reserve' || op === 'adopt') attestationRegistry(registry);
     const env = operatorEnv(p, deploymentsJson, deps.readFile(text('identity-certs')));
     /** Intent first (O_EXCL), then the one store call, then its outcome; a failed store call is journaled too. */
     const mutate = async <T extends LowerAttestationRecord>(name: string, intent: Record<string, unknown>, write: () => Promise<T>) => {

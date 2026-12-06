@@ -68,6 +68,36 @@ and the ordered production runbook at the end of `INFRASTRUCTURE.md`.
    Lifecycle writers preserve the stored form. Use the string form until every
    active and rollback installer, renderer, and other secret consumer used
    for that environment has been verified against the object form.
+   Source prototype, not deployed: in staging only, the secret's
+   `<region>.releases` alone may instead hold the `release-registry/compact-1`
+   envelope (`deploy/aws/mum/REGISTRY-CODEC.md`). Production refuses it in both
+   `render-env.py production` and the installer's secret check (before load,
+   whatever the image label or runtime renderer). `render-env.py` (self-contained, it
+   ships alone in the runtime bundle) strictly expands it to the exact legacy
+   list before it writes `app.env`, so the rendered bytes equal those of the
+   equivalent legacy secret and the app never sees the envelope. A string map
+   holding an envelope renders as the object form would; anything else keeps
+   its exact bytes. `install-host.sh` counts an envelope's records on the
+   secret only, and then, before load, extraction or any timer stop, requires
+   the checksum-verified runtime bundle's `render-env.py` to carry exactly one
+   `RELEASE_REGISTRY_CODECS = ("release-registry/compact-1",)` line. The
+   rendered `app.env` must hold a legacy list. Records are never trimmed,
+   dropped or garbage-collected for a rollback. While the secret is compact, a
+   pre-codec release is not a rollback target and every install of one is
+   refused. At exactly 48 records, a rollback to the c47db3b5 (48-record)
+   reader first restores the exact legacy secret, either by converting it back
+   to byte-identical legacy content or by moving AWSCURRENT back to the
+   original version; only then is the c47db3b5 app installable again. At 49 or
+   more records, a rollback keeps every record and uses a codec-aware app.
+   `install-host.sh` renders exactly once, before load, extraction or any timer
+   stop: it runs the checksum-verified runtime bundle's own `render-env.py`
+   (`render-env.py ENV --output-dir DIR`) into a private temporary directory,
+   checks that `app.env` with the rendered-path guard, and after the timers stop
+   installs those same `app.env`/`cron.env` bytes atomically (0600), with no
+   second secret read. `render-env.py` reads the SecretString strictly (no
+   duplicate keys, finite numbers only) and refuses any `app.env` line of
+   65,536 bytes or more (Docker Compose `format: raw`), so the lifecycle value is
+   at most 65,504 bytes, legacy or expanded.
 
 Required JSON key names (values deliberately omitted; `render-env.py` REQUIRED):
 ```text

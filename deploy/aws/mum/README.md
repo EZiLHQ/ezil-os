@@ -1110,3 +1110,43 @@ thirty-sixth record. Rollback retains the compatible app and every record. GC is
 never widened, no history is removed, and the 24,000-byte readback and
 65,536-byte secret ceilings are unchanged. Verify the actual registry count and
 byte sizes of the target namespace before promotion.
+
+### At-rest registry encoding `release-registry/compact-1` (records 49–52)
+
+Source prototype; it approves no live conversion. The active capacity is 52, but bytes
+bind the legacy at-rest form first. At live record widths a legacy 48-record
+SecretString is 65,480 bytes, and a 49th legacy append (66,713 bytes) is refused
+before any put. That refusal names the conversion. `registry_codec.py` implements
+`REGISTRY-CODEC.md`. Only the secret's `EZIL_AWS_LIFECYCLE_DEPLOYMENTS.<region>.releases`
+may hold the envelope, and only inside the native-object map.
+
+Every operator reader decodes it first: `json-tool.py` `secret_deployments` and
+`rebase_release.py` `secret_deployment`. So counts, the ledger `registrySha256`,
+`releasesSha256`, roles and validators all see the legacy list. Writes keep the
+encoding they found. Before any put, the writer refuses when the SecretString or the
+rendered legacy map exceeds 65,536 bytes (the map limit is the app's parse limit).
+`apply-app`, `promote-canary` and `rollback` on a compact secret require
+`require_renderer_codec`: the plan app's `render-env.py`, at that exact commit, must
+declare `RELEASE_REGISTRY_CODECS = ("release-registry/compact-1",)` exactly once.
+The legacy registry GC refuses a compact registry.
+
+To change only the encoding, run the following. The command takes the app-secret lock itself.
+
+    json-tool.py secret-registry-encoding compact --running-app-sha <40-hex running app sha> [--apply]
+    json-tool.py secret-registry-encoding legacy [--apply]
+
+Without `--apply` the command only verifies. It prints byte sizes and hashes only.
+It refuses unless the decoded records, the tuple, `registrySha256` and
+`releasesSha256` are unchanged; it CAS-checks the VersionId and verifies the
+readback. The compact direction also requires the running app's renderer, read from
+its source commit. The legacy direction is refused once the legacy form would not
+fit. Synthetic sizes at live widths:
+
+| state | legacy secret | compact secret | rendered map |
+| --- | --- | --- | --- |
+| 48 records | 65,480 | 18,814 | 60,242 |
+| 49 records | 66,713 (refused) | 19,069 | 61,475 |
+| 52 records | — | 19,834 | 65,174 |
+
+Fifty-three records are refused by count. Their map would also be 66,407 bytes.
+Measure the live secret before any conversion.

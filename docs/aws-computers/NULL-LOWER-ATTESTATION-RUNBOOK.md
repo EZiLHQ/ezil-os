@@ -112,6 +112,11 @@ Adopt reads every proof itself, under the operator profile, and the runner's `co
  "maintenanceAmiId":"<registry target AMI>","userDataSha256":null}
 ```
 - `--deployments`: the reviewed `EZIL_AWS_LIFECYCLE_DEPLOYMENTS` JSON. Its entry for the region must name the same account, region and namespace.
+  - Use the rendered form, the one the app reads: the value of the single `EZIL_AWS_LIFECYCLE_DEPLOYMENTS=` line of the staging host's rendered `app.env`, as `render-env.py` writes it.
+    - That value always holds the legacy `releases` list, even when the app secret stores the registry as `release-registry/compact-1` (`deploy/aws/mum/REGISTRY-CODEC.md`).
+    - Copy only that one line's value. Every other `app.env` line is a secret and must not be copied, logged or written to a file.
+  - Never pass the raw app secret's map. `reserve` and `adopt` refuse a compact envelope or any unreadable registry with `release_mismatch`, before a reservation is written or a row is sealed.
+  - The HTTP route's adopt reads the app's own rendered environment, so it never receives the envelope.
 - `--identity-certs`: the reviewed `EZIL_AWS_IDENTITY_CERTS` JSON.
 - The DB URL comes only from `EZIL_ATTEST_DATABASE_URL`, and AWS access only from the operator profile.
 - Run with `bun --no-env-file`.

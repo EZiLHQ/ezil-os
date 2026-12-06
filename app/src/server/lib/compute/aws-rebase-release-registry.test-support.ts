@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { fixtureRebaseDeployments, fixtureRebaseRelease } from './aws-intent.test-support';
 import type { LifecycleDeployment, SourceLifecycleDeployment } from './aws-intent';
 import type { RebaseRelease, RebaseSourceRelease } from './aws-rebase-release';
@@ -305,4 +307,68 @@ export function fixtureReleaseRegistry48() {
     const f = fixtureReleaseRegistry47();
     const release154 = { ...f.release153, amiId: 'ami-00000000000000048', recipeVersion: '1.0.54', createdAt: '2026-11-15T11:00:00.000Z' };
     return { ...f, release154, retained: [...f.retained, release154] };
+}
+
+/** Synthetic forty-ninth through fifty-second records extending the same retained prefix; not actual release proof. */
+export function fixtureReleaseRegistry52() {
+    const f = fixtureReleaseRegistry48();
+    const release155 = { ...f.release154, amiId: 'ami-00000000000000049', recipeVersion: '1.0.55', createdAt: '2026-11-15T12:00:00.000Z' };
+    const release156 = { ...f.release154, amiId: 'ami-00000000000000050', recipeVersion: '1.0.56', createdAt: '2026-11-15T13:00:00.000Z' };
+    const release157 = { ...f.release154, amiId: 'ami-00000000000000051', recipeVersion: '1.0.57', createdAt: '2026-11-15T14:00:00.000Z' };
+    const release158 = { ...f.release154, amiId: 'ami-00000000000000052', recipeVersion: '1.0.58', createdAt: '2026-11-15T15:00:00.000Z' };
+    return { ...f, release155, release156, release157, release158,
+        retained: [...f.retained, release155, release156, release157, release158] };
+}
+
+// Live staging field widths (deploy/aws/mum/tests/registry_fixture.py, json-tool.py mum profile). Every value derived
+// from them is synthetic; only the widths match the live records.
+const LIVE = { accountId: '452630323510', region: 'ap-south-1', namespace: 'mum', launchTemplateId: 'lt-06f691fc1e4dfe3cc',
+    repository: '452630323510.dkr.ecr.ap-south-1.amazonaws.com/ezil-mum-foundation-applicationimages439f25f1-milwdio3nbs6' } as const;
+const hex = (n: number, width: number) => n.toString(16).padStart(width, '0');
+const two = (n: number) => String(n).padStart(2, '0');
+
+/** registry_fixture.record: the n-th synthetic release (n < 80 keeps every version two digits wide, as live). */
+function liveWidthRecord(n: number, previousDigest: string | null): RebaseRelease {
+    const lower = `sha256:${hex(n + 1, 64)}`, previous = previousDigest ?? `sha256:${hex(n + 4096, 64)}`;
+    const arn = (machine: string) => `arn:aws:states:${LIVE.region}:${LIVE.accountId}:stateMachine:ezil-${LIVE.namespace}-${machine}:${10 + n}`;
+    return { schemaVersion: 1, accountId: LIVE.accountId, region: LIVE.region, namespace: LIVE.namespace,
+        amiId: `ami-${hex(n + 1, 17)}`, recipeVersion: `1.0.${20 + n}`,
+        lowerImageDigest: lower, lowerImageRef: `${LIVE.repository}@${lower}`,
+        previousLowerImageDigest: previous, previousLowerImageRef: `${LIVE.repository}@${previous}`, agentCommit: hex(n + 1, 40),
+        stateMachineVersionArn: arn('lifecycle'), preparationStateMachineVersionArn: arn('rebase-preparation'), recoveryStateMachineVersionArn: arn('recovery'),
+        launchTemplateId: LIVE.launchTemplateId, launchTemplateVersion: String(10 + n),
+        createdAt: `2026-11-${two(1 + Math.floor(n / 24))}T${two(n % 24)}:00:00.000Z` };
+}
+
+/** registry_fixture.deployment: live-width network fields and the newest (fully image-enabled) record's tuple, key order as there. */
+function liveWidthDeployment(last: RebaseSourceRelease): LifecycleDeployment {
+    return { accountId: LIVE.accountId, region: LIVE.region, namespace: LIVE.namespace, zoneId: 'aps1-az1',
+        subnetId: 'subnet-' + '1'.repeat(17), securityGroupId: 'sg-' + '2'.repeat(17), instanceTypes: ['m6i.large', 'm6i.xlarge', 'm6i.2xlarge'],
+        storage: { rootDeviceName: '/dev/sda1', rootGiB: 30, dataMinGiB: 20, dataMaxGiB: 100 },
+        dataKeyArn: `arn:aws:kms:${LIVE.region}:${LIVE.accountId}:key/${'3'.repeat(8)}-3333-3333-3333-${'3'.repeat(12)}`,
+        launchTemplateId: LIVE.launchTemplateId, amiId: last.amiId, launchTemplateVersion: last.launchTemplateVersion,
+        stateMachineVersionArn: last.stateMachineVersionArn, lowerImageDigest: last.lowerImageDigest,
+        previousLowerImageDigest: last.previousLowerImageDigest,
+        preparationStateMachineVersionArn: last.preparationStateMachineVersionArn!, recoveryStateMachineVersionArn: last.recoveryStateMachineVersionArn! };
+}
+
+/**
+ * `count` chained releases at live widths (registry_fixture.history) and the rendered legacy deployment map the app reads:
+ * the compact JSON `{region: {...deployment, releases}}` that render-env.py writes to app.env.
+ */
+export function fixtureLiveWidthRegistry(count: number) {
+    const releases: RebaseRelease[] = [];
+    for (let n = 0; n < count; n++) releases.push(liveWidthRecord(n, releases.at(-1)?.lowerImageDigest ?? null));
+    const deployment = liveWidthDeployment(releases.at(-1)!);
+    const entry = { ...deployment, releases };
+    return { deployment, releases, entry, region: LIVE.region, rendered: JSON.stringify({ [LIVE.region]: entry }) };
+}
+
+/** The shared golden fixture of the at-rest codec (deploy/aws/mum/REGISTRY-CODEC.md), read as data: the app has no decoder. */
+export function fixtureRegistryCodecCompact1() {
+    const golden = JSON.parse(readFileSync(path.resolve(__dirname, '../../../../../deploy/aws/mum/fixtures/registry-codec-compact-1.json'), 'utf8')) as {
+        legacy: RebaseSourceRelease[]; compact: Record<string, unknown> };
+    const deployment = liveWidthDeployment(golden.legacy.at(-1)!);
+    return { deployment, legacy: golden.legacy, compact: golden.compact, region: LIVE.region,
+        legacyEntry: { ...deployment, releases: golden.legacy }, envelopeEntry: { ...deployment, releases: golden.compact } };
 }

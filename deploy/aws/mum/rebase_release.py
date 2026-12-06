@@ -49,7 +49,10 @@ PUBLIC_REASONS = {'ledger drift', 'manual reconciliation required',
                   'uncertain SSM submission; reconcile command before retry', 'archive receipt missing; run app-archive-check',
                   'stale plan: ledger generation advanced', 'app-restore must undo the latest completed app-swap',
                   'app secret changed while pending; manual reconciliation required',
-                  'archive receipt does not match the inspected artifacts; run app-archive-check'}
+                  'archive receipt does not match the inspected artifacts; run app-archive-check',
+                  # Release registry encoding (registry_codec.py).
+                  'target app renderer cannot expand the compact release registry',
+                  'app SecretString exceeds Secrets Manager 65536-byte limit; legacy release registry encoding is full: run json-tool.py secret-registry-encoding compact first'}
 
 
 def use_namespace(name):
@@ -628,9 +631,12 @@ def require_receipt(path,phase):
 
 
 def secret_deployment(envelope):
+    """(outer, d): the secret exactly as stored, and a private copy of the regional deployment whose registry is
+    the decoded legacy list (release-registry/compact-1 at rest is canonical or refused). Every count, ledger
+    state, public deployment, role and static check reads d; only edit_release_secret re-encodes on write."""
     outer=manifest.loads(envelope['SecretString'])
     rebase_app.gate(outer)
-    ds=manifest.loads(outer[json_tool.KEY]) if isinstance(outer[json_tool.KEY],str) else outer[json_tool.KEY]
+    ds,_=json_tool.secret_deployments(outer)
     d=ds[json_tool.REGION]
     need((d['accountId'],d['region'],d['namespace'],d['launchTemplateId'])==(json_tool.ACCOUNT,json_tool.REGION,json_tool.NAMESPACE,json_tool.LAUNCH_TEMPLATE),'secret deployment identity mismatch')
     manifest.deployment_tuple(d)
@@ -876,6 +882,9 @@ def require_host_abi(deployed_commit,bake_commit,repo=REPO):
 # cannot parse it: every install refuses such an app first, and promote proves the running reader first.
 CAPACITY_SOURCE='app/src/server/lib/compute/aws-rebase-release.ts'
 CAPACITY_DECLARATION=re.compile(r'^export const REBASE_RELEASE_REGISTRY_CAPACITY = ([1-9][0-9]{0,3});$',re.M)
+# The 52-record limit is staging (mum) only; outside it a source that declares the production limit is read by that
+# declaration (older sources declared one limit for every namespace).
+PRODUCTION_CAPACITY_DECLARATION=re.compile(r'^export const PRODUCTION_REBASE_RELEASE_REGISTRY_CAPACITY = ([1-9][0-9]{0,3});$',re.M)
 
 
 def registry_count(d):
@@ -891,9 +900,66 @@ def source_reader_capacity(git_sha,repo=REPO):
     blob=git('rev-parse','--verify','--quiet',git_sha+':'+CAPACITY_SOURCE)
     need(blob.returncode==0 and manifest.matches(r'[0-9a-f]{40}',blob.stdout.decode().strip()),'target app reader capacity unknown')
     text=git('cat-file','blob',blob.stdout.decode().strip())
-    found=CAPACITY_DECLARATION.findall(text.stdout.decode('utf-8','replace')) if text.returncode==0 else []
+    source=text.stdout.decode('utf-8','replace') if text.returncode==0 else ''
+    production=PRODUCTION_CAPACITY_DECLARATION.findall(source) if json_tool.NAMESPACE not in json_tool.COMPACT_NAMESPACES else []
+    found=production or CAPACITY_DECLARATION.findall(source)
     need(len(found)==1,'target app reader capacity unknown')
     return int(found[0]),blob.stdout.decode().strip()
+
+
+# The at-rest registry encoding (registry_codec.py). install-host.sh re-renders app.env with the INSTALLED app's
+# runtime render-env.py, so every app installed over a compact-1 secret must expand it to the exact legacy list;
+# a pre-codec renderer would render the envelope and the app would refuse its whole lifecycle deployment map.
+RENDERER_SOURCE='deploy/aws/os-staging/render-env.py'
+RENDERER_CODECS=re.compile(r'^RELEASE_REGISTRY_CODECS = \("release-registry/compact-1",\)$')
+
+
+def require_renderer_codec(git_sha,repo=REPO):
+    """Pre-install evidence from the app's exact source commit: its render-env.py declares compact-1 exactly once
+    (one RELEASE_REGISTRY_CODECS assignment line, and that line is the reviewed declaration)."""
+    need(manifest.matches(r'[0-9a-f]{40}',git_sha),'target app renderer codec unknown')
+    git=lambda *args:subprocess.run(['git','-C',str(repo),*args],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90,check=False)
+    blob=git('rev-parse','--verify','--quiet',git_sha+':'+RENDERER_SOURCE)
+    need(blob.returncode==0 and manifest.matches(r'[0-9a-f]{40}',blob.stdout.decode().strip()),'target app renderer codec unknown')
+    text=git('cat-file','blob',blob.stdout.decode().strip())
+    lines=text.stdout.decode('utf-8','replace').split('\n') if text.returncode==0 else []
+    declared=[line for line in lines if line.startswith('RELEASE_REGISTRY_CODECS')]
+    need(len(declared)==1 and RENDERER_CODECS.fullmatch(declared[0]) is not None,
+         'target app renderer cannot expand the compact release registry')
+    return blob.stdout.decode().strip()
+
+
+def renderer_sha256(git_sha,repo=REPO):
+    """sha256 of the app commit's exact render-env.py bytes, after require_renderer_codec proved its declaration."""
+    blob=require_renderer_codec(git_sha,repo)
+    text=subprocess.run(['git','-C',str(repo),'cat-file','blob',blob],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90,check=False)
+    need(text.returncode==0,'target app renderer codec unknown')
+    return hashlib.sha256(text.stdout).hexdigest()
+
+
+def require_closed_window(ledger_path=None):
+    """Registry encoding changes run only between windows: no ledger operation (promotion, rollback, app swap,
+    GC or gate-helper step recorded in the ledger) may be pending."""
+    latest=load_ledger(Path(ledger_path or LEDGER_PATH))['entries'][-1]
+    need(latest.get('state')!='pending','release window open: a ledger operation is pending')
+
+
+def bind_running_app(git_sha,tag,directory,count,repo=REPO):
+    """Read-only protected probe binding --running-app-sha to what actually runs: served health, container, compose tag
+    and image are that build, admission is gated, the host is quiescent, its reader covers the registry, and the
+    INSTALLED runtime render-env.py is byte-identical to that commit's codec renderer."""
+    need(manifest.matches(r'[0-9a-f]{40}',git_sha),'compact encoding requires --running-app-sha of the running app')
+    need(directory is not None and isinstance(tag,str),'compact encoding requires --running-app-tag and --evidence-dir')
+    expected=renderer_sha256(git_sha,repo)
+    observed=rebase_ssm.run(Path(directory),'registry-encoding-probe-'+git_sha[:12],rebase_app.probe_body(tag),True,aws,json_tool.write,fresh=True)
+    need(isinstance(observed,dict) and observed.get('killSwitch')=='1' and observed.get('lockFree') is True
+         and observed.get('gitSha')==observed.get('servedSha')==git_sha and observed.get('composeTag')==tag
+         and manifest.matches(r'sha256:[0-9a-f]{64}',observed.get('imageId'))
+         and observed['imageId']==observed.get('tagImageId')==observed.get('composeImageId'),
+         'running app is not the --running-app-sha build')
+    need(observed.get('rendererSha256')==expected,'installed runtime renderer is not the --running-app-sha codec renderer')
+    require_runtime_capacity(observed,count)
+    return observed
 
 
 def require_reader_capacity(count,git_sha,repo=REPO):
@@ -1013,7 +1079,9 @@ def apply_app(manifest_path,apply,ledger_path=None):
     for phase in ('apply-schema','apply-identity','apply-workflows'):require_receipt(path,phase)
     with json_tool.app_secret_lock() as fd:
         envelope=json_tool.secret_aws(['get-secret-value','--secret-id',json_tool.SECRET,'--output','json'],lock_fd=fd)
-        _,d=secret_deployment(envelope)
+        outer,d=secret_deployment(envelope)
+        # The plan app's installer re-renders app.env from this secret: a compact-1 registry needs its renderer.
+        if json_tool.registry_compact(outer):require_renderer_codec(plan['rollout']['app']['gitSha'])
         static_deployment(plan,d)
         ledger=ledger_admit(ledger_path,path,plan,envelope,d,'apply-app')
         deployed,_=live_roles(path,plan,d,deployed=False)
@@ -1083,7 +1151,10 @@ def promote(manifest_path,apply,rollback=False,ledger_path=None):
     need(not rollback or journal is not None,'rollback requires the durable promotion journal')
     with json_tool.app_secret_lock() as fd:
         envelope=json_tool.secret_aws(['get-secret-value','--secret-id',json_tool.SECRET,'--output','json'],lock_fd=fd)
-        _,d=secret_deployment(envelope)
+        outer,d=secret_deployment(envelope)
+        # promote-app/rollback-app re-install the plan app and re-render app.env; edit_release_secret keeps the
+        # compact-1 encoding it found, and the readbacks below compare that encoded secret.
+        if json_tool.registry_compact(outer):require_renderer_codec(plan['rollout']['app']['gitSha'])
         static_deployment(plan,d)
         operation='rollback' if rollback else 'promote-canary'
         ledger=ledger_admit(ledger_path,path,plan,envelope,d,operation)
@@ -1095,7 +1166,13 @@ def promote(manifest_path,apply,rollback=False,ledger_path=None):
                      'after':{k:target[k] for k in manifest.PROMOTION},'beforeDeployment':rebase_app.public_deployment(d),'status':'planned'}
         before,after=(journal['after'],journal['before']) if rollback else (journal['before'],journal['after'])
         need(current in (before,after),'complete deployment tuple drift')
-        updated=json_tool.edit_release_secret(envelope,before,after,[source,predecessor,target])
+        try:
+            updated=json_tool.edit_release_secret(envelope,before,after,[source,predecessor,target])
+        except ValueError as error:
+            # Bytes, not the count, fill the legacy at-rest form (49th record): name the reviewed encoding change.
+            if str(error)==json_tool.LEGACY_REGISTRY_FULL:
+                raise ValueError('app SecretString exceeds Secrets Manager 65536-byte limit; legacy release registry encoding is full: run json-tool.py secret-registry-encoding compact first') from None
+            raise
         _,next_d=secret_deployment({'SecretString':json.dumps(updated)})
         # Past the legacy limit only after apply-app proved the running reader (rollback keeps that same app).
         count=registry_count(next_d)
@@ -1110,7 +1187,12 @@ def promote(manifest_path,apply,rollback=False,ledger_path=None):
         need(load_plan(path)==plan,'plan changed before promotion')
         check=json_tool.secret_aws(['get-secret-value','--secret-id',json_tool.SECRET,'--output','json'],lock_fd=fd)
         need(check['VersionId']==envelope['VersionId'],'secret changed before CAS')
-        if manifest.loads(envelope['SecretString'])!=updated:
+        if manifest.loads(envelope['SecretString'])!=updated and json_tool.compact_write(outer,updated):
+            # A compact-1 registry commits only if AWSCURRENT is still exactly the version read above (secret_cas).
+            json_tool.conditional_commit(lambda args,payload=None:json_tool.secret_aws(args,payload,lock_fd=fd),envelope,updated)
+            envelope=json_tool.secret_aws(['get-secret-value','--secret-id',json_tool.SECRET,'--output','json'],lock_fd=fd)
+            need(manifest.loads(envelope['SecretString'])==updated,'secret verification failed; admission remains gated')
+        elif manifest.loads(envelope['SecretString'])!=updated:
             result=json_tool.secret_aws(['put-secret-value','--cli-input-json','file:///dev/stdin','--output','json'],json.dumps({'SecretId':json_tool.SECRET,'SecretString':json.dumps(updated,separators=(',',':'))}),lock_fd=fd)
             envelope=json_tool.secret_aws(['get-secret-value','--secret-id',json_tool.SECRET,'--output','json'],lock_fd=fd)
             need(envelope['VersionId']==result['VersionId'] and manifest.loads(envelope['SecretString'])==updated,'secret verification failed; admission remains gated')

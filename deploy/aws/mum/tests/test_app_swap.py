@@ -401,6 +401,38 @@ class AppSwapTests(unittest.TestCase):
             ops.swap(path, self.repo, True, self.ledger)
         self.assertEqual(len(self.installs()), 1)
 
+    def test_compact_registry_requires_the_target_renderer_codec_not_only_reader_capacity(self):
+        # A shell-only candidate over an agent commit whose runtime renderer predates compact-1.
+        renderer = self.repo / 'deploy/aws/os-staging/render-env.py'
+        renderer.write_text(renderer.read_text().replace('RELEASE_REGISTRY_CODECS = ', 'PRE_CODEC_RENDERER = '))
+        git(self.repo, 'commit', '-qam', 'pre-codec agent')
+        agent = git(self.repo, 'rev-parse', 'HEAD')
+        (self.repo / 'shell/ezil/apps/code.js').write_text('pre-codec candidate\n')
+        git(self.repo, 'commit', '-qam', 'pre-codec candidate')
+        pre = App(self.root / 'artifacts', 'pre-codec-app', git(self.repo, 'rev-parse', 'HEAD'), self.repo)
+        pre_from = App(self.root / 'artifacts', 'pre-codec-from', agent, self.repo)
+        # A representable registry (each image reference names its own digest), seeded into the ledger as in setUp.
+        outer = json.loads(self.envelope['SecretString'])
+        region = outer[TOOL.KEY][TOOL.REGION]
+        record = region['releases'][0]
+        record['lowerImageRef'] = TOOL.REPOSITORY + '@' + record['lowerImageDigest']
+        if record['previousLowerImageDigest'] is not None:
+            record['previousLowerImageRef'] = TOOL.REPOSITORY + '@' + record['previousLowerImageDigest']
+        legacy = self.envelope = {'VersionId': 'v1', 'SecretString': json.dumps(outer)}
+        _, d = release.secret_deployment(legacy)
+        TOOL.write(self.ledger, {'schemaVersion': 1, 'entries': [{
+            'generation': 1, 'planSha256': '0' * 64, 'operation': 'promote-canary', 'state': 'completed',
+            **release.observed_state(legacy, d, self.agent)}]})
+        region['releases'] = release.json_tool.codec.encode(region['releases'])
+        self.envelope = {'VersionId': 'v1', 'SecretString': json.dumps(outer)}
+        self.assert_refused_before_pending('target app renderer cannot expand the compact release registry',
+                                           self.plan('pre-codec', pre_from, pre, agent=agent))
+        # The codec-aware candidate passes the same check (dry run) ...
+        ops.swap(self.plan('codec', self.old, self.new), self.repo, False, self.ledger)
+        # ... and over the legacy secret the pre-codec plan is not refused by the renderer (only later, by the ledger).
+        self.envelope = legacy
+        self.assert_refused_before_pending('ledger drift', self.plan('legacy', pre_from, pre, agent=agent))
+
     def test_source_outside_shell_allowlist_refused_before_any_aws_call(self):
         worker = App(self.root / 'artifacts', 'worker-app', self.worker_sha, self.repo)
         self.assert_refused_before_pending('outside the shell bundle allowlist', self.plan('worker', self.old, worker))

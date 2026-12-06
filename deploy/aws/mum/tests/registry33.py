@@ -113,9 +113,11 @@ class SourceCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'cannot read the live release registry'):
             release.require_reader_capacity(34, self.cap33, self.repo)
 
-    def test_this_checkout_declares_forty_eight_and_ed7_thirty_two(self):
+    def test_this_checkout_declares_fifty_two_and_ed7_thirty_two(self):
+        # Integration pin: the app constant moves to 52 in its own part, alongside json-tool's 52.
         text = (REPO / release.CAPACITY_SOURCE).read_text()
-        self.assertEqual(release.CAPACITY_DECLARATION.findall(text), ['48'])
+        self.assertEqual(release.CAPACITY_DECLARATION.findall(text), [str(TOOL.ACTIVE_REGISTRY_CAPACITY)])
+        self.assertEqual(TOOL.ACTIVE_REGISTRY_CAPACITY, 52)
         self.assertEqual(release.source_reader_capacity(AGENT_ED7, REPO)[0], 32)
         with self.assertRaisesRegex(ValueError, 'cannot read the live release registry'):
             release.require_reader_capacity(33, AGENT_ED7, REPO)
@@ -895,7 +897,7 @@ class RealHttpProbeTests(unittest.TestCase):
 
 class LegacyGcParityTests(unittest.TestCase):
     def test_frozen_gc_stays_a_thirty_two_record_tool(self):
-        self.assertEqual((TOOL.RELEASE_REGISTRY_CAPACITY, TOOL.ACTIVE_REGISTRY_CAPACITY), (32, 48))
+        self.assertEqual((TOOL.RELEASE_REGISTRY_CAPACITY, TOOL.ACTIVE_REGISTRY_CAPACITY), (32, 52))
         self.assertEqual(TOOL.LEGACY_REGISTRY_CAPACITY, {'mum': 32, 'prd': 26})
         self.assertEqual(gc.tool.legacy_registry_capacity(), 32)
         self.assertEqual(gc.tool.RELEASE_REGISTRY_CAPACITY, 32)

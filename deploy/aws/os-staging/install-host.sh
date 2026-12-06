@@ -84,7 +84,9 @@ PY
 # registry. The label is read from the checksum-verified archive's own image config, BEFORE load, retag,
 # runtime extraction or any timer change; an unlabelled image is a legacy-limit reader. After the
 # recreate the running app's own /api/health capacity (sha-bound, bounded) must prove the same before timers
-# return. At or below the legacy limit nothing is read or required. Prints no secret value.
+# return. At or below the legacy limit nothing is read or required. Prints no secret value. The staging secret may
+# hold the compact-1 envelope (counted by its records, and only with a runtime bundle whose render-env.py declares the
+# codec, checked before load; production refuses it); the rendered app.env must hold the legacy list.
 running_capacity_probe='const s=process.env.EZIL_GIT_SHA;fetch("http://127.0.0.1:3000/api/health",{signal:AbortSignal.timeout(5000),redirect:"error"}).then(r=>r.status===200?r.json():null).then(h=>process.stdout.write(h&&h.ok===true&&typeof s==="string"&&h.sha===s&&Number.isSafeInteger(h.registryCapacity)&&h.registryCapacity>0?String(h.registryCapacity):"unavailable")).catch(()=>process.stdout.write("unavailable"))'
 case $environment in
     staging) registry_secret=ezil-os/billing-staging/app registry_legacy=32;;
@@ -92,16 +94,35 @@ case $environment in
 esac
 registry_guard() {
 EZIL_REGISTRY_SECRET_ID=$registry_secret EZIL_REGISTRY_LEGACY=$registry_legacy \
-python3 - "$temporary/$tag.tar.gz" "$@" <<'OS_REGISTRY_CAPACITY_PY'
-import json, os, re, subprocess, sys, tarfile
+python3 - "$temporary/$tag.tar.gz" "$temporary/$tag.runtime.tar.gz" "$@" <<'OS_REGISTRY_CAPACITY_PY'
+import json, math, os, re, subprocess, sys, tarfile
 # Exactly the two reviewed environment pairs; anything else refuses before reading.
 PAIRS = {("ezil-os/billing-staging/app", "32"), ("ezil-os/production/app", "26")}
 SECRET_ID, LEGACY = os.environ.get("EZIL_REGISTRY_SECRET_ID"), os.environ.get("EZIL_REGISTRY_LEGACY")
 if (SECRET_ID, LEGACY) not in PAIRS:
     raise SystemExit("Registry capacity guard environment is not a reviewed pair")
 LEGACY = int(LEGACY)
-archive, source = sys.argv[1], sys.argv[2]
-running = sys.argv[3] if len(sys.argv) > 3 else None
+archive, runtime, source = sys.argv[1], sys.argv[2], sys.argv[3]
+running = sys.argv[4] if len(sys.argv) > 4 else None
+
+
+def strict(text):
+    """The secret's JSON as the operator tooling (rebase_manifest.loads) and render-env.py read it."""
+    def refuse(*_):
+        raise SystemExit("App secret JSON has a duplicate key or non-finite number; refused before install")
+
+    def unique(pairs):
+        if len({name for name, _ in pairs}) != len(pairs):
+            refuse()
+        return dict(pairs)
+
+    def finite(raw):
+        value = float(raw)
+        return value if math.isfinite(value) else refuse()
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=refuse, parse_float=finite)
+
+
 if source == "secret":
     # Same instance-role-only environment this script exported for its S3 downloads above.
     if os.environ.get("AWS_SHARED_CREDENTIALS_FILE") != "/dev/null" or os.environ.get("AWS_CONFIG_FILE") != "/dev/null":
@@ -112,7 +133,7 @@ if source == "secret":
     if result.returncode:
         raise SystemExit("Registry capacity guard could not read the app secret")
     try:
-        secret = json.loads(json.loads(result.stdout)["SecretString"])
+        secret = strict(json.loads(result.stdout)["SecretString"])
         raw = secret.get("EZIL_AWS_LIFECYCLE_DEPLOYMENTS", {})
     except (ValueError, KeyError, TypeError, AttributeError):
         raise SystemExit("Registry capacity guard could not read the app secret") from None
@@ -127,11 +148,39 @@ else:
         raise SystemExit("Invalid rendered environment")
     raw = lines[0] if lines else {}
 try:
-    deployments = json.loads(raw) if isinstance(raw, str) else raw
+    # On the secret path a JSON-string map is read as strictly as the secret; the rendered path is unchanged.
+    deployments = (strict if source == "secret" else json.loads)(raw) if isinstance(raw, str) else raw
 except (ValueError, RecursionError):
     raise SystemExit("Invalid release registry") from None
 region = deployments.get("ap-south-1", {}) if isinstance(deployments, dict) else None
 releases = region.get("releases", []) if isinstance(region, dict) else None
+# Only the secret may hold the at-rest envelope (deploy/aws/mum/REGISTRY-CODEC.md, compact-1); here it is just counted.
+# render-env.py expands it to the exact legacy list and validates it strictly before it writes app.env.
+ENVELOPE = ("codec", "accountId", "region", "namespace", "launchTemplateId", "repository", "records")
+if (source == "secret" and isinstance(releases, dict) and list(releases) == list(ENVELOPE)
+        and releases["codec"] == "release-registry/compact-1" and isinstance(releases["records"], list)
+        and releases["records"] and all(isinstance(record, list) and len(record) == 10 for record in releases["records"])):
+    releases = releases["records"]
+    # The codec is staging-only: production refuses a compact secret whatever the image label or runtime renderer.
+    if SECRET_ID != "ezil-os/billing-staging/app":
+        raise SystemExit("Compact release registry is staging-only; refused before install")
+    # The exact checksum-verified runtime bundle about to be installed must ship a codec-aware render-env.py (its one
+    # declaration line), read before that renderer runs and before load, extraction or any timer stop. A pre-codec
+    # renderer would render the raw envelope (the rendered check of its output refuses that too, but later).
+    try:
+        with tarfile.open(runtime) as bundle:
+            renderers = [member for member in bundle.getmembers() if member.name == "render-env.py"]
+            if len(renderers) != 1 or not renderers[0].isfile() or renderers[0].size > 1 << 20:
+                raise ValueError("one regular render-env.py required")
+            text = bundle.extractfile(renderers[0]).read().decode("utf-8")
+    except (OSError, EOFError, ValueError, tarfile.TarError):
+        raise SystemExit("Registry capacity guard could not read the runtime renderer") from None
+    declared = [line for line in text.split("\n") if line.startswith("RELEASE_REGISTRY_CODECS")]
+    if declared != ['RELEASE_REGISTRY_CODECS = ("release-registry/compact-1",)']:
+        raise SystemExit("Runtime renderer cannot expand the compact release registry; refused before install")
+# The rendered app.env is never decoded: it is exactly what the app reads, and the app requires a legacy list. A
+# pre-codec render-env.py forwards the envelope as-is, so refusing anything but a list here stops that pair before
+# the recreate (and keeps the post-recreate check on the same legacy-only rule).
 if not isinstance(releases, list):
     raise SystemExit("Invalid release registry")
 if len(releases) <= LEGACY:
@@ -162,6 +211,25 @@ if capacity < len(releases):
 OS_REGISTRY_CAPACITY_PY
 }
 registry_guard secret
+# Render once, before load, extraction or any timer stop: the checksum-verified runtime bundle's own render-env.py
+# (read from the tarball, never the host's previous copy) reads the secret once, validates it fully and writes app.env
+# and cron.env into a private directory; the rendered-path guard then checks exactly those bytes. A refusal here leaves
+# the timers and /etc/$slug untouched. After the timers stop these same files are installed, with no second read.
+python3 - "$temporary/$tag.runtime.tar.gz" "$temporary/render-env.py" <<'PY'
+import os, sys, tarfile
+with tarfile.open(sys.argv[1]) as bundle:
+    renderers = [member for member in bundle.getmembers() if member.name == "render-env.py"]
+    if len(renderers) != 1 or not renderers[0].isfile():
+        raise SystemExit("Invalid runtime renderer")
+    data = bundle.extractfile(renderers[0]).read()
+with os.fdopen(os.open(sys.argv[2], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as renderer:
+    renderer.write(data)
+PY
+prerender=$(mktemp -d "$temporary/render.XXXXXX")
+# The script arrives on bash's stdin (SSM heredoc), so any child that reads stdin would swallow the
+# unparsed rest of it (timer restore, footer) and still exit 0. Isolate stdin for every such child.
+keys=$(python3 -I "$temporary/render-env.py" "$environment" --output-dir "$prerender" </dev/null)
+registry_guard "$prerender/app.env"
 gzip -dc "$temporary/$tag.tar.gz" | docker load >/dev/null
 docker image inspect "$slug:$tag" --format '{{.Architecture}}' | \
     python3 -c 'import sys; sys.exit(0 if sys.stdin.read().strip() == "amd64" else 1)'
@@ -201,9 +269,28 @@ for job in "${jobs[@]}"; do
         systemctl stop "$slug-$job.timer" "$slug-$job.service"
     fi
 done
-# The script arrives on bash's stdin (SSM heredoc), so any child that reads stdin would swallow the
-# unparsed rest of it (timer restore, footer) and still exit 0. Isolate stdin for every such child.
-keys=$(python3 render-env.py "$environment" </dev/null)
+# Install exactly the pre-rendered, guard-checked files: no second secret read, so a secret written after the render
+# cannot reach the new container. Each file is replaced atomically with mode 0600; this script runs as root (checked
+# above), so the new files are root-owned, and install -d above (re)set /etc/$slug to 0700.
+python3 - "$prerender" "/etc/$slug" <<'PY'
+import os, pathlib, sys, tempfile
+source, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+for name in ("app.env", "cron.env"):
+    data = (source / name).read_bytes()
+    fd, partial = tempfile.mkstemp(prefix=".install-", dir=target)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            os.fchmod(output.fileno(), 0o600)
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(partial, target / name)
+    finally:
+        if os.path.exists(partial):
+            os.unlink(partial)
+    if (target / name).read_bytes() != data:
+        raise SystemExit("Installed environment differs from the verified render")
+PY
 # Recheck against exactly what the new container will read; refused here, the old container keeps running.
 registry_guard "/etc/$slug/app.env"
 printf '%s\n' "$keys"
