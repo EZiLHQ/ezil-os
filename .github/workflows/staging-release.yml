@@ -7,15 +7,6 @@ on:
         description: 'Reviewed source/target/retained Worker/rollback pins; receipt is produced by the build'
         type: string
         required: true
-      public_supabase_url:
-        type: string
-        required: true
-      public_supabase_anon_key:
-        type: string
-        required: true
-      stripe_publishable_key:
-        type: string
-        required: true
 permissions:
   contents: read
   actions: read
@@ -47,7 +38,7 @@ jobs:
     name: Build approved staging artifact
     needs: admit
     # Future protected-environment approval covers the finite build window.
-    environment: staging
+    environment: os-app-staging
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
@@ -71,9 +62,9 @@ jobs:
           python3 -B deploy/aws/os-staging/release_admission.py "$RUNNER_TEMP/candidate.json"
       - name: Build the immutable app/runtime pair (no AWS identity)
         env:
-          NEXT_PUBLIC_SUPABASE_URL: ${{ inputs.public_supabase_url }}
-          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ inputs.public_supabase_anon_key }}
-          NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ${{ inputs.stripe_publishable_key }}
+          NEXT_PUBLIC_SUPABASE_URL: ${{ vars.OS_STAGING_PUBLIC_SUPABASE_URL }}
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ vars.OS_STAGING_PUBLIC_SUPABASE_ANON_KEY }}
+          NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ${{ vars.OS_STAGING_STRIPE_PUBLISHABLE_KEY }}
         run: |
           python3 -B deploy/aws/os-staging/public_config.py
           tag=$(python3 -c 'import json,os; print(json.load(open(os.path.join(os.environ["RUNNER_TEMP"],"candidate.json")))["tag"])')

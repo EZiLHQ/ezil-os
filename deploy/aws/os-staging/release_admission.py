@@ -19,6 +19,7 @@ from public_config import approved
 
 REPO = 'EZiLHQ/ezil-os'
 REPO_ID = 1339112799
+GITHUB_APP_STAGING_ENVIRONMENT = 'os-app-staging'
 REQUIRED_CHECKS = [
     'worker (typecheck + unit) (ubuntu-latest)', 'app (typecheck + unit) (ubuntu-latest)',
     'sdk + mcp (typecheck + unit) (ubuntu-latest)', 'shell (bundle check + browser suites) (ubuntu-latest)',
@@ -116,10 +117,12 @@ def admit_remote(contract, request, tree, api):
     branch, sha = request['ref'].removeprefix('refs/heads/'), request['source']
     ref = api.json('git/ref/heads/' + quote(branch, safe=''))
     require(ref['object']['sha'] == sha, 'Approved branch head moved')
-    environment = api.json('environments/staging')
+    environment_path = f'environments/{GITHUB_APP_STAGING_ENVIRONMENT}'
+    environment = api.json(environment_path)
+    require(environment.get('name') == GITHUB_APP_STAGING_ENVIRONMENT, 'Wrong GitHub OS staging environment')
     policy = environment.get('deployment_branch_policy') or {}
     require(policy.get('custom_branch_policies') is True, 'Staging branch policy is not active')
-    policies = api.json('environments/staging/deployment-branch-policies')['branch_policies']
+    policies = api.json(environment_path + '/deployment-branch-policies')['branch_policies']
     require(len(policies) == 1 and policies[0]['name'] == branch and policies[0].get('type', 'branch') == 'branch',
             'Staging environment must admit only the approved branch')
     rules = [r for r in environment['protection_rules'] if r['type'] == 'required_reviewers']

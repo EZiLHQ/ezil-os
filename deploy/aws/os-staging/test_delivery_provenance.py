@@ -41,7 +41,7 @@ class FakeGitHub:
     def __init__(self, contract, request):
         self.calls, self.archives = [], {}
         self.contract, self.request = contract, request
-        self.bad_check = self.bad_ref = self.bad_environment = False
+        self.bad_check = self.bad_ref = self.bad_environment = self.bad_environment_name = False
         self.app_metadata = self.app_archive = None
         self.receipt_patch, self.run_patch, self.job_patch = {}, {}, {}
         self.build = {'run_id': 100, 'run_attempt': 1, 'path': RELEASE_PATH, 'event': 'workflow_dispatch'}
@@ -64,11 +64,12 @@ class FakeGitHub:
         self.calls.append(path)
         if path.startswith('git/ref/'):
             return {'object': {'sha': '0' * 40 if self.bad_ref else self.request['source']}}
-        if path == 'environments/staging':
-            return {'deployment_branch_policy': {'custom_branch_policies': not self.bad_environment},
+        if path == 'environments/os-app-staging':
+            return {'name': 'staging' if self.bad_environment_name else 'os-app-staging',
+                    'deployment_branch_policy': {'custom_branch_policies': not self.bad_environment},
                     'protection_rules': [{'type': 'required_reviewers', 'prevent_self_review': True,
                                           'reviewers': [{'type': 'User', 'reviewer': {'id': 123}}]}]}
-        if path.endswith('deployment-branch-policies'):
+        if path == 'environments/os-app-staging/deployment-branch-policies':
             return {'branch_policies': [{'name': 'fixture-only', 'type': 'branch'}]}
         if path.startswith('commits/'):
             checks = [{'id': i + 10, 'name': name, 'head_sha': self.request['source'],
@@ -271,7 +272,7 @@ class DeliveryProvenanceTests(SandboxTestCase):
 
     def test_remote_admission_checks_source_tree_branch_environment_and_checks(self):
         self.assertEqual(admit_remote(self.contract, self.request, 'a' * 40, self.api)['source'], self.box.sha)
-        for field in ('bad_check', 'bad_ref', 'bad_environment'):
+        for field in ('bad_check', 'bad_ref', 'bad_environment', 'bad_environment_name'):
             setattr(self.api, field, True)
             with self.subTest(field=field), self.assertRaises(ValueError):
                 admit_remote(self.contract, self.request, 'a' * 40, self.api)
