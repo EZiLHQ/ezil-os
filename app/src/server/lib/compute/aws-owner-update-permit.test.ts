@@ -214,6 +214,55 @@ describe('staging owner update permit: the automatic job under the AWS pause', (
     });
 });
 
+describe('staging owner update permit: the Settings join is bound to the job it read', () => {
+    /** Settings' join after `ownedAutomaticJob` read `expectedJobId`: allowStart false, bound to that id. */
+    const join = (s: ReturnType<typeof permitSetup>, expectedJobId: string) => handleImageRebase(s.deps,
+        { schemaVersion: 1, operation: 'prepare', computerId: s.source.computerId, jobId: null },
+        { ownerUserId: s.owner, allowStart: false, expectedJobId, canBoot: async () => true });
+    const VANISHED = '00000000-0000-4000-a000-0000000000aa';
+
+    it('a bound job that vanished never becomes a new reservation, with the permit live, stale or gone', async () => {
+        const s = permitSetup();
+        for (const stage of ['live', 'expired', 'gone'] as const) {
+            if (stage === 'expired') s.setSkew(2 * 3_600_000);
+            if (stage === 'gone') delete s.env[OWNER_UPDATE_PERMIT_ENV];
+            expect((await join(s, VANISHED)).body).toMatchObject({ jobId: null, phase: null });
+        }
+        expect(s.fake.imageJobs).toHaveLength(0);
+        expect(s.started).toHaveLength(0);
+        expect(s.fake.placements[0]).toMatchObject({ state: 'STOPPED', image_upgrade_job_id: null });
+    });
+
+    it('a different job holding the computer after detection is never advanced by the stale binding', async () => {
+        const s = permitSetup();
+        await s.toSnapshotReady();
+        const held = await s.current();
+        // The join read some earlier job; the computer is now held by `held`, which is ready to launch.
+        expect((await join(s, VANISHED)).body).toMatchObject({ jobId: null, failureCode: 'source_identity_mismatch' });
+        expect(s.started).toHaveLength(1);
+        expect(await s.current()).toMatchObject({ jobId: held.jobId, phase: 'snapshot_ready', launchDocument: null });
+        expect(s.fake.imageJobs).toHaveLength(1);
+        // Bound to the job actually holding the computer, the same join advances it (the permitted launch).
+        expect((await join(s, held.jobId)).body).toMatchObject({ jobId: held.jobId, phase: 'launch_pending' });
+        expect(s.started).toHaveLength(2);
+    });
+
+    it('an expired permit stops the bound job at snapshot_ready; a fresh permit for the same allocation resumes that same job', async () => {
+        const s = permitSetup();
+        const jobId = await s.toSnapshotReady();
+        s.permit.expiresAt = new Date(s.wallClock().getTime() - 1).toISOString();
+        s.apply();
+        expect((await join(s, jobId)).body).toMatchObject({ jobId, phase: 'snapshot_ready', failureCode: 'operator_required' });
+        expect(s.started).toHaveLength(1);
+        // Same-job reauthorization: the operator stages a fresh permit, same fields, a new expiry within six hours.
+        s.permit.expiresAt = new Date(s.wallClock().getTime() + 3_600_000).toISOString();
+        s.apply();
+        expect((await join(s, jobId)).body).toMatchObject({ jobId, phase: 'launch_pending' });
+        expect(s.started).toHaveLength(2);
+        expect(s.fake.imageJobs).toHaveLength(1);
+    });
+});
+
 describe('staging owner update permit: Settings\' preflight never advises a Stop the permit could not carry', () => {
     it('binds only the exact STOPPED placement: its allocation and recorded lower, live', () => {
         const s = permitSetup();

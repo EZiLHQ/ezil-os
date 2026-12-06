@@ -326,7 +326,7 @@ describe('request (POST): revalidated, then only the guarded engine, mapped onto
         h.job = { jobId: JOB, ownerUserId: U, phase: 'snapshot_pending', failureCode: null, recoveryDocument: null };
         h.advance.mockResolvedValue(reply(202, { jobId: JOB, phase: 'launch_pending', eligible: true }));
         expect(await ownerImageUpdate(db, C, U, 'join', true)).toMatchObject({ state: 'updating', percent: 40 });
-        expect(h.advance).toHaveBeenCalledExactlyOnceWith(db, C, U, false, undefined, true);
+        expect(h.advance).toHaveBeenCalledExactlyOnceWith(db, C, U, false, { expectedJobId: JOB }, true);
     });
 
     it('a first-party request asks the rollout (and the engine) on the owner\'s behalf; any other request never does', async () => {
@@ -347,7 +347,23 @@ describe('request (POST): revalidated, then only the guarded engine, mapped onto
         const second = await ownerImageUpdate(db, C, U, true);
         expect(first).toEqual({ ...base, state: 'updating', percent: 60, stage: 'checking_computer' });
         expect(second).toEqual(first);
-        expect(h.advance.mock.calls).toEqual([[db, C, U, false, undefined, false], [db, C, U, false, undefined, false]]);
+        expect(h.advance.mock.calls).toEqual([[db, C, U, false, { expectedJobId: JOB }, false], [db, C, U, false, { expectedJobId: JOB }, false]]);
+    });
+
+    it('a join whose bound job was replaced in between advances nothing and reports the job store read only', async () => {
+        h.readError = new ImageJobConflictError();
+        h.job = { jobId: JOB, ownerUserId: U, phase: 'snapshot_pending', failureCode: null, recoveryDocument: null };
+        // The engine refused the stale binding (a different job now holds the computer): never a failure card.
+        h.advance.mockImplementation(async () => {
+            h.job = { jobId: '44444444-4444-4444-8444-444444444444', ownerUserId: U, phase: 'fencing', failureCode: null, recoveryDocument: null };
+            return reply(409, { failureCode: 'source_identity_mismatch' });
+        });
+        expect(await ownerImageUpdate(db, C, U, 'join', true)).toMatchObject({ state: 'updating', percent: 20 });
+        expect(h.advance).toHaveBeenCalledExactlyOnceWith(db, C, U, false, { expectedJobId: JOB }, true);
+        // And if nothing holds the computer any more, the join is not a failure either.
+        h.advance.mockReset().mockImplementation(async () => { h.job = null; return reply(409, { failureCode: 'source_identity_mismatch' }); });
+        h.job = { jobId: JOB, ownerUserId: U, phase: 'snapshot_pending', failureCode: null, recoveryDocument: null };
+        expect(await ownerImageUpdate(db, C, U, 'join', true)).toEqual({ ...base, state: 'unavailable', reason: 'computer_busy' });
     });
 
     it('a succeeded, eligible job is up_to_date (not the 80% Code-open milestone)', async () => {

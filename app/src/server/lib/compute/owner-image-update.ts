@@ -147,7 +147,10 @@ export async function ownerImageUpdate(db: PlacementDb, computerId: string, owne
         const wait = automaticImageUpdateWait(result);
         if (wait) return updating(wait.milestone);
         if (body.jobId) return updating(imageUpdateMilestone(body.phase));
-        if (body.failureCode === 'image_job_conflict' || (joined && body.failureCode === null)) {
+        // A join whose bound job was replaced in between (`source_identity_mismatch`, no job) advanced nothing: report the
+        // job store as it stands, read only.
+        if (body.failureCode === 'image_job_conflict' || (joined && body.failureCode === null)
+            || (joined && body.jobId === null && body.failureCode === 'source_identity_mismatch')) {
             const job = await ownedAutomaticJob(db, computerId, ownerUserId);
             if (job?.phase === 'failed') return failed(job.failureCode);
             return job ? updating(imageUpdateMilestone(job.phase)) : unavailable('computer_busy');
@@ -173,8 +176,10 @@ export async function ownerImageUpdate(db: PlacementDb, computerId: string, owne
         if (!job) return unavailable('computer_busy');
         if (job.phase === 'failed') return failed(job.failureCode);
         if (!request) return updating(imageUpdateMilestone(job.phase));
-        // A second click joins the same deterministic job; it can never start another.
-        return settle(await (await engine()).advanceStagingImageJob(db, computerId, ownerUserId, false, undefined, firstParty), true);
+        // A second click (or the watch's join) advances exactly the job just read: bound by id, so a job that replaced it
+        // in between is never advanced here, and with allowStart false nothing new is ever reserved.
+        return settle(await (await engine()).advanceStagingImageJob(db, computerId, ownerUserId, false,
+            { expectedJobId: job.jobId }, firstParty), true);
     }
     if (!p || p.provider !== 'aws-ec2') return cloudflare();
 
