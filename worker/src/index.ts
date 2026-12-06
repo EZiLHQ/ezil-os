@@ -523,7 +523,7 @@ import {
   type RestartReport,
 } from './sandbox-control';
 import { buildOpenLoopbackTabCommand, checkCloudflareLoopbackUrl } from './loopback-link';
-import { awsFocus } from './aws-open-url';
+import { awsFocus, awsHostOpensUrls } from './aws-open-url';
 import {
   seedWorkspaceIfAbsent,
   realR2KeyPrefix,
@@ -6588,7 +6588,8 @@ async function handleTwen(request: Request, env: Env, sandboxName: string): Prom
 // the raise are two execs so a failure is attributed honestly:
 // `browser_open_failed` (the tab did not open) vs `focus_switch_failed`.
 //
-// Response: { ok, sandboxId, app } on success; { ok: false, error } otherwise.
+// Response: { ok, sandboxId, app } on success, plus `opened: true` when a
+// `url` was opened; { ok: false, error } otherwise.
 async function handleFocus(request: Request, env: Env, sandboxName: string): Promise<Response> {
   let body: unknown = {};
   try {
@@ -6641,7 +6642,8 @@ async function handleFocus(request: Request, env: Env, sandboxName: string): Pro
         500,
       );
     }
-    return json({ ok: true, sandboxId: sandboxName, app });
+    // `opened` only when a url was opened: the app reads it so an older Worker's url-blind `{ok:true}` is never a tab.
+    return json({ ok: true, sandboxId: sandboxName, app, ...(href !== undefined ? { opened: true } : {}) });
   } catch (err) {
     return json(
       { ok: false, sandboxId: sandboxName, app, error: publicErrorCode(err) },
@@ -8311,6 +8313,11 @@ const worker = {
         fetch: (input, init) => fetch(input, init),
         nowMs: Date.now,
         codeShellOrigins: codeShellOriginsFor(env.SANDBOX_PREVIEW_ZONE_ROOT),
+        // Code's link bridge only on a host that opens URLs in its Browser (./aws-open-url.ts, the focus route's read).
+        hostOpensUrls: (record, nowSeconds, signal) => {
+          const zone = resolveAwsOriginZone(env);
+          return zone ? awsHostOpensUrls(record, zone, (input, init) => fetch(input, init), nowSeconds, undefined, signal) : Promise.resolve(false);
+        },
       });
       if (awsBrowser) return awsBrowser;
     }

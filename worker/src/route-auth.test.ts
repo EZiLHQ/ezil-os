@@ -1280,17 +1280,18 @@ describe('POST /sandbox/:name/focus with a loopback `url`', () => {
     const { binding, commands } = recording();
     const res = await focusWith(binding, { app: 'chromium', url: 'http://localhost:3002/a?b=1#c' });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, sandboxId: SANDBOX_NAME, app: 'chromium' });
+    expect(await res.json()).toEqual({ ok: true, sandboxId: SANDBOX_NAME, app: 'chromium', opened: true });
     expect(commands).toEqual([
       `${OPEN_PREFIX}http%3A%2F%2Flocalhost%3A3002%2Fa%3Fb%3D1%23c'`,
       '/usr/local/bin/neko-switch-app.sh chromium',
     ]);
   });
 
-  it('positive control: no `url` is the exact pre-existing single exec', async () => {
+  it('positive control: no `url` is the exact pre-existing single exec and body, with no `opened`', async () => {
     const { binding, commands } = recording();
     const res = await focusWith(binding, { app: 'chromium' });
     expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, sandboxId: SANDBOX_NAME, app: 'chromium' });
     expect(commands).toEqual(['/usr/local/bin/neko-switch-app.sh chromium']);
   });
 

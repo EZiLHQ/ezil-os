@@ -42,11 +42,26 @@ describe('requestGuacamoleFocusApp body', () => {
     const config = { isConfigured: true, workerUrl: 'https://worker.example', hasHmacSecret: true } as never;
     afterEach(() => vi.unstubAllGlobals());
 
-    function stubFetch() {
-        const fetchMock = vi.fn(async () => Response.json({ ok: true }));
+    function stubFetch(answer: Record<string, unknown> = { ok: true }) {
+        const fetchMock = vi.fn(async () => Response.json(answer));
         vi.stubGlobal('fetch', fetchMock);
         return fetchMock;
     }
+
+    it('with a url, only the Worker\'s `opened: true` is ok; an older Worker\'s bare {ok:true} is focus_unsupported', async () => {
+        const send = () => requestGuacamoleFocusApp(config, 'test-only-secret', 'guac-a-b', 'chromium', 'cid', { kind: 'v1' }, 'http://localhost:3002/');
+        stubFetch({ ok: true, sandboxId: 'guac-a-b', app: 'chromium', opened: true });
+        await expect(send()).resolves.toEqual({ ok: true });
+        for (const answer of [{ ok: true }, { ok: true, sandboxId: 'guac-a-b', app: 'chromium' }, { ok: true, opened: 1 }]) {
+            stubFetch(answer);
+            await expect(send()).resolves.toEqual({ ok: false, error: 'focus_unsupported' });
+        }
+    });
+
+    it('without a url, a bare {ok:true} stays ok (nothing was asked to open)', async () => {
+        stubFetch({ ok: true, sandboxId: 'guac-a-b', app: 'chromium' });
+        await expect(requestGuacamoleFocusApp(config, 'test-only-secret', 'guac-a-b', 'chromium', 'cid')).resolves.toEqual({ ok: true });
+    });
 
     it('without a url the body is exactly {"app":"chromium"}, as before', async () => {
         const fetchMock = stubFetch();

@@ -17,7 +17,7 @@
  *     The host re-checks the URL, PUTs it to the browser's loopback CDP `/json/new` (strictly
  *     percent-encoded, argv only) and runs `neko-switch-app.sh chromium`.
  *
- * Answers: 200 `{ok:true, sandboxId, app:'chromium'}`; 502 `browser_open_failed` (the tab did not
+ * Answers: 200 `{ok:true, sandboxId, app:'chromium', opened:true}`; 502 `browser_open_failed` (the tab did not
  * open, the host could not be asked, or it answered anything unexpected) or `focus_switch_failed`
  * (opened, not raised). Host detail is never forwarded.
  */
@@ -69,13 +69,16 @@ function origin(record: AwsTunnelRecord, zone: string): { host: string; key: Uin
   return { host: awsOriginHostname(record.sandboxId, record.generation, record.leaseEpoch, zone), key };
 }
 
-/** GW-5 `desktop` status: does this host take the `open-url` op? Throws when the host cannot be read. */
+/**
+ * GW-5 `desktop` status: does this host take the `open-url` op? Throws when the host cannot be read. `signal`, when
+ * given, replaces the timeout: the caller bounds the read itself (aws-origin.ts, the workbench's link bridge gate).
+ */
 export async function awsHostOpensUrls(record: AwsTunnelRecord, zone: string, fetchFn: FetchLike, nowSeconds: number,
-  timeoutMs = AWS_OPEN_URL_PROBE_TIMEOUT_MS): Promise<boolean> {
+  timeoutMs = AWS_OPEN_URL_PROBE_TIMEOUT_MS, signal?: AbortSignal): Promise<boolean> {
   const { host, key } = origin(record, zone);
   const header = await signGatewayHeader(key, record, 'GET', DESKTOP_STATUS_PATH, nowSeconds);
   const res = await fetchFn(`https://${host}${DESKTOP_STATUS_PATH}`, {
-    method: 'GET', headers: { [AWS_GATEWAY_HEADER]: header }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
+    method: 'GET', headers: { [AWS_GATEWAY_HEADER]: header }, redirect: 'manual', signal: signal ?? AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error('aws_desktop_unreachable');
   const d = await res.json() as { ok?: unknown; browserOpenUrl?: unknown } | null;
@@ -139,7 +142,8 @@ export async function awsFocus(request: Request, target: { record: AwsTunnelReco
   }
   const status = res.status;
   const answer = await res.json().then((v) => v as { ok?: unknown; error?: unknown } | null, () => null);
-  if (status === 200 && answer?.ok === true) return { status: 200, body: { ok: true, sandboxId, app } };
+  // `opened`: the app minimizes Code only on it, so an older Worker's url-blind `{ok:true}` is never taken for a tab.
+  if (status === 200 && answer?.ok === true) return { status: 200, body: { ok: true, sandboxId, app, opened: true } };
   if (status === 409 && answer?.error === 'focus_switch_failed') return fail(502, 'focus_switch_failed');
   // The host's twin refused what this check accepted (the edge's 400 or the agent's 409): a parity bug, reported as the URL's.
   if ((status === 400 || status === 409) && answer?.error === 'open_url_invalid') return fail(400, 'invalid_url');

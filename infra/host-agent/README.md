@@ -305,6 +305,9 @@ terminal scrollback. zsh/fish need their own per-command options (zsh
   is persisted host-only (0600) and fsynced *before* the request acts, so a replay is
   refused even across an agent restart.
 - `warnSeconds` must be an integer in 0..900.
+- `open-url` carries exactly `{op, leaseEpoch, ts, seq, mac, url}`, and `url` must pass
+  `desktop.open_url_valid` (the Worker's twin; both run `worker/src/aws-open-url.vectors.json`),
+  else `open_url_invalid`. The `desktop` status advertises it as `browserOpenUrl: true`.
 - Malformed requests never kill the channel.
 
 ## Network (`networkMode: veth-nat`)
@@ -685,8 +688,9 @@ These are interim or prototype:
   GATEWAY-CONTRACT-v1: cloudflared's tunnel ingress (set by the Worker) points at
   127.0.0.1:18080; the edge verifies `x-ezil-gw` gw1 against `control.key` and the lease,
   forwards `/__p/<port>` to the desktop's exposed ports, relays presence (every verified
-  request, every 30 s per open WebSocket) and `/__ezil/control/stop|fence` to the agent
-  socket, and is the socket's only client (it owns `seq`). Exercised in a disposable netns
+  request, every 30 s per open WebSocket), `/__ezil/control/stop|fence` and
+  `POST /__ezil/control/open-url/<sha256(body)>` (body `{"v":1,"url":…}`, the agent's `open-url`) to
+  the agent socket, and is the socket's only client (it owns `seq`). Exercised in a disposable netns
   (`test-edge.sh`), not yet through a real tunnel.
 - **Enrollment response shape** `{tunnelToken, controlKey}` and the HMAC control
   protocol are defined here and need the app and gateway lanes to adopt them.

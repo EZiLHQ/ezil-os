@@ -7,7 +7,11 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { initTRPC, TRPCError } from '@trpc/server';
 
-const spies = vi.hoisted(() => ({ relay: vi.fn(), focus: vi.fn(), read: vi.fn(), set: vi.fn(), target: vi.fn() }));
+const spies = vi.hoisted(() => ({
+    relay: vi.fn(), focus: vi.fn(), read: vi.fn(), set: vi.fn(), target: vi.fn(),
+    /** The real requestGuacamoleFocusApp, for the procedure tests that run it against a stubbed Worker. */
+    realFocus: undefined as unknown as (...args: unknown[]) => Promise<unknown>,
+}));
 // The real controlTargetFor, observed: a refused url must be answered before the placement is resolved.
 vi.mock('@/server/lib/compute/aws-control-auth', async (importOriginal) => {
     const actual = await importOriginal<typeof import('@/server/lib/compute/aws-control-auth')>();
@@ -37,6 +41,7 @@ vi.mock('../trpc', () => {
 });
 vi.mock('@/server/lib/cloudflare-guacamole-provider', async (importOriginal) => {
     const actual = await importOriginal<Record<string, unknown>>();
+    spies.realFocus = actual.requestGuacamoleFocusApp as typeof spies.realFocus;
     return {
         ...actual,
         requestRelayRefresh: spies.relay,
@@ -181,7 +186,7 @@ describe('focusApp with a loopback url (Code localhost link -> Browser)', () => 
         expect(spies.focus.mock.calls[0]).toHaveLength(6);
     });
 
-    it('an AWS computer forwards the url too, signed v2 aws-ec2 (the Worker answers focus_unsupported today)', async () => {
+    it('an AWS computer forwards the url too, signed v2 aws-ec2 (the Worker opens it only where the host advertises browserOpenUrl)', async () => {
         vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
         vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
         const { api } = caller([placementRow({ computer_id: computerId, owner_user_id: userId, generation: 4, lease_epoch: 7, state: 'RUNNING' })]);
@@ -249,5 +254,60 @@ describe('focusApp with a loopback url (Code localhost link -> Browser)', () => 
         const { api } = caller([placementRow({ computer_id: computerId, owner_user_id: other })]);
         await expect(api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3000/' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
         expect(spies.focus).not.toHaveBeenCalled();
+    });
+});
+
+describe('focusApp against the Worker\'s answer (the real provider, a stubbed Worker)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    /** A caller whose focus helper is the REAL requestGuacamoleFocusApp, the Worker answering `answer` with 200. */
+    function realCaller(answer: Record<string, unknown>, placements: Record<string, unknown>[] = []) {
+        const c = caller(placements);
+        spies.focus.mockImplementation(spies.realFocus);
+        const worker = vi.fn(async () => Response.json(answer));
+        vi.stubGlobal('fetch', worker);
+        return { ...c, worker };
+    }
+    const workerBody = (worker: ReturnType<typeof vi.fn>) => (worker.mock.calls[0] as unknown as [string, RequestInit])[1].body;
+
+    it.each([
+        ['a Cloudflare computer', [] as Record<string, unknown>[]],
+        ['an AWS computer', [placementRow({ computer_id: computerId, owner_user_id: userId, generation: 4, lease_epoch: 7, state: 'RUNNING' })]],
+    ])('%s: an older Worker\'s url-blind {ok:true} (no `opened`) is focus_unsupported, so the shell keeps Code', async (_, rows) => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        vi.stubEnv('EZIL_COMPUTE_PLACEMENT_READS', '1');
+        for (const answer of [{ ok: true, sandboxId: 'guac-x', app: 'chromium' }, { ok: true, opened: false }, { ok: true, opened: 'true' }]) {
+            const { api, worker } = realCaller(answer, rows);
+            const result = await api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3002/a' });
+            expect(result).toMatchObject({ ok: false, app: 'chromium', error: 'focus_unsupported', provider: 'cloudflare-guacamole' });
+            expect(worker).toHaveBeenCalledTimes(1);
+            expect(workerBody(worker)).toBe('{"app":"chromium","url":"http://localhost:3002/a"}');
+        }
+    });
+
+    it('positive control: a Worker that says `opened: true` is ok', async () => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        const { api } = realCaller({ ok: true, sandboxId: 'guac-x', app: 'chromium', opened: true });
+        const result = await api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3002/a' });
+        expect(result).toMatchObject({ ok: true, app: 'chromium', provider: 'cloudflare-guacamole' });
+        expect(result.error).toBeUndefined();
+    });
+
+    it('without a url: unchanged, the bare {ok:true} is ok and the body is exactly {"app":"chromium"}', async () => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        const { api, worker } = realCaller({ ok: true, sandboxId: 'guac-x', app: 'chromium' });
+        const result = await api.focusApp({ computerId, app: 'chromium' });
+        expect(Object.keys(result).sort()).toEqual(['app', 'correlationId', 'error', 'ok', 'provider']);
+        expect(result).toMatchObject({ ok: true, app: 'chromium', provider: 'cloudflare-guacamole' });
+        expect(result.error).toBeUndefined();
+        expect(workerBody(worker)).toBe('{"app":"chromium"}');
+    });
+
+    it('a Worker refusal keeps its own error (focus_unsupported from an AWS host without the op, browser_open_failed)', async () => {
+        vi.stubEnv('CLOUDFLARE_GUACAMOLE_HMAC_SECRET', 'test-only-secret');
+        for (const error of ['focus_unsupported', 'browser_open_failed']) {
+            const { api } = realCaller({ ok: false, error });
+            expect(await api.focusApp({ computerId, app: 'chromium', url: 'http://localhost:3002/' })).toMatchObject({ ok: false, error });
+        }
     });
 });

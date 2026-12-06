@@ -587,12 +587,35 @@ describe('AWS desktop relay through the hook (aws-ice)', () => {
     const body = JSON.stringify({ app: 'chromium', url: 'http://LOCALHOST:3000/a?b=1#c' });
     const res = await worker.fetch(await signed('POST', `/sandbox/${SID}/focus`, body), e);
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ ok: true, sandboxId: SID, app: 'chromium' });
+    expect(await res.json()).toEqual({ ok: true, sandboxId: SID, app: 'chromium', opened: true });
     const delivered = JSON.stringify({ v: 1, url: 'http://localhost:3000/a?b=1#c' });
     expect(host.paths).toEqual(['GET /__ezil/control/desktop', `POST /__ezil/control/open-url/${await sha256Hex(delivered)}`]);
     expect(host.openUrlBodies).toEqual([delivered]);
     expect(rec.opened).toEqual([]);
     expect(host.bad).toEqual([]);
+  });
+
+  it('Code\'s workbench through the whole Worker: the link bridge only when the host\'s signed status advertises browserOpenUrl', async () => {
+    const e = relayEnv();
+    await withTunnel(e);
+    const cookie = `ezil_preview=${await mintPreviewCookie(SECRET, SID)}`;
+    const workbench = '<!DOCTYPE html><html><head><script nonce="0f3c1e9a-8b7d-4c2e-9f10-3a5b6c7d8e9f">x()</script></head><body></body></html>';
+    for (const advertised of [true, false, undefined]) {
+      const host = installAwsHost({ configured: true, desktop: 'running', ice: 'applied', ...(advertised === undefined ? {} : { browserOpenUrl: advertised }) });
+      const hostFetch = globalThis.fetch;
+      // The fake host verifies and records every call; code-server's answer for the document is the workbench page.
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const res = await hostFetch(input, init);
+        return new URL(String(input)).pathname === '/__p/8443/' ? new Response(workbench, { headers: { 'content-type': 'text/html' } }) : res;
+      }) as typeof fetch;
+      const res = await worker.fetch(new Request(`https://aws-8443-${SID}-aws.ezil.work/?folder=/workspace`, { headers: { cookie, 'sec-fetch-dest': 'iframe' } }), e);
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect({ advertised, link: html.includes('data-ezil-link-bridge') }).toEqual({ advertised, link: advertised === true });
+      expect(html).toContain('data-ezil-folder-bridge');
+      expect(host.paths.toSorted()).toEqual(['GET /__ezil/control/desktop', 'GET /__p/8443/']);
+      expect(host.bad).toEqual([]);
+    }
   });
 
   it('a url refused by the AWS rules is a 400 before any host call', async () => {

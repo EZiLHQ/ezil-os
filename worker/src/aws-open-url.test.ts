@@ -79,7 +79,8 @@ describe('awsFocus', () => {
   it('opens on an advertising host with one signed delivery whose digest is in the path', async () => {
     const f = fakeFetch({ status: ok({ ok: true, browserOpenUrl: true }), open: ok({ ok: true }) });
     const a = await awsFocus(focus({ app: 'chromium', url: 'http://localhost:3000/x' }), target, f.fn);
-    expect(a).toEqual({ status: 200, body: { ok: true, sandboxId: SID, app: 'chromium' } });
+    // `opened: true`: what the app requires before it takes a focus with a url as a tab (an older Worker never says it).
+    expect(a).toEqual({ status: 200, body: { ok: true, sandboxId: SID, app: 'chromium', opened: true } });
     const body = openUrlDeliveryBody('http://localhost:3000/x');
     expect(f.calls.map((c) => [c.method, new URL(c.url).pathname, c.body])).toEqual([
       ['GET', '/__ezil/control/desktop', undefined],
