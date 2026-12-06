@@ -667,6 +667,10 @@ chromeTest('real Chrome: other origins, redirects, popups and the tab cap stay c
         assert.match(textOf(await call('browser_navigate', { url: site.origin + '/fixture' })), /- Page Title: Fixture/);
         let page = textOf(await call('browser_snapshot'));
         assert.match(textOf(await call('browser_click', { target: ref(page, 'button "Other popup"'), element: 'Other popup' })), /### Open tabs/);
+        // The context route stopped it before any request (the proxy would have answered 403 instead).
+        await call('browser_tabs', { action: 'select', index: 1 });
+        assert.match(textOf(await call('browser_network_requests', {})), new RegExp(`\\[GET\\] ${outside.origin}/popup => \\[FAILED\\] net::ERR_BLOCKED_BY_CLIENT`));
+        await call('browser_tabs', { action: 'select', index: 0 });
         assert.match(textOf(await call('browser_click', { target: ref(page, 'button "Same popup"'), element: 'Same popup' })), new RegExp(`\\[Popup\\]\\(${site.origin}/popup\\)`));
         tabs = textOf(await call('browser_tabs', { action: 'list' }));
         assert.doesNotMatch(tabs, new RegExp(outside.origin.replace(/[.]/g, '\\.')));
