@@ -150,7 +150,7 @@ import { watchCodeLifecycle } from './code-lifecycle.js';
 import { attachFolderBridge, createFolderNotice, detachFolderBridge, editorDocumentUrl, folderAskFor, forgetFolder, tagFolderMint } from './code-folder.js';
 import { register_app_frame } from '../ui/feedback/app-failures.js';
 import { register_billing_frame } from '../ui/Settings/billing-recovery.js';
-import { browser_owner, create_browser_handoff, launch_browser, link_notice, register_link_frame } from './code-link-routing.js';
+import { browser_owner, create_browser_handoff, launch_browser, link_notice, open_proxy_tab, proxy_fallback_url, register_link_frame } from './code-link-routing.js';
 import { computeBootUiState, FRAME_CONFIRM_DEADLINE_MS } from '../boot-phases.js';
 import AppSpinner, { computerUpdateMilestone } from '../ui/app-spinner.js';
 import { legacyWorkLink } from './legacy-work-link.js';
@@ -752,6 +752,11 @@ export async function openCodeWindow (ctx = {}) {
             if ( disposed ) return;
             el_window._ezil_preserve_frame_viewport?.();
             full_view.minimise();
+        },
+        // No native hand-off for this computer (focus_unsupported): Code's own /proxy/<port>/ tab, as before the bridge.
+        openFallback: (url, origin) => {
+            const href = proxy_fallback_url(origin, url);
+            return href !== null && open_proxy_tab(window, href);
         },
     });
 

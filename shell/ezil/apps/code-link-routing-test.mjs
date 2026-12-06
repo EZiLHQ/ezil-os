@@ -60,10 +60,10 @@ await check('register_link_frame: hello with a fresh nonce to the Code origin on
 await check('register_link_frame: an accepted loopback link opens with the exact normalized URL; refusals open nothing', () => {
     const f = frame();
     f.send(f.link('http://localhost:3000/a?b=1#c'));
-    assert.deepEqual(f.opened, [{ computerId: COMPUTER, url: 'http://localhost:3000/a?b=1#c' }]);
+    assert.deepEqual(f.opened, [{ computerId: COMPUTER, url: 'http://localhost:3000/a?b=1#c', origin: CODE }]);
     // An ordinary dev-server port (Vite preview), raw, with no proxy config in the editor.
     f.advance(500); f.send(f.link('http://localhost:4173/'));
-    assert.deepEqual(f.opened.at(-1), { computerId: COMPUTER, url: 'http://localhost:4173/' });
+    assert.deepEqual(f.opened.at(-1), { computerId: COMPUTER, url: 'http://localhost:4173/', origin: CODE });
     for (const [url, reason] of [['https://example.com/', 'external_not_supported'], ['http://localhost:9222/', 'reserved_port'],
         ['http://u:p@localhost:3000/', 'malformed'], ['invalid:', 'malformed'], ['vscode://x', 'malformed']]) {
         f.advance(500); f.send(f.link(url));
@@ -204,6 +204,44 @@ await check('hand-off: the server\'s refusal keeps Code in front with its notice
         assert.equal(await h.run({ computerId: COMPUTER, url: URL_A }), false);
         assert.deepEqual(h.log, ['owner', 'focus', 'refuse:' + notice], String(error));
     }
+});
+
+await check('hand-off: focus_unsupported (app on v1, older host) opens Code\'s own /proxy/<port>/ tab instead of swallowing the link', async () => {
+    const opened = [];
+    const make = (fallback) => {
+        const refused = [];
+        const run = create_browser_handoff({
+            computer: { id: COMPUTER }, focus: async () => ({ verdict: false, error: 'focus_unsupported' }),
+            browserOwner: () => null, launchBrowser: async () => { throw new Error('never launched'); },
+            minimiseCode: () => { throw new Error('never minimised'); }, refuse: r => refused.push(r), openFallback: fallback,
+        });
+        return { run, refused };
+    };
+    const win = { open: (url, target) => { opened.push([url, target]); return {}; } };
+    const ok = make((url, origin) => { const href = routing.proxy_fallback_url(origin, url); return href !== null && routing.open_proxy_tab(win, href); });
+    assert.equal(await ok.run({ computerId: COMPUTER, url: URL_A, origin: CODE }), false);
+    assert.deepEqual(opened, [[CODE + '/proxy/3000/a?b=1#c', '_blank']]);
+    assert.deepEqual(ok.refused, [], 'no notice when the ordinary tab opened');
+    // A blocked popup, or no origin from the receiver, keeps today's notice.
+    const blocked = make((url, origin) => routing.open_proxy_tab({ open: () => null }, routing.proxy_fallback_url(origin, url)));
+    assert.equal(await blocked.run({ computerId: COMPUTER, url: URL_A, origin: CODE }), false);
+    assert.deepEqual(blocked.refused, ['unsupported_provider']);
+    const noOrigin = make(() => true);
+    await noOrigin.run({ computerId: COMPUTER, url: URL_A });
+    assert.deepEqual(noOrigin.refused, ['unsupported_provider']);
+    // Only focus_unsupported falls back: any other refusal keeps its notice and opens nothing.
+    const other = create_browser_handoff({
+        computer: { id: COMPUTER }, focus: async () => ({ verdict: false, error: 'reserved_port' }), browserOwner: () => null,
+        launchBrowser: async () => null, minimiseCode: () => {}, refuse: () => {}, openFallback: () => { throw new Error('no fallback'); },
+    });
+    assert.equal(await other.run({ computerId: COMPUTER, url: URL_A, origin: CODE }), false);
+    // The proxy address: exact port/path/query/hash on the Code origin; nothing without an explicit port or non-loopback.
+    assert.equal(routing.proxy_fallback_url(CODE, 'http://127.0.0.1:5173/x/y?z=1#h'), CODE + '/proxy/5173/x/y?z=1#h');
+    assert.equal(routing.proxy_fallback_url(CODE, 'http://[::1]:8080/'), CODE + '/proxy/8080/');
+    for (const bad of ['http://localhost/', 'https://localhost:3000/', 'http://example.com:3000/', 'invalid:']) {
+        assert.equal(routing.proxy_fallback_url(CODE, bad), null, bad);
+    }
+    assert.equal(routing.proxy_fallback_url(CODE + '/path', URL_A), null, 'origin must be a bare origin');
 });
 
 await check('hand-off: the url call\'s timeout is >= 20 s, above the server\'s whole budget for it', async () => {

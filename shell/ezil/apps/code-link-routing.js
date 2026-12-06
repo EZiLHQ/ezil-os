@@ -72,7 +72,7 @@ export function register_link_frame (iframe, { origin, computerId, open, refuse,
         lastAt = at;
         const link = unsupported ? { ok: false, reason: 'unsupported_provider' } : classifyCodeLink(data.url);
         try {
-            if ( link.ok ) void Promise.resolve(open({ computerId, url: link.target.url })).catch(() => {});
+            if ( link.ok ) void Promise.resolve(open({ computerId, url: link.target.url, origin })).catch(() => {});
             else refuse(link.reason);
         } catch { /* the window's own fault, never the bridge's */ }
     }
@@ -117,12 +117,43 @@ export async function launch_browser (ctx, computer, { load = () => import('./re
 }
 
 /**
+ * The address code-server's own port proxy serves `loopbackUrl` at on the Code origin `origin`
+ * (`http://localhost:3000/a?b#c` -> `<origin>/proxy/3000/a?b#c`), the link the workbench opened before the bridge;
+ * `null` for anything without an explicit port, or not http(s) loopback.
+ */
+export function proxy_fallback_url (origin, loopbackUrl) {
+    try {
+        const u = new URL(loopbackUrl);
+        const base = new URL(origin);
+        if ( base.origin !== origin || ! ['http:', 'https:'].includes(base.protocol) ) return null;
+        if ( u.protocol !== 'http:' || ! ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname) || ! u.port ) return null;
+        return `${origin}/proxy/${u.port}${u.pathname}${u.search}${u.hash}`;
+    } catch { return null; }
+}
+
+/**
+ * Open `url` (a same-origin Code proxy address) in a new tab, as the workbench itself would have: the new tab gets no
+ * opener. `true` only when the browser gave a window (a blocked popup is `false`).
+ */
+export function open_proxy_tab (win, url) {
+    try {
+        const tab = win.open(url, '_blank');
+        if ( ! tab ) return false;
+        try { tab.opener = null; } catch { /* cross-origin */ }
+        return true;
+    } catch { return false; }
+}
+
+/**
  * The hand-off for one Code window. Every side effect is passed in:
  *   focus(computerId, 'chromium', timeoutMs, { url }) -> { verdict: true|false|undefined, error }  (session.focusAppAnswer)
  *   browserOwner() -> the open Browser window's computer id, or null (`browser_owner`)
  *   launchBrowser() -> the Browser window, or null (`launch_browser`)
  *   minimiseCode()  -> minimise the Code window (never close it, never touch its frame)
  *   refuse(reason)  -> the notice over Code
+ *   openFallback(url, origin) -> optional (`origin` is the Code frame's, from `register_link_frame`); when the server answers `focus_unsupported` (no native hand-off for this
+ *                      computer: an app still signing v1, an older host), open the link the way Code did before the
+ *                      bridge took it (code-server's `/proxy/<port>/` tab) and show no notice; `false` keeps the notice
  * Order: refuse when the open Browser is another computer's; focus ONCE with `LINK_FOCUS_TIMEOUT_MS` (a transport
  * failure — timeout or network — is `open_failed`, never retried: the first request may have opened the tab);
  * on the server's yes, check the owner again, open the Browser, check the stamp of the window it RETURNED (a
@@ -131,19 +162,21 @@ export async function launch_browser (ctx, computer, { load = () => import('./re
  * minimise Code. One hand-off at a time: clicks while one is in flight are dropped until it
  * settles (at the latest when the focus call times out).
  */
-export function create_browser_handoff ({ computer, focus, browserOwner, launchBrowser, minimiseCode, refuse }) {
+export function create_browser_handoff ({ computer, focus, browserOwner, launchBrowser, minimiseCode, refuse, openFallback = null }) {
     let pending = false;
     const foreign = () => {
         const owner = browserOwner();
         return owner !== null && owner !== String(computer.id);
     };
-    return async function hand_off ({ computerId, url }) {
+    return async function hand_off ({ computerId, url, origin = null }) {
         if ( pending || computerId !== computer?.id ) return false;
         pending = true;
         try {
             if ( foreign() ) { refuse('wrong_computer'); return false; }
             const answer = await focus(computer.id, 'chromium', LINK_FOCUS_TIMEOUT_MS, { url });
             if ( answer?.verdict !== true ) {
+                if ( answer?.verdict === false && answer.error === 'focus_unsupported' && typeof openFallback === 'function'
+                    && typeof origin === 'string' && openFallback(url, origin) === true ) return false;
                 const known = answer?.verdict === false && Object.hasOwn(FOCUS_REFUSAL_NOTICE, answer.error ?? '');
                 refuse(known ? FOCUS_REFUSAL_NOTICE[answer.error] : 'open_failed');
                 return false;
