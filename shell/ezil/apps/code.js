@@ -150,7 +150,7 @@ import { watchCodeLifecycle } from './code-lifecycle.js';
 import { attachFolderBridge, createFolderNotice, detachFolderBridge, editorDocumentUrl, folderAskFor, forgetFolder, tagFolderMint } from './code-folder.js';
 import { register_app_frame } from '../ui/feedback/app-failures.js';
 import { register_billing_frame } from '../ui/Settings/billing-recovery.js';
-import { link_notice, openPreviewLink, register_link_frame } from './code-link-routing.js';
+import { browser_owner, create_browser_handoff, launch_browser, link_notice, register_link_frame } from './code-link-routing.js';
 import { computeBootUiState, FRAME_CONFIRM_DEADLINE_MS } from '../boot-phases.js';
 import AppSpinner, { computerUpdateMilestone } from '../ui/app-spinner.js';
 import { legacyWorkLink } from './legacy-work-link.js';
@@ -742,6 +742,18 @@ export async function openCodeWindow (ctx = {}) {
     let unregister_auth_recovery = () => {};
     if ( getComputedStyle(el_body).position === 'static' ) el_body.style.position = 'relative';
     const show_link_notice = link_notice(el_body);
+    // A clicked localhost link opens in THIS computer's Browser; Code is then minimised as Show desktop does
+    // (`full_view` is read at click time), never closed and its frame never re-pointed.
+    const hand_off_link = create_browser_handoff({
+        computer, focus: session.focusAppAnswer, refuse: show_link_notice,
+        browserOwner: () => browser_owner(document),
+        launchBrowser: () => launch_browser(ctx, computer),
+        minimiseCode: () => {
+            if ( disposed ) return;
+            el_window._ezil_preserve_frame_viewport?.();
+            full_view.minimise();
+        },
+    });
 
     let tick_timer = null;
     let poll_timer = null;
@@ -1266,10 +1278,9 @@ export async function openCodeWindow (ctx = {}) {
         if (!nativeSurface) unregister_billing = register_billing_frame(el_iframe, {
             origin: new URL(code_preview_url).origin, open: ctx.openBilling,
         });
-        // A clicked link to this computer's dev server shows in the Preview window; others get a notice, no tab.
+        // A clicked localhost link opens in this computer's Browser; others get a notice, no tab.
         if (!nativeSurface) unregister_links = register_link_frame(el_iframe, {
-            origin: new URL(code_preview_url).origin, computerId: computer.id, refuse: show_link_notice,
-            show: target => openPreviewLink(ctx, computer, target, show_link_notice),
+            origin: new URL(code_preview_url).origin, computerId: computer.id, refuse: show_link_notice, open: hand_off_link,
         });
         trace.step('frame_nav');
         settle_frame(my_attempt);

@@ -1,18 +1,25 @@
-// code-link-routing.js — EZiL-authored. Links the user clicks in Code show in this desktop's Preview window.
+// code-link-routing.js — EZiL-authored. A localhost link the user clicks in Code opens in this computer's Browser.
 //
 // Code's workbench document carries the link bridge (worker/src/code-link-bridge.ts; refusal-only on AWS):
 // after a nonce handshake with this shell, a user-activated `window.open` of an http(s) link is handed here as
 // `{ type: 'ezil.code.link', v: 1, nonce, url }` instead of opening a browser tab. code-server's `/proxy/<port>/`
 // links arrive already turned back into the `localhost:<port>` address they stand for.
 //
-// A link to this computer's dev server is shown in the existing Preview window, for the Code window's own
-// computer, with its path, query and fragment (`./preview-target.js`). Every other link gets a short typed
-// notice and opens nowhere: no external tab, no new tab, and no tab of the desktop Browser is touched.
+// An accepted loopback link (`./loopback-link.js`) is handed to the Browser app of the Code window's OWN computer:
+// `POST /api/shell/focus { computerId, app: 'chromium', url }` opens it in that computer's Chromium and raises it,
+// then the Browser window opens (or comes forward) and Code is minimised, never closed and never re-pointed, so the
+// editor keeps running and keeps its unsaved buffers. Every refusal is a short typed notice over Code; nothing here
+// ever opens a new tab, a popup or an external window.
 
-import { classifyCodeLink, LINK_NOTICE } from './preview-target.js';
+import { classifyCodeLink, LINK_NOTICE } from './loopback-link.js';
 
 const LINK_GAP_MS = 400;
 const NOTICE_MS = 6000;
+export const FOCUS_TIMEOUT_MS = 8_000;
+/** One retry after a transport failure (`undefined` from the focus call), this long after it. */
+export const FOCUS_RETRY_MS = 1_000;
+/** The server's focus refusal -> the notice shown for it. Anything else is `open_failed`. */
+const FOCUS_REFUSAL_NOTICE = { focus_unsupported: 'unsupported_provider', reserved_port: 'reserved_port' };
 
 function token () {
     const random = new Uint8Array(16);
@@ -21,15 +28,15 @@ function token () {
 }
 
 /**
- * Listen to one Code frame (`origin` is its own origin). An accepted dev-server link calls
- * `show({ computerId, path, hash })`; anything else calls `refuse(reason)`. Returns the unregister function.
+ * Listen to one Code frame (`origin` is its own origin). An accepted loopback link calls
+ * `open({ computerId, url })`; anything else calls `refuse(reason)`. Returns the unregister function.
  */
-export function register_link_frame (iframe, { origin, computerId, show, refuse, now = () => Date.now() } = {}) {
+export function register_link_frame (iframe, { origin, computerId, open, refuse, now = () => Date.now() } = {}) {
     try {
         const parsed = new URL(origin);
         if ( ! ['https:', 'http:'].includes(parsed.protocol) || parsed.origin !== origin ) return () => {};
     } catch { return () => {}; }
-    if ( typeof show !== 'function' || typeof refuse !== 'function' || typeof computerId !== 'string' || ! computerId ) return () => {};
+    if ( typeof open !== 'function' || typeof refuse !== 'function' || typeof computerId !== 'string' || ! computerId ) return () => {};
     const host = iframe.ownerDocument.defaultView;
     const frameUrl = iframe.src;
     let nonce = null;
@@ -60,7 +67,7 @@ export function register_link_frame (iframe, { origin, computerId, show, refuse,
         lastAt = at;
         const link = unsupported ? { ok: false, reason: 'unsupported_provider' } : classifyCodeLink(data.url);
         try {
-            if ( link.ok ) void Promise.resolve(show({ computerId, ...link.target })).catch(() => {});
+            if ( link.ok ) void Promise.resolve(open({ computerId, url: link.target.url })).catch(() => {});
             else refuse(link.reason);
         } catch { /* the window's own fault, never the bridge's */ }
     }
@@ -71,31 +78,81 @@ export function register_link_frame (iframe, { origin, computerId, show, refuse,
 }
 
 /**
- * Show `target` in the Preview window for the Code window's own `computer`: open it, or point the open one there
- * (its `_ezil_relaunch`). Preview mints a fresh owner-checked URL for it; a Preview window of another computer
- * refuses with `wrong_computer`. The registry is loaded on use: it imports this window's module.
+ * The open Browser window's computer id: `null` when no Browser window is open, `''` when one is open without the
+ * registry's stamp (treated as another computer's: never retargeted on a guess).
  */
-export async function openPreviewLink (ctx, computer, target, refuse) {
-    const { launch, launchContext } = await import('./registry.js');
-    // A click's launch, not a route's: Code's routing keys don't ride along (registry.js `gestureContext`).
-    const { historyMode: _mode, view: _view, project: _project, initialTab: _tab, folder: _folder, folderRejected: _rejected,
-        ...rest } = launchContext(ctx);
-    return launch('preview', { ...rest, computer, previewTarget: target, onPreviewRefused: refuse });
+export function browser_owner (doc) {
+    const el = doc.querySelector('.window[data-app="desktop"]:not([data-closing="1"])');
+    return el ? (el.getAttribute('data-ezil-computer-id') ?? '') : null;
 }
 
-/** A short, text-only notice over the Code window for a refused link. Returns the function that shows one. */
+/**
+ * Open the Browser app for `computer`, or bring its window forward: a click's launch, not a route's (Code's routing
+ * keys don't ride along), for THIS computer even after a Settings switch. The registry is loaded on use: it imports
+ * the Code window's module.
+ */
+export async function launch_browser (ctx, computer) {
+    const { launch, launchContext, gestureContext } = await import('./registry.js');
+    return launch('desktop', { ...gestureContext(launchContext(ctx)), computer });
+}
+
+/**
+ * The hand-off for one Code window. Every side effect is passed in:
+ *   focus(computerId, 'chromium', timeoutMs, { url }) -> { verdict: true|false|undefined, error }  (session.focusAppAnswer)
+ *   browserOwner() -> the open Browser window's computer id, or null (`browser_owner`)
+ *   launchBrowser() -> the Browser window, or null (`launch_browser`)
+ *   minimiseCode()  -> minimise the Code window (never close it, never touch its frame)
+ *   refuse(reason)  -> the notice over Code
+ * Order: refuse when the open Browser is another computer's; focus (one retry after ~1s on a transport failure);
+ * on the server's yes, check the owner again, open the Browser, THEN minimise Code. One hand-off at a time.
+ */
+export function create_browser_handoff ({ computer, focus, browserOwner, launchBrowser, minimiseCode, refuse,
+    wait = ms => new Promise(resolve => setTimeout(resolve, ms)) }) {
+    let pending = false;
+    const foreign = () => {
+        const owner = browserOwner();
+        return owner !== null && owner !== String(computer.id);
+    };
+    return async function hand_off ({ computerId, url }) {
+        if ( pending || computerId !== computer?.id ) return false;
+        pending = true;
+        try {
+            if ( foreign() ) { refuse('wrong_computer'); return false; }
+            let answer = await focus(computer.id, 'chromium', FOCUS_TIMEOUT_MS, { url });
+            if ( answer?.verdict === undefined ) {
+                await wait(FOCUS_RETRY_MS);
+                answer = await focus(computer.id, 'chromium', FOCUS_TIMEOUT_MS, { url });
+            }
+            if ( answer?.verdict !== true ) {
+                const known = answer?.verdict === false && Object.hasOwn(FOCUS_REFUSAL_NOTICE, answer.error ?? '');
+                refuse(known ? FOCUS_REFUSAL_NOTICE[answer.error] : 'open_failed');
+                return false;
+            }
+            if ( foreign() ) { refuse('wrong_computer'); return false; }
+            const el_browser = await launchBrowser();
+            if ( ! el_browser ) { refuse('open_failed'); return false; }
+            minimiseCode();
+            return true;
+        } catch {
+            refuse('open_failed');
+            return false;
+        } finally {
+            pending = false;
+        }
+    };
+}
+
+/** A short, text-only status notice over the Code window. Returns the function that shows one. */
 export function link_notice (container) {
     let el = null;
     let timer = null;
     return reason => {
-        const text = LINK_NOTICE[reason];
-        if ( ! text || ! container?.isConnected ) return;
+        const text = Object.hasOwn(LINK_NOTICE, reason) ? LINK_NOTICE[reason] : null;
+        if ( typeof text !== 'string' || ! container?.isConnected ) return;
         if ( ! el ) {
             el = container.ownerDocument.createElement('div');
             el.className = 'ezil-code-link-notice';
             el.setAttribute('role', 'status');
-            el.style.cssText = 'position:absolute;left:50%;bottom:16px;transform:translateX(-50%);max-width:min(32em,90%);'
-                + 'padding:8px 12px;border-radius:8px;background:rgba(15,23,42,.92);color:#fff;font-size:13px;z-index:5;';
             container.appendChild(el);
         }
         el.textContent = text;

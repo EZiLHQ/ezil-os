@@ -1287,3 +1287,24 @@ body.device-phone {
 .window-head {
     filter: grayscale(0%);
 }
+
+/* A link clicked in Code that could not be handed to the Browser
+ * (`apps/code-link-routing.js` `link_notice`): one text-only `role="status"`
+ * line over the editor's foot. No `display` here, so the `hidden` attribute
+ * still hides it; the explicit rule keeps that true if one is ever added. */
+.ezil-code-link-notice {
+    position: absolute;
+    left: 50%;
+    bottom: 16px;
+    transform: translateX(-50%);
+    max-width: min(32em, 90%);
+    padding: 8px 12px;
+    border-radius: 8px;
+    background: rgba(15, 23, 42, 0.92);
+    color: #fff;
+    font-size: 13px;
+    z-index: 5;
+}
+.ezil-code-link-notice[hidden] {
+    display: none;
+}
