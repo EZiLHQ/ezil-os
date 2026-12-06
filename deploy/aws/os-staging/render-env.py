@@ -125,6 +125,11 @@ STAGING_CLAUDE_PANEL_MODELS = {"EZIL_CLAUDE_PANEL_FOREGROUND_MODEL": "claude-son
 STAGING_RETAINED_BOOT = "EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE"
 STAGING_ENROLL_URL = "https://os-staging.ezil.work/api/compute/aws/enroll"
 LOWER_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# One owner's first-party Settings Update / Code open may run the automatic image update under the operations pause
+# (app aws-owner-update-permit.ts): staging only, beside the staging enroll URL, and exactly the app's strict shape.
+STAGING_OWNER_UPDATE_PERMIT = "EZIL_AWS_OWNER_UPDATE_PERMIT"
+OWNER_UPDATE_PERMIT_KEYS = frozenset(("schemaVersion", "computerId", "ownerUserId", "sourceGeneration", "sourceLeaseEpoch",
+                                      "sourceFenceToken", "sourceLowerDigest", "targetManifestSha256", "expiresAt"))
 # OAuth consent for EZiL Chat (app/src/server/auth/oauth-consent.ts readConsentConfig): staging only, off by
 # default. The receiver treats anything but the exact triple as off, so the renderer refuses partial or loose values.
 STAGING_OAUTH_CONSENT = ("EZIL_OAUTH_CONSENT_ENABLED", "EZIL_OAUTH_CONSENT_CLIENT_ID", "EZIL_OAUTH_CONSENT_REDIRECT_URI")
@@ -384,6 +389,7 @@ def validate(values, environment="staging"):
         STAGING_UNIVERSE_PROFILE, STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE,
         ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS, *STAGING_CLAUDE_PANEL_MODELS, *STAGING_OAUTH_CONSENT,
         STAGING_SHELL_BROWSER_TOOLS, STAGING_SHELL_BROWSER_TOOLS_COMPUTERS, STAGING_RETAINED_BOOT,
+        STAGING_OWNER_UPDATE_PERMIT,
     ))
     allowed = REQUIRED | OPTIONAL | (staging_keys if environment == "staging" else frozenset())
     if any(key not in allowed and not REGIONAL.fullmatch(key) for key in values):
@@ -425,6 +431,8 @@ def validate(values, environment="staging"):
             raise RenderError("Retained rebase approval exceeds its byte limit")
     if STAGING_RETAINED_BOOT in values:
         validate_retained_boot(values, environment)
+    if STAGING_OWNER_UPDATE_PERMIT in values:
+        validate_owner_update_permit(values, environment)
     validate_delegation(values, environment)
     validate_staging_editor(values, environment)
     if STAGING_PREVIEW_TOKEN_V2 in values and (
@@ -624,6 +632,46 @@ def validate_retained_boot(values, environment):
             or not all(isinstance(allowance[key], str) and LOWER_UUID.fullmatch(allowance[key])
                        for key in ("ownerUserId", "computerId"))):
         raise RenderError("Retained boot allowance must be schemaVersion 1 with one lowercase owner and computer UUID")
+
+
+def validate_owner_update_permit(values, environment):
+    """Refuse what the app would silently ignore: the receiver treats anything else as no permit."""
+    if environment != "staging":
+        raise RenderError("Owner update permit is staging-only")
+    if values.get("EZIL_AWS_ENROLL_URL") != STAGING_ENROLL_URL:
+        raise RenderError("Owner update permit requires the staging enroll URL")
+    raw = values[STAGING_OWNER_UPDATE_PERMIT]
+
+    def no_duplicates(pairs):
+        names = [name for name, _ in pairs]
+        if len(set(names)) != len(names):
+            raise RenderError("Owner update permit refuses duplicate members")
+        return dict(pairs)
+
+    def no_constant(_):
+        raise RenderError("Owner update permit refuses non-JSON numbers")
+
+    try:
+        if len(raw.encode("utf-8")) > 1024:
+            raise ValueError
+        permit = json.loads(raw, object_pairs_hook=no_duplicates, parse_constant=no_constant)
+    except (ValueError, RecursionError):
+        raise RenderError("Owner update permit must be bounded JSON") from None
+
+    def counter(value):
+        return type(value) is int and 1 <= value <= 2147483647
+
+    def text(key, pattern):
+        return isinstance(permit[key], str) and re.fullmatch(pattern, permit[key])
+
+    if (not isinstance(permit, dict) or set(permit) != OWNER_UPDATE_PERMIT_KEYS
+            or type(permit["schemaVersion"]) is not int or permit["schemaVersion"] != 1
+            or not all(isinstance(permit[key], str) and LOWER_UUID.fullmatch(permit[key])
+                       for key in ("computerId", "ownerUserId", "sourceFenceToken"))
+            or not counter(permit["sourceGeneration"]) or not counter(permit["sourceLeaseEpoch"])
+            or not text("sourceLowerDigest", r"sha256:[0-9a-f]{64}") or not text("targetManifestSha256", r"[0-9a-f]{64}")
+            or not text("expiresAt", r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")):
+        raise RenderError("Owner update permit must be schemaVersion 1 with one exact owner, computer, source and target")
 
 
 def validate_staging_editor(values, environment):

@@ -106,6 +106,43 @@ class RenderEnvTests(unittest.TestCase):
             with self.subTest(bad=bad[:60]), self.assertRaisesRegex(renderer.RenderError, "Retained boot allowance"):
                 renderer.validate({**values, key: bad}, "staging")
 
+    def test_owner_update_permit_is_staging_only_and_exact(self):
+        key = "EZIL_AWS_OWNER_UPDATE_PERMIT"
+        enroll = {"EZIL_AWS_ENROLL_URL": "https://os-staging.ezil.work/api/compute/aws/enroll"}
+        permit = {"schemaVersion": 1, "computerId": "22222222-2222-4222-8222-222222222222",
+                  "ownerUserId": "11111111-1111-4111-8111-111111111111", "sourceGeneration": 3, "sourceLeaseEpoch": 7,
+                  "sourceFenceToken": "33333333-3333-4333-8333-333333333333", "sourceLowerDigest": "sha256:" + "a" * 64,
+                  "targetManifestSha256": "b" * 64, "expiresAt": "2026-12-06T22:00:00.000Z"}
+        raw = json.dumps(permit, separators=(",", ":"))
+        values = {**self.values, **enroll, key: raw}
+        self.assertNotIn(key, renderer.OPTIONAL)
+        self.assertEqual(renderer.validate(values, "staging"), values)
+        (app, cron), names = self.render_fixture(values)
+        self.assertIn(f"{key}={raw}", app.decode().splitlines())
+        self.assertNotIn(raw, names)
+        self.assertNotIn(key, cron.decode())
+        with self.assertRaisesRegex(renderer.RenderError, "Unknown key refused"):
+            renderer.validate(values, "production")
+        with self.assertRaisesRegex(renderer.RenderError, "staging-only"):
+            renderer.validate_owner_update_permit(values, "production")
+        bad_url = {**values, "EZIL_AWS_ENROLL_URL": "https://os.ezil.work/api/compute/aws/enroll"}
+        with self.assertRaisesRegex(renderer.RenderError, "staging enroll URL"):
+            renderer.validate(bad_url, "staging")
+        for change in ({"schemaVersion": 2}, {"schemaVersion": True}, {"computerId": "ABCDEF22-2222-4222-8222-222222222222"},
+                       {"computerId": "*"}, {"sourceGeneration": 0}, {"sourceGeneration": True}, {"sourceLeaseEpoch": "7"},
+                       {"sourceLowerDigest": "a" * 64}, {"targetManifestSha256": "B" * 64}, {"expiresAt": "2026-12-06T22:00:00Z"},
+                       {"allowRetainedTarget": True}):
+            bad = json.dumps({**permit, **change}, separators=(",", ":"))
+            with self.subTest(change=change), self.assertRaisesRegex(renderer.RenderError, "Owner update permit"):
+                renderer.validate({**values, key: bad}, "staging")
+        for bad in ({k: v for k, v in permit.items() if k != "expiresAt"},):
+            with self.assertRaisesRegex(renderer.RenderError, "Owner update permit"):
+                renderer.validate({**values, key: json.dumps(bad)}, "staging")
+        for bad in ('[1]', 'not json', '{"schemaVersion":NaN}', raw[:-1] + "," + " " * 1024 + '"x":1}',
+                    raw[:-1] + ',"computerId":"22222222-2222-4222-8222-222222222222"}'):
+            with self.subTest(bad=bad[:40]), self.assertRaisesRegex(renderer.RenderError, "Owner update permit"):
+                renderer.validate({**values, key: bad}, "staging")
+
     def test_stage_retained_boot_rollback_order_needs_the_key_removed_first(self):
         # A renderer built before this key (the rollback tag's) refuses it as unknown, after install stopped the
         # timers: the key must leave the secret BEFORE such a tag is installed (README "Retained boot allowance").
