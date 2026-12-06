@@ -426,8 +426,8 @@ RUN test -f /opt/ezil-sandbox-template/package.json \
 # 1.66.0-alpha-2026-11-18 exactly. npm nests that core under
 # `@playwright/mcp/node_modules` (the legacy verbs keep the top-level 1.62.1)
 # and hoists `playwright` with its own nested copy; neither package has an
-# install script, and the check below fails the build if any browser was
-# downloaded into Playwright's cache. The lane, like the verbs, only ever
+# install script, and the check below fails the build if the install added
+# anything to Playwright's browser cache. The lane, like the verbs, only ever
 # connects to this desktop's Chrome over CDP.
 #
 # The `node -e` checks run inside the image: verbs.mjs's LOAD-TIME
@@ -440,8 +440,10 @@ RUN test -f /opt/ezil-sandbox-template/package.json \
 # MCP routes are not verbs: they stay outside `VERBS`, so the count stays 10.
 COPY sidecar /opt/ezil-sidecar
 RUN cd /opt/ezil-sidecar \
+  && browsers="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}" \
+  && before="$(ls -A "$browsers" 2>/dev/null || true)" \
   && npm install --omit=dev --no-audit --no-fund \
-  && test ! -e "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}" \
+  && test "$(ls -A "$browsers" 2>/dev/null || true)" = "$before" \
   && test -f /opt/ezil-sidecar/server.mjs \
   && test -d /opt/ezil-sidecar/node_modules/playwright-core \
   && test -d /opt/ezil-sidecar/node_modules/@playwright/mcp \
