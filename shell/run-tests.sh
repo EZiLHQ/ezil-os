@@ -338,6 +338,8 @@ PORTABLE_SUITES=(
     "shell/ezil/browser-route-browser-test.mjs"
     "shell/ezil/apps/code-history-browser-test.mjs"
     "shell/ezil/apps/code-auth-recovery-browser-test.mjs"
+    "shell/ezil/apps/code-claude-panel-browser-test.mjs"
+    "shell/ezil/apps/code-link-browser-handoff-browser-test.mjs"
     "shell/ezil/launcher-toggle-browser-test.mjs"
     "shell/ezil/apps/app-store-browser-test.mjs"
     "shell/ezil/apps/os-chrome-browser-test.mjs"
