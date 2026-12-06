@@ -282,7 +282,15 @@ const KEPT_SIGN_IN_CALLS: Record<string, string> = {
     // part of a page: it checks the setup-owned accounts on local Supabase.
     'dev/local-supabase.ts': 'passwordVerifier.auth.signInWithPassword(',
     'dev/verify-local-web.ts': 'client.auth.signInWithPassword(',
+    // The QA-only staging sign-in into `/oauth/consent` for two pinned accounts
+    // (`.receipts/chat-qa-pair-stage-20261206/ROUTE-CONTRACT.md`): default off,
+    // a 404 unless its exact config and the os-staging origin hold, and it signs
+    // in only an allowlisted address, never anyone else. Pinned below as well.
+    'server/auth/qa-password-consent.ts': 'supabase.auth.signInWithPassword({ email: account.email, password: input.password })',
 };
+
+/** The one route handler allowed to serve a password field, and the module whose gate it must pass first. */
+const QA_PASSWORD_ROUTE = 'app/auth/qa/password/route.ts';
 
 describe('there is no sign-in UI other than EZiL ID', () => {
     it('the patterns recognise what they are looking for', () => {
@@ -342,6 +350,34 @@ describe('there is no sign-in UI other than EZiL ID', () => {
             expect(source, name).toContain(marker);
             expect(code(source), name).toMatch(SIGN_IN_CALL);
         }
+    });
+
+    it('🔴 the only .ts file that serves a password field is the gated QA route, which never calls Supabase itself', () => {
+        // The component sweep above reads `.tsx` only; a route handler can return a form as a string. So every `.ts`
+        // file is read for a password input too, and exactly the QA route may have one.
+        const withPasswordField: string[] = [];
+        let scanned = 0;
+        for (const file of sourceFilesUnder(APP_SRC)) {
+            if (!file.endsWith('.ts')) continue;
+            scanned += 1;
+            if (OTHER_SIGN_IN[1]!.test(code(readFileSync(file, 'utf8')))) {
+                withPasswordField.push(path.relative(APP_SRC, file).split(path.sep).join('/'));
+            }
+        }
+        expect(scanned).toBeGreaterThan(40);
+        expect(withPasswordField).toEqual([QA_PASSWORD_ROUTE]);
+        const route = code(readFileSync(path.join(APP_SRC, QA_PASSWORD_ROUTE), 'utf8'));
+        // Each handler asks the gate (exact config, then the os-staging origin) before it reads anything else.
+        const firstStatement = (handler: string) => {
+            const start = route.indexOf(`export async function ${handler}(`);
+            expect(start, handler).toBeGreaterThan(-1);
+            return route.slice(start).split('\n')[1]!.trim();
+        };
+        expect(firstStatement('GET')).toBe('if (!gate(request)) return notFound();');
+        expect(firstStatement('POST')).toBe('const config = gate(request);');
+        expect(route).toMatch(/const config = readQaSignInConfig\(\);\n\s*return config && isQaStageOrigin\(request\.headers, request\.url\) \? config : null;/);
+        // The sign-in call lives in the module pinned in KEPT_SIGN_IN_CALLS, behind its allowlist.
+        expect(route).not.toMatch(SIGN_IN_CALL);
     });
 
     it('the deleted Google and email/password form stays deleted', () => {
