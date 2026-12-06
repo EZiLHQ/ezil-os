@@ -23,6 +23,7 @@
  */
 
 import { chromium } from 'playwright-core';
+import { desktopPages, foreignPage } from './desktop-pages.mjs';
 import { passwordValues } from './page-scripts.mjs';
 
 /** How many console lines / network records are retained. */
@@ -99,32 +100,9 @@ export class BrowserSurface {
 
     async settleDialog (browser, context, dialog) {
         const page = dialog.page();
-        if (page && await this.foreignPage(browser, context, page)) return;
+        // `foreignPage`: a page of a browser context a CDP client created (desktop-pages.mjs), not the desktop's own.
+        if (page && await foreignPage(browser, context, page)) return;
         await (dialog.type() === 'beforeunload' ? dialog.accept() : dialog.dismiss()).catch(() => undefined);
-    }
-
-    /**
-     * True for a page of a browser context a CDP client created (`Target.createBrowserContext`, which lists every such
-     * context, whichever client made it), not the desktop's own (nor an incognito window Chrome itself opened).
-     */
-    async foreignPage (browser, context, page) {
-        let pageSession;
-        let browserSession;
-        try {
-            pageSession = await context.newCDPSession(page);
-            browserSession = await browser.newBrowserCDPSession();
-            const [{ targetInfo }, { browserContextIds }] = await Promise.all([
-                pageSession.send('Target.getTargetInfo'),
-                browserSession.send('Target.getBrowserContexts'),
-            ]);
-            return typeof targetInfo?.browserContextId === 'string' && browserContextIds.includes(targetInfo.browserContextId);
-        } catch {
-            return false;
-        } finally {
-            // Not awaited: detaching from a page waits for its open dialog to close, and this decides how it closes.
-            void pageSession?.detach().catch(() => undefined);
-            void browserSession?.detach().catch(() => undefined);
-        }
     }
 
     /**
@@ -139,9 +117,9 @@ export class BrowserSurface {
      */
     async activePage () {
         const browser = await this.connect();
-        const contexts = browser.contexts();
-        const pages = [];
-        for (const ctx of contexts) for (const p of ctx.pages()) if (!p.isClosed()) pages.push(p);
+        // Never a page of another client's browser context that this connection adopted (Code's official Playwright
+        // MCP sessions): their windows can be in front, and they are not the tab the user is looking at.
+        const pages = await desktopPages(browser);
         if (pages.length === 0) {
             const err = new Error('the browser has no open page');
             err.code = 'chrome_unreachable';

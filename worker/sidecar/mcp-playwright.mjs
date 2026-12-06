@@ -4,7 +4,6 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { setTimeout as delay } from 'node:timers/promises';
 import { createBrowserOpenProxy } from './mcp-browser-open-proxy.mjs';
 import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-browser-open.mjs';
 
@@ -26,7 +25,10 @@ import { browserOpenFailure, browserOpenOrigins, destination } from './mcp-brows
  *     no service workers and at most `maxPages` pages. Pages upstream opens (tabs, popups) are in that context and
  *     inherit all of it.
  *   - Upstream writes its automatic output (post-action snapshots, console logs, screenshots) only into a per-session
- *     0700 directory, removed on release; WebMCP page tools are off; there is no workspace-roots request.
+ *     0700 directory, removed on release; WebMCP page tools are off; there is no workspace-roots request; upstream's
+ *     process-wide `unhandledRejection` listener is removed as soon as it exists (see `attribute`), so the process
+ *     behaves exactly as without the lane and no result carries another part's rejection.
+ *   - The lane's connection to Chrome is dropped when its last session ends; the next launch connects again.
  *   - One call at a time per session, each inside one hard bound (`CALL_MS`, a launch included): a call that outlives it
  *     ends its session and is answered at once, inside Code's own request timeout. Close never waits behind a busy call.
  *     Sessions share the Code lane's two-session capacity with `mcp-browser-session.mjs`, and end on close, release,
@@ -252,9 +254,12 @@ function memoryTransport () {
 }
 
 /**
- * Upstream's backend adds one process-wide `unhandledRejection` listener when it is created and removes it on dispose.
- * Backends are created one at a time under this lock, so the listener each adds is known by identity and its session
- * removes exactly that one: never by count, which would take another session's.
+ * Upstream's backend adds a process-wide `unhandledRejection` listener when it is created: every unhandled rejection
+ * anywhere in this process (the verbs, the app lane, another session) would be appended, with its stack, to that
+ * session's next result, marking it an error, and while any session lived the sidecar would no longer exit on one.
+ * Upstream reads what it collects only there and in `browser_run_code_unsafe` (omitted). So the listener goes as soon
+ * as the backend exists, and the process behaves exactly as without the lane. Backends are created one at a time
+ * under this lock, so what each adds is known by identity and exactly that is removed: never by count.
  */
 let creating = Promise.resolve();
 function attribute (task, ms) {
@@ -270,12 +275,6 @@ function attribute (task, ms) {
     });
     creating = run.then(() => undefined, () => undefined);
     return run;
-}
-
-async function forgetListeners (listeners) {
-    // Upstream's dispose removes its own listener first thing; wait briefly for it, then remove whatever is left.
-    for (let i = 0; i < 100 && listeners.some(listener => process.listeners('unhandledRejection').includes(listener)); i++) await delay(10);
-    for (const listener of listeners) process.off('unhandledRejection', listener);
 }
 
 function removeDirectory (directory) {
@@ -315,7 +314,10 @@ export function createMcpPlaywright (surface, {
     };
     const keyOf = input => input.binding + '\0' + LANE + '\0' + input.connectionId;
 
-    /** The shared connection to this desktop's Chrome over the pinned playwright-core. Never `browser.close()`d. */
+    /**
+     * The lane's own connection to this desktop's Chrome over the pinned playwright-core, made when a session launches.
+     * Like any connectOverCDP it attaches to every page of the desktop, so it is dropped when the last session ends.
+     */
     async function connect (chromium) {
         if (browser?.isConnected()) return browser;
         if (typeof cdpUrl !== 'string' || !cdpUrl) throw new Error('no CDP endpoint');
@@ -327,6 +329,17 @@ export function createMcpPlaywright (surface, {
             }).finally(() => { connecting = null; });
         }
         return connecting;
+    }
+
+    /**
+     * Drops the connection once nothing uses it (no session, no launch). Over CDP, `close()` only disconnects: Chrome,
+     * its pages and every other client stay as they were. A launch that starts meanwhile makes a connection of its own.
+     */
+    async function letGo () {
+        const connection = browser;
+        if (!connection || sessions.size || launching.size || connecting) return;
+        browser = null;
+        await within(connection.close().catch(() => undefined), RELEASE_MS);
     }
 
     function forget () {
@@ -352,8 +365,8 @@ export function createMcpPlaywright (surface, {
             await within(Promise.resolve().then(() => session.context.close()).catch(() => undefined), RELEASE_MS);
             await within(Promise.resolve().then(() => session.server.close()).catch(() => undefined), RELEASE_MS);
             try { session.proxy.close(); } catch { /* already closed */ }
-            await forgetListeners(session.listeners);
             await removeDirectory(session.outputDir);
+            await letGo();
             return true;
         })();
         return session.released;
@@ -376,7 +389,6 @@ export function createMcpPlaywright (surface, {
         let context;
         let outputDir;
         let server;
-        let listeners = [];
         try {
             let modules;
             try { modules = upstream(); } catch { return { failure: browserOpenFailure(runId, 'browser_unavailable', 'attach') }; }
@@ -415,13 +427,14 @@ export function createMcpPlaywright (surface, {
             await server.connect(transport);
             live();
             // Creates upstream's backend now (a call it refuses for its missing URL, before touching the browser), so
-            // the process listener the backend adds is attributed to this session.
-            listeners = await attribute(() => transport.request('tools/call', { name: 'browser_navigate', arguments: {} }), limit);
+            // the process listener the backend adds is known by identity, and removes it at once (see `attribute`).
+            const listeners = await attribute(() => transport.request('tools/call', { name: 'browser_navigate', arguments: {} }), limit);
+            for (const listener of listeners) process.off('unhandledRejection', listener);
             live();
             const time = now();
             const session = {
                 key: keyOf(input), origin: target.origin, browser: connection, proxy, context, server, transport, outputDir,
-                listeners, created: time, touched: time, busy: true, released: null, reason: null,
+                created: time, touched: time, busy: true, released: null, reason: null,
             };
             session.ended = new Promise(resolve => { session.end = () => resolve(ENDED); });
             session.onPage = page => { if (context.pages().length > maxPages) void page.close().catch(() => undefined); };
@@ -437,7 +450,6 @@ export function createMcpPlaywright (surface, {
             if (context) await within(context.close().catch(() => undefined), RELEASE_MS);
             if (server) await within(Promise.resolve().then(() => server.close()).catch(() => undefined), RELEASE_MS);
             proxy?.close();
-            await forgetListeners(listeners);
             if (outputDir) await removeDirectory(outputDir);
             if (error === CANCELLED) return { failure: browserOpenFailure(runId, 'cancelled', 'attach') };
             return { failure: browserOpenFailure(runId, 'cdp_attach_failed', 'attach', true) };
@@ -465,6 +477,7 @@ export function createMcpPlaywright (surface, {
         } finally {
             clearTimeout(timer);
             launching.delete(key);
+            void letGo();
         }
     }
 
@@ -622,6 +635,7 @@ export function createMcpPlaywright (surface, {
     playwrightMcp.active = () => sessions.size;
     playwrightMcp.launching = () => launching.size;
     playwrightMcp.capabilities = () => [...caps];
+    playwrightMcp.connected = () => Boolean(browser?.isConnected());
     playwrightMcp.closeAll = async () => {
         for (const state of launching.values()) state.cancelled = true;
         await Promise.all([...sessions.values()].map(session => release(session)));

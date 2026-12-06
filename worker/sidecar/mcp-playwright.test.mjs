@@ -19,6 +19,8 @@ import { pathToFileURL } from 'node:url';
 import * as app from '../../app/src/server/browser-tools/playwright-mcp.js';
 import { UPSTREAM_TOOLS } from '../../app/src/server/browser-tools/playwright-mcp-catalog.js';
 import { CODE_BROWSER_SESSION_PATH, createMcpBrowserSession } from './mcp-browser-session.mjs';
+import { createMcpObservation, OBSERVE_PATH } from './mcp-observation.mjs';
+import { desktopTabs } from './desktop-pages.mjs';
 import {
     CODE_BROWSER_MCP_PATH, PLAYWRIGHT_MCP_CALL_MS, PLAYWRIGHT_MCP_CLOSE_TEXT, PLAYWRIGHT_MCP_CONTRACT_VERSION, PLAYWRIGHT_MCP_MATCHED,
     PLAYWRIGHT_MCP_MAX_WAIT_SECONDS, PLAYWRIGHT_MCP_NO_TABS_TEXT, PLAYWRIGHT_MCP_OMITTED, PLAYWRIGHT_MCP_OPT_IN, PLAYWRIGHT_MCP_PIN, PLAYWRIGHT_MCP_REFUSALS,
@@ -620,7 +622,7 @@ chromeTest('real Chrome: upstream\'s own tools run on a fresh context of this Ch
             // The next navigate launches afresh.
             assert.match(textOf(await call('browser_navigate', { url: site.origin + '/fixture' })), /- Page Title: Fixture/);
             assert.equal((await sessionDirectories(outputRoot)).length, 1);
-            assert.equal(process.listenerCount('unhandledRejection'), rejectionListeners + 1);
+            assert.equal(process.listenerCount('unhandledRejection'), rejectionListeners, 'a live session holds no process listener');
             assert.equal((await call('browser_close')).ok, true);
             await delay(1300);
             assert.deepEqual(await sessionDirectories(outputRoot), [], 'the directory stays removed');
@@ -768,7 +770,7 @@ chromeTest('real Chrome: a session answers only its own binding and connection; 
         }
     });
 
-chromeTest('real Chrome: idle and lifetime expiry, a bounded stuck call, Close and release never wait, listeners by identity, Chrome going away',
+chromeTest('real Chrome: idle and lifetime expiry, a bounded stuck call, Close and release never wait, no process listener, Chrome going away',
     { timeout: 180_000 }, async () => {
         const cleanup = teardown();
         const baseline = process.listenerCount('unhandledRejection');
@@ -835,13 +837,13 @@ chromeTest('real Chrome: idle and lifetime expiry, a bounded stuck call, Close a
             assert.equal(service.active(), 0);
             assert.match(textOf(await call('browser_navigate', { url })), /- Page Title: Fixture/, 'the next navigate relaunches');
 
-            // Two sessions: releasing one mid-way through the other's call removes exactly its own process listener.
+            // Two sessions: releasing one mid-way through the other's call leaves that call to finish; neither holds a process listener.
             assert.equal((await other('browser_navigate', { url })).ok, true);
-            assert.equal(process.listenerCount('unhandledRejection'), baseline + 2);
+            assert.equal(process.listenerCount('unhandledRejection'), baseline);
             const waiting = other('browser_wait_for', { time: 1 });
             await delay(100);
             assert.equal((await service('release', { binding, connectionId, requestId: randomUUID() })).released, true);
-            assert.equal(process.listenerCount('unhandledRejection'), baseline + 1);
+            assert.equal(process.listenerCount('unhandledRejection'), baseline);
             assert.match(textOf(await waiting), /Waited for 1 seconds/);
             assert.equal(service.active(), 1);
 
@@ -956,6 +958,152 @@ chromeTest('real Chrome: over HTTP, the default wiring serves status, call and r
                 assert.equal((await post(CODE_BROWSER_SESSION_PATH + '/close', { requestId: randomUUID(), sessionId }))[1].closed, true);
             }
             assert.deepEqual(await createdContexts(browser), []);
+        } finally {
+            await cleanup.run();
+        }
+    });
+
+/**
+ * A child node process in Node's default mode (no test harness listening for unhandled rejections), on the test Chrome:
+ * `nolane` rejects with no lane at all; `open` rejects with a lane session open; `held` does the same with the test's
+ * own handler holding the rejection, then reads the session's next result.
+ */
+const REJECTION_CHILD = `
+const [moduleUrl, cdpUrl, origin, outputRoot, mode, marker] = process.argv.slice(1);
+const { randomUUID } = await import('node:crypto');
+const say = value => process.stdout.write(JSON.stringify(value) + '\\n');
+const caught = [];
+if (mode === 'held') process.on('unhandledRejection', reason => { caught.push(String(reason?.message ?? reason)); });
+let service;
+const call = (name, args) => service('call', { binding: 'a'.repeat(64), connectionId: 'M'.repeat(22), requestId: randomUUID(), name, arguments: args });
+if (mode !== 'nolane') {
+    const { createMcpPlaywright } = await import(moduleUrl);
+    service = createMcpPlaywright(cdpUrl, { allowedOrigins: origin, outputRoot });
+    const opened = await call('browser_navigate', { url: origin + '/fixture' });
+    say({ step: 'opened', ok: opened.ok === true && opened.result?.isError !== true, listeners: process.listenerCount('unhandledRejection') });
+}
+void Promise.reject(new Error(marker));
+await new Promise(resolve => setTimeout(resolve, 300));
+if (!service) { say({ step: 'survived' }); process.exit(0); }
+const next = await call('browser_snapshot', {});
+say({ step: 'next', ok: next.ok, isError: next.result?.isError === true, marker: JSON.stringify(next).includes(marker), caught });
+await service.closeAll();
+process.exit(0);
+`;
+
+function rejectionChild (args) {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', REJECTION_CHILD, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', chunk => { stdout += chunk; });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 45_000);
+    return once(child, 'exit').then(([code]) => {
+        clearTimeout(timer);
+        return { code, stderr, lines: stdout.split('\n').filter(Boolean).map(line => JSON.parse(line)) };
+    });
+}
+
+chromeTest('real Chrome: a rejection elsewhere in the sidecar never reaches a result, and the process behaves exactly as without the lane',
+    { timeout: 180_000 }, async () => {
+        const cleanup = teardown();
+        try {
+            const site = await fixture(cleanup);
+            const { surface } = await openChrome(cleanup);
+            const outputRoot = await mkdtemp(join(tmpdir(), 'ezil-mcp-out-'));
+            cleanup.add(() => rm(outputRoot, { recursive: true, force: true }));
+            const moduleUrl = new URL('./mcp-playwright.mjs', import.meta.url).href;
+            const run = async mode => {
+                const marker = 'MARKER-' + randomUUID();
+                return { marker, ...await rejectionChild([moduleUrl, surface.cdpUrl, site.origin, outputRoot, mode, marker]) };
+            };
+            // Without the lane, Node's default: the process exits on the stray rejection.
+            const control = await run('nolane');
+            assert.equal(control.code, 1, control.stderr);
+            assert.ok(control.stderr.includes(control.marker));
+            assert.deepEqual(control.lines, []);
+            // With a session open: exactly the same, and the session added no process listener.
+            const open = await run('open');
+            assert.equal(open.code, 1, JSON.stringify(open.lines) + open.stderr);
+            assert.ok(open.stderr.includes(open.marker));
+            assert.deepEqual(open.lines, [{ step: 'opened', ok: true, listeners: 0 }]);
+            // Kept alive by the test's own handler: the session's next result carries nothing of it.
+            const held = await run('held');
+            assert.equal(held.code, 0, held.stderr);
+            assert.deepEqual(held.lines[0], { step: 'opened', ok: true, listeners: 1 });
+            assert.deepEqual({ ...held.lines[1], caught: undefined }, { step: 'next', ok: true, isError: false, marker: false, caught: undefined });
+            assert.deepEqual(held.lines[1].caught, [held.marker]);
+        } finally {
+            await cleanup.run();
+        }
+    });
+
+chromeTest('real Chrome: the legacy verbs, the observation and tab-session reads and the dialog policy see only the desktop\'s own tabs; the lane lets go of Chrome when idle',
+    { timeout: 180_000 }, async () => {
+        const cleanup = teardown();
+        try {
+            const site = await listen((req, res) => {
+                const url = new URL(req.url, 'http://fixture');
+                res.writeHead(200, { 'content-type': 'text/html' });
+                if (url.pathname === '/builder/profile-builder') return res.end('<main><h1>Profile Builder fixture</h1></main>');
+                const who = url.pathname.slice(1).replace(/[^a-z]/g, '') || 'none';
+                res.end(`<title>${who}</title><p>${who}-content</p><script>console.log('${who}-log')</script>`);
+            }, cleanup);
+            const { browser, surface } = await openChrome(cleanup);
+            const [initial] = browser.contexts()[0].pages();
+            const service = createMcpPlaywright(surface, { allowedOrigins: site.origin });
+            cleanup.add(() => service.closeAll());
+            const call = caller(service);
+            assert.match(textOf(await call('browser_navigate', { url: site.origin + '/lane' })), /- Page Title: lane/);
+            // The desktop user opens a tab after the lane's: it is listed after the lane's adopted page.
+            const desktop = await browser.contexts()[0].newPage();
+            await desktop.goto(site.origin + '/desktop');
+            await initial.close();
+            assert.deepEqual(browser.contexts()[0].pages().map(page => new URL(page.url()).pathname), ['/lane', '/desktop'],
+                'the legacy connection lists the lane\'s page in its default context');
+            assert.deepEqual((await desktopTabs(browser)).map(page => new URL(page.url()).pathname), ['/desktop']);
+
+            const token = workerToken;
+            const observation = createMcpObservation(surface, { origin: site.origin });
+            const server = await sidecar(surface, {
+                observe: observation, workerBrowserOpenToken: token, workerBrowserControl: true, playwrightMcp: service, codeBrowserSessions: false,
+            });
+            cleanup.add(() => server.close());
+            const verb = async (path, body = {}) => (await fetch(server.endpoint + path, {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })).json();
+            // The verbs act on the desktop's tab, never the lane's.
+            const snapshot = await verb('/snapshot');
+            assert.deepEqual([snapshot.ok, snapshot.url, snapshot.title], [true, site.origin + '/desktop', 'desktop'], JSON.stringify(snapshot));
+            const read = await verb('/get_text');
+            assert.match(read.markdown, /desktop-content/);
+            assert.doesNotMatch(read.markdown, /lane-content/);
+            const moved = await verb('/navigate', { url: site.origin + '/desktopnext' });
+            assert.deepEqual([moved.ok, moved.url], [true, site.origin + '/desktopnext']);
+            assert.equal(desktop.url(), site.origin + '/desktopnext');
+            assert.match(textOf(await call('browser_navigate', { url: site.origin + '/lane' })), new RegExp(`- Page URL: ${site.origin}/lane`));
+            const logs = await verb('/console');
+            assert.ok(logs.entries.some(entry => entry.text === 'desktopnext-log'), JSON.stringify(logs));
+            assert.ok(logs.entries.every(entry => !/lane/.test(entry.text)), JSON.stringify(logs));
+            const traffic = await verb('/network');
+            assert.ok(traffic.requests.every(request => !request.url.includes('/lane')), JSON.stringify(traffic));
+
+            // The observation read and the tab-session read find the one desktop tab, with the lane's on the same route.
+            await desktop.goto(site.origin + '/builder/profile-builder');
+            assert.match(textOf(await call('browser_navigate', { url: site.origin + '/builder/profile-builder' })), new RegExp(`- Page URL: ${site.origin}/builder/profile-builder`));
+            const observe = async body => (await fetch(server.endpoint + OBSERVE_PATH, {
+                method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token }, body: JSON.stringify(body) })).json();
+            const observed = await observe({ binding });
+            assert.deepEqual([observed.ok, observed.observed], [true, 'profile_builder'], JSON.stringify(observed));
+            // The tab-session read, called directly: over HTTP its closed projection carries https page URLs only.
+            const looked = await observation({ binding, action: { kind: 'read' } });
+            assert.deepEqual([looked.ok, looked.observed, looked.pageUrl], [true, 'profile_builder', site.origin + '/builder/profile-builder'], JSON.stringify(looked));
+
+            // When its last session ends the lane drops its own connection to Chrome; the next navigate connects again.
+            assert.equal(service.connected(), true);
+            assert.equal((await call('browser_close')).ok, true);
+            assert.equal(service.connected(), false);
+            assert.match(textOf(await call('browser_navigate', { url: site.origin + '/lane' })), /- Page Title: lane/);
+            assert.equal(service.connected(), true);
         } finally {
             await cleanup.run();
         }

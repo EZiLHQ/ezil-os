@@ -129,7 +129,8 @@ here; every tool runs upstream's own code (`createConnection` with a context
 getter) and the reply carries upstream's CallToolResult unchanged. The routes
 are not verbs: they stay outside `VERBS` (still 10) and have no CDP
 passthrough. The lane opens its own `connectOverCDP` to the same endpoint as
-the verbs — this desktop's Chrome; it never launches a browser.
+the verbs — this desktop's Chrome; it never launches a browser, and it drops
+that connection when its last session ends.
 
 **Gate** — exactly that of Code's session tools: served only where
 `EZIL_CODE_BROWSER_SESSIONS=on` (and `createSidecarServer`'s
@@ -183,15 +184,26 @@ as upstream does (`example.com` → `https://example.com`).
 **Files** — upstream's automatic output (post-action snapshots, console logs,
 screenshots) goes only to a per-session 0700 directory under the system temp
 directory, removed on release; nothing is written to this process's working
-directory, and there is no workspace-roots request. Upstream's process-wide
-`unhandledRejection` listener is removed by identity when its session ends.
+directory, and there is no workspace-roots request.
 
-**Dialogs** — connectOverCDP adopts into the verbs' default context the pages
-of contexts another client created, and Playwright dismisses every dialog
-nothing claims. `browser.mjs` therefore claims its default context's dialogs:
-those of the desktop's own pages are settled exactly as before (dismissed; a
-`beforeunload` accepted), and a dialog of a CDP-created context (this lane's)
-is left for `browser_handle_dialog`.
+**Unhandled rejections** — upstream's backend adds a process-wide
+`unhandledRejection` listener that would append any unhandled rejection in this
+process (a verb, the app lane, another session), with its stack, to its next
+result and keep the process from exiting on it. The lane removes that listener,
+by identity, as soon as the backend exists, so this process behaves exactly as
+without the lane (Node's default: it exits) and no result carries one.
+Upstream reads what that listener collects only there and in the omitted
+`browser_run_code_unsafe`.
+
+**The lane's pages and the legacy surfaces** — connectOverCDP adopts into the
+verbs' default context the pages of browser contexts another client created,
+so the lane's tabs appear there beside the user's. `desktop-pages.mjs` tells
+them apart (a page whose browser context a CDP client created), and the verbs'
+active tab, the observation and tab-session reads and the profile-builder tab
+cap list only the desktop's own. Playwright also dismisses every dialog nothing
+claims, so `browser.mjs` claims its default context's dialogs: those of the
+desktop's own pages are settled exactly as before (dismissed; a `beforeunload`
+accepted), and a dialog of the lane's is left for `browser_handle_dialog`.
 
 Tests: `mcp-playwright.test.mjs` — unit and HTTP tests under bun and node;
 the real-Chrome tests under node only, with `EZIL_TEST_CHROMIUM=<chrome>` or

@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { desktopPages } from './desktop-pages.mjs';
 import { createPublicWebTabs, PUBLIC_WEB_ACTIONS } from './public-web-tab.mjs';
 import { createProfileBuilderTab } from './profile-builder-tab.mjs';
 import { createBrowserTabSession } from './mcp-tab-session.mjs';
@@ -129,7 +130,8 @@ export function createMcpObservation (surface, { origin = UNIVERSE_STAGING_ORIGI
             }
 
             const browser = await surface.connect();
-            const pages = browser.contexts().flatMap(context => context.pages()).filter(page => !page.isClosed());
+            // Not another client's adopted pages (Code's official Playwright MCP sessions): only the desktop's own.
+            const pages = await desktopPages(browser);
             if (pages.length > MAX_TABS) return failure('browser_page_unavailable');
             const eligible = pages.filter(page => pageKind(page.url(), origin));
             const visible = await Promise.all(eligible.map(async page => ({ page, read: await readPage(page) })));
