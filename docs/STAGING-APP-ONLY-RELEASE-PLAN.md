@@ -112,7 +112,7 @@ Use a new, empty, absolute release directory for this operation. `REPO` is a che
 Before a forward `app-swap` writes its pending row, in dry run and apply, `release_attestation.py` reads GitHub with the operator's `gh` login and refuses (`unattested release source: ...`) unless:
 
 - `to.gitSha` is on `main`, or is in an open or merged pull request whose head branch is in this repository (not a fork);
-- every required check of the `main` ruleset (`REQUIRED_CHECKS`) has, as its latest run on exactly that SHA, `completed`/`success`, reported by `github-actions` or `github-advanced-security`;
+- every required check of the `main` ruleset (`REQUIRED_CHECKS`) has, as its latest run on exactly that SHA, `completed`/`success`, reported by `github-actions` or `github-advanced-security`. A squash commit on `main` never gets the pull-request-only `DCO` run, so for a `main` commit only, the checks of its one merged same-repository pull request head are accepted instead (`checkedCommit` in the evidence);
 - the operator checkout running the tool has no uncommitted tracked changes and its HEAD is held the same way. A reviewed-source exception therefore takes effect only after it is pushed and reviewed.
 
 The evidence (pull requests, check run IDs and the operator commit) is written to `app-release-attestation.json` beside the plan, bound by `planSha256`, just before the pending row. Plan and ledger shapes are unchanged.

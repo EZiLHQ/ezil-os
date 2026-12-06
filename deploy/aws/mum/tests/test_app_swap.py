@@ -1054,6 +1054,30 @@ class AppSwapTests(unittest.TestCase):
             {'id': 99, 'name': 'DCO', 'head_sha': sha, 'status': 'completed', 'conclusion': 'success', 'app': {'slug': 'github-actions'}}]}}
         ops.swap(self.plan('rerun-passed', self.old, self.new), self.repo, False, self.ledger)
 
+    def test_squashed_main_commit_uses_its_merged_pull_request_head_checks(self):
+        # Live shape: a squash commit on main has CI and CodeQL runs but never DCO, which runs on pull requests only.
+        sha, head = self.new.sha, self.worker_sha
+        on_main = [{'id': n, 'name': name, 'head_sha': sha, 'status': 'completed', 'conclusion': 'success', 'app': {'slug': 'github-actions'}}
+                   for n, name in enumerate(attestation.REQUIRED_CHECKS, 1) if name != 'DCO']
+        merged = {'number': 12, 'state': 'closed', 'merged_at': '2026-12-06T00:00:00Z',
+                  'head': {'sha': head, 'repo': {'full_name': attestation.REPOSITORY}}}
+        # Never for a commit that is not on main, never with an ambiguous, unmerged or failing head.
+        for number, state in enumerate((
+                {'main': False, 'runs': on_main, 'pulls': [merged]},
+                {'runs': on_main, 'pulls': [merged, dict(merged, number=13, head={'sha': self.agent, 'repo': merged['head']['repo']})]},
+                {'runs': on_main, 'pulls': [dict(merged, merged_at=None, state='open')]})):
+            self.github_state = {sha: state}
+            with self.subTest(number=number):
+                self.assert_refused_before_pending(re.escape(sha[:12] + ' has no required check run: DCO'),
+                                                   self.plan(f'squash-refused-{number}', self.old, self.new))
+        self.github_state = {sha: {'runs': on_main, 'pulls': [merged]}, head: {'runs': []}}
+        self.assert_refused_before_pending(re.escape(head[:12] + ' has no required check run'), self.plan('squash-head-red', self.old, self.new))
+        self.github_state = {sha: {'runs': on_main, 'pulls': [merged]}}
+        path = self.plan('squashed', self.old, self.new)
+        ops.swap(path, self.repo, True, self.ledger)
+        evidence = manifest.read(ops.attestation_path(path))
+        self.assertEqual((evidence['source']['onMain'], evidence['checkedCommit']), (True, head))
+
     def test_operator_checkout_must_be_committed_and_held_by_github(self):
         # The 2026-12-06 shape: a reviewed-source exception edited into an unpushed operator worktree.
         installer = self.checkout / ops.INSTALLER

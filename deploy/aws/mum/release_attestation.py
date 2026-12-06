@@ -38,15 +38,20 @@ def github(path):
     return json.loads(result.stdout)
 
 
+def same_repository_pulls(sha):
+    """Open or merged pull requests containing the commit whose head branch is in this repository, not a fork."""
+    return [p for p in github(f'repos/{REPOSITORY}/commits/{sha}/pulls')
+            if (p.get('head') or {}).get('repo') and p['head']['repo'].get('full_name') == REPOSITORY
+            and (p.get('state') == 'open' or p.get('merged_at'))]
+
+
 def custody(sha):
     """The commit is on main, or is the head history of an open or merged same-repository pull request."""
     need(matches(r'[0-9a-f]{40}', sha), UNATTESTED + 'invalid commit')
     compare = github(f'repos/{REPOSITORY}/compare/main...{sha}')
     if compare.get('status') in ('identical', 'behind'):
         return {'onMain': True, 'pullRequests': []}
-    pulls = [p for p in github(f'repos/{REPOSITORY}/commits/{sha}/pulls')
-             if (p.get('head') or {}).get('repo') and p['head']['repo'].get('full_name') == REPOSITORY
-             and (p.get('state') == 'open' or p.get('merged_at'))]
+    pulls = same_repository_pulls(sha)
     need(pulls, UNATTESTED + sha[:12] + ' is not on main or a same-repository pull request')
     return {'onMain': False, 'pullRequests': sorted(p['number'] for p in pulls)}
 
@@ -84,5 +89,16 @@ def attest(plan, repo):
     """Evidence for a forward app-swap; refuses with UNATTESTED otherwise. Never called for a restore."""
     need(plan['operation'] == 'app-swap', 'attestation applies to forward app swaps only')
     sha = plan['to']['gitSha']
-    return {'schemaVersion': 1, 'repository': REPOSITORY, 'source': {'commit': sha, **custody(sha)},
-            'requiredChecks': required_checks(sha), 'operator': operator_checkout(repo)}
+    source = {'commit': sha, **custody(sha)}
+    checked = sha
+    try:
+        checks = required_checks(sha)
+    except ValueError:
+        # Squash commits on main never get pull-request-only checks (DCO). The ruleset required them on the
+        # merged pull request's head instead, so accept exactly that head's checks for a main commit.
+        heads = [p['head'].get('sha') for p in same_repository_pulls(sha) if p.get('merged_at')] if source['onMain'] else []
+        if len(heads) != 1 or not matches(r'[0-9a-f]{40}', heads[0]):
+            raise
+        checked, checks = heads[0], required_checks(heads[0])
+    return {'schemaVersion': 1, 'repository': REPOSITORY, 'source': source, 'checkedCommit': checked,
+            'requiredChecks': checks, 'operator': operator_checkout(repo)}
