@@ -142,3 +142,31 @@ X-Ezil-Signature    v1=cd9ab9354a94d10dc5c53486b8b04caa23f481c1709ac36e1a70a759b
 catalog entry       sha256 of json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False) of the binary's
                     embedded gpt-6.1-sol entry: 9facdcab82e33a3edd76b6fbc7b990562f4f466bd310d6a32b5457a8bfe9bc34
 ```
+
+## 7. Host implementation notes (infra/host-agent, branch feat/os-codex-panel-host-r2-20261207)
+
+These are where the host differs from, or adds to, §1–§4:
+
+- **`codexPanel` keys.** Two keys are added to §3's five:
+  - `gatewayOrigin` is the Gateway origin the forwarder sends to, and ON requires it. The staging AMI bakes
+    `https://ai-staging.ezil.work`.
+  - `grantFixtureDir` is staging only. When set, it uses the SQL 91 fixture exchange instead of the app renewal.
+
+  `forwarderPort` may be neither 8787 nor the configured `claudePanel.forwarderPort`.
+- **Catalog.** The pinned binary embeds the object pretty-printed (`{\n  "models": [`), so the object start is
+  matched as `\{\s*"models"\s*:`. Brace matching and the §6 digest check are as specified. Only `gpt-6.1-sol`
+  has a pinned entry, so ON also requires the intent's `models` to be exactly `["gpt-6.1-sol"]`. Otherwise
+  the route is OFF.
+- **Netns.** Codex has its own netns (`ezil-codex-panel`), so §3's negative test is not needed. Codex also has
+  its own runc container prefix (`ezil-codex-`), bundle dir and cgroup tag, so neither panel's reaper or
+  teardown touches the other's launches.
+- **Codes.** ci1 refusals are `codex_intent_*`, and the gate's no-intent code is `codex_not_authorized`. Edge
+  refusals are as for panel-intent: a body that is not `{v, intent, mac}` is a 409 `codex_intent_body_invalid`.
+- **Store.** The store also keeps the delivered body verbatim, which is the §4 grant body.
+- **Runtime paths.** The verified tree is at `/run/ezil-codex/bin`. `HOME` = `CODEX_HOME` =
+  `/run/ezil-codex/home`. `PATH` is `/run/ezil-codex/bin:/usr/local/bin:/usr/bin:/bin`. The bundled `bwrap`
+  is not on PATH, so Codex warns and uses the bundled one, as a stock launch does.
+- **Grant renewal.** A transport error, 429, 500, 503 or 504 is retried within 4 s, then the host waits 5 s.
+  The expiry is also capped at `intent.notAfter`.
+- **Wrapper scope.** The wrapper is published in every verified tree, not only on `codexPanel` hosts. Off the
+  managed route it is a passthrough to `codex.vendor`.
