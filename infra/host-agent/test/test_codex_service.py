@@ -220,6 +220,11 @@ class Lifecycle(Base):
         self.assertIsNone(self.svc.active)
         self.assertRefusesLaunch()
 
+    def test_an_empty_probe_budget_never_keeps_codex_off(self):
+        self.gate.remaining = lambda i: (2, 0)
+        self.gate.intent = intent()
+        self.assertTrue(self.svc.tick())
+
     def test_a_used_up_intent_keeps_running_launches_turns_in_its_window(self):
         self.gate.intent = intent()
         self.svc.tick()

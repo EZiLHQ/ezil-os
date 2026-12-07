@@ -129,7 +129,8 @@ class CodexPanelService:
         models = codex_models(intent)
         if models is None or any(intent.get(k) != v for k, v in self.binding.items()):
             return None
-        if 0 in self.gate.remaining(intent) or self.namespaces() is None:
+        # Session launches only: a Codex launch never spends the probe budget (launch_env: probe=False).
+        if self.gate.remaining(intent)[0] == 0 or self.namespaces() is None:
             return None
         return {"intent": intent, "models": models}
 
