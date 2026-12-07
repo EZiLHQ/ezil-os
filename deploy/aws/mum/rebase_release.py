@@ -846,6 +846,17 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'test/test-units.sh':('100755 3714c4902f76dc84de217188abc3b187e4c0b12a','100755 15b31ca72570c829b71e1065edfed2b0db1032c4'),
         'test/test_open_url.py':(None,'100644 c7d4540becc7e9aaa40c9524e32a5b7eb2b2c59b'),
     }),
+    # Staging 1.0.71 246dfd045 (83b2f08b) to the managed Claude Code panel output ceiling: claudePanel maxTokens 32000
+    # (the lower of the staging Gateway's Sonnet 5.5 / Haiku 5.5 output caps) told to the CLI in its sealed launch env
+    # as CLAUDE_CODE_MAX_OUTPUT_TOKENS and still enforced by the forwarder, with the two panel tests. 5 paths, to host
+    # tree d53370e1.
+    ('83b2f08bbeb242e1aaf48472e93e57fe44cb8889','d53370e16335b9ddfdab6659276f0c2f7241f666',{
+        'lib/ezil_host/panel_launch.py':('100644 bdb2b944ea1e5fc54e981876907dfb58c7e1b69c','100644 0be614cef30c791d12d0edb653ead31981603104'),
+        'lib/ezil_host/panel_runtime.py':('100644 f2e2934bbb69017117617257dbbef92750c32716','100644 4efaca86c64873d9e89b6f8feaaef2d3689f7ace'),
+        'lib/ezil_host/panel_service.py':('100644 957973c568ad0733eeafb40581bdb2ba7053f084','100644 31f70fe03d0abdde99485631ae43d1258d48e544'),
+        'test/test_panel_launch.py':('100644 bf4d69d6eaa125e0702c3ea081a631b1dcf3b76b','100644 f77b91f17acc25a8cf7868873047d8601c5c998c'),
+        'test/test_panel_service.py':('100644 035295eaa9a22199eebfaa698474a6e2c188e0fd','100644 fa6f04b7789359bcce106c70baa8541bc1f921ee'),
+    }),
 )
 
 

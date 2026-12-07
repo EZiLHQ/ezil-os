@@ -370,7 +370,7 @@ class StandaloneHostAbiTests(unittest.TestCase):
 
 
 HOST_ABI_FIXTURE = HERE / 'host-abi-predecessors.json'
-HOST_ABI_FIXTURE_TREES = 12
+HOST_ABI_FIXTURE_TREES = 13
 HOST_ABI_FIXTURE_MAX_FILES = 256
 HOST_ABI_PATH_PART = re.compile(r'[A-Za-z0-9._-]{1,128}')
 HOST_ABI_ENTRY = re.compile(r'(100644|100755) ([0-9a-f]{40})')
@@ -429,7 +429,8 @@ class DirectedHostAbiTests(unittest.TestCase):
     DEPLOYED_1063 = '2133b294aad918806c29bcf750a726d5dfc4d0f4'
     DEPLOYED_1066 = 'cfe605848a4deca39dfa8c23044360c4bd78e760'
     DEPLOYED_1070 = 'a6cee47ca90d0b9ae92716468f636b0d04b10241'
-    TARGET = '83b2f08bbeb242e1aaf48472e93e57fe44cb8889'
+    DEPLOYED_1071 = '83b2f08bbeb242e1aaf48472e93e57fe44cb8889'
+    TARGET = 'd53370e16335b9ddfdab6659276f0c2f7241f666'
     PREDECESSORS = {PREVIOUS: 'S 0c113cb4 standalone Git edge/history/resilience host',
                     'c87c304c42e1ce02164f5e3ea8d0e6f0eee24a9d': 'stage 1f4712c4 and 6a187841',
                     '7a35e4c5ec543abe83b9bccc8c6e5af815e02247': 'main 9ca8b3c0',
@@ -438,6 +439,7 @@ class DirectedHostAbiTests(unittest.TestCase):
                     DEPLOYED_1063: '99f37bca, deployed staging recipe 1.0.63 (ami-062852257d8f3eec4)',
                     DEPLOYED_1066: 'f0e43b43, deployed staging recipe 1.0.66 (ami-02c3cb8104f7f07da)',
                     DEPLOYED_1070: 'c47db3b5, deployed staging recipe 1.0.70',
+                    DEPLOYED_1071: '267c7caa / 246dfd045, staging recipe 1.0.71',
                     # The deployed staging predecessor (R151): the closed diagnostics without the full-marker host_ready.
                     'f3a5a1ba954c56ab31aa0c844cb5719c88905dfc': 'f27ddff7 deployed staging R151'}
     # The deployed predecessor's standalone_git.py (two-field guard stamp, 1024/4096 read limits).
@@ -531,7 +533,8 @@ class DirectedHostAbiTests(unittest.TestCase):
                           (self.DEPLOYED_R160, self.DEPLOYED_1063, 7),
                           (self.DEPLOYED_1063, self.DEPLOYED_1066, 14),
                           (self.DEPLOYED_1066, self.DEPLOYED_1070, 32),
-                          (self.DEPLOYED_1070, self.TARGET, 6)])
+                          (self.DEPLOYED_1070, self.DEPLOYED_1071, 6),
+                          (self.DEPLOYED_1071, self.TARGET, 5)])
         for source, target, delta in self.maps():
             old, new = self.files(source), self.files(target)
             self.assertEqual({n: (old.get(n), new.get(n)) for n in old.keys() | new.keys() if old.get(n) != new.get(n)}, delta)
@@ -612,7 +615,8 @@ class DirectedHostAbiTests(unittest.TestCase):
                    self.DEPLOYED_R160: self.commit(self.files(self.DEPLOYED_R160)),
                    self.DEPLOYED_1063: self.commit(self.files(self.DEPLOYED_1063)),
                    self.DEPLOYED_1066: self.commit(self.files(self.DEPLOYED_1066)),
-                   self.DEPLOYED_1070: self.commit(self.files(self.DEPLOYED_1070)), self.TARGET: head}
+                   self.DEPLOYED_1070: self.commit(self.files(self.DEPLOYED_1070)),
+                   self.DEPLOYED_1071: self.commit(self.files(self.DEPLOYED_1071)), self.TARGET: head}
         for source, target, delta in self.maps():
             baked, deployed = anchors[target], self.commit(self.files(source))
             with self.subTest(source=source, target=target):
