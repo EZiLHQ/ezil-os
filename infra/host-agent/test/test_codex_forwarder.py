@@ -777,8 +777,10 @@ class ConcurrencyTwoSlots(Base):
         t = threading.Thread(target=lambda: first.update(r=self.call(data=sent)))
         t.start()
         self.assertTrue(self.gw.entered.wait(5))
-        got, _, out = self.call(data=sent)                  # identical bytes, same turn: same key
-        self.assertEqual((got, out.decode()), (400, cf.INLINE_REFUSALS["codex_busy"]))
+        for _ in range(2):                                  # identical bytes, same turn: same key
+            got, _, out = self.call(data=sent)              # (a refusal never frees the first request's slot)
+            self.assertEqual((got, out.decode()), (400, cf.INLINE_REFUSALS["codex_busy"]))
+            self.assertTrue(self.fw.in_flight())
         self.gw.mode = "ok"
         other = body(ASTRA)
         self.assertEqual(self.call(data=other)[0], 200)     # a different request takes the second slot
