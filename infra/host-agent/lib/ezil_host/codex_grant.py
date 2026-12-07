@@ -21,9 +21,19 @@ Inputs, staging fixture only (fixture_inputs): three files in one root-owned 070
 regular file read without following links: `credential` (the os-codex-qa ezs_ credential), `policy` (its policy
 UUID) and `subject-token` (the disposable fixture user's os-staging access token, renewed by the operator). Gateway
 SQL 91_os_codex_fixture_staging.sql creates that service and policy for exactly one subject. Never a real owner's
-token or a production identity. The production source (the OS control plane exchanging the owner's own session for
-each owner intent and delivering the grant to the host) does not exist yet.
+token or a production identity.
+
+AppRenewalSource is the production grant_provider (docs/MANAGED-CODEX-PANEL-CONTRACT.md §4): the host holds no
+Gateway credential. It POSTs the stored ci1 delivery body, verbatim, to <app origin>/api/compute/aws/codex-grant,
+signed with this epoch's control key as the storage sampler signs (storage.sign, info "ezil-codex-grant-v1",
+X-Ezil-Computer-Id / Generation / Lease-Epoch / Timestamp / Signature), and the app mints the owner's grant
+server-side. It keeps the `ezg_` grant in memory only, per stored body (a renewed intent never reuses another
+operation's grant), renews with less than REFRESH_MS left, caps the expiry at min(answer, now + 5 min, the
+intent's notAfter), retries a transport error, 429 or 500/503/504 within a few seconds, then answers None
+(the forwarder's 503) and waits RETRY_MS. Any other refusal is final for that attempt. It logs only the status
+and an allow-listed code: never the body, the MAC, the signature, the key or the grant.
 """
+import hashlib
 import json
 import os
 import re
@@ -33,8 +43,9 @@ import threading
 import time
 import urllib.parse
 from datetime import datetime
+from http.client import HTTPException
 
-from . import codex_forwarder
+from . import codex_forwarder, storage
 from .http import request
 
 EXCHANGE_PATH = "/v1/token/exchange"
@@ -200,3 +211,149 @@ def fixture_inputs(directory):
                 os.close(dfd)
         return read
     return reader("credential", 64), reader("policy", 64), reader("subject-token", SUBJECT_TOKEN_MAX)
+
+
+# ------------------------------------------------------------------ host -> app renewal (contract §4)
+APP_GRANT_PATH = "/api/compute/aws/codex-grant"
+APP_MAC_INFO = "ezil-codex-grant-v1"
+# The app's refusal codes (contract §4); anything else is logged as "-".
+APP_CODES = frozenset(("codex_intent_invalid", "not_owner", "computer_changed", "codex_grant_disabled",
+                       "owner_token_unavailable", "gateway_unavailable", "gateway_refused"))
+# Retried within APP_RETRY_SECONDS (the call runs inside a forwarder request): transport errors and these statuses.
+APP_RETRY_STATUSES = frozenset((429, 500, 503, 504))
+APP_RETRY_SECONDS = 4.0
+APP_TIMEOUT_SECONDS = 5.0
+MAX_BODY = 4096
+
+
+def grant_endpoint(cfg, lease):
+    """<the app origin this host enrolled with>/api/compute/aws/codex-grant (storage.endpoint's discovery), or None."""
+    return storage.endpoint(cfg, lease, APP_GRANT_PATH)
+
+
+def _intent_not_after(body):
+    try:
+        doc = json.loads(body)
+        value = doc["intent"]["notAfter"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return value if type(value) is int else None
+
+
+class AppRenewalSource:
+    def __init__(self, url, key, identity, body_source, *, clock=_now_ms, wall=time.time, monotonic=time.monotonic,
+                 sleep=time.sleep, http_request=request, log=_log, timeout=APP_TIMEOUT_SECONDS,
+                 retry_seconds=APP_RETRY_SECONDS, ca_file=None, server_name=None):
+        """url: the grant endpoint (grant_endpoint). key: this epoch's control key (bytes, or a callable returning
+        it). identity: (computerId, generation, leaseEpoch) of this lease (storage.identity). body_source: () -> the
+        stored ci1 delivery body (codex_intent.load_body) or None. clock is epoch ms (expiries), wall epoch seconds
+        (X-Ezil-Timestamp)."""
+        if not (isinstance(url, str) and urllib.parse.urlsplit(url).scheme in ("https", "http", "https+unix")):
+            raise ValueError("codex_grant: bad grant endpoint")
+        if urllib.parse.urlsplit(url).scheme == "http" and urllib.parse.urlsplit(url).hostname != "127.0.0.1":
+            raise ValueError("codex_grant: plain http only for 127.0.0.1")
+        if not (isinstance(identity, tuple) and len(identity) == 3):
+            raise ValueError("codex_grant: bad identity")
+        self.url, self.identity, self.body_source = url, identity, body_source
+        self.key = key if callable(key) else (lambda: key)
+        self.clock, self.wall, self.monotonic, self.sleep = clock, wall, monotonic, sleep
+        self.http_request, self.log, self.timeout, self.retry_seconds = http_request, log, timeout, retry_seconds
+        self.ca_file, self.server_name = ca_file, server_name
+        self._grant = None              # (token, expires_at_ms, body digest)
+        self._retry = (0, None)         # (not before ms, body digest) after a failed attempt
+        self._lock = threading.Lock()
+
+    def _body(self):
+        try:
+            body = self.body_source()
+        except Exception:
+            return None
+        return bytes(body) if isinstance(body, (bytes, bytearray)) and 0 < len(body) <= MAX_BODY else None
+
+    def _cached(self, digest, now, margin):
+        """The grant for this body while more than `margin` ms are left; at least REFRESH_MS when margin is it
+        (contract §4: re-request with LESS than 60 s left)."""
+        g = self._grant
+        if g is None or g[2] != digest:
+            return None
+        left = g[1] - now
+        return (g[0], g[1]) if (left >= margin if margin == REFRESH_MS else left > margin) else None
+
+    def __call__(self):
+        body = self._body()
+        if body is None:
+            self._grant = None
+            return None
+        digest = hashlib.sha256(body).hexdigest()
+        hit = self._cached(digest, self.clock(), REFRESH_MS)
+        if hit is not None:
+            return hit
+        with self._lock:
+            now = self.clock()
+            hit = self._cached(digest, now, REFRESH_MS)
+            if hit is not None:
+                return hit
+            not_before, failed = self._retry
+            if now >= not_before or failed != digest:
+                fresh = self._request(body, now)
+                if fresh is not None:
+                    self._grant, self._retry = (*fresh, digest), (0, None)
+                    return fresh
+                self._retry = (self.clock() + RETRY_MS, digest)
+            return self._cached(digest, self.clock(), codex_forwarder.GRANT_MIN_REMAINING_MS)
+
+    def _headers(self, body):
+        computer_id, generation, lease_epoch = self.identity
+        ts = int(self.wall())
+        return {"Content-Type": "application/json", "Accept": "application/json", "Cache-Control": "no-store",
+                "X-Ezil-Computer-Id": computer_id, "X-Ezil-Generation": str(generation),
+                "X-Ezil-Lease-Epoch": str(lease_epoch), "X-Ezil-Timestamp": str(ts),
+                "X-Ezil-Signature": storage.sign(self.key(), ts, computer_id, generation, lease_epoch, body,
+                                                 info=APP_MAC_INFO)}
+
+    def _request(self, body, now):
+        """One renewal (retried within retry_seconds); (token, expires_at_ms) or None. Logs fixed codes only."""
+        deadline = self.monotonic() + self.retry_seconds
+        delay = 0.25
+        while True:
+            outcome = self._attempt(body)
+            if outcome != "retry":
+                return outcome
+            if self.monotonic() + delay > deadline:
+                self.log("app grant: retries exhausted")
+                return None
+            self.sleep(delay)
+            delay = min(delay * 2, 2.0)
+
+    def _attempt(self, body):
+        try:
+            status, raw = self.http_request("POST", self.url, body=body, headers=self._headers(body),
+                                            timeout=self.timeout, ca_file=self.ca_file, server_name=self.server_name,
+                                            response_limit=RESPONSE_LIMIT)
+        except (OSError, HTTPException, ValueError) as e:
+            self.log(f"app grant failed: {type(e).__name__}")
+            return "retry"
+        try:
+            doc = json.loads(raw)
+        except (ValueError, TypeError):
+            doc = None
+        if status != 200:
+            code = doc.get("error") if isinstance(doc, dict) else None
+            code = code if code in APP_CODES else "-"
+            upstream = doc.get("code") if isinstance(doc, dict) and code == "gateway_refused" else None
+            upstream = upstream if isinstance(upstream, str) and codex_forwarder.UPSTREAM_CODE_RE.fullmatch(upstream) else None
+            self.log(f"app grant refused: status={status} code={code}" + (f" gateway={upstream}" if upstream else ""))
+            return "retry" if status in APP_RETRY_STATUSES else None
+        token = doc.get("grant") if isinstance(doc, dict) else None
+        expires = doc.get("expiresAt") if isinstance(doc, dict) else None
+        if not (isinstance(token, str) and codex_forwarder.GRANT_RE.fullmatch(token) and type(expires) is int):
+            self.log("app grant answer malformed")
+            return None
+        now = self.clock()
+        not_after = _intent_not_after(body)
+        expires = min(expires, now + MAX_GRANT_MS, *([not_after] if not_after is not None else []))
+        if expires - now <= codex_forwarder.GRANT_MIN_REMAINING_MS:
+            self.log("app grant answer already expiring")
+            return None
+        self.log(f"app grant renewed: {round((expires - now) / 1000)} s")
+        return token, expires

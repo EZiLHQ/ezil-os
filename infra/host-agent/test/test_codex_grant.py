@@ -234,5 +234,153 @@ class FixtureInputsTest(unittest.TestCase):
             stub.close()
 
 
+# Contract §6 grant vector.
+V_KEY = bytes(range(32))
+V_INTENT = {"v": 1, "operationId": "6c81fb63-0000-4000-8000-000000000001",
+            "ownerUserId": "6c81fb63-0000-4000-8000-0000000000aa", "computerId": "6c81fb63-0000-4000-8000-0000000000cc",
+            "generation": 3, "leaseEpoch": 7, "bootId": "0b7d6e2a-1c3f-4a5b-8c9d-0e1f2a3b4c5d",
+            "models": ["gpt-6.1-sol"], "maxLaunches": 8, "notBefore": 1796650000000, "notAfter": 1796651800000}
+V_MAC = "a24e51c6d717f55b8991e97b02cebef13192f76566a748ad15793c47952f9016"
+V_BODY = json.dumps({"intent": V_INTENT, "mac": V_MAC, "v": 1}, sort_keys=True, separators=(",", ":")).encode()
+V_TS = 1796650100
+V_SIG = "v1=cd9ab9354a94d10dc5c53486b8b04caa23f481c1709ac36e1a70a759b524fef2"
+V_IDENTITY = ("6c81fb63-0000-4000-8000-0000000000cc", 3, 7)
+URL = "https://app.example.org/api/compute/aws/codex-grant"
+G1, G2 = "ezg_" + "A" * 43, "ezg_" + "B" * 43
+
+
+class AppRenewalSourceTest(unittest.TestCase):
+    """The production grant_provider: the stored ci1 body, POSTed verbatim to the app and signed per §4."""
+
+    def setUp(self):
+        self.now_ms, self.wall, self.mono = V_TS * 1000, V_TS, 0.0
+        self.body = V_BODY
+        self.calls, self.answers, self.logs, self.slept = [], [], [], []
+
+    def http(self, method, url, body=None, headers=None, timeout=None, **kw):
+        self.calls.append({"method": method, "url": url, "body": body, "headers": dict(headers), "timeout": timeout})
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def sleep(self, s):
+        self.slept.append(s)
+        self.mono += s
+
+    def source(self, **kw):
+        return cg.AppRenewalSource(URL, V_KEY, V_IDENTITY, lambda: self.body, clock=lambda: self.now_ms,
+                                   wall=lambda: self.wall, monotonic=lambda: self.mono, sleep=self.sleep,
+                                   http_request=self.http, log=self.logs.append, **kw)
+
+    def ok(self, grant=G1, expires_in=300_000):
+        return 200, json.dumps({"grant": grant, "expiresAt": self.now_ms + expires_in}).encode()
+
+    def test_the_section_6_vector_body_and_signature(self):
+        self.assertEqual(cg.hashlib.sha256(V_BODY).hexdigest(),
+                         "23395092d18d1c8727a633dd2fcf99fd58c208448991da593328f0422725c0f1")
+        self.answers = [self.ok()]
+        self.assertEqual(self.source()(), (G1, self.now_ms + 300_000))
+        call = self.calls[0]
+        self.assertEqual((call["method"], call["url"], call["body"]), ("POST", URL, V_BODY))
+        h = call["headers"]
+        self.assertEqual(h["X-Ezil-Signature"], V_SIG)
+        self.assertEqual((h["X-Ezil-Computer-Id"], h["X-Ezil-Generation"], h["X-Ezil-Lease-Epoch"], h["X-Ezil-Timestamp"]),
+                         ("6c81fb63-0000-4000-8000-0000000000cc", "3", "7", "1796650100"))
+        self.assertEqual(h["Content-Type"], "application/json")
+
+    def test_cached_in_memory_and_renewed_with_under_a_minute_left(self):
+        src = self.source()
+        self.answers = [self.ok(G1, 300_000), self.ok(G2, 300_000)]
+        self.assertEqual(src()[0], G1)
+        self.now_ms += 240_000
+        self.wall += 240
+        self.assertEqual(src()[0], G1, "60 s left: still cached")
+        self.assertEqual(len(self.calls), 1)
+        self.now_ms += 1
+        self.assertEqual(src()[0], G2)
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotEqual(self.calls[0]["headers"]["X-Ezil-Signature"], self.calls[1]["headers"]["X-Ezil-Signature"],
+                            "re-signed with the new timestamp")
+        self.assertEqual(self.calls[1]["body"], V_BODY)
+
+    def test_another_stored_body_never_reuses_the_grant(self):
+        src = self.source()
+        self.answers = [self.ok(G1), self.ok(G2)]
+        self.assertEqual(src()[0], G1)
+        other = dict(V_INTENT, operationId="6c81fb63-0000-4000-8000-000000000002")
+        self.body = json.dumps({"intent": other, "mac": "0" * 64, "v": 1}, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(src()[0], G2)
+        self.body = None
+        self.assertIsNone(src())
+        self.assertEqual(len(self.calls), 2, "no stored body: no request")
+
+    def test_expiry_is_capped_by_five_minutes_and_the_intent_window(self):
+        self.answers = [self.ok(G1, 3_600_000)]
+        self.assertEqual(self.source()()[1], self.now_ms + 300_000)
+        self.now_ms = V_INTENT["notAfter"] - 120_000
+        self.answers = [self.ok(G1, 300_000)]
+        self.assertEqual(self.source()()[1], V_INTENT["notAfter"])
+
+    def test_refusals_map_to_none_with_fixed_code_logs_and_a_cooldown(self):
+        for status, err, logged in ((401, {"error": "bad_signature"}, "status=401 code=-"),
+                                    (403, {"error": "not_owner"}, "status=403 code=not_owner"),
+                                    (403, {"error": "codex_intent_invalid"}, "status=403 code=codex_intent_invalid"),
+                                    (409, {"error": "computer_changed"}, "status=409 code=computer_changed"),
+                                    (404, {"error": "codex_grant_disabled"}, "status=404 code=codex_grant_disabled"),
+                                    (502, {"error": "gateway_refused", "code": "delegation_forbidden"},
+                                     "status=502 code=gateway_refused gateway=delegation_forbidden")):
+            self.calls, self.logs = [], []
+            src = self.source()
+            self.answers = [(status, json.dumps(err).encode())]
+            self.assertIsNone(src(), status)
+            self.assertEqual(len(self.calls), 1, "not retried")
+            self.assertIn(f"app grant refused: {logged}", self.logs)
+            self.assertIsNone(src(), "cooldown: no second request")
+            self.assertEqual(len(self.calls), 1)
+            self.now_ms += cg.RETRY_MS
+            self.answers = [self.ok()]
+            self.assertEqual(src()[0], G1)
+
+    def test_transport_errors_and_503_are_retried_within_the_budget(self):
+        self.answers = [OSError("refused"), (503, b'{"error":"owner_token_unavailable"}'), self.ok()]
+        self.assertEqual(self.source()()[0], G1)
+        self.assertEqual(len(self.calls), 3)
+        self.assertLessEqual(sum(self.slept), cg.APP_RETRY_SECONDS)
+        self.calls, self.slept = [], []
+        self.answers = [(503, b'{"error":"gateway_unavailable"}')] * 20
+        self.assertIsNone(self.source()())
+        self.assertLessEqual(sum(self.slept), cg.APP_RETRY_SECONDS)
+        self.assertIn("app grant: retries exhausted", self.logs)
+
+    def test_a_malformed_or_expiring_answer_is_none(self):
+        for raw in (b"not json", b'{"grant":"ezs_x","expiresAt":1}', json.dumps({"grant": G1, "expiresAt": "1"}).encode(),
+                    json.dumps({"grant": G1, "expiresAt": self.now_ms + 1000}).encode()):
+            self.answers = [(200, raw)]
+            self.assertIsNone(self.source()(), raw)
+
+    def test_nothing_secret_is_logged(self):
+        self.answers = [self.ok(), (401, b'{"error":"bad"}')]
+        src = self.source()
+        src()
+        self.now_ms += 299_000
+        src()
+        text = "\n".join(self.logs)
+        for secret in (G1, V_MAC, V_SIG, V_SIG[3:], V_KEY.hex(), V_BODY.decode()):
+            self.assertNotIn(secret, text)
+
+    def test_the_endpoint_is_the_enrolled_app_origin(self):
+        from ezil_host import config
+        cfg = config.Config(json.loads(json.dumps(config.DEFAULTS)))
+        cfg["enrollUrl"] = "https://app.example.org/api/compute/aws/enroll"
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cfg["stateDir"] = tmp
+        lease = {"computerId": V_IDENTITY[0], "generation": 3, "leaseEpoch": 7}
+        self.assertEqual(cg.grant_endpoint(cfg, lease), URL)
+        with self.assertRaises(ValueError):
+            cg.AppRenewalSource("http://app.example.org/x", V_KEY, V_IDENTITY, lambda: None)
+
+
 if __name__ == "__main__":
     unittest.main()

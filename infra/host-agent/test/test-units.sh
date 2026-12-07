@@ -118,7 +118,7 @@ check "managed Claude Code panel: owner intent (pi1) verify, launch counts, stor
 check "managed Claude Code panel: per-boot socket (peer namespaces, framing, intent per launch), forwarder (gateway + OS proxy kinds, no credential leak), runc runtime spec, opt-in composition" pyunit test_panel_channel test_panel_forwarder test_panel_runtime test_panel_service
 check "managed Codex panel: Responses forwarder (fresh headers, derived Idempotency-Key, never 401/403, no credential leak) and managed CODEX_HOME (never a user's own ~/.codex)" pyunit test_codex_forwarder test_codex_home
 check "managed Codex panel: host composition (Codex intent only, injected grant, drain/renew/off as the Claude panel, unclaimed home refused)" pyunit test_codex_service test_vendor_codex
-check "managed Codex panel: grant source (one exchange per 5-minute ezg_ grant, renewed before expiry, nothing secret logged, root-only fixture files)" pyunit test_codex_grant
+check "managed Codex panel: grant sources (app renewal: §6 signed body verbatim, cached per body, renewed under 60 s, fixed-code refusals; staging fixture exchange; nothing secret logged)" pyunit test_codex_grant
 check "managed Codex panel: guest wrapper + relay published in the verified tree (pinned bytes; OFF passes argv/env/stdio/exit to codex.vendor minus EZiL credentials; ON sends only {argv, cwd})" pyunit test_codex_guest test_vendor_codex
 check "managed Codex panel: launch over the panel channel (exact measured argv else refused, exact env, one ci1 launch per OPEN) in its own runtime profile, netns and socket dir" pyunit test_codex_launch
 check "managed Codex panel: owner intent ci1 (contract §6 vectors; pi1 never opens Codex; exact refusal codes; own route, store and count)" pyunit test_codex_intent

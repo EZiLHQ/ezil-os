@@ -86,8 +86,8 @@ def identity(lease):
     return cid.lower(), gen, epoch
 
 
-def endpoint(cfg, lease):
-    """The app origin this host enrolled with (pool.app_origin's rule) + PATH, or None. A
+def app_origin(cfg, lease):
+    """The app origin this host enrolled with (pool.app_origin's rule), or None. A
     pool-claimed computer's lease.json is claim-shaped (no appOrigin): the origin its pool
     record saved for THIS claim is the one it enrolled with."""
     try:
@@ -98,9 +98,15 @@ def endpoint(cfg, lease):
             and all(record["claim"].get(k) == lease.get(k) for k in ("computerId", "generation", "leaseEpoch"))):
         lease = dict(lease, appOrigin=record["appOrigin"])
     try:
-        return pool.app_origin(cfg, lease) + PATH
+        return pool.app_origin(cfg, lease)
     except Refused:
         return None
+
+
+def endpoint(cfg, lease, path=PATH):
+    """app_origin + `path` (default the storage sampler's), or None."""
+    origin = app_origin(cfg, lease)
+    return None if origin is None else origin + path
 
 
 def iso(ts):
@@ -112,8 +118,10 @@ def body(n, measured_at, reason):
                       separators=(",", ":")).encode()
 
 
-def sign(key, ts, computer_id, generation, lease_epoch, raw):
-    msg = "|".join([MAC_INFO, str(int(ts)), computer_id.lower(), str(generation), str(lease_epoch),
+def sign(key, ts, computer_id, generation, lease_epoch, raw, info=MAC_INFO):
+    """v1=<hex HMAC-SHA256(key, "<info>|ts|computerId|generation|leaseEpoch|sha256hex(body)")>. The managed Codex
+    panel's grant request (codex_grant.AppRenewalSource) signs the same way with info "ezil-codex-grant-v1"."""
+    msg = "|".join([info, str(int(ts)), computer_id.lower(), str(generation), str(lease_epoch),
                     hashlib.sha256(raw).hexdigest()])
     return "v1=" + hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
 
