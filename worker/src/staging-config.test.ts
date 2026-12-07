@@ -4,6 +4,7 @@ import { codeShellOriginsFor } from './code-folder-bridge';
 import { appPortFor, codePortFor, portFor } from './desktop-mode';
 import { AWS_BROWSER_ROUTE_TOKEN } from './aws-origin';
 import { exactCacheEligible, resolveGatewayUrl } from './ai-proxy';
+import { panelIntentPolicyFromEnv } from './aws-panel-intent';
 
 interface WorkerConfig {
   name: string;
@@ -70,6 +71,8 @@ describe('staging Worker resources and routes', () => {
       AWS_ORIGIN_ZONE_ALLOWLIST: 'ezil.work',
       EZIL_EDITOR_BRIDGE_ENVIRONMENT: 'staging',
       EZIL_PROFILE_EDITOR_ADMISSION: 'enabled',
+      PANEL_INTENT_FOREGROUND_MODELS: 'claude-sonnet-5-5',
+      PANEL_INTENT_SMALL_MODELS: 'claude-haiku-5-5',
     });
     expect(config.vars.EZIL_EDITOR_BRIDGE_ENVIRONMENT).toBeUndefined();
     expect(config.vars.EZIL_PROFILE_EDITOR_ADMISSION).toBeUndefined();
@@ -90,6 +93,17 @@ describe('staging Worker resources and routes', () => {
     expect(config.vars.SANDBOX_PREVIEW_ZONE_ROOT).toBeUndefined();
     expect(codeShellOriginsFor(config.vars.SANDBOX_PREVIEW_ZONE_ROOT)).toEqual(['https://os.ezil.work']);
     expect(readFileSync(new URL('../wrangler.toml', import.meta.url), 'utf8')).not.toMatch(/SHELL_ORIGIN/);
+  });
+
+  it('offers the Claude panel only on staging, exactly the documented pair the staging app asks for', () => {
+    // The staging app's EZIL_CLAUDE_PANEL_FOREGROUND_MODEL / _SMALL_MODEL (deploy/aws/os-staging/render-env.py pins them).
+    expect(panelIntentPolicyFromEnv(staging.vars)).toMatchObject({
+      foreground: ['claude-sonnet-5-5'], small: ['claude-haiku-5-5'],
+    });
+    // Production keeps the route off (404 panel_intent_disabled).
+    expect(config.vars.PANEL_INTENT_FOREGROUND_MODELS).toBeUndefined();
+    expect(config.vars.PANEL_INTENT_SMALL_MODELS).toBeUndefined();
+    expect(panelIntentPolicyFromEnv(config.vars)).toBeNull();
   });
 
   it('serves the EZiL Chat AI proxy in production against the production Gateway', () => {

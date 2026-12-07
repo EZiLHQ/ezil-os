@@ -366,6 +366,10 @@ SANDBOX_NEKO_TURN_TTL_SECONDS = "300"
 SANDBOX_PREVIEW_ZONE_ROOT = "ezil.work"
 SANDBOX_DEFAULT_DESKTOP_MODE = "neko"
 SANDBOX_NEKO_ICE_POLICY = "relay"
+# "Open Claude Code with EZiL" (aws-panel-intent.ts): the documented staging pair only. It must equal the
+# staging app's EZIL_CLAUDE_PANEL_FOREGROUND_MODEL / EZIL_CLAUDE_PANEL_SMALL_MODEL (else 403 model_not_offered).
+PANEL_INTENT_FOREGROUND_MODELS = "claude-sonnet-5-5"
+PANEL_INTENT_SMALL_MODELS = "claude-haiku-5-5"
 
 # Bind to this staging Worker's own namespace, never a production script_name.
 [[env.staging.durable_objects.bindings]]
