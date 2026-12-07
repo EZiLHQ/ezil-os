@@ -323,7 +323,8 @@ export async function handleImageRebase(deps: ImageRebaseDeps, raw: unknown, aut
                     leaseEpoch: epoch, nonce: nonce.nonce, provision: false, enrollUrl, rebase: { snapshotId: j.snapshotId!, volumeId: j.sourceVolumeId,
                         fromDigest: j.fromDigest, toDigest: j.toDigest }, rebasePermit: permit }),
                 rebasePreparation: { v: 1, preparationJobId: j.jobId, executionArn: j.preparationExecutionArn!, digest: j.preparationDigest } });
-            j = await deps.store.admitLaunch(j, workLaunch, now);
+            // Only the signed operator route's retained hop may ask admission for the staging pause exception.
+            j = await deps.store.admitLaunch(j, workLaunch, now, deps.allowRetainedTarget && !automatic && isRetainedRebaseJob(j) ? true : undefined);
         }
         const work = launchFor(j);
         const permitExpiresAt = () => {

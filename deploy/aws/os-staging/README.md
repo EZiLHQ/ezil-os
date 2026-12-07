@@ -265,6 +265,24 @@ without this change. The order below is the only guard:
 While the keys are in the secret, every staging install must use a tag that
 carries the allowlist.
 
+### QA password sign-in keys (staging only)
+
+`render-env.py` accepts two staging-only keys for `/auth/qa/password`
+(`app/src/server/auth/qa-password-consent.ts`), a QA-only sign-in into the
+consent page above for two existing, pinned accounts. They are both-or-neither,
+production refuses them, and they need the three consent keys and
+`NEXT_PUBLIC_SUPABASE_URL=https://13-203-99-168.sslip.io`:
+- `EZIL_QA_PASSWORD_SIGNIN`: exactly `enabled`.
+- `EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS`: exactly two distinct
+  `<lower-case uuid>=<lower-case email>` pairs, comma-separated, no spaces.
+
+Without them the route answers 404. It also requires the public origin
+`https://os-staging.ezil.work` and an image built with that same
+`NEXT_PUBLIC_SUPABASE_URL`, since Next bakes the build-time value into the
+client the route signs in with. Enable and roll back in the same order as the
+consent keys: a tag without this allowlist refuses the two keys, so remove them
+from the secret before installing such a tag.
+
 ### Retained boot allowance (staging only): enable and roll back in this order
 
 `EZIL_AWS_STAGE_RETAINED_BOOT_ALLOWANCE` lets one owner reopen one existing AWS

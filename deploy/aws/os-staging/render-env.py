@@ -135,6 +135,13 @@ OWNER_UPDATE_PERMIT_KEYS = frozenset(("schemaVersion", "computerId", "ownerUserI
 STAGING_OAUTH_CONSENT = ("EZIL_OAUTH_CONSENT_ENABLED", "EZIL_OAUTH_CONSENT_CLIENT_ID", "EZIL_OAUTH_CONSENT_REDIRECT_URI")
 CHAT_OAUTH_CALLBACK = "https://chat.ezil.work/auth/callback"
 OAUTH_CLIENT_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+# QA-only password sign-in into that consent (app/src/server/auth/qa-password-consent.ts readQaSignInConfig): staging
+# only, off by default. The receiver treats anything but the exact flag, exactly two distinct <uuid>=<email> pairs
+# (the same lower-case UUID and address patterns), the exact consent triple and the pinned preview issuer as off, so the
+# renderer refuses partial or loose values, and production does not know the keys.
+STAGING_QA_PASSWORD_SIGNIN = ("EZIL_QA_PASSWORD_SIGNIN", "EZIL_QA_PASSWORD_SIGNIN_ACCOUNTS")
+QA_PREVIEW_ISSUER = "https://13-203-99-168.sslip.io"
+QA_ACCOUNT_EMAIL = re.compile(r"[a-z0-9._%+-]{1,64}@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 # Staging public profile: public inputs this sealed renderer carries (deploy.sh's install-verified runtime tar) instead
 # of the app secret, which the AWS release registry has filled. Off unless the staging secret sets the gate to exactly
 # "enabled" (the whole profile) or "jwks" (only the two public JWKS); production refuses the gate. Any other value is
@@ -388,7 +395,7 @@ def validate(values, environment="staging"):
         STAGING_PREVIEW_TOKEN_V2, STAGING_ONBOARDING, STAGING_MCP_AUTH0_CLIENT,
         STAGING_UNIVERSE_PROFILE, STAGING_UNIVERSE_PRESENTER_JWKS, STAGING_UNIVERSE_ID_AUDIENCE,
         ASSIGNMENT_RECEIPT_KEY, ASSIGNMENT_PILOT_JOBS, *STAGING_CLAUDE_PANEL_MODELS, *STAGING_OAUTH_CONSENT,
-        STAGING_SHELL_BROWSER_TOOLS, STAGING_SHELL_BROWSER_TOOLS_COMPUTERS, STAGING_RETAINED_BOOT,
+        *STAGING_QA_PASSWORD_SIGNIN, STAGING_SHELL_BROWSER_TOOLS, STAGING_SHELL_BROWSER_TOOLS_COMPUTERS, STAGING_RETAINED_BOOT,
         STAGING_OWNER_UPDATE_PERMIT,
     ))
     allowed = REQUIRED | OPTIONAL | (staging_keys if environment == "staging" else frozenset())
@@ -488,6 +495,16 @@ def validate(values, environment="staging"):
         consent[0] != "true" or not OAUTH_CLIENT_UUID.fullmatch(consent[1] or "") or consent[2] != CHAT_OAUTH_CALLBACK
     ):
         raise RenderError("OAuth consent requires enabled true, one canonical client UUID and the exact Chat callback")
+    qa_signin = [values.get(key) for key in STAGING_QA_PASSWORD_SIGNIN]
+    if qa_signin != [None, None]:
+        pairs = [entry.split("=") for entry in (qa_signin[1] or "").split(",")]
+        if (qa_signin[0] != "enabled" or len(pairs) != 2
+                or any(len(pair) != 2 or not OAUTH_CLIENT_UUID.fullmatch(pair[0]) or not QA_ACCOUNT_EMAIL.fullmatch(pair[1])
+                       for pair in pairs)
+                or len({pair[0] for pair in pairs}) != 2 or len({pair[1] for pair in pairs}) != 2):
+            raise RenderError("QA password sign-in requires enabled and exactly two distinct lowercase UUID=email pairs")
+        if consent[0] is None or values["NEXT_PUBLIC_SUPABASE_URL"] != QA_PREVIEW_ISSUER:
+            raise RenderError("QA password sign-in requires OAuth consent and the preview issuer")
     origins = values.get(STAGING_BROWSER_ORIGINS)
     if origins is not None or values.get(STAGING_BROWSER_OPEN) == "enabled":
         entries = [value for value in re.split(r"[\s,]+", origins or "") if value]

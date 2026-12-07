@@ -17,7 +17,7 @@ import { parseRebaseRelease, parseRebaseSourceRelease, rebaseReleaseCandidates, 
 import { ImageJobConflictError, lockImagePlacement, setImageReservation, writeImagePlacement, recordImageUsage, withAdmission, ENROLLMENT_PENDING, ENROLLMENT_SUCCEEDED, readImageAdmissionCounters, type ImagePlacement, type ImagePlacementFields, type AdmissionLock, type PlacementDb, type PlacementExecutor } from './placement';
 import { reverseMoveHolds } from './provider-reverse-store';
 import { paidUserHoursExemption, type UserHoursExemption } from './paid-compute-policy';
-import { isRetainedRebaseJob, readRetainedRebaseApproval, retainedRebaseJobId } from './aws-retained-rebase';
+import { isRetainedRebaseJob, logPausedRetainedLaunch, pausedRetainedDispatchHolds, pausedRetainedLaunchHolds, readRetainedRebaseApproval, retainedRebaseJobId } from './aws-retained-rebase';
 import { isAutomaticImageJob } from './aws-auto-update-job';
 import { logOwnerUpdatePermit, ownerUpdatePermitHolds } from './aws-owner-update-permit';
 
@@ -300,7 +300,10 @@ const valueSql = (j: ImageJob, key: keyof ImageJob, type: string) => {
     return sql`${value}::${sql.raw(type)}`;
 };
 
-/** `wallClock`: the trusted current time for the staging owner-permit exception only, read under the admission lock. */
+/**
+ * `wallClock`: the trusted current time for the two staging pause exceptions only (the signed retained hop's paused window
+ * and the owner update permit), read under the admission lock.
+ */
 export function createImageJobStore(db: PlacementDb, env: Env = process.env, userHoursExemption: UserHoursExemption = paidUserHoursExemption(),
     wallClock: () => Date = () => new Date()) {
     const read = async (tx: PlacementExecutor, jobId: string): Promise<ImageJob | null> => {
@@ -335,6 +338,25 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
             || (expected.launchJobId !== null && (p.lifecycleJobId !== (expected.rebindJobId ?? expected.launchJobId) || p.lifecycleDigest !== (expected.rebindDigest ?? expected.launchDigest)))) throw new ImageJobConflictError();
         return p;
     };
+    /**
+     * 🔴 A retained hop's FIRST launch StartExecution while the staging pause is on needs the same live paused window that
+     * admitted it, on a wall clock read under the lock: a retry of a persisted but undispatched launch can never outlive the
+     * signed window (the 10-minute enrollment permit alone is not enough). That one wall clock read also requires the
+     * orchestrator's two-minute enrollment runway, which it checked on a `now` taken before its lookups and this lock wait.
+     * Ordinary jobs, and the pause off, are unchanged.
+     * An undispatched launch refused here stays `unconfirmed` with its snapshot and untouched source volume, no instance.
+     */
+    const retainedDispatchAllowed = (j: ImageJob) => {
+        if (!isRetainedRebaseJob(j)) return true;
+        const config = readAwsAdmissionConfig(env);
+        if (!config.enabled) return false;
+        if (!config.killSwitch) return true;
+        try {
+            const at = wallClock();
+            return Date.parse(parseEnrollmentUserData(JSON.parse(j.launchDocument!).userData).rebasePermit!.expiresAt) - at.getTime() > 120000
+                && pausedRetainedDispatchHolds(env, j, preparationFor(j).intent.deployment, at);
+        } catch { return false; }
+    };
     /** The staging pause is on (a valid enabled admission config with its kill switch on). */
     const pauseOn = () => {
         const config = readAwsAdmissionConfig(env);
@@ -362,6 +384,14 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
             && work.intent.rebasePreparation?.preparationJobId === expected.jobId
             && work.intent.rebasePreparation.digest === expected.preparationDigest
             && preparationJobId === expected.jobId && isDeepStrictEqual(work.intent.deployment, prepared);
+    /** Admission's retained pause exception: `work` is this retained job's own launch and its paused window holds; any doubt is false. */
+    const pausedLaunchHolds = (expected: ImageJob, work: LifecycleWork, p: ImagePlacement, preparationJobId: string) => {
+        try {
+            const prepared = preparationFor(expected).intent.deployment;
+            return ownLaunch(expected, work, p, preparationJobId, prepared)
+                && pausedRetainedLaunchHolds(env, p, expected, prepared, wallClock());
+        } catch { return false; }
+    };
     /** Admission's owner-permit exception: `work` is this automatic job's own launch and the permit still binds it. */
     const ownerPermitLaunchHolds = (expected: ImageJob, work: LifecycleWork, p: ImagePlacement, preparationJobId: string) => {
         try {
@@ -489,7 +519,8 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                     && (!dispatch || automaticDispatchAllowed(j, false));
                 if (a.imageJobPhase === 'launch') return ['launch_pending', 'verifying', 'unconfirmed'].includes(j.phase)
                     && !j.recoveryDocument && Date.parse(parseEnrollmentUserData(JSON.parse(j.launchDocument!).userData).rebasePermit!.expiresAt) > now.getTime() && a.jobId === j.launchJobId && a.digest === j.launchDigest && a.leaseEpoch === j.targetLeaseEpoch
-                    && (!dispatch || automaticDispatchAllowed(j, true));
+                    // Each pause exception judges only its own class (neutral for the other): both must allow a first dispatch.
+                    && (!dispatch || (retainedDispatchAllowed(j) && automaticDispatchAllowed(j, true)));
                 if (a.imageJobPhase === 'recovery') return ['recovery_pending', 'restore_pending', 'unconfirmed'].includes(j.phase)
                     && !!j.recoveryDocument && !j.rebindDocument && a.jobId === j.recoveryJobId && a.digest === j.recoveryDigest && a.leaseEpoch === j.sourceLeaseEpoch;
                 if (a.imageJobPhase === 'rebind') return ['rebind_pending', 'unconfirmed'].includes(j.phase) && !!j.rebindDocument
@@ -620,7 +651,8 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                 return next;
             });
         },
-        async admitLaunch(expected: ImageJob, work: LifecycleWork, now: Date): Promise<ImageJob> {
+        /** `signedRetained`: set only by the signed operator route's launch of a retained-classified job; see the pause below. */
+        async admitLaunch(expected: ImageJob, work: LifecycleWork, now: Date, signedRetained?: true): Promise<ImageJob> {
             if (expected.phase !== 'snapshot_ready' || expected.launchDocument) throw new ImageJobConflictError();
             const lease = parseEnrollmentUserData(work.intent.userData!);
             const permit = lease.rebasePermit;
@@ -635,13 +667,21 @@ export function createImageJobStore(db: PlacementDb, env: Env = process.env, use
                 const decision = decideAdmission({ config, counters, userId: p.ownerUserId, now,
                     region: { kind: 'lease', region: p.region }, instanceType: work.intent.instanceType, userHoursExempt });
                 if (!decision.admit) {
-                    // The owner update permit's exception: ONLY an automatic job's own launch that the live permit still binds
-                    // (aws-owner-update-permit.ts), on a wall clock read here. Every other reason still refuses.
-                    const owned = decision.reasons.includes('kill_switch') && isAutomaticImageJob(expected)
-                        && ownerPermitLaunchHolds(expected, work, p, permit.preparationJobId);
-                    const reasons = owned ? decision.reasons.filter(r => r !== 'kill_switch') : decision.reasons;
-                    if (decision.reasons.includes('kill_switch') && isAutomaticImageJob(expected))
-                        logOwnerUpdatePermit(expected.computerId, 'launch', !owned ? 'not_held' : reasons.length > 0 ? 'refused' : 'admitted');
+                    // 🔴 Two separate staging pause exceptions; each removes ONLY the pause's `kill_switch` reason, and every other
+                    // reason still refuses. `now` was taken before the lock wait: each expiry is judged on a wall clock read here.
+                    // - The signed retained hop: ONLY this signed retained hop's own launch (its preparation, volume, instance type
+                    //   and the approval's chain re-proved under this lock), aws-retained-rebase.ts.
+                    // - The owner update permit: ONLY an automatic job's own launch that the live permit still binds, never for a
+                    //   signed retained hop's launch (`signedRetained`), aws-owner-update-permit.ts.
+                    // Retained and automatic job ids are disjoint derivations and each check re-proves its own class, so neither
+                    // grant can admit the other's job.
+                    const paused = signedRetained === true && decision.reasons.includes('kill_switch')
+                        && pausedLaunchHolds(expected, work, p, permit.preparationJobId);
+                    const automatic = signedRetained === undefined && decision.reasons.includes('kill_switch') && isAutomaticImageJob(expected);
+                    const owned = automatic && ownerPermitLaunchHolds(expected, work, p, permit.preparationJobId);
+                    const reasons = paused || owned ? decision.reasons.filter(r => r !== 'kill_switch') : decision.reasons;
+                    if (signedRetained) logPausedRetainedLaunch(expected.computerId, !paused ? 'not_held' : reasons.length > 0 ? 'refused' : 'admitted');
+                    if (automatic) logOwnerUpdatePermit(expected.computerId, 'launch', !owned ? 'not_held' : reasons.length > 0 ? 'refused' : 'admitted');
                     if (reasons.length > 0) {
                         console.warn('[image-rebase] AWS launch admission refused', { reason: reasons[0] });
                         throw new Error('operator_required');
