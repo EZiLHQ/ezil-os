@@ -121,6 +121,7 @@ check "managed Codex panel: codex-panel step (codexPanel opt-in, ci1 gate, socke
 check "managed Codex panel: grant sources (app renewal: §6 signed body verbatim, cached per body, renewed under 60 s, fixed-code refusals; staging fixture exchange; nothing secret logged)" pyunit test_codex_grant
 check "managed Codex panel: guest wrapper + relay published in the verified tree (pinned bytes; OFF passes argv/env/stdio/exit to codex.vendor minus EZiL credentials; ON sends only {argv, cwd})" pyunit test_codex_guest test_vendor_codex
 check "managed Codex panel: launch over the panel channel (exact measured argv else refused, exact env, one ci1 launch per OPEN) in its own runtime profile, netns and socket dir" pyunit test_codex_launch
+check "managed Codex panel: offline end-to-end two-turn signed (edge ci1 delivery -> gate -> wrapper/relay -> channel -> forwarder -> stub Gateway, app grant renewed between turns) and negatives" pyunit test_codex_e2e
 check "managed Codex panel: owner intent ci1 (contract §6 vectors; pi1 never opens Codex; exact refusal codes; own route, store and count)" pyunit test_codex_intent
 check "AMI agent.json: claudePanel and codexPanel only for the exact staging enroll URL (other URLs byte-identical), no tool permission, local readiness" pyunit test_ami_agent_config
 summary "units + pure functions"
