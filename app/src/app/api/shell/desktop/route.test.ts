@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ImageJobConflictError } from '@/server/lib/compute/placement';
 
 const state = vi.hoisted(() => ({ owned: true, signedIn: true, previewUrl: null as null | ((input: unknown) => Promise<unknown>),
-    advance: vi.fn(), previewContexts: [] as Record<string, unknown>[] }));
+    advance: vi.fn(), previewContexts: [] as Record<string, unknown>[], delegation: null as null | Record<string, unknown> }));
 vi.mock('@/server/lib/compute/aws-auto-update', async original => ({
     ...await original<Record<string, unknown>>(), advanceStagingImageUpdate: state.advance,
 }));
@@ -14,7 +14,8 @@ vi.mock('@/server/api/trpc', () => {
     const t = initTRPC.context<{ user: { id: string }; db: unknown }>().create();
     return { createTRPCRouter: t.router, protectedProcedure: t.procedure,
         createTRPCContext: async () => ({ user: state.signedIn ? { id: userId } : null,
-            db: { query: { computers: { findFirst: async () => state.owned ? { id: computerId } : undefined } } } }) };
+            db: { query: { computers: { findFirst: async () => state.owned ? { id: computerId } : undefined } } },
+            ...(state.delegation ? { delegation: state.delegation } : {}) }) };
 });
 vi.mock('@/server/api/root', async () => {
     const { cloudflareGuacamoleRouter } = await import('@/server/api/routers/cloudflare-guacamole');
@@ -40,7 +41,7 @@ const frameUrl = `${origin}/preview-bootstrap?token=test-bootstrap&path=%2F`;
 const request = (confirm = 'frame', candidate = frameUrl) => new Request(`https://app.example/api/shell/desktop?${new URLSearchParams({ computerId, confirm, frameUrl: candidate })}`);
 
 beforeEach(() => {
-    state.owned = true; state.signedIn = true; state.previewUrl = null; state.previewContexts = [];
+    state.owned = true; state.signedIn = true; state.previewUrl = null; state.previewContexts = []; state.delegation = null;
     state.advance.mockReset().mockResolvedValue(null);
     resetNekoAdminTokenCacheForTests();
     vi.stubEnv('EZIL_AWS_BROWSER_ZONE', 'preview.example');
@@ -215,5 +216,63 @@ describe('staging retained-boot flag on the desktop open', () => {
         await open({ ...firstParty, authorization: 'Bearer synthetic' });
         await open({}, { computerId, intent: 'open', stageRetainedBootOpen: true });
         expect(state.previewContexts.map(ctx => ctx.stageRetainedBootOpen === true)).toEqual([true, false, false, false, false, false]);
+    });
+});
+
+// aws-owner-update-permit.ts: the desktop open hands the same request-derived first-party bit to both update hooks, as the
+// Code open does. It is the only ask a staging owner update permit can lift the operations pause for; the engine still
+// binds the permit to the exact owner, computer, source, target and expiry.
+describe('staging owner first-party bit on the desktop open\'s automatic update', () => {
+    const open = (headers: Record<string, string>, body: unknown = { computerId, intent: 'open' }) => POST(new Request('https://os-staging.ezil.work/api/shell/desktop', {
+        method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) }));
+    const firstParty = { origin: 'https://os-staging.ezil.work', 'sec-fetch-site': 'same-origin' };
+    const rebaseRequired = { ok: false, errorCode: 'computer_rebase_required' };
+    const fence = async () => { throw new TRPCError({ code: 'INTERNAL_SERVER_ERROR', cause: new ImageJobConflictError() }); };
+    const db = { query: { computers: { findFirst: expect.any(Function) } } };
+    const updating = { ok: false, error: 'computer_updating', computeUpdating: true };
+    beforeEach(() => {
+        vi.stubEnv('EZIL_AWS_AUTO_REBASE', '1');
+        state.advance.mockResolvedValue({ milestone: null });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+
+    it('the owner\'s first-party open starts the stopped update (allowStart) with the bit set', async () => {
+        state.previewUrl = async () => rebaseRequired;
+        expect(await (await open(firstParty)).json()).toMatchObject(updating);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, true, true);
+        expect(state.previewContexts.map(ctx => ctx.stageRetainedBootOpen === true)).toEqual([true]);
+    });
+
+    it('the owner\'s first-party open joins the job in flight (never starts one) with the bit set', async () => {
+        state.previewUrl = fence;
+        expect(await (await open(firstParty)).json()).toMatchObject(updating);
+        expect(state.advance).toHaveBeenCalledExactlyOnceWith(db, computerId, userId, false, true);
+    });
+
+    it.each([
+        ['a delegated context', firstParty, () => { state.delegation = { status: 'accepted' }; }],
+        ['an Authorization header', { ...firstParty, authorization: 'Bearer synthetic' }, () => {}],
+        ['the production origin', { ...firstParty, origin: 'https://os.ezil.work' }, () => {}],
+        ['no fetch metadata on the same host (SDK, MCP, cron)', { origin: firstParty.origin, host: 'os-staging.ezil.work' }, () => {}],
+        ['no headers, with the bits claimed in the body', {}, () => {}],
+    ])('%s still advances the ordinary update, without the bit, on both hooks', async (_name, headers, arrange) => {
+        arrange();
+        const body = { computerId, intent: 'open', firstParty: true, stageRetainedBootOpen: true };
+        state.previewUrl = async () => rebaseRequired;
+        await open(headers, body);
+        state.previewUrl = fence;
+        await open(headers, body);
+        expect(state.advance.mock.calls).toEqual([[db, computerId, userId, true, false], [db, computerId, userId, false, false]]);
+    });
+
+    it('a cross-origin (same-site) page and a warm never start or join an update, first-party headers or not', async () => {
+        for (const [headers, body] of [[{ ...firstParty, 'sec-fetch-site': 'same-site' }, undefined],
+            [firstParty, { computerId, intent: 'warm' }]] as const) {
+            state.previewUrl = async () => rebaseRequired;
+            expect(await (await open(headers, body)).json()).toEqual(rebaseRequired);
+            state.previewUrl = fence;
+            expect((await open(headers, body)).status).toBe(500);
+        }
+        expect(state.advance).not.toHaveBeenCalled();
     });
 });

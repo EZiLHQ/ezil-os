@@ -28,7 +28,7 @@ let passed = 0;
 function check (name, fn) { fn(); passed++; console.log(`PASS ${name}`); }
 
 const codes = ['restart_not_running', 'restart_busy', 'restart_budget_exhausted', 'restart_host_unreachable', 'restart_timeout', 'restart_unavailable',
-    'restart_switch_in_progress', 'restart_foreign_computer', 'restart_not_entitled'];
+    'restart_switch_in_progress', 'restart_foreign_computer', 'restart_not_entitled', 'restart_update_required'];
 check('🔴 every server restart code has its own sentence (no collapse into "could not be confirmed")', () => {
     const copies = codes.map(reasonCopy);
     assert.equal(new Set(copies).size, codes.length, copies.join(' | '));
@@ -37,6 +37,8 @@ check('🔴 every server restart code has its own sentence (no collapse into "co
         assert.match(copy, /^[A-Z].*[.]$/, codes[i]);
     }
     assert.equal(reasonCopy('restart_unavailable'), 'The desktop restart could not be confirmed. Try again in a moment.');
+    // Staging's older-image refusal: nothing was stopped, and the update is the Computer tab's.
+    assert.equal(reasonCopy('restart_update_required'), "Your computer needs an update before it can restart. It's still running. Open the Computer tab to update it.");
 });
 check('D11: the AWS monthly cap has its own copy, distinct from plan time, and never says fair use', () => {
     for ( const code of ['user_hours_cap', 'aws_monthly_cap', 'billing_user_hours_cap'] ) {

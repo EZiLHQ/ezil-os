@@ -169,8 +169,11 @@ export async function POST(req: Request) {
         // Only the image update this route adds is denied to a cross-origin write (as the Code open gates its preload);
         // the wake/warm itself keeps its established path.
         const updateIntent = isCrossOriginWrite(req) ? undefined : intent;
-        // Staging retained boot (aws-stage-retained-boot.ts): only this request's own first-party open carries the flag.
-        const opener = isStageFirstPartyOpen(req, intent, !!ctx.delegation)
+        // The owner's own first-party open, from the request itself (never its body): the only ask that carries the staging
+        // retained boot flag (aws-stage-retained-boot.ts), and the only one a staging owner update permit
+        // (aws-owner-update-permit.ts) can lift the operations pause for, as on the Code open.
+        const firstParty = isStageFirstPartyOpen(req, intent, !!ctx.delegation);
+        const opener = firstParty
             ? appRouter.createCaller({ ...ctx, stageRetainedBootOpen: true }, { signal: req.signal }) : caller;
         let preview: unknown;
         try {
@@ -184,13 +187,13 @@ export async function POST(req: Request) {
             });
         } catch (error) {
             // An automatic image update holds the placement: an owner open joins it (never starts one).
-            const joined = await imageUpdateForOpenError(db, computerId, ctx.user.id, updateIntent, error);
+            const joined = await imageUpdateForOpenError(db, computerId, ctx.user.id, updateIntent, error, firstParty);
             if (joined) return joined;
             throw error;
         }
         // A STOPPED AWS computer on an older lower is refused before any lease (`computer_rebase_required`):
         // an owner open starts the same guarded update the Code open does. A warm never does.
-        const started = await imageUpdateForOpenAnswer(db, computerId, ctx.user.id, updateIntent, preview);
+        const started = await imageUpdateForOpenAnswer(db, computerId, ctx.user.id, updateIntent, preview, firstParty);
         if (started) return started;
 
         return shellJson(preview);

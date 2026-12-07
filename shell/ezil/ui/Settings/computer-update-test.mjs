@@ -7,14 +7,17 @@
 //       EZIL_SHELL_OUT_DIR picks another build directory) and is skipped with
 //       exit 2 only when no bundle exists.
 //
-// What it pins: the button only for `available`; an answer of another shape
-// shows nothing new; the progress bar with its percent and plain step; failed →
-// Try again; every unavailable reason's line. On the real click path: a running
-// computer confirms once, then the server's pre-stop check (a fresh POST) — only
-// `available` + `restartRequired` stops it (an unavailable, busy, network-error
-// or malformed check stops nothing) — then exactly one stop, the watch until
-// `stopped`, and exactly one update POST after it; a double click asks once; a
-// closed window stops the 5 s watch.
+// What it pins: the button only for a running computer's `available`; a
+// stopped computer's `available` has no Update or sheet, one passive line, and
+// Open desktop (its ordinary `intent: 'open'`, which starts the update on the
+// server) as the one action; an answer of another shape shows nothing new; the
+// progress bar with its percent and plain step; failed → Try again; every
+// unavailable reason's line. On the real click path: a running computer confirms
+// once, then the server's pre-stop check (a fresh POST) — only `available` +
+// `restartRequired` stops it (an unavailable, busy, network-error or malformed
+// check stops nothing) — then exactly one stop, the watch until `stopped`, and
+// exactly one update POST after it; a double click asks once; a closed window
+// stops the 5 s watch.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -50,7 +53,7 @@ const src = fs.readFileSync(new URL('./tabs/computers.js', import.meta.url), 'ut
     .replace("import { TRANSITION_EVENT, MOVE_LIMIT_BYTES } from '../../computer-progress.js';", `const TRANSITION_EVENT = 'ezil:computer-transition', MOVE_LIMIT_BYTES = ${MOVE_LIMIT_BYTES};`);
 assert.ok(! /^import /m.test(src), 'every import of the tab is stubbed');
 const tab = await import(moduleUrl(src));
-const { computerModel, computerHtml, updateOf, updateView, confirmCopy, UPDATE_UNAVAILABLE_COPY, UPDATE_DONE_COPY } = tab;
+const { computerModel, computerHtml, updateOf, updateView, confirmCopy, UPDATE_UNAVAILABLE_COPY, UPDATE_DONE_COPY, UPDATE_ON_OPEN_COPY } = tab;
 
 const me = { id: 'c-1', name: 'My computer', slot: 1, createdAt: '2026-10-01T00:00:00Z', lastOpenedAt: null };
 const running = (extra = {}) => ({ version: 2, computerId: 'c-1', operation: 'none', lifecycleState: 'RUNNING', needsOperator: false,
@@ -87,11 +90,12 @@ await check('updateOf accepts the contract shape and refuses every other one (ma
     }
 });
 
-await check('the Update button appears only when the server says available (secondary, beside Open desktop)', () => {
+await check('the Update button appears only for a running computer the server says has an update (secondary, beside Open desktop)', () => {
     const { html } = rendered(answer('available', { restartRequired: true, reason: 'stop_required' }));
     assert.equal((html.match(/data-action="update"/g) ?? []).length, 1);
     assert.match(html, /<button type="button" class="ezil-settings-btn" data-action="update">Update<\/button>/);
     assert.equal((html.match(/ezil-settings-btn-primary/g) ?? []).length, 1, 'one primary (D6)');
+    assert.doesNotMatch(html, /data-role="update-on-open"/);
     for ( const state of ['up_to_date', 'updating', 'unavailable', 'failed'] ) {
         assert.doesNotMatch(rendered(answer(state)).html, /data-action="update"/, state);
     }
@@ -100,6 +104,30 @@ await check('the Update button appears only when the server says available (seco
     const plain = computerHtml(computerModel({ computer: me, data: premium(), prog: running() }), running(), []);
     assert.equal(rendered({ ...answer('available'), restartRequired: 'true' }).html, plain);
     assert.equal(rendered({ ...answer('available'), computerId: 'c-9' }).html, plain);
+});
+
+await check('a stopped computer\'s available update has no Update or sheet: Open desktop installs it, said in one passive line', () => {
+    // The server's stopped answer (restartRequired false), a stale running one read while this activation sees STOPPED,
+    // and a lifecycle not read yet: Open desktop stays the one primary, enabled; no Update of its own.
+    for ( const [label, upd, prog] of [['stopped', answer('available'), stopped()],
+        ['stale restartRequired', answer('available', { restartRequired: true, reason: 'stop_required' }), stopped()],
+        ['lifecycle unknown', answer('available'), running({ lifecycleState: null })]] ) {
+        const { html, model } = rendered(upd, { prog });
+        assert.equal(model.updateOnOpen, true, label);
+        assert.doesNotMatch(html, /data-action="update"/, label);
+        assert.match(html, /<button type="button" class="ezil-settings-btn ezil-settings-btn-primary" data-action="open">Open desktop<\/button>/, label);
+        assert.equal((html.match(/ezil-settings-btn-primary/g) ?? []).length, 1, label);
+        assert.equal(text(html.match(/<p class="ezil-settings-muted" data-role="update-on-open">([^<]*)<\/p>/)?.[1] ?? ''), UPDATE_ON_OPEN_COPY, label);
+        assert.equal(model.busy, false, label);
+    }
+    assert.equal(UPDATE_ON_OPEN_COPY, 'An update is ready. Open desktop installs it first, which usually takes a few minutes. Your files stay on your disk.');
+    // Never claimed for a running computer the server did not ask to restart (the reads disagree: nothing is claimed).
+    const disagree = rendered(answer('available'), { prog: running() });
+    assert.equal(disagree.model.updateOnOpen, false);
+    assert.doesNotMatch(disagree.html, /data-action="update"|data-role="update-on-open"/);
+    // Nor for any other state.
+    for ( const state of ['up_to_date', 'updating', 'unavailable', 'failed'] )
+        assert.doesNotMatch(rendered(answer(state), { prog: stopped() }).html, /data-role="update-on-open"/, state);
 });
 
 await check('while an update flow runs: Update, Open desktop and the size switches are disabled; Stop is gone', () => {
@@ -111,7 +139,9 @@ await check('while an update flow runs: Update, Open desktop and the size switch
     assert.doesNotMatch(html, /data-action="switch-config"(?![^>]*disabled)/);
     const confirmed = rendered(answer('available', { restartRequired: true }), { updateFlow: { confirmed: true }, prog: stopped() });
     assert.equal(confirmed.model.chip.text, 'Updating…');
+    // The running computer's own flow keeps its control after its stop, and never turns into the on-open line.
     assert.match(confirmed.html, /data-action="update" disabled>Updating…</);
+    assert.doesNotMatch(confirmed.html, /data-role="update-on-open"/);
 });
 
 await check('updating: chip, plain step, accessible progressbar with the percent; Open disabled, no Stop', () => {
@@ -176,18 +206,16 @@ await check('a Check again that confirmed the latest version says so; otherwise 
     assert.doesNotMatch(rendered(answer('available'), { updateCheck: 'current' }).html, /data-role="update-current"/);
 });
 
-await check('the confirmations: "Restart and update?" for a running computer, "Update your computer?" for a stopped one', () => {
+await check('the one confirmation: "Restart and update?" for a running computer (a stopped one has none)', () => {
     const restart = confirmCopy('update');
     assert.equal(restart.title, 'Restart and update?');
     assert.equal(restart.confirmLabel, 'Restart and update');
     assert.equal(restart.busyLabel, 'Updating…');
     assert.deepEqual(restart.lines, ['Your computer stops, installs the latest version, and starts again. Open apps close; save your work first.',
         'Your files stay on your disk.', 'This usually takes a few minutes.']);
-    const plain = confirmCopy('update-stopped');
-    assert.equal(plain.title, 'Update your computer?');
-    assert.equal(plain.confirmLabel, 'Update');
-    for ( const copy of [restart, plain] ) scanned.push(`<p>${copy.title} ${copy.lines.join(' ')}</p>`);
-    scanned.push(`<p>${UPDATE_DONE_COPY}</p>`);
+    assert.notEqual(confirmCopy('update-stopped').title, 'Update your computer?', 'the stopped computer\'s sheet is gone');
+    scanned.push(`<p>${restart.title} ${restart.lines.join(' ')}</p>`);
+    scanned.push(`<p>${UPDATE_DONE_COPY}</p>`, `<p>${UPDATE_ON_OPEN_COPY}</p>`);
 });
 
 await check('every update state passes the copy guards', () => {
@@ -441,40 +469,50 @@ if ( haveBundle ) {
     await settle(10);
     await check('bundle: after up_to_date the watch reads nothing more', () => assert.equal(gets().length, afterDone));
 
-    // 4. A stopped computer: one confirmation, one POST, whatever the clicks.
+    // 4. A stopped computer: no Update and no sheet. Open desktop is its ordinary open (`intent: 'open'`), which the server
+    //    answers by starting the update (api/shell/desktop); Settings itself asks the update route nothing.
     progressOf = () => stopped();
     getReply = answer('available');
+    Object.assign(payload.desktopState, { provider: 'cloudflare-guacamole', configured: true, hasHmacSecret: true, status: 'idle' });
     await reopen();
-    const from4 = calls.length;
-    click(updateBtn());
-    click(updateBtn());
-    await settle(4);
-    await check('bundle: a stopped computer confirms "Update your computer?" once (double click: one sheet)', () => {
-        assert.ok(sheet('update-stopped'));
-        assert.equal(qa('[role="dialog"][data-sheet^="confirm-"]').length, 1);
-        assert.equal(sheet('update-stopped').querySelector('[data-action="confirm"]')?.textContent, 'Update');
-        assert.equal(posts(from4).length, 0);
+    await check('bundle: a stopped computer with an update shows Open desktop and the passive line, no Update', () => {
+        assert.equal(updateBtn(), null);
+        assert.equal(role('update-on-open')?.textContent, UPDATE_ON_OPEN_COPY);
+        assert.equal(pane()?.querySelector('[data-action="open"]')?.disabled, false);
+        assert.equal(role('computer-chip')?.textContent.trim(), 'Stopped');
     });
-    postReplies = [answer('updating', { percent: 40, stage: 'starting_computer' })];
-    getReply = answer('updating', { percent: 40, stage: 'starting_computer' });
-    const confirmBtn = sheet('update-stopped')?.querySelector('[data-action="confirm"]');
-    click(confirmBtn);
-    click(confirmBtn);
-    await settle(8);
-    await check('🔴 bundle: confirming (twice) sends exactly one POST and no stop; progress at 40 %', () => {
-        assert.equal(posts(from4).length, 1);
+    const from4 = calls.length;
+    const desktopOpens = () => since(from4).filter(c => c.url === '/api/shell/desktop' && c.method === 'POST');
+    click(pane()?.querySelector('[data-action="open"]'));
+    for ( let i = 0; i < 100 && desktopOpens().length === 0; i++ ) await tick(20);
+    await check('🔴 bundle: Open desktop is the update\'s one action: an ordinary open, no sheet, no update POST, no stop', () => {
+        assert.equal(qa('[role="dialog"][data-sheet^="confirm-"]').length, 0, 'no confirmation');
+        assert.ok(q('.window[data-app="desktop"]'), 'the Browser window opened');
+        assert.ok(desktopOpens().length >= 1, 'the desktop open');
+        assert.equal(desktopOpens()[0].body?.computerId, 'c-1');
+        assert.equal(desktopOpens()[0].body?.intent, 'open');
+        assert.equal(posts(from4).length, 0, 'no update POST from Settings');
         assert.equal(stops(from4).length, 0);
+    });
+    window.$('.window[data-app="desktop"]').close();
+    await settle(6);
+
+    // 5. The update that open started: the next activation reads it as `updating` and watches that job (joins only); a
+    //    closed window stops the watch.
+    postReplies = [];
+    getReply = answer('updating', { percent: 40, stage: 'starting_computer' });
+    await reopen();
+    await settle(6);
+    await check('bundle: the update the open started shows its progress at 40 %', () => {
         assert.equal(role('update-progress')?.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow'), '40');
         assert.equal(role('update-step')?.textContent, 'Starting the updated computer');
+        assert.equal(updateBtn(), null);
     });
-
-    // 5. A closed window stops the watch.
-    await settle(6);
     await check('setup: the watch is reading while the window is open', () => assert.ok(gets(from4).length >= 3, `${gets(from4).length} reads`));
     await check('🔴 bundle: the watch reads by joining (POST { computerId, join: true }), so the server advances the running update; it never starts one', () => {
         assert.ok(joins(from4).length >= 3, `${joins(from4).length} joins`);
         assert.ok(joins(from4).every(c => JSON.stringify(c.body) === JSON.stringify({ computerId: 'c-1', join: true }) && c.credentials === 'same-origin'));
-        assert.equal(posts(from4).length, 1, 'still only the one start POST');
+        assert.equal(posts(from4).length, 0, 'no start POST from Settings');
     });
     window.$('.window[data-app="settings"]').close();
     await settle(6);

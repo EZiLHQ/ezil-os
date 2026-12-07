@@ -251,6 +251,8 @@ export function reasonCopy (errorCode) {
         case 'restart_switch_in_progress': return 'A configuration switch is in progress. Try again when it finishes.';
         case 'restart_foreign_computer': return "This computer can't be restarted from here.";
         case 'restart_not_entitled': return "Your plan can't start this computer right now.";
+        // Staging: refused before any stop, so the computer keeps running; the update lives in the Computer tab.
+        case 'restart_update_required': return "Your computer needs an update before it can restart. It's still running. Open the Computer tab to update it.";
         case 'user_hours_cap': case 'aws_monthly_cap': case 'billing_user_hours_cap': case 'billing_aws_monthly_cap': return AWS_CAP_COPY;
         case 'provider_not_configured': return "This deployment hasn't turned on desktop restarts yet.";
         default: return 'Something went wrong. Please try again.';

@@ -44,7 +44,8 @@ import { TERMINAL_MIGRATION_STATES } from '@/server/lib/compute/provider-migrate
 import { createProviderMigrationStore } from '@/server/lib/compute/provider-migrate-store';
 import { POOL_SESSION_PENDING, type Placement, type PlacementState } from '@/server/lib/compute/placement';
 import { billingComputeMeter } from '@/server/billing/v2/compute-meter';
-import { isAwsComputersEnabled, isPlacementReadEnabled, readAwsAdmissionConfig, type Env } from '@/server/lib/compute/aws-config';
+import { isAwsComputersEnabled, isPlacementReadEnabled, readAwsAdmissionConfig, readAwsEnrollUrl, type Env } from '@/server/lib/compute/aws-config';
+import { readLifecycleDeployments } from '@/server/lib/compute/aws-intent';
 import { createPoolDeps } from '@/server/lib/compute/aws-pool-runtime';
 import type { PlacementDb } from '@/server/lib/compute/placement';
 import { sharedAwsSdkCollaborators } from '@/server/lib/compute/aws-clients';
@@ -52,7 +53,7 @@ import { workerTunnelClientFromEnv } from '@/server/lib/compute/aws-enroll';
 import type { AwsPreviewResult } from '@/server/lib/compute/aws-preview';
 import type { CloudflareComputeProvider } from '@/server/lib/compute/cloudflare';
 import {
-    ImageJobConflictError, PlacementOwnerError, readLastUsageStop, readPlacement, readPlacementProvider, type PlacementExecutor,
+    ImageJobConflictError, PlacementOwnerError, readLastUsageStop, readPlacement, readPlacementProvider, readRecordedLowerDigest, type PlacementExecutor,
 } from '@/server/lib/compute/placement';
 import type { AwsComputeStatus, AwsProviderDeps } from '@/server/lib/compute/aws-ec2';
 import type { ReleaseHeal } from '@/server/lib/compute/release-heal';
@@ -439,7 +440,7 @@ export interface TransitionDeps {
 
 export type RestartComputerOutput =
     | { ok: true; transitionId: string; path: 'restart'; size: AwsSizeCode }
-    | { ok: false; reason: 'not_running' | 'busy' | 'switch_in_progress' | 'foreign_computer' | 'not_entitled' | 'aws_monthly_cap' | 'unavailable' };
+    | { ok: false; reason: 'not_running' | 'busy' | 'switch_in_progress' | 'foreign_computer' | 'not_entitled' | 'aws_monthly_cap' | 'unavailable' | 'update_required' };
 
 const TRANSITION_POLL_MS = 5_000;
 const BUSY_STATES: readonly PlacementState[] = ['PROVISIONING', 'LEASED', 'STARTING', 'MOUNTING', 'DRAINING', 'STOPPING', 'RECOVERING', 'RETIRING'];
@@ -656,6 +657,23 @@ export async function switchComputerConfiguration(db: PlacementDb, computer: Com
     return { ok: true, effective: 'next_start', current, target, transitionId: (deps.newId ?? randomUUID)() };
 }
 
+const STAGING_ENROLL_URL = 'https://os-staging.ezil.work/api/compute/aws/enroll';
+
+/**
+ * Staging only, read only: the wake after a restart's stop would meet aws-ec2's `computer_rebase_required` (the
+ * recorded lower differs from, or never recorded, this region's pinned lower), so the restart would stop a working
+ * computer that cannot come back until it is updated. True only when that target is proved from the same reads aws-ec2
+ * makes; any unproved read keeps today's restart. A failed recorded-lower read throws, so nothing is scheduled.
+ */
+async function restartNeedsUpdate(db: PlacementDb, p: Placement, env: Env): Promise<boolean> {
+    if (readAwsEnrollUrl(env) !== STAGING_ENROLL_URL || !p.region) return false;
+    const config = readAwsAdmissionConfig(env);
+    if (!config.enabled) return false;
+    const d = readLifecycleDeployments(env, config.regions.map((r) => r.name));
+    const target = d.ok ? d.deployments[p.region]?.lowerImageDigest : undefined;
+    return !!target && await readRecordedLowerDigest(db, p.computerId) !== target;
+}
+
 /**
  * `computer.restartComputer`: the whole computer, not only its desktop service. A confirmed
  * stop, then a server-initiated open on the SAME size (warm adopt or cold), reported as a
@@ -679,6 +697,7 @@ export async function restartWholeComputer(db: PlacementDb, computer: ComputerRe
     if (BUSY_STATES.includes(p.state)) return { ok: false, reason: 'busy' };
     const size = meteredSizeForInstanceType(p.instanceType);
     if (p.state !== 'RUNNING' || !isAwsSize(size)) return { ok: false, reason: 'not_running' };
+    if (await restartNeedsUpdate(db, p, env)) return { ok: false, reason: 'update_required' };
     const gate = await gateComputerStart({ deps: billing, ...computer, kind: 'aws-ec2', instanceType: p.instanceType, now: billing.now() });
     if (!gate.allowed) return { ok: false, reason: 'not_entitled' };
     const t = await startTransition(db, computer, 'restart', p, size, size, input.requestId, deps);

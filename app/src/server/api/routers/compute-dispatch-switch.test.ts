@@ -53,6 +53,8 @@ import { createFakePlacementDb, placementRow } from '@/server/lib/compute/fake-p
 import { parseTransition, readComputerMeta, resolveTransition, transitionView, type ComputerTransition } from '@/server/lib/compute/progress';
 import { readPlacement } from '@/server/lib/compute/placement';
 import { POOL_RELEASE_RECOVERY_PREFIX, releaseHealOf } from '@/server/lib/compute/release-heal';
+import { LIFECYCLE_DEPLOYMENTS_ENV } from '@/server/lib/compute/aws-intent';
+import { fixtureDeployment, fixtureRebaseDeployments } from '@/server/lib/compute/aws-intent.test-support';
 import type { ComputeProvider } from '@/server/lib/compute/provider';
 import type { BillingDeps } from '@/server/billing/ports';
 import { restartWholeComputer, switchComputerConfiguration, type TransitionDeps, type RouteOptions } from './compute-dispatch';
@@ -474,5 +476,52 @@ describe('restartComputer: the whole computer, on the same size', () => {
         const s = harness({ owner_user_id: '33333333-3333-4333-8333-333333333333' });
         expect(await restartWholeComputer(s.fake.db, computer, { requestId: 'restart-0001' }, s.deps)).toEqual({ ok: false, reason: 'foreign_computer' });
         expect(h.writes).toBe(0);
+    });
+});
+
+describe('restartComputer on staging: a computer on an older image is not stopped (the wake would be computer_rebase_required)', () => {
+    const { deployment } = fixtureRebaseDeployments();
+    const TARGET = deployment.lowerImageDigest!, OLDER = deployment.previousLowerImageDigest!;
+    const awsEnv = (enrollHost: string, deployments: unknown = { 'ap-south-1': deployment }) => ({ ...env,
+        AWS_MAX_RUNNING: '20', EZIL_AWS_USER_MONTHLY_HOURS: '100', EZIL_AWS_GLOBAL_MONTHLY_HOURS: '600', EZIL_AWS_USER_MONTHLY_EGRESS_GB: '50',
+        EZIL_AWS_GLOBAL_MONTHLY_EGRESS_GB: '200', AWS_REGIONS: 'ap-south-1', EZIL_AWS_MAX_RUNNING_AP_SOUTH_1: '20', EZIL_AWS_BROWSER_ZONE: 'example.com',
+        EZIL_AWS_ENROLL_URL: `https://${enrollHost}/api/compute/aws/enroll`, [LIFECYCLE_DEPLOYMENTS_ENV]: JSON.stringify(deployments) });
+    const STAGING = awsEnv('os-staging.ezil.work');
+
+    it.each([['an older recorded lower', OLDER], ['no recorded lower', null]])('%s answers update_required: no transition, billing, stop, lease or placement write', async (_name, lower) => {
+        const s = harness({ lower_image_digest: lower });
+        // Refused before billing: a billing refusal would otherwise answer not_entitled.
+        h.gate = { allowed: false, reason: 'fair_use_paused' };
+        const before = structuredClone(s.fake.placements);
+        expect(await restartWholeComputer(s.fake.db, computer, { requestId: 'restart-0001' }, { ...s.deps, env: STAGING }))
+            .toEqual({ ok: false, reason: 'update_required' });
+        await s.run();
+        expect(h.writes).toBe(0);
+        expect(s.stored()).toBeUndefined();
+        expect(s.calls).toMatchObject({ stop: 0, ensure: 0, leases: 0, status: 0 });
+        expect(s.fake.placements).toEqual(before);
+        expect(s.p()).toMatchObject({ state: 'RUNNING', generation: 3, lease_epoch: 7, instance_type: 'm6i.large' });
+        expect(s.store.setSizePreference).not.toHaveBeenCalled();
+    });
+
+    it('the current image restarts as before: stop, the same size again, done', async () => {
+        const s = harness({ lower_image_digest: TARGET });
+        const out = await restartWholeComputer(s.fake.db, computer, { requestId: 'restart-0001' }, { ...s.deps, env: STAGING });
+        expect(out).toEqual({ ok: true, transitionId: s.stored()!.transitionId, path: 'restart', size: 'std-2' });
+        await s.run();
+        expect(s.calls).toMatchObject({ stop: 1, leases: 1, leasedSizes: ['std-2'] });
+        expect(s.stored()).toMatchObject({ kind: 'restart', phase: 'done', reason: null });
+        expect(s.p()).toMatchObject({ state: 'RUNNING', instance_type: 'm6i.large', lease_epoch: 8 });
+    });
+
+    it.each([
+        ['outside staging', awsEnv('os.example.com')],
+        ['an unreadable deployment', awsEnv('os-staging.ezil.work', { 'ap-south-1': { region: 'ap-south-1' } })],
+        ['no pinned lower', awsEnv('os-staging.ezil.work', { 'ap-south-1': fixtureDeployment('ap-south-1') })],
+    ])('an unproved target (%s) keeps today\'s restart', async (_name, e) => {
+        const s = harness({ lower_image_digest: OLDER });
+        expect(await restartWholeComputer(s.fake.db, computer, { requestId: 'restart-0001' }, { ...s.deps, env: e })).toMatchObject({ ok: true, path: 'restart' });
+        await s.run();
+        expect(s.stored()).toMatchObject({ kind: 'restart', phase: 'done' });
     });
 });

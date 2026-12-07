@@ -548,6 +548,23 @@ window.addEventListener('ezil:desktop-restarted', e => restartEvents.push(e.deta
     answer = { ok: false, errorCode: 'restart_not_running', reason: 'not_running' };
     await restartComputer();
     push('🔴 …and "not running" a different one', /isn.t running/.test(ts()?.querySelector('[data-role="restart-computer-status"]')?.textContent ?? ''));
+    {
+        // Staging: the server refuses before any stop when the computer is on an older image. The pane points to the
+        // Computer tab's update and announces no transition; the computer keeps running and nothing navigates.
+        const transitions = [];
+        const onTransition = e => transitions.push(e.detail);
+        window.addEventListener('ezil:computer-transition', onTransition);
+        answer = { ok: false, errorCode: 'restart_update_required', reason: 'update_required' };
+        await restartComputer();
+        window.removeEventListener('ezil:computer-transition', onTransition);
+        const status = ts()?.querySelector('[data-role="restart-computer-status"]');
+        push('🔴 …and "update required" points to the Computer tab\'s update, with no transition announced',
+            /needs an update before it can restart/.test(status?.textContent ?? '') && /Computer tab/.test(status?.textContent ?? '')
+            && status?.classList.contains('ezil-settings-error') && transitions.length === 0
+            && ! ts()?.querySelector('[data-action="restart-computer"]')?.disabled
+            && q('.window[data-app="settings"] .ezil-settings-pane[data-pane="troubleshoot"]')?.classList.contains('active'),
+            JSON.stringify({ text: status?.textContent, transitions }));
+    }
     answer = { ok: true, transitionId: 'tr-1', path: 'restart', size: 'std-2' };
     transition = { transitionId: 'tr-1', kind: 'restart', current: 'std-2', target: 'std-2', phase: 'stopping', reason: null, revertAvailable: false };
     await restartComputer();
@@ -557,7 +574,7 @@ window.addEventListener('ezil:desktop-restarted', e => restartEvents.push(e.deta
     await settle(95, 40);
     push('the server\'s done transition shows the result', /Your computer restarted/.test(ts()?.textContent ?? ''), ts()?.querySelector('[data-role="restart-computer-status"]')?.textContent);
     push('🔴 Restart computer only ever posts scope "computer" and announces no desktop restart',
-        bodies.length === 3 && bodies.every(b => b.scope === 'computer') && restartEvents.length === 0,
+        bodies.length === 4 && bodies.every(b => b.scope === 'computer') && restartEvents.length === 0,
         JSON.stringify({ scopes: bodies.map(b => b.scope), restartEvents }));
     window.fetch = realFetch;
 }
