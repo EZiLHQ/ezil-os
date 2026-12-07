@@ -214,6 +214,15 @@ class Env(unittest.TestCase):
                     self.assertEqual(env[flag], "1")
                 self.assertEqual(env["CLAUDE_CONFIG_DIR"], panel_launch.RUNTIME_CONFIG_DIR)
 
+    def test_the_hosts_output_ceiling_is_the_only_max_tokens_setting(self):
+        for shape in (SETTINGS, AUTH, SESSION):
+            _, env = build_command(shape, session(maxOutputTokens=32000))
+            self.assertEqual(env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "32000")
+        self.assertNotIn("CLAUDE_CODE_MAX_OUTPUT_TOKENS", build_command(SESSION, session())[1])
+        for bad in (-1, 128001, True, "32000", 3.2e4, None):
+            with self.assertRaises(Refused, msg=repr(bad)):
+                session(maxOutputTokens=bad)
+
     def test_guest_argv_values_never_reach_the_env(self):
         _, env = build_command(SESSION + ["--model", "claude-haiku-5"], session())
         self.assertEqual(env["ANTHROPIC_MODEL"], "claude-opus-5-5")

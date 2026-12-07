@@ -78,7 +78,12 @@ RENEW_WINDOW_MS = 600_000
 # timeout bounds an idle one).
 IN_FLIGHT_MAX_MS = 300_000
 
-DEFAULTS = {"forwarderPort": 8787, "maxTokens": 128000, "memoryMiB": panel_runtime.DEFAULT_MEMORY_MIB,
+# maxTokens is ONE ceiling for both panel models: the forwarder refuses a request above it (never
+# rewrites one), and the CLI is told it (CLAUDE_CODE_MAX_OUTPUT_TOKENS), so the stock panel's
+# requests (128000 unbounded) fit. 32000 = the lower of the staging pair's Gateway output caps
+# (EZiL AI Gateway d4047f1 scripts/os-staging/sql/52_bedrock_claude_registry_staging.sql: Sonnet 5.5
+# 64000, Haiku 5.5 32000).
+DEFAULTS = {"forwarderPort": 8787, "maxTokens": 32000, "memoryMiB": panel_runtime.DEFAULT_MEMORY_MIB,
             "pidsLimit": panel_runtime.DEFAULT_PIDS, "intervalSeconds": 5}
 OS_PROXY_SUFFIX = "/ai/v1"
 
@@ -263,7 +268,7 @@ class PanelService:
         while forwarder.server is None and time.monotonic() < deadline:
             time.sleep(0.01)
         session = panel_runtime.panel_session(b["computerId"], b["generation"], b["bootId"], models,
-                                              f"http://127.0.0.1:{port}", models[0], models[1])
+                                              f"http://127.0.0.1:{port}", models[0], models[1], self.conf["maxTokens"])
         try:
             server = panel_channel.PanelServer(self.socket_path(), session, self.namespaces_strict, self.launcher,
                                                intent_gate=self.gate, operation_id=intent["operationId"],

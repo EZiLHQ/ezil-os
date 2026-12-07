@@ -98,12 +98,12 @@ def runtime_cwd(cwd):
     return WORKSPACE
 
 
-def panel_session(computer_id, generation, boot_id, models, forwarder, model, small_model):
+def panel_session(computer_id, generation, boot_id, models, forwarder, model, small_model, max_output_tokens=0):
     """The panel_launch session with this runtime's paths."""
     return panel_launch.PanelSession(computerId=computer_id, generation=generation, bootId=boot_id,
                                      models=models, forwarder=forwarder, model=model,
-                                     smallFastModel=small_model, cli=RUNTIME_CLI, home=RUNTIME_HOME,
-                                     configDir=RUNTIME_CONFIG_DIR)
+                                     smallFastModel=small_model, maxOutputTokens=max_output_tokens,
+                                     cli=RUNTIME_CLI, home=RUNTIME_HOME, configDir=RUNTIME_CONFIG_DIR)
 
 
 def build_spec(cfg, lease, argv, env, *, root, netns_path, cwd=WORKSPACE, memory_mib=DEFAULT_MEMORY_MIB,

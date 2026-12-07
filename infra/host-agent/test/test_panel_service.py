@@ -207,9 +207,9 @@ class Base(unittest.TestCase):
             at += 5 + n
         return frames
 
-    def message(self, model=FG, nonce="nonce-1"):
+    def message(self, model=FG, nonce="nonce-1", max_tokens=64):
         c = http.client.HTTPConnection("127.0.0.1", self.conf["forwarderPort"], timeout=10)
-        doc = json.dumps({"model": model, "max_tokens": 64, "stream": True,
+        doc = json.dumps({"model": model, "max_tokens": max_tokens, "stream": True,
                           "messages": [{"role": "user", "content": nonce}]}).encode()
         c.request("POST", "/v1/messages?beta=true", body=doc,
                   headers={"content-type": "application/json", "anthropic-version": "2023-06-01",
@@ -252,6 +252,19 @@ class OnOff(Base):
             time.sleep(0.01)
         rec = next(r for r in self.records if r["outcome"] == "ok")
         self.assertEqual((rec["operationId"], rec["model"], rec["upstreamRequestId"]), (OP1, FG, "os-req-1"))
+
+    def test_one_output_ceiling_the_cli_is_told_and_the_forwarder_enforces(self):
+        # The lower of the staging pair's Gateway caps (Haiku 5.5 32000): the stock 128000 would be refused upstream.
+        self.assertEqual(panel_service.DEFAULTS["maxTokens"], 32000)
+        self.deliver(self.intent())
+        self.svc.tick()
+        self.probe()
+        [(_argv, env, session, _cwd)] = self.launches
+        self.assertEqual((env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], session.maxOutputTokens), ("32000", 32000))
+        self.assertEqual(self.message(max_tokens=32000)[0], 200)
+        self.assertEqual(self.message(max_tokens=32001)[0], 400)          # refused, never rewritten
+        self.assertEqual(self.message(max_tokens=128000)[0], 400)
+        self.assertEqual(len(self.proxy.calls), 1)
 
     def test_other_models_never_reach_the_proxy(self):
         self.deliver(self.intent())

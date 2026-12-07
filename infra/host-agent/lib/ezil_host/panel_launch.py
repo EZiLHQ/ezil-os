@@ -91,6 +91,9 @@ class PanelSession:
     forwarder: str
     model: str = ""
     smallFastModel: str = ""
+    # The CLI's own max_tokens ceiling (CLAUDE_CODE_MAX_OUTPUT_TOKENS, honored by 2.1.334 on the
+    # foreground and the small-model calls): the forwarder's cap, so a stock request fits it.
+    maxOutputTokens: int = 0
     cli: str = RUNTIME_CLI
     home: str = RUNTIME_HOME
     configDir: str = RUNTIME_CONFIG_DIR
@@ -112,6 +115,8 @@ class PanelSession:
         object.__setattr__(self, "smallFastModel", self.smallFastModel or self.model)
         if self.model not in models or self.smallFastModel not in models:
             raise Refused("panel_bad_models")
+        if not (type(self.maxOutputTokens) is int and 0 <= self.maxOutputTokens <= MAX_THINKING_TOKENS):
+            raise Refused("panel_bad_max_tokens")
         for p in (self.cli, self.home, self.configDir):
             if not (isinstance(p, str) and p.startswith("/") and "\0" not in p):
                 raise Refused("panel_bad_runtime_path")
@@ -174,7 +179,9 @@ def _validate_session(flags, session):
 
 def build_env(session):
     """The CLI's whole environment, from nothing but the host's session."""
+    ceiling = {"CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(session.maxOutputTokens)} if session.maxOutputTokens else {}
     return {
+        **ceiling,
         "PATH": RUNTIME_PATH,
         "HOME": session.home,
         "CLAUDE_CONFIG_DIR": session.configDir,
