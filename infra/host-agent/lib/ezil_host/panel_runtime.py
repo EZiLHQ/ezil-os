@@ -25,6 +25,13 @@ is its own runc throwaway container, built like desktop.build_export_spec:
 
 A launch has a unique container id and bundle. kill() is `runc kill <id> KILL`; after the
 child exits, wait() runs `runc delete --force <id>` and removes the bundle.
+
+The managed Codex panel runs in the same kind of runtime through another Profile
+(codex_launch.RUNTIME): the verified Codex tree (vendor_codex: codex.vendor, rg, bwrap, ...)
+read-only at /run/ezil-codex/bin, its managed CODEX_HOME at /run/ezil-codex/home, its OWN netns
+(ezil-codex-panel: the Codex forwarder is its only network path, Claude's forwarder is not in it),
+container ids ezil-codex-<12 hex>, bundles in runDir/codex-runtime and cgroups "-codex-<id>". So
+neither panel's reaper, netns teardown or bundle cleanup ever touches the other's launches.
 """
 import json
 import os
@@ -35,6 +42,8 @@ import socket
 import subprocess
 import threading
 import uuid
+from dataclasses import dataclass
+from typing import Callable
 
 from . import config as cfgmod
 from . import desktop, panel_launch, vendor_cli
@@ -78,6 +87,35 @@ def home_dir(cfg, computer_id, generation):
     return os.path.join(cfg.stateDir, "claude-panel", computer_id, f"g{generation}", "home")
 
 
+@dataclass(frozen=True)
+class Profile:
+    """One managed CLI's runtime: argv[0] and HOME it must run with, the host directories bound for it, and the
+    names that keep its launches apart from every other profile's."""
+    container_prefix: str            # container ids "<prefix>-<12 hex>"; also the reaper's only match
+    bundle_area: str                 # runDir/<bundle_area>/<12 hex>
+    cgroup_tag: str                  # cgroupsPath + "-<tag>-<12 hex>"
+    netns: str                       # /var/run/netns/<netns>
+    cli: str
+    home: str
+    binds: Callable                  # (cfg, lease) -> [(host src, runtime dst, options), ...]
+    home_dir: Callable               # (cfg, computer_id, generation) -> the host HOME dir created at launcher()
+
+    @property
+    def container_re(self):
+        return re.compile(re.escape(self.container_prefix) + r"-[0-9a-f]{12}")
+
+
+def _claude_binds(cfg, lease):
+    computer_id, generation = lease.get("computerId"), lease.get("generation")
+    return [(vendor_cli.store_dir(cfg, computer_id, generation), RUNTIME_CLI_DIR, list(vendor_cli.BIND_OPTIONS)),
+            (home_dir(cfg, computer_id, generation), RUNTIME_HOME, ["rw", "nosuid", "nodev", "noexec"])]
+
+
+CLAUDE = Profile(container_prefix="ezil-panel", bundle_area="panel-runtime", cgroup_tag="panel", netns=PANEL_NETNS,
+                 cli=RUNTIME_CLI, home=RUNTIME_HOME, binds=lambda cfg, lease: _claude_binds(cfg, lease),
+                 home_dir=lambda cfg, c, g: home_dir(cfg, c, g))
+
+
 def check_lower(lower):
     """Refused unless every mount destination this spec needs exists in the lower."""
     desktop.check_export_lower(lower)
@@ -107,15 +145,15 @@ def panel_session(computer_id, generation, boot_id, models, forwarder, model, sm
 
 
 def build_spec(cfg, lease, argv, env, *, root, netns_path, cwd=WORKSPACE, memory_mib=DEFAULT_MEMORY_MIB,
-               pids_limit=DEFAULT_PIDS, launch_id):
-    """The OCI spec for one CLI launch. argv/env come from panel_launch.build_command only."""
-    if not (isinstance(argv, list) and argv and argv[0] == RUNTIME_CLI and all(isinstance(a, str) for a in argv)):
+               pids_limit=DEFAULT_PIDS, launch_id, profile=CLAUDE):
+    """The OCI spec for one CLI launch. argv/env come from the profile's launch builder only
+    (panel_launch.build_command, codex_launch.build_command)."""
+    if not (isinstance(argv, list) and argv and argv[0] == profile.cli and all(isinstance(a, str) for a in argv)):
         raise Refused("panel_runtime_bad_argv")
     if not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) and "=" not in k for k, v in env.items())):
         raise Refused("panel_runtime_bad_env")
-    computer_id, generation = lease.get("computerId"), lease.get("generation")
-    cli_dir = vendor_cli.store_dir(cfg, computer_id, generation)
-    home = home_dir(cfg, computer_id, generation)
+    generation = lease.get("generation")
+    binds = profile.binds(cfg, lease)
     cpu_quota, _ = desktop.host_limits(cfg)
     host = f"ezil-gen-{generation}-e{lease['leaseEpoch']}"
     gen_dir = os.path.join(cfg.runDir, "gen")
@@ -143,15 +181,14 @@ def build_spec(cfg, lease, argv, env, *, root, netns_path, cwd=WORKSPACE, memory
             {"destination": "/tmp", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=1777", f"size={TMP_BYTES}"]},
             {"destination": "/run", "type": "tmpfs", "source": "tmpfs", "options": ["nosuid", "nodev", "mode=755", "size=16m"]},
             bind(f"{cfg.dataMount}/workspace", WORKSPACE, ["rw", "nosuid", "nodev"]),
-            bind(cli_dir, RUNTIME_CLI_DIR, list(vendor_cli.BIND_OPTIONS)),
-            bind(home, RUNTIME_HOME, ["rw", "nosuid", "nodev", "noexec"]),
+            *[bind(src, dst, list(opts)) for src, dst, opts in binds],
             bind(f"{gen_dir}/hosts", "/etc/hosts", ["ro"]),
             bind(f"{gen_dir}/hostname", "/etc/hostname", ["ro"]),
         ],
         "linux": {
             "namespaces": [{"type": "pid"}, {"type": "ipc"}, {"type": "uts"}, {"type": "mount"}, {"type": "cgroup"},
                            {"type": "network", "path": netns_path}],
-            "cgroupsPath": f"{cfg.cgroupsPath}-panel-{launch_id}",
+            "cgroupsPath": f"{cfg.cgroupsPath}-{profile.cgroup_tag}-{launch_id}",
             "resources": {"cpu": {"quota": cpu_quota, "period": 100000}, "memory": {"limit": int(memory_mib) << 20},
                           "pids": {"limit": int(pids_limit)}, "devices": [{"allow": False, "access": "rwm"}]},
             "seccomp": seccomp,
@@ -254,20 +291,20 @@ class RuntimeProcess:
 
 
 def launcher(cfg, lease, *, root, netns, memory_mib=DEFAULT_MEMORY_MIB, pids_limit=DEFAULT_PIDS,
-             popen=subprocess.Popen):
+             popen=subprocess.Popen, profile=CLAUDE):
     """panel_channel's launcher(argv, env, session, cwd) for this computer: one runc container per call."""
     check_lower(root)
     computer_id, generation = lease.get("computerId"), lease.get("generation")
-    os.makedirs(home_dir(cfg, computer_id, generation), mode=0o700, exist_ok=True)
+    os.makedirs(profile.home_dir(cfg, computer_id, generation), mode=0o700, exist_ok=True)
 
     def launch(argv, env, session, cwd=WORKSPACE):
-        if session.cli != RUNTIME_CLI or session.home != RUNTIME_HOME:
+        if session.cli != profile.cli or session.home != profile.home:
             raise Refused("panel_runtime_bad_session")
         launch_id = uuid.uuid4().hex[:12]
-        container_id = f"ezil-panel-{launch_id}"
+        container_id = f"{profile.container_prefix}-{launch_id}"
         spec = build_spec(cfg, lease, argv, env, root=root, netns_path=netns, cwd=cwd, memory_mib=memory_mib,
-                          pids_limit=pids_limit, launch_id=launch_id)
-        bundle = os.path.join(cfg.runDir, "panel-runtime", launch_id)
+                          pids_limit=pids_limit, launch_id=launch_id, profile=profile)
+        bundle = os.path.join(cfg.runDir, profile.bundle_area, launch_id)
         os.makedirs(bundle, mode=0o700)
         desktop._write_private_atomic(os.path.join(bundle, "config.json"), json.dumps(spec).encode())
         try:
@@ -284,13 +321,15 @@ def launcher(cfg, lease, *, root, netns, memory_mib=DEFAULT_MEMORY_MIB, pids_lim
 BUNDLE_RE = re.compile(r"[0-9a-f]{12}")
 
 
-def reap_stale(cfg, runc=None):
+def reap_stale(cfg, runc=None, profile=CLAUDE):
     """After an unclean stop of the panel step (SIGKILL, OOM): end what its launches left.
     Each launch runs in its own systemd cgroup (cgroupsPath "-panel-<id>"), so the service's
     death does not end it: kill and delete every leftover ezil-panel-<12 hex> container (never
     the desktop, ezil-desktop), then remove leftover bundles in runDir/panel-runtime. Run once
-    at startup, before anything is launched. Returns the container ids reaped."""
+    at startup, before anything is launched. Returns the container ids reaped. With another
+    profile, only that profile's containers and bundles (never another panel's)."""
     runc = runc or desktop.runc
+    container_re = CONTAINER_ID_RE if profile is CLAUDE else profile.container_re
     r = runc(cfg, "list", "--format", "json", capture_output=True, text=True, timeout=30)
     ids = []
     if r.returncode == 0:
@@ -299,14 +338,14 @@ def reap_stale(cfg, runc=None):
         except ValueError:
             doc = []
         ids = [c["id"] for c in (doc if isinstance(doc, list) else [])
-               if isinstance(c, dict) and isinstance(c.get("id"), str) and CONTAINER_ID_RE.fullmatch(c["id"])]
+               if isinstance(c, dict) and isinstance(c.get("id"), str) and container_re.fullmatch(c["id"])]
     for cid in ids:
         for args in (("kill", cid, "KILL"), ("delete", "--force", cid)):
             try:
                 runc(cfg, *args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
             except (OSError, subprocess.SubprocessError):
                 pass
-    bundles = os.path.join(cfg.runDir, "panel-runtime")
+    bundles = os.path.join(cfg.runDir, profile.bundle_area)
     try:
         names = os.listdir(bundles)
     except FileNotFoundError:

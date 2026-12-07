@@ -653,6 +653,7 @@ def _hosts_file(host):
 
 
 PANEL_CONTAINER_DIR = "/run/ezil/claude-panel"      # panel_channel.CONTAINER_DIR (parity-tested)
+CODEX_PANEL_CONTAINER_DIR = "/run/ezil/codex-panel"  # panel_channel.CODEX_CONTAINER_DIR, the wrapper's (parity-tested)
 PANEL_BIND_OPTIONS = ["ro", "nosuid", "nodev", "noexec"]
 
 
@@ -661,14 +662,15 @@ def _boot_id():
         return f.read().strip()
 
 
-def panel_socket_bind(cfg, lease, boot_id=None):
+def panel_socket_bind(cfg, lease, boot_id=None, area="panel"):
     """(host dir, guest dir, options) of this boot's panel socket directory, created 0711 and
-    root-owned on runDir (tmpfs) so the bind source exists before the container starts."""
+    root-owned on runDir (tmpfs) so the bind source exists before the container starts.
+    area="codex-panel": the managed Codex panel's own directory, at CODEX_PANEL_CONTAINER_DIR."""
     from .panel_channel import socket_dir_for
-    d = socket_dir_for(cfg.runDir, lease["computerId"], lease["generation"], boot_id or _boot_id())
+    d = socket_dir_for(cfg.runDir, lease["computerId"], lease["generation"], boot_id or _boot_id(), area)
     os.makedirs(d, mode=0o711, exist_ok=True)
     os.chmod(d, 0o711)
-    return d, PANEL_CONTAINER_DIR, list(PANEL_BIND_OPTIONS)
+    return d, (CODEX_PANEL_CONTAINER_DIR if area == "codex-panel" else PANEL_CONTAINER_DIR), list(PANEL_BIND_OPTIONS)
 
 
 def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, app_origin=None):
@@ -748,6 +750,11 @@ def build_spec(cfg, lease, mode="desktop", extra_binds=(), desktop_config=None, 
         # CLI, until the panel step serves a socket for a live owner intent (panel_service.py).
         if isinstance(cfg.get("claudePanel"), dict):
             mounts.append(bind(*panel_socket_bind(cfg, lease)))
+        # Opted-in hosts only (agent.json codexPanel): the managed Codex panel's own socket directory, the same
+        # way. Empty until the codex-panel step serves a socket for a live ci1 intent (codex_service.py), so the
+        # Codex wrapper runs the user's own codex.
+        if isinstance(cfg.get("codexPanel"), dict):
+            mounts.append(bind(*panel_socket_bind(cfg, lease, area="codex-panel")))
     spec = {
         "ociVersion": "1.2.0",
         "process": {

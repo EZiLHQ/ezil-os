@@ -46,6 +46,11 @@ OPEN carries only argv and a working folder: the guest cannot name a computer, g
 model set or env, and every OPEN is run against the server's own session. The folder is only
 a request: the launcher runs in it only if it is the workspace or below it
 (panel_runtime.runtime_cwd), else in the workspace root.
+
+The managed Codex panel uses the same server with another Protocol (codex_launch.PROTOCOL): its
+own session type, argv builder (exactly the extension's measured app-server argv), no probes, and
+its ci1 intent's model list; its socket lives in runDir/codex-panel/... and the guest sees it at
+/run/ezil/codex-panel (CODEX_CONTAINER_DIR).
 """
 import collections
 import hashlib
@@ -56,6 +61,8 @@ import stat
 import struct
 import threading
 import time
+from dataclasses import dataclass
+from typing import Callable
 
 from .fsops import Refused
 from . import panel_launch
@@ -77,9 +84,29 @@ MAX_ACTIVE = 4
 
 # Where the guest sees the socket directory (the wrapper's panel_socket=).
 CONTAINER_DIR = "/run/ezil/claude-panel"
+# The managed Codex panel's (codex_guest.GUEST_SOCKET's directory).
+CODEX_CONTAINER_DIR = "/run/ezil/codex-panel"
 SOCKET_NAME = "panel.sock"
 BIND_OPTIONS = ["ro", "nosuid", "nodev", "noexec"]
 PEERCRED = struct.Struct("3i")
+AREA, CODEX_AREA = "panel", "codex-panel"
+
+
+@dataclass(frozen=True)
+class Protocol:
+    """What one kind of managed CLI launch needs from the server. Each callable is looked up at call time."""
+    session_type: type
+    build_command: Callable          # (guest argv, session) -> (argv, env); Refused for anything else
+    is_probe: Callable               # (guest argv) -> True when the launch spends the probe budget
+    gate_model: Callable             # (session) -> the model one launch is authorized for
+    intent_matches: Callable         # (verified intent, session) -> True when it covers exactly the session's models
+
+
+CLAUDE = Protocol(session_type=panel_launch.PanelSession,
+                  build_command=lambda argv, s: panel_launch.build_command(argv, s),
+                  is_probe=lambda argv: panel_launch.is_probe(argv),
+                  gate_model=lambda s: s.model or s.models[0],
+                  intent_matches=lambda intent, s: set(intent["models"].values()) == set(s.models))
 
 
 class ProtocolError(Exception):
@@ -94,12 +121,15 @@ def encode(ftype, payload=b""):
     return HEADER.pack(ftype, len(payload)) + payload
 
 
-def socket_dir_for(run_dir, computer_id, generation, boot_id):
+def socket_dir_for(run_dir, computer_id, generation, boot_id, area=AREA):
     """Host-owned per-computer, per-generation, per-boot directory holding the socket. The
     computer and boot are a 16-hex digest, not two UUIDs: a unix socket path must fit
-    sun_path (107 bytes), and runDir/panel/<uuid>/g<n>/<uuid>/panel.sock does not."""
+    sun_path (107 bytes), and runDir/panel/<uuid>/g<n>/<uuid>/panel.sock does not. `area` is
+    "panel" (Claude) or "codex-panel" (Codex): never the same directory or socket."""
+    if area not in (AREA, CODEX_AREA):
+        raise Refused("panel_bad_area")
     key = hashlib.sha256(f"{computer_id}|{generation}|{boot_id}".encode()).hexdigest()[:16]
-    return os.path.join(run_dir, "panel", f"g{generation}-{key}")
+    return os.path.join(run_dir, area, f"g{generation}-{key}")
 
 
 def socket_dir(run_dir, session):
@@ -277,9 +307,10 @@ class PanelServer:
     requested folder or None."""
 
     def __init__(self, path, session, expected_namespaces, launcher, *, intent_gate, operation_id, boot_id=current_boot_id,
-                 max_session_bytes=DEFAULT_MAX_SESSION_BYTES, open_timeout=OPEN_TIMEOUT, proc="/proc"):
-        if not isinstance(session, panel_launch.PanelSession):
+                 max_session_bytes=DEFAULT_MAX_SESSION_BYTES, open_timeout=OPEN_TIMEOUT, proc="/proc", protocol=CLAUDE):
+        if not isinstance(protocol, Protocol) or not isinstance(session, protocol.session_type):
             raise Refused("panel_bad_session")
+        self.protocol = protocol
         if not callable(expected_namespaces) or not callable(launcher) or not callable(boot_id):
             raise Refused("panel_bad_server")
         if not callable(getattr(intent_gate, "authorize", None)) or not (isinstance(operation_id, str) and operation_id):
@@ -419,15 +450,15 @@ class PanelServer:
         model this launch runs; True only if that intent is this server's operation, computer,
         generation and boot, with exactly this session's models. The gate checks the operation
         before it consumes anything. False otherwise (nothing is launched)."""
-        s = self.session
+        s, p = self.session, self.protocol
         try:
-            intent = self.intent_gate.authorize(s.model or s.models[0], operation_id=self.operation_id, probe=probe)
+            intent = self.intent_gate.authorize(p.gate_model(s), operation_id=self.operation_id, probe=probe)
         except Exception:  # noqa: BLE001 - Refused or anything else: not authorized
             return False
         try:
             return ((intent["operationId"], intent["computerId"], intent["generation"], intent["bootId"])
                     == (self.operation_id, s.computerId, s.generation, s.bootId)
-                    and set(intent["models"].values()) == set(s.models))
+                    and p.intent_matches(intent, s))
         except (KeyError, TypeError, AttributeError):
             return False
 
@@ -497,11 +528,11 @@ class _Session:
             self.fail("protocol")
             return
         try:
-            cmd, env = panel_launch.build_command(argv, server.session)
+            cmd, env = server.protocol.build_command(argv, server.session)
         except Refused:
             self.fail("refused")
             return
-        if not server.authorize_launch(probe=panel_launch.is_probe(argv)):
+        if not server.authorize_launch(probe=server.protocol.is_probe(argv)):
             self.fail("not_authorized")
             return
         try:
