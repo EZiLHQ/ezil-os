@@ -23,7 +23,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 HA = os.path.join(HERE, "..")
 sys.path.insert(0, os.path.join(HA, "lib"))
-from ezil_host import config, panel_launch, panel_runtime, panel_service, vendor_cli  # noqa: E402
+from ezil_host import codex_service, config, panel_launch, panel_runtime, panel_service, vendor_cli  # noqa: E402
 from ezil_host.fsops import Refused  # noqa: E402
 
 STAGING = "https://os-staging.ezil.work/api/compute/aws/enroll"
@@ -70,7 +70,17 @@ def render(line, url):
 class Rendered(unittest.TestCase):
     def test_only_the_exact_staging_url_opts_in(self):
         doc = json.loads(render(script_line(), STAGING))
-        self.assertEqual(doc, {"enrollUrl": STAGING, "networkMode": "veth-nat", "iceMode": "relay", "claudePanel": {}})
+        self.assertEqual(doc, {"enrollUrl": STAGING, "networkMode": "veth-nat", "iceMode": "relay", "claudePanel": {},
+                               "codexPanel": {"gatewayOrigin": "https://ai-staging.ezil.work"}})
+
+    def test_the_codex_opt_in_is_valid_and_off_elsewhere(self):
+        doc = json.loads(render(script_line(), STAGING))
+        conf = codex_service.settings_from_cfg(config.Config(doc))
+        self.assertEqual((conf["forwarderPort"], conf["gatewayOrigin"]), (8788, "https://ai-staging.ezil.work"))
+        self.assertNotIn("grantFixtureDir", conf, "staging AMIs use the app renewal, not the fixture exchange")
+        for url in OFF:
+            with self.subTest(url=url):
+                self.assertIsNone(codex_service.settings_from_cfg(config.Config(json.loads(render(script_line(), url)))))
 
     def test_every_other_url_renders_the_previous_bytes(self):
         line = script_line()
@@ -121,6 +131,24 @@ class Readiness(unittest.TestCase):
         self.assertRegex(read("systemd", "ezil-host.target"), r"(?m)^Wants=.*\bezil-panel\.service\b")
         unit = read("systemd", "ezil-panel.service")
         self.assertIn("ExecStart=/opt/ezil-host/bin/ezil-host-agent panel\n", unit)
+        self.assertIn("Environment=EZIL_HOST_CONFIG=/etc/ezil-host/agent.json\n", unit)
+
+    def test_codex_panel_step_runs_and_the_target_pulls_it_in(self):
+        class Ran(Exception):
+            pass
+        stop = threading.Event()
+        stop.set()
+        from ezil_host import edge
+        with mock.patch.object(panel_runtime, "netns_up", side_effect=Ran), \
+                mock.patch.object(edge, "load_key", return_value=b"k" * 32):
+            with self.assertRaises(Ran):
+                codex_service.serve(self.cfg, LEASE, stop, boot_id="5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a8b9")
+        off = config.Config(dict(self.cfg))
+        del off["codexPanel"]
+        self.assertIn("not opted in", codex_service.serve(off, LEASE, stop))
+        self.assertRegex(read("systemd", "ezil-host.target"), r"(?m)^Wants=.*\bezil-codex-panel\.service\b")
+        unit = read("systemd", "ezil-codex-panel.service")
+        self.assertIn("ExecStart=/opt/ezil-host/bin/ezil-host-agent codex-panel\n", unit)
         self.assertIn("Environment=EZIL_HOST_CONFIG=/etc/ezil-host/agent.json\n", unit)
 
     def test_cli_published_only_with_the_root_0755_copy(self):

@@ -75,7 +75,7 @@ def enroll_or_reuse(cfg, lease):
 # The long-lived steps whose units restart them (systemd Restart=): each refuses while the agent
 # is stopping this host, and its unit carries RestartPreventExitStatus=2, so a restart never
 # brings a desktop, the edge or the tunnel back while the stop flushes and powers off.
-RESTARTED_STEPS = ("desktop", "edge", "cloudflared", "panel")
+RESTARTED_STEPS = ("desktop", "edge", "cloudflared", "panel", "codex-panel")
 
 
 def refuse_while_stopping(cfg, name):
@@ -153,6 +153,12 @@ def step(cfg, name, detach=False):
         stop = threading.Event()
         signal.signal(signal.SIGTERM, lambda *_: stop.set())
         return panel_service.serve(cfg, lease, stop)
+    if name == "codex-panel":
+        refuse_while_stopping(cfg, name)
+        from . import codex_service       # the managed Codex panel (opted-in hosts only)
+        stop = threading.Event()
+        signal.signal(signal.SIGTERM, lambda *_: stop.set())
+        return codex_service.serve(cfg, lease, stop)
     raise SystemExit(f"unknown step {name}")
 
 

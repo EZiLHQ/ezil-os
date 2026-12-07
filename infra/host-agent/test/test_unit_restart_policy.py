@@ -50,7 +50,8 @@ def one(unit, section, key):
 class UnitPolicy(unittest.TestCase):
     def test_the_long_lived_units_are_the_ones_we_reason_about(self):
         # A new long-lived unit must be added here on purpose, and so get this policy.
-        self.assertEqual(LONG_LIVED, ["ezil-agent", "ezil-cloudflared", "ezil-desktop", "ezil-edge", "ezil-panel"])
+        self.assertEqual(LONG_LIVED, ["ezil-agent", "ezil-cloudflared", "ezil-codex-panel", "ezil-desktop", "ezil-edge",
+                                      "ezil-panel"])
 
     def test_every_long_lived_unit_restarts_after_a_crash_bounded(self):
         for name in LONG_LIVED:
@@ -124,6 +125,15 @@ class StepsRefuseWhileStopping(unittest.TestCase):
             with self.assertRaises(Refused) as e:
                 cli.step(self.cfg, "panel")
         self.assertEqual(e.exception.code, "panel_stopping")
+        serve.assert_not_called()
+
+    def test_the_managed_codex_panel_refuses_while_stopping_and_never_serves(self):
+        self.stopping()
+        from ezil_host import codex_service
+        with mock.patch.object(codex_service, "serve") as serve:
+            with self.assertRaises(Refused) as e:
+                cli.step(self.cfg, "codex-panel")
+        self.assertEqual(e.exception.code, "codex-panel_stopping")
         serve.assert_not_called()
 
     def test_without_the_marker_both_steps_run(self):

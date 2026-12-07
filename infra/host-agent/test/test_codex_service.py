@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -327,11 +328,166 @@ class SignIn(Base):
 
 class Settings(unittest.TestCase):
     def test_defaults_and_strict_values(self):
-        self.assertEqual(cs.settings(), {"forwarderPort": 8788, "maxInFlight": 1, "intervalSeconds": 5})
+        self.assertEqual(cs.settings(), {"forwarderPort": 8788, "maxInFlight": 1, "intervalSeconds": 5,
+                                         "memoryMiB": 1536, "pidsLimit": 512})
         for bad in ({"forwarderPort": 8787}, {"forwarderPort": 70000}, {"maxInFlight": cf.MAX_IN_FLIGHT_CAP + 1},
-                    {"maxInFlight": 0}, {"other": 1}, {"intervalSeconds": True}):
+                    {"maxInFlight": 0}, {"other": 1}, {"intervalSeconds": True}, {"gatewayOrigin": "ftp://x"},
+                    {"gatewayOrigin": "http://gateway.example"}, {"gatewayOrigin": ""}, {"grantFixtureDir": "rel"},
+                    {"memoryMiB": "1"}):
             with self.assertRaises(Refused, msg=bad):
                 cs.settings(bad)
+        ok = cs.settings({"gatewayOrigin": "https://ai-staging.ezil.work", "grantFixtureDir": "/etc/ezil-host/codex"})
+        self.assertEqual(ok["gatewayOrigin"], "https://ai-staging.ezil.work")
+
+    def test_from_the_host_config_and_never_the_claude_panels_port(self):
+        cfg = types.SimpleNamespace(get=lambda k, d=None: {}.get(k, d))
+        self.assertIsNone(cs.settings_from_cfg(cfg))
+        conf = {"codexPanel": {"gatewayOrigin": "https://g.example"}, "claudePanel": {"forwarderPort": 9000}}
+        cfg = types.SimpleNamespace(get=lambda k, d=None: conf.get(k, d))
+        self.assertEqual(cs.settings_from_cfg(cfg)["forwarderPort"], 8788)
+        conf["codexPanel"]["forwarderPort"] = 9000
+        with self.assertRaises(Refused):
+            cs.settings_from_cfg(cfg)
+        conf["codexPanel"]["forwarderPort"] = 8787
+        with self.assertRaises(Refused):
+            cs.settings_from_cfg(cfg)
+
+
+class Socket(Base):
+    """With a socket factory: ON serves the per-boot codex socket, OFF and drain remove it."""
+
+    def setUp(self):
+        super().setUp()
+        self.sock_path = os.path.join(self.tmp, "run", "codex-panel", "g3-x", "panel.sock")
+        os.makedirs(os.path.dirname(self.sock_path))
+        self.ready, self.catalog_ok = True, True
+        self.svc = self.make_socketed()
+        self.addCleanup(self.svc.stop)
+
+    def catalog(self, models):
+        if not self.catalog_ok:
+            raise Refused("codex_catalog_digest_mismatch")
+        return None
+
+    def make_socketed(self):
+        return cs.CodexPanelService(BINDING, cs.settings({}), gate=self.gate, grant_provider=lambda: self.grant,
+                                    upstream=self.gw.origin, home=self.home, netns_path="/run/netns/test",
+                                    namespaces=lambda: self.desktop, clock_ms=lambda: self.now, log=lambda m: None,
+                                    meter=self.records.append, listen=self.listen, socket_path=self.sock_path,
+                                    launcher=lambda *a: None, guest_ready=lambda: self.ready,
+                                    catalog_source=self.catalog, live_boot_id=lambda: BOOT)
+
+    def served(self):
+        return os.path.exists(self.sock_path) and stat.S_ISSOCK(os.lstat(self.sock_path).st_mode)
+
+    def test_on_serves_the_socket_and_an_ended_intent_removes_it(self):
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(self.served())
+        self.gate.intent = intent()
+        self.assertTrue(self.svc.tick())
+        self.assertTrue(self.served())
+        self.assertEqual(self.svc.active["server"].protocol, cs.codex_launch.PROTOCOL)
+        self.now = NOW + 3_600_000
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(self.served())
+        self.assertIsNone(self.svc.active, "no running launch: OFF at once")
+
+    def test_no_verified_guest_tree_or_no_pinned_catalog_entry_is_off(self):
+        self.gate.intent = intent()
+        self.ready = False
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(self.served())
+        self.ready, self.catalog_ok = True, False
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(self.served())
+        self.catalog_ok = True
+        self.assertTrue(self.svc.tick())
+
+    def test_a_leftover_socket_is_removed_when_off(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(self.sock_path)
+        s.close()
+        self.assertTrue(self.served())
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(self.served())
+
+    def test_renewal_rebinds_the_server_in_place(self):
+        self.gate.intent = intent()
+        self.svc.tick()
+        server = self.svc.active["server"]
+        self.gate.intent = intent(op=OP2)
+        self.assertTrue(self.svc.tick())
+        self.assertIs(self.svc.active["server"], server)
+        self.assertEqual(server.operation_id, OP2)
+
+    def test_a_stopped_desktop_ends_the_server(self):
+        self.gate.intent = intent()
+        self.svc.tick()
+        server = self.svc.active["server"]
+        self.desktop = None
+        self.assertFalse(self.svc.tick())
+        self.assertFalse(server.accepting)
+        self.assertFalse(self.served())
+
+
+class Serve(unittest.TestCase):
+    def cfg(self, tmp, **extra):
+        from ezil_host import config
+        cfg = config.Config(json.loads(json.dumps(config.DEFAULTS)))
+        cfg.update(stateDir=os.path.join(tmp, "state"), runDir=os.path.join(tmp, "run"), **extra)
+        os.makedirs(cfg.runDir)
+        return cfg
+
+    def test_off_without_opt_in_gateway_or_computer_lease_and_nothing_is_started(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        stop = threading.Event()
+        lease = {"computerId": COMPUTER, "generation": 3, "leaseEpoch": 7}
+        with mock.patch.object(cs.panel_runtime, "netns_up", side_effect=AssertionError("must not run")):
+            self.assertIn("not opted in", cs.serve(self.cfg(tmp), lease, stop))
+            shutil.rmtree(os.path.join(tmp, "run"))
+            self.assertIn("no gatewayOrigin", cs.serve(self.cfg(tmp, codexPanel={}), lease, stop))
+            shutil.rmtree(os.path.join(tmp, "run"))
+            self.assertIn("not a computer", cs.serve(self.cfg(tmp, codexPanel={"gatewayOrigin": "https://g.example"}),
+                                                     {"kind": "pool"}, stop))
+
+    def test_startup_clears_a_stale_socket_reaps_only_codex_and_tears_its_own_netns_down(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cfg = self.cfg(tmp, codexPanel={"gatewayOrigin": "https://g.example", "intervalSeconds": 1})
+        lease = {"computerId": COMPUTER, "generation": 3, "leaseEpoch": 7}
+        path = cs.socket_path(cfg, lease, BOOT)
+        os.makedirs(os.path.dirname(path))
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(path)
+        s.close()
+        stop = threading.Event()
+        stop.set()
+        from ezil_host import edge
+        with mock.patch.object(cs.panel_runtime, "netns_up", return_value="/unused") as up, \
+                mock.patch.object(cs.panel_runtime, "netns_down") as down, \
+                mock.patch.object(cs.panel_runtime, "reap_stale", return_value=[]) as reap, \
+                mock.patch.object(cs.panel_service, "container_namespaces", return_value=None), \
+                mock.patch.object(edge, "load_key", return_value=b"k" * 32):
+            out = cs.serve(cfg, lease, stop, boot_id=BOOT, launcher=lambda *a: None, grant_provider=lambda: None)
+        self.assertEqual(out, "codex panel stopped")
+        up.assert_called_once_with("ezil-codex-panel")
+        down.assert_called_once_with("ezil-codex-panel")
+        self.assertIs(reap.call_args.kwargs["profile"], cs.codex_launch.RUNTIME)
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.isdir(os.path.dirname(path)), "the bind source directory stays")
+
+    def test_the_grant_source_is_the_app_unless_a_fixture_dir_is_configured(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cfg = self.cfg(tmp, enrollUrl="https://app.example.org/api/compute/aws/enroll")
+        lease = {"computerId": COMPUTER, "generation": 3, "leaseEpoch": 7}
+        conf = cs.settings({"gatewayOrigin": "https://g.example"})
+        src = cs.grant_source(cfg, lease, conf, b"k" * 32, cfg.runDir)
+        self.assertIsInstance(src, cs.codex_grant.AppRenewalSource)
+        self.assertEqual(src.url, "https://app.example.org/api/compute/aws/codex-grant")
+        conf = cs.settings({"gatewayOrigin": "https://g.example", "grantFixtureDir": os.path.join(tmp, "fx")})
+        self.assertIsInstance(cs.grant_source(cfg, lease, conf, b"k" * 32, cfg.runDir), cs.codex_grant.ExchangeSource)
 
 
 if __name__ == "__main__":

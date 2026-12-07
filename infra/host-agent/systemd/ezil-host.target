@@ -1,6 +1,6 @@
 [Unit]
 Description=EZiL AWS computer host (I4)
-Wants=ezil-maintenance-enroll.service ezil-agent.service ezil-edge.service ezil-cloudflared.service ezil-desktop.service ezil-panel.service
+Wants=ezil-maintenance-enroll.service ezil-agent.service ezil-edge.service ezil-cloudflared.service ezil-desktop.service ezil-panel.service ezil-codex-panel.service
 After=ezil-maintenance-enroll.service ezil-agent.service ezil-edge.service ezil-cloudflared.service ezil-desktop.service
 [Install]
 WantedBy=multi-user.target
