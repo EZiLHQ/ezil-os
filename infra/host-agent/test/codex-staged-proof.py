@@ -7,15 +7,19 @@ from codex_grant.ExchangeSource fed by the os-codex-qa fixture files (Gateway SQ
 reasoning.
 
 Not the editor panel: no guest relay or host launcher exists yet, so Codex runs here, as this process's child,
-with only the managed CODEX_HOME (never ~/.codex) and the per-launch placeholder added to its environment.
+with only the managed CODEX_HOME (never ~/.codex) and the per-launch placeholder added to its environment. Run it
+on an operator machine with codex-cli 0.173.0 and egress to the Gateway (computer hosts have no SSM).
 
 Captures no body. The summary has, per request, the forwarder's record: status, outcome, byte counts, key
 source, the upstream status, x-ezil-request-id and error code. Per turn it has the exit code and whether the
 final message is non-empty. The final text is written only to <out>/turn-<n>.txt (0600) for the lead to read.
+It also prints a read-only SQL readback of input_bound_tokens for those request ids: the replay evidence.
+Exit 0 only when codex is 0.173.0, turn 0 made at least 2 requests (the tool loop), turn 1 at least 1, both ended
+0 with a final message, and every request was 200 ok.
 
 usage (root, on a trusted host, fixture dir 0700 with root-owned 0600 credential/policy/subject-token):
   python3 -I codex-staged-proof.py <host-agent lib dir> <out dir, new> <fixture dir> [origin]
-origin defaults to https://ai-staging.ezil.work. Exit 0 only when both turns end 0 with every request 200 ok.
+origin defaults to https://ai-staging.ezil.work.
 """
 import json
 import os
@@ -30,6 +34,7 @@ from ezil_host import codex_grant, codex_service  # noqa: E402
 from ezil_host.fsops import Refused  # noqa: E402
 
 MODEL = "gpt-6.1-sol"
+CODEX_VERSION = "codex-cli 0.173.0"
 TURNS = ("Run the shell command `echo ezil-codex-proof` with your exec tool, then reply with its output only.",
          "Reply with the single word DONE.")
 
@@ -61,6 +66,10 @@ def listen(_netns, port):
 
 
 def main():
+    # The Gateway's Codex native allow-list is the 0.173.0 wire; another build proves nothing about it.
+    version = subprocess.run(["codex", "--version"], capture_output=True, text=True, timeout=30).stdout.strip()
+    if version != CODEX_VERSION:
+        raise SystemExit(f"need {CODEX_VERSION}, found {version!r}")
     os.makedirs(OUT, mode=0o700)
     probe = socket.socket()
     probe.bind(("127.0.0.1", 0))
@@ -86,6 +95,7 @@ def main():
                                             (["codex", "exec", "resume", "--last", "--skip-git-repo-check"], TURNS[1]))):
             env = dict(base_env)
             env.update(svc.launch_env())
+            first = len(records)
             last = os.path.join(OUT, f"turn-{n}.txt")
             try:
                 p = subprocess.run(argv + ["-o", last, prompt], env=env, capture_output=True, text=True, timeout=300,
@@ -98,16 +108,24 @@ def main():
                 final = os.path.getsize(last) > 0
             except OSError:
                 final = False
-            runs.append({"turn": n, "exit": code, "finalMessage": final})
+            runs.append({"turn": n, "exit": code, "finalMessage": final, "requests": len(records) - first})
     finally:
         svc.stop()
     keep = ("status", "outcome", "requestBytes", "responseBytes", "keySource", "upstreamStatus", "upstreamRequestId",
             "upstreamCode", "model", "startedAt", "endedAt")
-    summary = {"origin": ORIGIN, "model": MODEL, "runs": runs, "requests": [{k: r.get(k) for k in keep} for r in records]}
+    ids = [r.get("upstreamRequestId") for r in records]
+    summary = {"origin": ORIGIN, "model": MODEL, "codex": version, "runs": runs,
+               "requests": [{k: r.get(k) for k in keep} for r in records],
+               # Replay evidence without bodies: under per_item_output each replayed item adds the alias's 32,000 to
+               # input_bound_tokens. Expect 0, 1, then 2 or more replayed items in order.
+               "readback": "select id, status, input_bound_tokens from ezil_ai.requests where id in ("
+                           + ", ".join(f"'{i}'" for i in ids if i) + ") order by created_at;"}
     with open(os.path.join(OUT, "summary.json"), "w") as f:
         json.dump(summary, f, indent=1)
     print(json.dumps(summary, indent=1))
-    ok = all(r["exit"] == 0 and r["finalMessage"] for r in runs) and len(runs) == 2 and records \
+    # Turn 0 must be a tool loop (at least a call and its follow-up); turn 1 a further request.
+    ok = all(r["exit"] == 0 and r["finalMessage"] for r in runs) and len(runs) == 2 \
+        and runs[0]["requests"] >= 2 and runs[1]["requests"] >= 1 \
         and all(r["status"] == 200 and r["outcome"] == "ok" for r in records)
     sys.exit(0 if ok else 1)
 
