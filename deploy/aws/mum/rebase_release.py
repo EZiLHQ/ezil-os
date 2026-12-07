@@ -857,6 +857,33 @@ HOST_AGENT_DIRECTED_EXCEPTIONS=(
         'test/test_panel_launch.py':('100644 bf4d69d6eaa125e0702c3ea081a631b1dcf3b76b','100644 f77b91f17acc25a8cf7868873047d8601c5c998c'),
         'test/test_panel_service.py':('100644 035295eaa9a22199eebfaa698474a6e2c188e0fd','100644 fa6f04b7789359bcce106c70baa8541bc1f921ee'),
     }),
+    # Staging 1.0.71 / 1.0.72 (98f5b90d deploys the same host tree 83b2f08b) to the managed Claude Code panel for the
+    # 2.1.337 extension (75b3f457): the output ceiling above plus vendor_cli keeping only the CLI version bound into
+    # this desktop, panel_service / panel_runtime running that published version, and panel_launch admitting the
+    # captured 2.1.337 --safe-mode and --setting-sources=user,project,local sessions, with the four panel tests.
+    # 8 paths, to host tree 883a334a.
+    ('83b2f08bbeb242e1aaf48472e93e57fe44cb8889','883a334a8efa49771a551af7b324971921d2055a',{
+        'lib/ezil_host/panel_launch.py':('100644 bdb2b944ea1e5fc54e981876907dfb58c7e1b69c','100644 6f832aa6c735c80b06e2969fea02e547ea286b75'),
+        'lib/ezil_host/panel_runtime.py':('100644 f2e2934bbb69017117617257dbbef92750c32716','100644 d4b0eb4de0207743567828f45e287d53cd9ea61f'),
+        'lib/ezil_host/panel_service.py':('100644 957973c568ad0733eeafb40581bdb2ba7053f084','100644 b64ca4334ed665e3af281bb9e05a7e40346aa1f1'),
+        'lib/ezil_host/vendor_cli.py':('100644 8073209825f2b8582c768ccf64fe532ae6613695','100644 6944a42e4d11bbddfe0450a671d86f1ae2401674'),
+        'test/test_panel_launch.py':('100644 bf4d69d6eaa125e0702c3ea081a631b1dcf3b76b','100644 ab82ad9de6ba7beed89f316d2175a22aad4ba507'),
+        'test/test_panel_runtime.py':('100644 21544adae95b018ab710d958394892e4c6dad12d','100644 5043780737e4d37963dfba326516c2e34048b392'),
+        'test/test_panel_service.py':('100644 035295eaa9a22199eebfaa698474a6e2c188e0fd','100644 2c30009e78cca257fbf569801c393f354b590911'),
+        'test/test_vendor_cli.py':('100644 7cb1d74e1cf21dd8a74865919592ae117e1df092','100644 940002c47f339bb6a4ad12f028203e6c07d07300'),
+    }),
+    # The output-ceiling candidate (bafc8f36, d53370e1, not deployed) to the same 2.1.337 panel host: the 75b3f457
+    # change alone. 8 paths, to host tree 883a334a.
+    ('d53370e16335b9ddfdab6659276f0c2f7241f666','883a334a8efa49771a551af7b324971921d2055a',{
+        'lib/ezil_host/panel_launch.py':('100644 0be614cef30c791d12d0edb653ead31981603104','100644 6f832aa6c735c80b06e2969fea02e547ea286b75'),
+        'lib/ezil_host/panel_runtime.py':('100644 4efaca86c64873d9e89b6f8feaaef2d3689f7ace','100644 d4b0eb4de0207743567828f45e287d53cd9ea61f'),
+        'lib/ezil_host/panel_service.py':('100644 31f70fe03d0abdde99485631ae43d1258d48e544','100644 b64ca4334ed665e3af281bb9e05a7e40346aa1f1'),
+        'lib/ezil_host/vendor_cli.py':('100644 8073209825f2b8582c768ccf64fe532ae6613695','100644 6944a42e4d11bbddfe0450a671d86f1ae2401674'),
+        'test/test_panel_launch.py':('100644 f77b91f17acc25a8cf7868873047d8601c5c998c','100644 ab82ad9de6ba7beed89f316d2175a22aad4ba507'),
+        'test/test_panel_runtime.py':('100644 21544adae95b018ab710d958394892e4c6dad12d','100644 5043780737e4d37963dfba326516c2e34048b392'),
+        'test/test_panel_service.py':('100644 fa6f04b7789359bcce106c70baa8541bc1f921ee','100644 2c30009e78cca257fbf569801c393f354b590911'),
+        'test/test_vendor_cli.py':('100644 7cb1d74e1cf21dd8a74865919592ae117e1df092','100644 940002c47f339bb6a4ad12f028203e6c07d07300'),
+    }),
 )
 
 
