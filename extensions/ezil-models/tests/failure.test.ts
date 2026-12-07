@@ -95,7 +95,17 @@ describe('appFailure mapping', () => {
         }
         expect(codes.has('local_build_error')).toBe(true);
         const unmapped = [...codes].filter(code => appFailure({ ...base, stage: 'admission', attempts: 0, error: gatewayError(code, undefined, 'local') }).code === 'unexpected_error');
-        expect(unmapped).toEqual(['local_build_error']);
+        // A new local code fails here until it is classified: mapped in FROM_CODE (the user can act on it) or listed in
+        // UNCLASSIFIED (a defect, so it alerts as ai_presend_failed).
+        expect(unmapped.filter(code => !UNCLASSIFIED.includes(code))).toEqual([]);
+        expect(unmapped).toContain('local_build_error');
+    });
+    // Deliberately unmapped local codes. `local_request_empty` (the GPT-6.1 Sol request builder) defaults to alerting
+    // until its owner says the user can act on it.
+    const UNCLASSIFIED = ['local_build_error', 'local_request_empty'];
+    for (const code of UNCLASSIFIED) test(`${code} stays unclassified: provider/unexpected_error, not retryable`, () => {
+        expect(appFailure({ ...base, stage: 'admission', attempts: 0, gatewayRequestId: undefined, error: gatewayError(code, undefined, 'local') }))
+            .toMatchObject({ category: 'provider', code: 'unexpected_error', stage: 'admission', retryable: false });
     });
     for (const [from, category, code] of table) test(`${from} -> ${category}/${code}`, () => {
         const record = appFailure({ ...base, error: gatewayError(from, 400) });
