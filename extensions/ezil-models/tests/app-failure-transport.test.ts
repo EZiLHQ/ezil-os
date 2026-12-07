@@ -150,6 +150,40 @@ describe('gateway outcome -> provider -> extension host command', () => {
     });
 });
 
+// The staging QA fixture's trigger (e2e/fixtures/ezil-presend-fixture): a real provider, a Responses model, one empty user
+// message. Reclassifying this failure means changing that fixture too.
+describe('presend QA fixture trigger', () => {
+    test('one empty user message to a Responses model fails before sending as provider/unexpected_error with both local ids', async () => {
+        const model = { ...gw('gpt-6.1-sol'), gatewayProtocol: 'openai-responses' as const };
+        const posts: string[] = [], logs: string[] = [];
+        const provider = new EZiLModelsProvider({
+            models: () => [model], configError: () => undefined, secrets: () => [], logRequests: () => false,
+            log: line => logs.push(line), recordUsage() {}, appFailure: sendAppFailure,
+            fetch: (async (url: unknown) => {
+                if (String(url).endsWith('/models')) return Response.json({ contract: CATALOG_CONTRACT, data: [{ id: model.model, enabled: true,
+                    max_input_tokens: 131072, max_output_tokens: 8192, protocols: ['openai-responses'], availability: { state: 'available' } }] });
+                posts.push(String(url)); return complete();
+            }) as typeof fetch,
+        });
+        const FIXTURE_ID = 'f1f1f1f1-0000-4000-8000-000000000001';
+        await expect(provider.provideLanguageModelChatResponse({ id: model.id } as never, [{ role: 1, content: [new TextPart('')] }] as never,
+            { tools: [], modelOptions: { _capturingTokenCorrelationId: FIXTURE_ID } } as never, { report() {} }, token() as never)).rejects.toThrow();
+        expect(posts).toEqual([]);
+        expect(sent).toHaveLength(1); expect(sent[0]![0]).toBe('_ezil.appFailure');
+        const record = sent[0]![1] as AppFailure;
+        expect(isAppFailure(record)).toBe(true);
+        expect(record).toMatchObject({ category: 'provider', code: 'unexpected_error', stage: 'admission', outcome: 'failed', retryable: false,
+            modelKey: 'gpt-6.1-sol', vscodeRequestId: FIXTURE_ID });
+        expect(record.clientRequestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+        for (const field of ['gatewayRequestId', 'httpStatus', 'attempt']) expect(record).not.toHaveProperty(field);
+        // The EZiL Models output line the runbook reads: the same client key, nothing sent. The Responses builder names the
+        // empty conversation local_request_empty; before it did, a plain throw made it local_build_error.
+        const line = JSON.parse(logs.find(entry => entry.startsWith('{'))!);
+        expect(line).toMatchObject({ client_request_id: record.clientRequestId, request_id: null, http_status: null, attempts: 0, origin: 'local' });
+        expect(['local_request_empty', 'local_build_error']).toContain(line.error_code);
+    });
+});
+
 describe('Gateway admission boundary', () => {
     function setupAdmission(type: ResolvedProvider['type'] = 'ezil-gateway', key = 'qwen.qwen3-coder-next') {
         const model = gw(key);
