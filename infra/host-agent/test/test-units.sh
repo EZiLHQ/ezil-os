@@ -117,5 +117,6 @@ check "edge folder op (per-tab Code folder continuity): shared walk vectors, no 
 check "managed Claude Code panel: owner intent (pi1) verify, launch counts, store; host-built argv/env for the official 2.1.334 shapes" pyunit test_panel_intent test_panel_intent_store test_panel_launch
 check "managed Claude Code panel: per-boot socket (peer namespaces, framing, intent per launch), forwarder (gateway + OS proxy kinds, no credential leak), runc runtime spec, opt-in composition" pyunit test_panel_channel test_panel_forwarder test_panel_runtime test_panel_service
 check "managed Codex panel: Responses forwarder (fresh headers, derived Idempotency-Key, never 401/403, no credential leak) and managed CODEX_HOME (never a user's own ~/.codex)" pyunit test_codex_forwarder test_codex_home
+check "managed Codex panel: host composition (Codex intent only, injected grant, drain/renew/off as the Claude panel, unclaimed home refused)" pyunit test_codex_service test_vendor_codex
 check "AMI agent.json: claudePanel only for the exact staging enroll URL (other URLs byte-identical), no tool permission, local readiness" pyunit test_ami_agent_config
 summary "units + pure functions"
