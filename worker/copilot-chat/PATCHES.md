@@ -434,6 +434,31 @@ Each accepted hello emits exactly `{type:"ezil.code.diag.ready",v:1,nonce}` befo
 failure messages share the 20/minute cap; a hello that cannot be acknowledged at the cap is not accepted.
 Canonical envelope fixtures pin exact output shapes. No console, persistent storage or global names are added.
 
+### Failed request id (`failed-request-id`, `extensions/copilot/dist/extension.js`)
+
+An extension-contributed endpoint (`Ok`, every third-party `languageModelChatProviders` vendor, EZiL included)
+generates its request UUID `g=vt()` in `makeChatRequest2`, passes it to the provider as
+`modelOptions._capturingTokenCorrelationId`, and names it on a success (`requestId:k`, `k=g`). A throw from
+`sendRequest` instead returned a **new** `vt()`: the id shown with a failed request matched nothing the provider,
+the Gateway or a report ever saw. Exact anchor (**one occurrence** in 0.69.0, inside that method):
+
+```js
+catch(_){return{type:"failed",reason:_m(_,!0),requestId:vt(),serverRequestId:void 0}}finally{x9(g)}}
+```
+
+The replacement names `g` only when `this.languageModel.vendor==="ezil"`; every other vendor still gets a fresh
+`vt()`. ezil-models reads the same option as a canonical lowercase UUID (or not at all) and records it only as the
+content-free failure record's `vscodeRequestId` (FEEDBACK-APP-FAILURES-CONTRACT.md §2); it never enters a request
+body or log line. Failures shown before an image with this patch keep their unrelated ids: they stay uncorrelated.
+`--verify` requires **zero old anchors and one exact replacement**. The offline test runs the real script on a
+copy of the pristine root and evaluates the extracted method before and after with a throwing `sendRequest`:
+before, both vendors show an id the provider never received; after, the `ezil` failure shows exactly the id its
+provider received, another vendor still a distinct one, and a success is unchanged for both.
+
+```sh
+COPILOT_TEST_ROOT=/path/to/pristine/lib/vscode node --test worker/copilot-chat/failed-request-id-patch.test.cjs
+```
+
 ### Real shell / Code / extension-host fault QA (coordinator only)
 
 `e2e/code-app-failure-image.sh` installs the branch VSIX into the built-in vendor directory using the image's
