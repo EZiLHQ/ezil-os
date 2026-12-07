@@ -287,6 +287,25 @@ class ActiveVersion(unittest.TestCase):
         index(self.cfg, [entry(vendor_cli.VERSION)])
         self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(vendor_cli.VERSION))
 
+    def test_only_the_bound_version_stays_published_across_a_switch(self):
+        # The managed panel runs the published version (published_version), so it must be the bound one.
+        install(self.cfg, GALLERY)
+        index(self.cfg, [entry(vendor_cli.VERSION)])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(vendor_cli.VERSION))
+        self.assertEqual(vendor_cli.published_version(self.cfg, A, 1), vendor_cli.VERSION)
+        install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM_337)
+        index(self.cfg, [entry(NEXT)])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(NEXT))
+        self.assertEqual(vendor_cli.published_version(self.cfg, A, 1), NEXT)
+        self.assertFalse(os.path.exists(vendor_cli.store_dir(self.cfg, A, 1, vendor_cli.VERSION)))
+        index(self.cfg, [entry(vendor_cli.VERSION)])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), self.bind(vendor_cli.VERSION))
+        self.assertEqual(vendor_cli.published_version(self.cfg, A, 1), vendor_cli.VERSION)
+        # An index naming no supported entry binds nothing, and leaves nothing published.
+        index(self.cfg, [entry("2.1.340")])
+        self.assertEqual(vendor_cli.provision(self.cfg, LEASE_A), [])
+        self.assertIsNone(vendor_cli.published_version(self.cfg, A, 1))
+
     def test_another_versions_bytes_in_the_337_folder_are_refused(self):
         install(self.cfg, f"anthropic.claude-code-{NEXT}-linux-x64", PROGRAM)       # 2.1.334's program, renamed
         index(self.cfg, [entry(NEXT)])

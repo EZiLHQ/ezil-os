@@ -114,15 +114,14 @@ def os_proxy_route(cfg, now_ms):
 
 
 def cli_published(cfg, lease):
-    """True when this computer's verified CLI copy is in place: a root-owned regular 0755 file in
-    the vendor_cli store. Its digest was checked when vendor_cli published it on the host root
-    volume; re-hashing ~200 MB every tick would buy nothing."""
+    """True when exactly one supported version of this computer's verified CLI copy is in place
+    (vendor_cli.published_version: the version bound into this boot's desktop, 2.1.334 or
+    2.1.337). Its digest was checked when vendor_cli published it on the host root volume;
+    re-hashing ~200 MB every tick would buy nothing."""
     try:
-        st = os.stat(os.path.join(vendor_cli.store_dir(cfg, lease["computerId"], lease["generation"]), vendor_cli.MEMBER),
-                     follow_symlinks=False)
-    except (OSError, Refused):
+        return vendor_cli.published_version(cfg, lease["computerId"], lease["generation"]) is not None
+    except (KeyError, Refused):
         return False
-    return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o755
 
 
 def container_namespaces(cfg):

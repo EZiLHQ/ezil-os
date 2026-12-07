@@ -114,7 +114,9 @@ def build_spec(cfg, lease, argv, env, *, root, netns_path, cwd=WORKSPACE, memory
     if not (isinstance(env, dict) and all(isinstance(k, str) and isinstance(v, str) and "=" not in k for k, v in env.items())):
         raise Refused("panel_runtime_bad_env")
     computer_id, generation = lease.get("computerId"), lease.get("generation")
-    cli_dir = vendor_cli.store_dir(cfg, computer_id, generation)
+    # The version the desktop's extension runs (the only one published); the panel is off without one.
+    cli_dir = vendor_cli.store_dir(cfg, computer_id, generation,
+                                   vendor_cli.published_version(cfg, computer_id, generation) or vendor_cli.VERSION)
     home = home_dir(cfg, computer_id, generation)
     cpu_quota, _ = desktop.host_limits(cfg)
     host = f"ezil-gen-{generation}-e{lease['leaseEpoch']}"

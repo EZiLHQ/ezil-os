@@ -17,7 +17,8 @@
 # put on persisted profiles. The host copies and binds only the version code-server loads
 # (the profile's extensions.json), at its own compiled digest (vendor_cli.ALSO_OFFICIAL) and its
 # own path, so each version's extension runs exactly its own CLI. editor-state.sh pins whichever
-# of the two is installed, so auto-update stops there. The managed panel serves $version only.
+# of the two is installed, so auto-update stops there. The managed panel serves the same one
+# version: the host runs the CLI it bound here, so it relays only when that copy is present.
 #
 # Managed panel: when the host has bound this computer's per-boot panel socket at
 # $panel_socket (the read-only bind of infra/host-agent/lib/ezil_host/panel_channel.py's
@@ -55,8 +56,10 @@ fi
 if [ -n "$match" ]; then
   unset EZIL_AI_PROXY_TOKEN EZIL_AI_BASE_URL EZIL_EDITOR_BRIDGE_TOKEN EZIL_PROFILE_EDITOR_BOOT_TOKEN
   if [ -S "$panel_socket" ]; then
-    if [ "$match" != "$version" ]; then
-      echo "EZiL: Claude Code cannot start here: this computer's managed panel serves Claude Code $version, but the installed extension is $match. Restart the computer and try again." >&2
+    # The host runs the one CLI version it bound into this desktop at start (its pinned copy here).
+    # Any other installed version means the extension changed since then.
+    if [ ! -x "$cli" ]; then
+      echo "EZiL: Claude Code $match is installed but this computer's managed panel was started for another version. Restart the computer and try again." >&2
       exit 126
     fi
     if [ ! -x "$panel_node" ] || [ ! -f "$panel_relay" ]; then

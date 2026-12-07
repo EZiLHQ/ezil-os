@@ -229,6 +229,35 @@ def _drop_others(cfg, keep):
                 shutil.rmtree(os.path.join(cdir, gen), ignore_errors=True)
 
 
+def _drop_other_versions(cfg, computer_id, generation, keep):
+    """Remove this computer's copies of every version but `keep` (None: all of them), so at most
+    the one version bound into this boot's desktop stays published (published_version)."""
+    vdir = os.path.dirname(store_dir(cfg, computer_id, generation))
+    try:
+        names = os.listdir(vdir)
+    except FileNotFoundError:
+        return
+    for name in names:
+        if name != keep:
+            shutil.rmtree(os.path.join(vdir, name), ignore_errors=True)
+
+
+def published_version(cfg, computer_id, generation):
+    """The one supported version whose copy is published for this computer (a root-owned regular
+    0755 file in its store), or None when there is none or more than one. provision keeps only
+    the version it bound into the desktop, so this is the CLI the guest's extension runs; its
+    digest was checked when it was published."""
+    found = []
+    for version in (VERSION, *ALSO_OFFICIAL):
+        try:
+            st = os.stat(os.path.join(store_dir(cfg, computer_id, generation, version), MEMBER), follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o755:
+            found.append(version)
+    return found[0] if len(found) == 1 else None
+
+
 def provision(cfg, lease):
     """Return the extra bind for this computer's verified CLI, or [] (never raises)."""
     try:
@@ -237,6 +266,7 @@ def provision(cfg, lease):
         os.makedirs(root_dir(cfg), mode=0o755, exist_ok=True)
         _drop_others(cfg, (computer_id, f"g{generation}"))
         active = _active(cfg)
+        _drop_other_versions(cfg, computer_id, generation, None if active is False else active[0] if active else VERSION)
         if active is False:
             return []
         for version, name in [active] if active else [(VERSION, n) for n in SOURCES]:

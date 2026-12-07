@@ -110,6 +110,17 @@ class Spec(unittest.TestCase):
         self.assertTrue(home["source"].startswith(self.cfg.stateDir + "/"))
         self.assertEqual(home["options"], ["bind", "rw", "nosuid", "nodev", "noexec"])
 
+    def test_the_cli_bound_is_the_published_version_the_desktop_extension_runs(self):
+        store = vendor_cli.store_dir(self.cfg, A, 3, "2.1.337")
+        os.makedirs(store)
+        path = os.path.join(store, vendor_cli.MEMBER)
+        with open(path, "wb") as f:
+            f.write(b"\x7fELF")
+        os.chmod(path, 0o755)
+        cli = {x["destination"]: x for x in self.spec()["mounts"]}[panel_runtime.RUNTIME_CLI_DIR]
+        self.assertEqual(cli["source"], store)
+        self.assertEqual(cli["options"], ["bind", "ro", "nosuid", "nodev"])
+
     def test_network_is_the_panels_own_namespace(self):
         ns = {n["type"]: n for n in self.spec()["linux"]["namespaces"]}
         self.assertEqual(ns["network"], {"type": "network", "path": "/var/run/netns/ezil-panel"})

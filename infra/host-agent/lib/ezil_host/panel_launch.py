@@ -43,7 +43,13 @@ PROBES = (SETTINGS_PROBE, AUTH_STATUS_PROBE, (TRUST_FLAG, *SETTINGS_PROBE), (TRU
 #   --debug-to-stderr --enable-auth-status --no-chrome --replay-user-messages
 #   --ignore-persisted-trust
 # (the official 2.1.334 panel, captured on the managed route; the thinking and effort forms are
-# the SDK argv builder's in extension.js). Value flags: fixed values, then closed sets.
+# the SDK argv builder's in extension.js). The official 2.1.337 panel sends the same form and, for a
+# folder it does not trust, a trailing --safe-mode, which starts the CLI with every customization
+# (CLAUDE.md, skills, plugins, hooks, MCP servers, custom commands and agents) disabled: it only
+# takes capability away, so it passes as an optional switch. For a folder it trusts, 2.1.337 asks
+# for --setting-sources=user,project,local instead: that request is accepted, and the CLI still runs
+# with the fixed user (the managed panel never reads the workspace's settings files, as with 2.1.334).
+# Value flags: fixed values (the only value that runs), then closed sets.
 _FIXED = {
     "--output-format": "stream-json",
     "--input-format": "stream-json",
@@ -51,19 +57,22 @@ _FIXED = {
     "--setting-sources": "user",
     "--permission-mode": "default",
 }
+# Requests accepted for a fixed flag besides its own value; the rebuilt argv carries the fixed value.
+_NARROWED = {"--setting-sources": frozenset(("user,project,local",))}
 _CHOICES = {
     "--thinking": frozenset(("adaptive", "disabled")),
     "--effort": frozenset(("low", "medium", "high", "xhigh", "max")),
 }
+SAFE_MODE_FLAG = "--safe-mode"
 _SWITCHES = ("--verbose", "--debug", "--debug-to-stderr", "--enable-auth-status", "--no-chrome",
-             "--replay-user-messages", TRUST_FLAG)
+             "--replay-user-messages", TRUST_FLAG, SAFE_MODE_FLAG)
 # Required exactly once; the rest are optional (still at most once).
 _REQUIRED = ("--output-format", "--input-format", "--permission-prompt-tool", "--setting-sources",
              "--permission-mode", "--verbose")
 SESSION_ORDER = ("--output-format", "--verbose", "--input-format", "--max-thinking-tokens", "--thinking",
                  "--effort", "--permission-prompt-tool", "--setting-sources", "--permission-mode", "--debug",
                  "--debug-to-stderr", "--enable-auth-status", "--no-chrome", "--replay-user-messages",
-                 TRUST_FLAG, "--model", "--resume")
+                 TRUST_FLAG, SAFE_MODE_FLAG, "--model", "--resume")
 MAX_THINKING_TOKENS = 128000
 SESSION_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,127}")
@@ -162,7 +171,7 @@ def _validate_session(flags, session):
         if name not in flags:
             raise Refused("panel_missing_flag", name)
     for name, want in _FIXED.items():
-        if name in flags and flags[name] != want:
+        if name in flags and flags[name] != want and flags[name] not in _NARROWED.get(name, ()):
             raise Refused("panel_bad_value", name)
     for name, allowed in _CHOICES.items():
         if name in flags and flags[name] not in allowed:
@@ -221,7 +230,7 @@ def build_command(guest_argv, session):
     for name in SESSION_ORDER:
         if name not in flags:
             continue
-        value = flags[name]
+        value = _FIXED.get(name, flags[name])           # a narrowed request runs with the fixed value
         if value is True:
             argv.append(name)
         elif name in ("--output-format", "--input-format", "--model", "--resume"):

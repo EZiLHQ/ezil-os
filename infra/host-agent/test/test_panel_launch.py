@@ -113,6 +113,21 @@ class Shapes(unittest.TestCase):
         argv, _ = build_command(["--ignore-persisted-trust", *SETTINGS], session())
         self.assertEqual(argv[1:], ["--ignore-persisted-trust", *SETTINGS])
 
+    def test_the_official_2_1_337_untrusted_folder_session_keeps_its_safe_mode(self):
+        # Captured from official 2.1.337 on the lab's managed route (folder not trusted): the 2.1.334 form
+        # plus a trailing --safe-mode, which only disables customizations.
+        captured = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--thinking=disabled",
+                    "--permission-prompt-tool=stdio", "--setting-sources=user", "--permission-mode=default", "--debug",
+                    "--debug-to-stderr", "--enable-auth-status", "--no-chrome", "--replay-user-messages",
+                    "--ignore-persisted-trust", "--safe-mode"]
+        argv, _ = build_command(captured, session())
+        self.assertEqual(argv, [panel_launch.RUNTIME_CLI, *captured])
+        argv, _ = build_command(["--safe-mode", *SESSION], session())
+        self.assertEqual(argv, [panel_launch.RUNTIME_CLI, *SESSION, "--safe-mode"])
+        for bad in (SESSION + ["--safe-mode=1"], SESSION + ["--safe-mode", "--safe-mode"], SESSION + ["--safe-mode", "x"]):
+            with self.assertRaises(Refused, msg=repr(bad)):
+                build_command(bad, session())
+
     def test_thinking_and_effort_take_only_the_sdks_values(self):
         for value in ("adaptive", "disabled"):
             argv, _ = build_command(SESSION[:5] + [f"--thinking={value}"] + SESSION[6:], session())
@@ -146,9 +161,22 @@ class Refusals(unittest.TestCase):
                 self.refused(argv)
 
     def test_setting_sources_other_than_user_are_refused(self):
-        for value in ("user,project", "project", "local", "user,project,local"):
+        for value in ("user,project", "project", "local", "local,project,user", "user,project,local,", "user, project, local"):
             self.refused([a if a != "--setting-sources=user" else f"--setting-sources={value}" for a in SESSION])
         self.refused(["--setting-sources", "user,project", "workspace-trust", "--json"])
+        self.refused(["--setting-sources", "user,project,local", "workspace-trust", "--json"])
+
+    def test_the_trusted_folder_request_for_project_and_local_settings_still_runs_with_user_only(self):
+        # Captured from official 2.1.337 on the lab's managed route (folder trusted).
+        captured = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--thinking=disabled",
+                    "--permission-prompt-tool=stdio", "--setting-sources=user,project,local", "--permission-mode=default",
+                    "--debug", "--debug-to-stderr", "--enable-auth-status", "--no-chrome", "--replay-user-messages"]
+        for shape in (captured, [a if not a.startswith("--setting-sources") else x for a in captured
+                                 for x in (["--setting-sources", "user,project,local"] if a.startswith("--setting-sources") else [a])]):
+            argv, _ = build_command(shape, session())
+            self.assertEqual(argv, [panel_launch.RUNTIME_CLI, *[a if not a.startswith("--setting-sources") else "--setting-sources=user"
+                                                                for a in captured]])
+            self.assertNotIn("project", " ".join(argv))
 
     def test_models_outside_the_set_are_refused(self):
         for model in ("claude-opus-4-1", "CLAUDE-OPUS-5-5", "claude-opus-5-5 ", "", "-x"):

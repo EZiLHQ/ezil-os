@@ -448,15 +448,20 @@ function fakeHost(socketPath: string, onFrame: (conn: Socket, frame: Frame, all:
 }
 
 // The shipped wrapper with its pinned, panel socket, node and relay paths redirected.
-function panelFixture() {
+// alsoBound: the host bound the 2.1.337 CLI into this desktop at start (its pinned copy is present).
+function panelFixture({ alsoBound = false } = {}) {
     const f = wrapperFixture();
     const socketPath = join(f.root, 'panel', 'panel.sock');
     mkdirSync(join(f.root, 'panel'));
-    for (const line of [`panel_socket=${PANEL_SOCKET}\n`, `panel_node=${PANEL_NODE}\n`, `panel_relay=${PANEL_RELAY}\n`]) {
+    for (const line of [`panel_socket=${PANEL_SOCKET}\n`, `panel_node=${PANEL_NODE}\n`, `panel_relay=${PANEL_RELAY}\n`,
+        `also_pinned=/usr/local/lib/ezil/claude-code/${ALSO}/claude\n`]) {
         expect(wrapperSource).toContain(line);
     }
+    const alsoPinned = join(f.root, 'image', `claude-${ALSO}`);
+    if (alsoBound) executable(alsoPinned, '#!/bin/sh\necho "the 2.1.337 CLI ran here" >&2\nexit 9\n');
     const source = wrapperSource
         .replace(`pinned=${PINNED}\n`, `pinned=${join(f.root, 'image', 'claude')}\n`)
+        .replace(`also_pinned=/usr/local/lib/ezil/claude-code/${ALSO}/claude\n`, `also_pinned=${alsoPinned}\n`)
         .replace(`panel_socket=${PANEL_SOCKET}\n`, `panel_socket=${socketPath}\n`)
         .replace(`panel_node=${PANEL_NODE}\n`, `panel_node=${testNode}\n`)
         .replace(`panel_relay=${PANEL_RELAY}\n`, `panel_relay=${relaySource}\n`);
@@ -592,8 +597,29 @@ describe('claude-process-wrapper managed panel relay', () => {
         } finally { await host.close(); rmSync(f.root, { recursive: true }); }
     });
 
-    // The host's managed CLI is VERSION's; a 2.1.337 extension never reaches it (nor runs its own CLI) while bound.
-    it(`refuses the ${ALSO} extension with the socket bound, never connecting and running nothing`, async () => {
+    // The host runs the one CLI version it bound into this desktop at start. A 2.1.337 extension whose CLI the
+    // host bound is relayed like 2.1.334, and its own copy never runs here.
+    for (const layout of LAYOUTS) {
+        it(`relays the ${ALSO} ${layout} extension when the host bound its CLI, never running a CLI here`, async () => {
+            const f = panelFixture({ alsoBound: true });
+            const host = fakeHost(f.socketPath, echoHost);
+            try {
+                await host.listening;
+                const args = ['--output-format', 'stream-json', '--verbose'];
+                const result = await f.run([bundledUnder(f.extensions, ALSO, layout), ...args], 'hi');
+                expect(result.status).toBe(5);
+                expect(result.stdout).toBe('out:hi');
+                expect(result.stderr).toBe('err-line\n');
+                expect(host.connections).toHaveLength(1);
+                expect(host.connections[0]![0]!.payload.toString()).toBe(JSON.stringify({ argv: args, cwd: process.cwd() }));
+                expect(f.recorded()).toBeNull();
+                expect(f.profileRan()).toBe(false);
+            } finally { await host.close(); rmSync(f.root, { recursive: true }); }
+        });
+    }
+
+    // Installed after start: the host's CLI is another version's, so neither the host nor a local CLI runs it.
+    it(`refuses the ${ALSO} extension with the socket bound when the host did not bind its CLI, never connecting`, async () => {
         const f = panelFixture();
         const host = fakeHost(f.socketPath, echoHost);
         try {
@@ -601,7 +627,7 @@ describe('claude-process-wrapper managed panel relay', () => {
             for (const layout of LAYOUTS) {
                 const result = await f.run([bundledUnder(f.extensions, ALSO, layout), '--verbose']);
                 expect(result.status).toBe(126);
-                expect(result.stderr).toBe(`EZiL: Claude Code cannot start here: this computer's managed panel serves Claude Code ${VERSION}, but the installed extension is ${ALSO}. Restart the computer and try again.\n`);
+                expect(result.stderr).toBe(`EZiL: Claude Code ${ALSO} is installed but this computer's managed panel was started for another version. Restart the computer and try again.\n`);
             }
             expect(host.connections).toHaveLength(0);
             expect(f.recorded()).toBeNull();

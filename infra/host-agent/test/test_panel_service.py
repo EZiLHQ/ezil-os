@@ -613,6 +613,26 @@ class Reads(unittest.TestCase):
         self.assertFalse(panel_service.cli_published(cfg, LEASE))
         self.assertFalse(panel_service.cli_published(cfg, {"computerId": "x", "generation": 3}))
 
+    def test_a_published_2_1_337_cli_alone_turns_the_panel_on_and_two_published_versions_do_not(self):
+        d = tempfile.mkdtemp(prefix="ezil-panel-cli-")
+        self.addCleanup(shutil.rmtree, d, True)
+        cfg = config.Config({"stateDir": d})
+
+        def publish(version):
+            store = vendor_cli.store_dir(cfg, A, 3, version)
+            os.makedirs(store)
+            path = os.path.join(store, vendor_cli.MEMBER)
+            with open(path, "wb") as f:
+                f.write(b"\x7fELF")
+            os.chmod(path, 0o755)
+        publish("2.1.337")
+        self.assertTrue(panel_service.cli_published(cfg, LEASE))
+        self.assertEqual(vendor_cli.published_version(cfg, A, 3), "2.1.337")
+        publish(vendor_cli.VERSION)
+        # Ambiguous: provision keeps only the bound version, so two copies mean an unknown desktop binding.
+        self.assertFalse(panel_service.cli_published(cfg, LEASE))
+        self.assertIsNone(vendor_cli.published_version(cfg, A, 3))
+
     def test_desktop_namespaces_only_for_a_running_container(self):
         cfg = config.Config(json.loads(json.dumps(config.DEFAULTS)))
 
