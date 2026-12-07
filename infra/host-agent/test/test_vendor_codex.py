@@ -21,7 +21,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "lib"))
-from ezil_host import config, desktop, vendor_cli, vendor_codex  # noqa: E402
+from ezil_host import codex_guest, config, desktop, vendor_cli, vendor_codex  # noqa: E402
 
 V = "9.9.9"
 TREE = {"codex": (0o755, b"\x7fELF codex fixture\n" * 50),
@@ -114,9 +114,20 @@ class Provision(unittest.TestCase):
         self.assertEqual(binds, [(dst, f"/var/lib/ezil-profiles/code-server-extensions/{folder}/bin/linux-x86_64",
                                   ["ro", "nosuid", "nodev"])])
         for rel, (mode, data) in TREE.items():
-            with open(os.path.join(dst, rel), "rb") as f:
+            path = os.path.join(dst, vendor_codex.published_name(rel))
+            with open(path, "rb") as f:
                 self.assertEqual(f.read(), data)
-            self.assertEqual(os.stat(os.path.join(dst, rel)).st_mode & 0o777, mode, rel)
+            self.assertEqual(os.stat(path).st_mode & 0o777, mode, rel)
+        # The vendor's codex is codex.vendor; codex is the pinned EZiL wrapper, next to the pinned relay.
+        for name, mode, data, pin in ((codex_guest.WRAPPER_NAME, 0o755, codex_guest.WRAPPER, codex_guest.WRAPPER_SHA256),
+                                      (codex_guest.RELAY_NAME, 0o644, codex_guest.RELAY, codex_guest.RELAY_SHA256)):
+            with open(os.path.join(dst, name), "rb") as f:
+                got = f.read()
+            self.assertEqual((got, hashlib.sha256(got).hexdigest()), (data, pin), name)
+            self.assertEqual(os.stat(os.path.join(dst, name)).st_mode & 0o777, mode, name)
+        self.assertEqual(sorted(n for n in os.listdir(dst) if os.path.isfile(os.path.join(dst, n))),
+                         sorted({"codex", "codex.vendor", "codex-relay.mjs", "codex-package.json"}))
+        self.assertTrue(vendor_codex.guest_ready(self.cfg, lease["computerId"], lease["generation"]))
         self.assertFalse(os.path.exists(os.path.join(dst, "not-in-manifest")), "only manifest files are copied")
         self.assertFalse(dst.startswith(self.cfg.dataMount), "never on the data volume")
         self.assertEqual([n for n in os.listdir(os.path.dirname(dst)) if n.endswith(".tmp")], [], "no temp left")
@@ -222,6 +233,71 @@ class Provision(unittest.TestCase):
         ren.assert_not_called()
         self.assertFalse(os.path.exists(store(self.cfg)))
         self.assertEqual([n for n in os.listdir(os.path.dirname(store(self.cfg))) if n.endswith(".tmp")], [])
+
+
+class GuestFiles(unittest.TestCase):
+    """The EZiL wrapper and relay in the published tree (contract §3)."""
+
+    def setUp(self):
+        self.d, self.cfg = scratch(self)
+
+    def test_the_constants_match_their_pins(self):
+        self.assertEqual(hashlib.sha256(codex_guest.WRAPPER).hexdigest(), codex_guest.WRAPPER_SHA256)
+        self.assertEqual(hashlib.sha256(codex_guest.RELAY).hexdigest(), codex_guest.RELAY_SHA256)
+        self.assertTrue(codex_guest.WRAPPER.startswith(b"#!/bin/sh\n"))
+        self.assertEqual(vendor_codex.published_name("codex"), "codex.vendor")
+        self.assertEqual(vendor_codex.published_name("codex-path/rg"), "codex-path/rg")
+
+    def test_a_tampered_wrapper_or_relay_is_never_published(self):
+        install(self.cfg, GALLERY)
+        for i in range(2):
+            extras = list(codex_guest.EXTRAS)
+            name, mode, data, pin = extras[i]
+            extras[i] = (name, mode, data + b"\n# injected\n", pin)
+            with mock.patch.object(codex_guest, "EXTRAS", tuple(extras)):
+                self.assertEqual(vendor_codex.provision(self.cfg, LEASE_A), [], name)
+            self.assertFalse(os.path.exists(store(self.cfg)), name)
+            self.assertEqual([n for n in os.listdir(os.path.dirname(store(self.cfg))) if n.endswith(".tmp")], [])
+
+    def test_a_published_tree_whose_wrapper_changed_on_disk_is_rebuilt(self):
+        install(self.cfg, GALLERY)
+        self.assertTrue(vendor_codex.provision(self.cfg, LEASE_A))
+        dst = store(self.cfg)
+        os.chmod(os.path.join(dst, "codex"), 0o755)
+        with open(os.path.join(dst, "codex"), "ab") as f:
+            f.write(b"exec /bin/sh\n")
+        self.assertFalse(vendor_codex._published(dst))
+        self.assertFalse(vendor_codex.guest_ready(self.cfg, A, 1))
+        with mock.patch.object(vendor_codex, "_copy_tree", wraps=vendor_codex._copy_tree) as copy:
+            self.assertTrue(vendor_codex.provision(self.cfg, LEASE_A))
+        copy.assert_called_once()
+        with open(os.path.join(dst, "codex"), "rb") as f:
+            self.assertEqual(f.read(), codex_guest.WRAPPER)
+
+    def test_a_tree_published_before_the_wrapper_existed_is_never_reused(self):
+        # The earlier layout: codex is the vendor binary itself, no codex.vendor, no relay.
+        dst = store(self.cfg)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        old = install(self.cfg, "old-layout", extra=False)
+        for rel, (mode, _data) in TREE.items():
+            os.chmod(os.path.join(old, rel), mode)
+        shutil.copytree(old, dst, symlinks=True)
+        self.assertFalse(vendor_codex._published(dst))
+        self.assertFalse(vendor_codex.guest_ready(self.cfg, A, 1))
+        install(self.cfg, GALLERY)
+        self.assertTrue(vendor_codex.provision(self.cfg, LEASE_A))
+        self.assertTrue(vendor_codex._published(dst))
+        with open(os.path.join(dst, "codex"), "rb") as f:
+            self.assertEqual(f.read(), codex_guest.WRAPPER)
+
+    def test_guest_ready_needs_a_root_owned_executable_vendor_binary(self):
+        install(self.cfg, GALLERY)
+        vendor_codex.provision(self.cfg, LEASE_A)
+        self.assertTrue(vendor_codex.guest_ready(self.cfg, A, 1))
+        self.assertEqual(vendor_codex.vendor_binary(self.cfg, A, 1), os.path.join(store(self.cfg), "codex.vendor"))
+        os.chmod(vendor_codex.vendor_binary(self.cfg, A, 1), 0o644)
+        self.assertFalse(vendor_codex.guest_ready(self.cfg, A, 1))
+        self.assertFalse(vendor_codex.guest_ready(self.cfg, B, 1))
 
 
 class Spec(unittest.TestCase):

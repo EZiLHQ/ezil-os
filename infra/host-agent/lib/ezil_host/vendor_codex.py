@@ -20,6 +20,13 @@ is not used. Before each start of a computer's own desktop the host instead:
 Nothing is redistributed: the bytes are the user's own install. Another version (Open VSX
 only publishes pre-releases of this extension) is not bound until its manifest is added;
 the vendor then reports its own launch error, as without this module.
+
+Managed Codex panel (docs/MANAGED-CODEX-PANEL-CONTRACT.md §1, §3): in the published copy the
+vendor's `codex` is stored as `codex.vendor`, and `codex` is the EZiL wrapper, next to the relay
+(codex_guest.py: both constants pinned by sha256, written into the private temp tree before the
+atomic rename). With no managed socket the wrapper execs codex.vendor with the same argv and
+environment (minus the EZiL boot credentials), so the user's own Codex runs as before. A stored tree
+is reused only while every manifest file (at its published name) and both EZiL files match.
 """
 import hashlib
 import json
@@ -29,7 +36,7 @@ import shutil
 import stat
 import sys
 
-from . import vendor_cli
+from . import codex_guest, vendor_cli
 from .fsops import DIR_FLAGS, FILE_FLAGS, Refused, open_dir_below
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor_codex_manifest.json"), encoding="utf-8") as _f:
@@ -46,6 +53,52 @@ BIND_OPTIONS = ["ro", "nosuid", "nodev"]
 def store_dir(cfg, computer_id, generation):
     claude = vendor_cli.store_dir(cfg, computer_id, generation)   # validates the lease identity
     return os.path.join(os.path.dirname(os.path.dirname(claude)), "codex", VERSION)
+
+
+def published_name(rel):
+    """Where a manifest file sits in the published tree: the vendor's `codex` becomes codex.vendor."""
+    return codex_guest.VENDOR_NAME if rel == codex_guest.WRAPPER_NAME else rel
+
+
+def _extras():
+    """The EZiL files of the published tree, each checked against its pin; Refused if a constant was changed."""
+    names = {published_name(rel) for rel, _m, _s, _d in FILES}
+    for name, mode, data, pin in codex_guest.EXTRAS:
+        if codex_guest.digest(data) != pin:
+            raise Refused("vendor_codex_guest_digest_mismatch", name)
+        if name in names or "/" in name:
+            raise Refused("vendor_codex_guest_name_taken", name)
+    return codex_guest.EXTRAS
+
+
+def vendor_binary(cfg, computer_id, generation):
+    """The host path of the published vendor binary (what the managed runtime runs)."""
+    return os.path.join(store_dir(cfg, computer_id, generation), codex_guest.VENDOR_NAME)
+
+
+def guest_ready(cfg, computer_id, generation):
+    """True when the published tree has the pinned wrapper and relay and a root-owned 0755 codex.vendor. A cheap
+    check for every tick: the vendor binary's digest was verified when the tree was published (provision)."""
+    try:
+        root = os.open(store_dir(cfg, computer_id, generation), DIR_FLAGS)
+    except (OSError, Refused):
+        return False
+    try:
+        for name, mode, _data, pin in codex_guest.EXTRAS:
+            fd = os.open(name, FILE_FLAGS, dir_fd=root)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != mode \
+                        or vendor_cli._hash_fd(fd) != pin:
+                    return False
+            finally:
+                os.close(fd)
+        st = os.stat(codex_guest.VENDOR_NAME, dir_fd=root, follow_symlinks=False)
+        return stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o755
+    except (OSError, Refused):
+        return False
+    finally:
+        os.close(root)
 
 
 def _open_dir_at(fd, rel):
@@ -94,14 +147,17 @@ def _verify_source(src_fd):
 
 
 def _published(dst):
-    """The stored tree, accepted only if every manifest file is a root-owned regular file
-    with the manifest mode and digest."""
+    """The stored tree, accepted only if every manifest file (at its published name) and every
+    EZiL file (codex_guest.EXTRAS) is a root-owned regular file with its mode and pinned digest."""
     try:
+        extras = _extras()
         root = os.open(dst, DIR_FLAGS)
-    except OSError:
+    except (OSError, Refused):
         return False
     try:
-        for rel, mode, size, digest in FILES:
+        expected = [(published_name(rel), mode, size, digest) for rel, mode, size, digest in FILES]
+        expected += [(name, mode, len(data), pin) for name, mode, data, pin in extras]
+        for rel, mode, size, digest in expected:
             try:
                 fd = _open_file_at(root, rel, size)
             except (Refused, OSError):
@@ -117,9 +173,34 @@ def _published(dst):
         os.close(root)
 
 
+def _write_new(path, mode, chunks, digest, rel):
+    """Write a new private file from `chunks`, check the bytes hash to `digest`, set `mode`, fsync, then re-hash
+    the file as written. Refused on any mismatch."""
+    out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        h = hashlib.sha256()
+        for chunk in chunks:
+            h.update(chunk)
+            vendor_cli._write_all(out, chunk)
+        if h.hexdigest() != digest:
+            raise Refused("vendor_codex_digest_mismatch", rel)
+        os.fchmod(out, mode)
+        os.fsync(out)
+    finally:
+        os.close(out)
+    check = os.open(path, FILE_FLAGS)
+    try:
+        if vendor_cli._hash_fd(check) != digest:
+            raise Refused("vendor_codex_copy_corrupt", rel)
+    finally:
+        os.close(check)
+
+
 def _copy_tree(src_fd, dst):
-    """Copy every manifest file into a private temp tree, re-hash each written file, then
-    publish the tree by rename. True only on a verified publication."""
+    """Copy every manifest file (at its published name) and the EZiL wrapper and relay into a
+    private temp tree, re-hash each written file, then publish the tree by rename. True only on a
+    verified publication."""
+    extras = _extras()          # a changed wrapper or relay constant: nothing is published
     parent = os.path.dirname(dst)
     tmp = os.path.join(parent, f".codex.{secrets.token_hex(8)}.tmp")
     os.mkdir(tmp, 0o700)
@@ -128,31 +209,20 @@ def _copy_tree(src_fd, dst):
             os.makedirs(os.path.join(tmp, rel), mode=0o755, exist_ok=True)
         for rel, mode, size, digest in FILES:
             src = _open_file_at(src_fd, rel, size)
-            path = os.path.join(tmp, rel)
+
+            def chunks(src=src, size=size, rel=rel):
+                total = 0
+                while chunk := os.read(src, 1 << 20):
+                    total += len(chunk)
+                    if total > size:
+                        raise Refused("vendor_codex_source_changed", rel)
+                    yield chunk
             try:
-                out = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-                try:
-                    h, total = hashlib.sha256(), 0
-                    while chunk := os.read(src, 1 << 20):
-                        total += len(chunk)
-                        if total > size:
-                            raise Refused("vendor_codex_source_changed", rel)
-                        h.update(chunk)
-                        vendor_cli._write_all(out, chunk)
-                    if h.hexdigest() != digest:
-                        raise Refused("vendor_codex_digest_mismatch", rel)
-                    os.fchmod(out, mode)
-                    os.fsync(out)
-                finally:
-                    os.close(out)
+                _write_new(os.path.join(tmp, published_name(rel)), mode, chunks(), digest, rel)
             finally:
                 os.close(src)
-            check = os.open(path, FILE_FLAGS)
-            try:
-                if vendor_cli._hash_fd(check) != digest:
-                    raise Refused("vendor_codex_copy_corrupt", rel)
-            finally:
-                os.close(check)
+        for name, mode, data, pin in extras:
+            _write_new(os.path.join(tmp, name), mode, [data], pin, name)
         for rel in DIRS:
             os.chmod(os.path.join(tmp, rel), 0o755)
         os.chmod(tmp, 0o755)
