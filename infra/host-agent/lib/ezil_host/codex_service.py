@@ -11,9 +11,11 @@ nowhere yet, so the caller passes each one in and this module never invents them
     one (its MODEL_RE admits only claude-*) and stays unchanged; a claude-* model is refused here,
     so a Claude intent never opens Codex. No control plane issues a Codex intent yet;
   * `grant_provider`, the owner-scoped Gateway grant: () -> (ezg_ token, expires_at_ms) or None.
-    No host code receives one yet. None makes the forwarder answer 503 codex_grant_unavailable
-    with no upstream call. The OS proxy token is never a substitute (codex_forwarder docstring:
-    its /ai/v1/responses route caps the body at 262,144 bytes);
+    codex_grant.ExchangeSource is one: it exchanges at the Gateway and renews the 5-minute grant.
+    Only its staging fixture inputs exist (codex_grant.fixture_inputs; Gateway SQL 91); no control
+    plane delivers an owner's own exchange inputs to the host yet. None makes the forwarder answer
+    503 codex_grant_unavailable with no upstream call. The OS proxy token is never a substitute
+    (codex_forwarder docstring: its /ai/v1/responses route caps the body at 262,144 bytes);
   * the guest launch path: launch_env() returns what one Codex launch adds to its host-built
     environment. What spawns the pinned `codex app-server` with it, inside the panel netns where
     the forwarder is its only network path, and relays the extension's stdio, is not built.
