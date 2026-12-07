@@ -62,7 +62,7 @@ Pattern: `shell/ezil/apps/code-folder.js` (exact frame, pinned origin, nonce).
 | `cancellationSource` | with `cancellation` only | `caller` \| `user_stop` \| `unknown`; required when `category` is `cancellation`, forbidden otherwise |
 | `clientRequestId` | no | lowercase UUID: the Gateway SDK idempotency key (its own `crypto.randomUUID`), stable across automatic retries |
 | `gatewayRequestId` | no | lowercase UUID: the Gateway server's request id for THIS attempt (response header or structured error) |
-| `vscodeRequestId` | no | lowercase UUID: the Copilot/workbench chat ClientRequestId, only when read from the actual Copilot request context; omitted until that hook exists |
+| `vscodeRequestId` | no | lowercase UUID: the workbench's own request id, read only from the actual Copilot request context: `modelOptions._capturingTokenCorrelationId` (Copilot 0.69 `makeChatRequest2`). The patched workbench shows this same id with a failed EZiL request (`worker/copilot-chat` `failed-request-id`); failures shown before that patch carry unrelated ids and stay uncorrelated |
 | `retryOfClientRequestId` | no | lowercase UUID: only for a manual retry whose original id is known |
 | `attempt` | no | integer 1–64 |
 | `retryable` | no | boolean |
@@ -105,6 +105,13 @@ Rules:
 
 A code is valid only in its own category (or `unexpected_error` in any).
 
+The EZiL chat producer maps its own refusals before sending (attachment,
+tools, output budget or request size it cannot send; "Nothing was sent or
+charged") to `provider_refused`, and an unconfirmed OS plan to
+`network_failed`. Before anything is sent, `unexpected_error` therefore means
+an unclassified failure only (`local_build_error`, a throw while preparing,
+an unloadable config).
+
 ## 4. Shell store
 
 - In memory only, never `localStorage`, never `telemetry.capture()`.
@@ -143,3 +150,20 @@ A code is valid only in its own category (or `unexpected_error` in any).
   idempotency key, Gateway request id). The workbench id is optional and not
   guaranteed to be captured; no equivalence between the ids is claimed. Ids
   correlate logs; they are not authorization to look up another user's data.
+
+## 6. Operator alert projection (separate from reports)
+
+Independent of any report or consent, the shell turns a valid `failed` record
+into ONE metadata-only telemetry event `{eventClass: 'api_failure', site:
+'ezil-os:apps/code#aiRequest', code, outcome: 'error'}`: no request id,
+computer, correlation id, model or text (`shell/ezil/telemetry.js` strips them
+for this site). `code` is `ai_<code>` for the terminal codes in
+`TERMINAL_AI_CODES` (`app/src/server/telemetry/types.ts`), and
+`ai_presend_failed` for an `unexpected_error` at `stage: 'admission'` with no
+`httpStatus` and no `gatewayRequestId` (nothing was answered, so nothing was
+sent). `retrying`, `recovered`, `cancelled`, classified refusals and records a
+Gateway answered are never projected. The existing incident scanner alerts on
+these at one real user, deduplicated per fingerprint (one outbox row and send
+per 6 hours) within the global hourly budget. Correlate an alert with a report
+by code and time window, then by the report's own ids; the alert never names
+one.

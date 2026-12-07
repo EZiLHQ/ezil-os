@@ -5,7 +5,7 @@ import { copilotUsage } from './usage';
 
 import * as vscode from 'vscode';
 import type { CompactionInfo } from './compact';
-import { appFailure, type AppFailure } from './failure';
+import { appFailure, failureId, type AppFailure } from './failure';
 import { CATALOG_REFUSALS, CREDIT_STATE_TEXT, GatewayError, gatewayCatalogModels, gatewayModelAvailable, gatewayModelListed, gatewayModels, gatewayPlanUnconfirmed, includedModelNames, knownGatewayModels, knownGatewayPlan, markGatewayPlanUnconfirmed, modelIncluded, parseCatalogModelId, withCatalogDefault, withDefaultModel, withGatewayModelLimits, withPlanLocks, withUnconfirmedPlan, type GatewayModels } from './gateway';
 import { currentAttachmentRefusal, gatewayInputTokens, gatewayOutputTokens, gatewayRequestOutputTokens, gatewayTokenCount, geminiRoute, geminiSignedPart, QWEN } from './gateway-messages';
 import { chat, ProviderError } from './client';
@@ -515,9 +515,13 @@ export class EZiLModelsProvider implements vscode.LanguageModelChatProvider {
         let diagnosticFailed = false;
         let chatStarted = false;
         let terminalOutcome = false;
+        // The workbench's own id for this request (Copilot 0.69 makeChatRequest2 `_capturingTokenCorrelationId`), which the
+        // patched workbench also shows on a failed EZiL request (patch-copilot-chat.sh `failed-request-id`). Read here as a
+        // canonical UUID or not at all; it goes only into the content-free failure record, never into a request body.
+        const vscodeRequestId = failureId(options.modelOptions?._capturingTokenCorrelationId);
         const onOutcome = (record: AppFailure) => {
             if (record.outcome === 'failed' || record.outcome === 'cancelled') terminalOutcome = true;
-            try { this.host.appFailure?.(record); } catch { /* Optional observer. */ }
+            try { this.host.appFailure?.(vscodeRequestId ? { ...record, vscodeRequestId } : record); } catch { /* Optional observer. */ }
         };
         try {
             sessionIdentity = typeof options.modelOptions?._conversationId === 'string' ? options.modelOptions._conversationId : null;

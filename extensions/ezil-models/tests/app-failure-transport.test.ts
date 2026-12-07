@@ -33,7 +33,8 @@ const complete = () => new Response(frames('end_turn').filter((_, i) => i < 4 ||
     { headers: { 'content-type': 'text/event-stream' } });
 const failed = () => Response.json({ error: { code: 'unauthorized', message: 'synthetic refusal' } }, { status: 401 });
 
-function setup(answer: (init: RequestInit) => Response | Promise<Response>, sink: ProviderHost['appFailure'] = sendAppFailure, direct = false) {
+function setup(answer: (init: RequestInit) => Response | Promise<Response>, sink: ProviderHost['appFailure'] = sendAppFailure, direct = false,
+    modelOptions: Record<string, unknown> = {}) {
     const model = gw();
     if (direct) model.provider = { ...model.provider, type: 'openai-compatible' };
     const cancellation = token();
@@ -50,7 +51,7 @@ function setup(answer: (init: RequestInit) => Response | Promise<Response>, sink
         }) as typeof fetch,
     });
     const turn = () => provider.provideLanguageModelChatResponse({ id: model.id } as never,
-        [{ role: 1, content: [new TextPart('synthetic prompt')] }] as never, { tools: [], modelOptions: {} } as never,
+        [{ role: 1, content: [new TextPart('synthetic prompt')] }] as never, { tools: [], modelOptions } as never,
         { report: part => progress.push(part) }, cancellation as never);
     return { turn, cancellation, progress, logs, finished: () => finished };
 }
@@ -67,6 +68,27 @@ describe('gateway outcome -> provider -> extension host command', () => {
         expect(b.finished()).toBe(1);
         expect(JSON.stringify(sent)).not.toContain('synthetic prompt');
         expect(JSON.stringify(sent)).not.toContain('synthetic refusal');
+    });
+    // Copilot 0.69 makeChatRequest2 passes its own request UUID as `_capturingTokenCorrelationId`; the patched workbench
+    // shows that same UUID on a failed EZiL request (patch-copilot-chat.sh `failed-request-id`).
+    const WORKBENCH_ID = '7e5b0c1d-2f3a-4b5c-8d6e-9f0a1b2c3d4e';
+    test('the workbench request id is the record\'s vscodeRequestId and never enters the request body', async () => {
+        const bodies: string[] = [];
+        const b = setup(init => { bodies.push(new TextDecoder().decode(init.body as Uint8Array)); return failed(); },
+            sendAppFailure, false, { _capturingTokenCorrelationId: WORKBENCH_ID, _conversationId: 'conversation-1' });
+        await expect(b.turn()).rejects.toThrow();
+        expect(sent).toHaveLength(1); expect(isAppFailure(sent[0]![1])).toBe(true);
+        expect(sent[0]![1]).toMatchObject({ category: 'auth', outcome: 'failed', vscodeRequestId: WORKBENCH_ID });
+        expect(bodies).toHaveLength(1); expect(bodies[0]).toContain('synthetic prompt'); expect(bodies[0]).not.toContain(WORKBENCH_ID);
+        expect(b.logs.join('\n')).not.toContain(WORKBENCH_ID);
+    });
+    test('a malformed workbench request id is omitted, never repaired, and the record is kept', async () => {
+        for (const value of [WORKBENCH_ID.toUpperCase(), `${WORKBENCH_ID}\n`, 'not-a-uuid', 42, null]) {
+            sent = [];
+            await expect(setup(failed, sendAppFailure, false, { _capturingTokenCorrelationId: value }).turn()).rejects.toThrow();
+            expect(sent).toHaveLength(1); expect(isAppFailure(sent[0]![1])).toBe(true);
+            expect(sent[0]![1]).not.toHaveProperty('vscodeRequestId');
+        }
     });
     test('a success sends nothing and retains its response', async () => {
         const b = setup(complete); await b.turn();
@@ -208,6 +230,21 @@ describe('Gateway admission boundary', () => {
         const b = setupAdmission();
         await expect(b.turn([{ role: 1, get content() { throw new Error(SENTINEL); } }])).rejects.toThrow();
         admission(); expect(b.posts()).toBe(0);
+    });
+    test('an admission failure carries the workbench request id too: the only id it has', async () => {
+        const workbench = '0c9d8e7f-6a5b-4c3d-9e2f-1a0b9c8d7e6f';
+        const b = setupAdmission();
+        await expect(b.turn([{ role: 1, get content() { throw new Error(SENTINEL); } }], { _capturingTokenCorrelationId: workbench })).rejects.toThrow();
+        expect(sent).toHaveLength(1); expect(isAppFailure(sent[0]![1])).toBe(true);
+        expect(sent[0]![1]).toMatchObject({ stage: 'admission', outcome: 'failed', category: 'provider', code: 'unexpected_error', vscodeRequestId: workbench });
+        expect(sent[0]![1]).not.toHaveProperty('clientRequestId'); expect(b.posts()).toBe(0);
+    });
+    test('a local refusal before sending is provider_refused, not the unclassified unexpected_error', async () => {
+        const b = setupAdmission();
+        await expect(b.turn(undefined, { maxTokens: 1 })).rejects.toThrow();
+        expect(sent).toHaveLength(1); expect(isAppFailure(sent[0]![1])).toBe(true);
+        expect(sent[0]![1]).toMatchObject({ stage: 'admission', outcome: 'failed', category: 'provider', code: 'provider_refused', retryable: false });
+        expect(b.posts()).toBe(0);
     });
     test('a non-GatewayError before chat is always an unexpected provider admission failure', async () => {
         const b = setupAdmission(); await b.list();

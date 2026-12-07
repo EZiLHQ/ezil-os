@@ -125,6 +125,29 @@ try {
         for (const { code } of seen) assert.ok(types.includes(code));
         store.clear_app_failures(); f.iframe.remove();
     });
+    await check('an unclassified failure before sending is ai_presend_failed; a sent or refused one is not', () => {
+        const store = M.create_app_failure_store(); const seen = [];
+        const f = frame(store, { ...options, onTerminalFailure: e => seen.push(e) });
+        // The live 6c81fb63 shape: gatewayChat's local_build_error (its never-sent key, no Gateway id or status).
+        const built = { ...failure(30000), category: 'provider', code: 'unexpected_error', stage: 'admission', outcome: 'failed',
+            retryable: false, durationMs: 0, modelKey: 'gpt-6.1-sol', clientRequestId: uuid(30001), vscodeRequestId: uuid(30002) };
+        delete built.gatewayRequestId; delete built.httpStatus; delete built.attempt; delete built.streamReason;
+        f.send(built); f.send(built);
+        // A throw before chat (provider.ts admission): no ids at all.
+        const thrown = { ...built, eventId: uuid(30003) }; delete thrown.clientRequestId; delete thrown.vscodeRequestId;
+        f.send(thrown);
+        assert.deepEqual(seen, [0, 1].map(() => ({ eventClass: 'api_failure', site: 'ezil-os:apps/code#aiRequest', code: 'ai_presend_failed', outcome: 'error' })),
+            'one event per distinct failure, metadata only');
+        for (const [n, patch] of [[30010, { gatewayRequestId: uuid(30011) }], [30012, { httpStatus: 400 }], [30013, { stage: 'headers', httpStatus: 500 }],
+            [30014, { stage: 'stream' }], [30015, { outcome: 'retrying' }], [30016, { code: 'provider_refused' }], [30017, { category: 'network' , code: 'network_failed' }]]) {
+            f.send({ ...built, eventId: uuid(n), ...patch });
+        }
+        assert.equal(seen.length, 2, 'sent, refused, retried or classified records are not pre-send alerts');
+        assert.equal(store.app_failures_for(context).failures.length, 9, 'every valid record is still kept for consented reports');
+        const types = readFileSync(new URL('../../../../app/src/server/telemetry/types.ts', import.meta.url), 'utf8');
+        assert.ok(types.includes("'ai_presend_failed'"));
+        store.clear_app_failures(); f.iframe.remove();
+    });
     await check('projection rejects spoofed malformed recovery credit and flood input', () => {
         let at = 0; const store = M.create_app_failure_store({ now: () => at }); const seen = [];
         const f = frame(store, { ...options, onTerminalFailure: e => seen.push(e) });

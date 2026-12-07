@@ -115,7 +115,7 @@ describe.skipIf(!PG)('terminal AI failure telemetry to incident alert on Postgre
     const noIngestFailure = () => expect(ingestErrors).not.toHaveBeenCalledWith('[telemetry] ingest failed', expect.anything());
 
     it('every terminal AI code from one signed-in user becomes one server-attributed, provider-accepted alert', async () => {
-        expect(TERMINAL_AI_CODES).toHaveLength(9);
+        expect(TERMINAL_AI_CODES).toHaveLength(10);
         const expected = new Map<string, { code: string; userHash: string }>();
         for (const code of TERMINAL_AI_CODES) {
             const user = `qa-terminal-${code}`;
@@ -140,7 +140,7 @@ describe.skipIf(!PG)('terminal AI failure telemetry to incident alert on Postgre
             expect(row.accepted_at).not.toBeNull();
             expect(row.provider_message_id).toMatch(/^provider-\d+$/);
         }
-        expect(calls).toHaveLength(9);
+        expect(calls).toHaveLength(10);
         for (const { url, init } of calls) {
             expect(url).toBe('https://api.smtp2go.com/v3/email/send');
             expect((init.headers as Record<string, string>)['X-Smtp2go-Api-Key']).toBe(FIXTURE_KEY);
@@ -283,9 +283,12 @@ describe.skipIf(!PG)('terminal AI failure telemetry to incident alert on Postgre
         { category: 'app_startup', code: 'app_start_failed', source: 'code_app', operation: 'app_start', stage: 'startup' },
         { category: 'app_startup', code: 'app_start_timeout', source: 'code_app', operation: 'app_start', stage: 'startup' },
         { category: 'app_startup', code: 'chat_unavailable', source: 'code_app', operation: 'app_start', stage: 'startup' },
+        // Report 6c81fb63's live shape: gatewayChat's local_build_error, an unclassified failure before sending (§6).
+        { category: 'provider', code: 'unexpected_error', stage: 'admission', retryable: false, durationMs: 0, modelKey: 'gpt-6.1-sol',
+            clientRequestId: 'b0000000-0000-4000-8000-000000000001', vscodeRequestId: 'b0000000-0000-4000-8000-000000000002' },
     ];
 
-    it('the real shell chain turns all nine terminal failures into one wire batch the real handler ingests and alerts on', async () => {
+    it('the real shell chain turns all ten terminal failures into one wire batch the real handler ingests and alerts on', async () => {
         try {
             const chain = await shellChain();
             chain.trace.beginTrace('qa-ambient'); // an ambient correlation the terminal projection must not carry
@@ -324,9 +327,12 @@ describe.skipIf(!PG)('terminal AI failure telemetry to incident alert on Postgre
             const { calls, mailer } = provider();
             const now = new Date();
             for (let i = 0; i < TERMINAL_AI_CODES.length; i++) expect(await drainIncidentAlerts(incidentDb, mailer, now)).toMatchObject({ accepted: 1 });
-            expect(await count('SELECT count(*) AS n FROM ezil_telemetry_alerts WHERE accepted_at IS NOT NULL AND code = ANY($1)', [[...TERMINAL_AI_CODES]])).toBe(9);
+            expect(await count('SELECT count(*) AS n FROM ezil_telemetry_alerts WHERE accepted_at IS NOT NULL AND code = ANY($1)', [[...TERMINAL_AI_CODES]])).toBe(10);
             expect(await count('SELECT count(*) AS n FROM ezil_telemetry_alerts WHERE code = $1', ['http_500'])).toBe(0);
-            expect(calls).toHaveLength(9);
+            expect(calls).toHaveLength(10);
+            // The request ids stay in the consented report record; the alert mail names the code, never an id.
+            for (const { init } of calls) expect(String(init.body)).not.toContain('b0000000-0000-4000-8000-00000000000');
+            expect(calls.some(({ init }) => String(init.body).includes('ai_presend_failed at ezil-os:apps/code#aiRequest'))).toBe(true);
         } finally { vi.unstubAllGlobals(); }
     });
 
@@ -345,6 +351,10 @@ describe.skipIf(!PG)('terminal AI failure telemetry to incident alert on Postgre
             chain.deliver(chain.failure({ ...terminal, outcome: 'retrying' }));
             chain.deliver(chain.failure({ category: 'credits', code: 'credits_exhausted' }));          // credits, not terminal AI
             chain.deliver(chain.failure({ category: 'provider', code: 'credits_pending' }));           // unknown code
+            chain.deliver(chain.failure({ category: 'provider', code: 'unexpected_error', stage: 'headers', httpStatus: 400 })); // sent: not pre-send
+            chain.deliver(chain.failure({ category: 'provider', code: 'unexpected_error', stage: 'admission',
+                gatewayRequestId: 'b0000000-0000-4000-8000-000000000003' }));                         // a Gateway answered
+            chain.deliver(chain.failure({ category: 'provider', code: 'provider_refused', stage: 'admission' })); // a local refusal
             chain.deliver({ type: 'ezil.code.readHeavy', v: 1, nonce: chain.nonce, failure: { reads: 1000 } }); // unknown message
             chain.deliver(chain.failure({ ...terminal, readHeavy: true }));                          // unknown failure field
             chain.telemetry.flushNow();

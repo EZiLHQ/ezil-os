@@ -6,7 +6,7 @@ import { additiveSQL } from '../../../../.github/scripts/production-migrations.m
 import type { IncidentDb } from './incident-alerts';
 import { incidentAlertMailer, INCIDENT_MAIL_TIMEOUT_MS, type IncidentMailer } from './incident-alert-mail';
 import { KNOWN_CODES, KNOWN_SITES } from './incident-labels';
-import { TERMINAL_AI_CODES } from './types';
+import { PANEL_START_FAILURE_CODES, TERMINAL_AI_CODES } from './types';
 import { ALERT_POLICY, drainIncidentAlerts, shouldAlert } from './incident-alerts';
 
 const now = new Date('2026-11-15T12:00:00Z');
@@ -22,6 +22,19 @@ describe('alert threshold policy', () => {
         }
         expect(KNOWN_SITES.has('ezil-os:apps/code#aiRequest')).toBe(true);
         for (const code of ['request_cancelled', 'credits_exhausted', 'model_not_entitled', 'provider_refused']) expect(shouldAlert(cand({ code }))).toBe(false);
+    });
+    it('a failed Claude panel start alerts at one owner; the start race needs several; all are approved labels', () => {
+        expect(KNOWN_SITES.has('ezil-os:apps/code#claudePanel')).toBe(true);
+        for (const code of PANEL_START_FAILURE_CODES) {
+            expect(shouldAlert(cand({ code }))).toBe(true);
+            expect(KNOWN_CODES.has(code)).toBe(true);
+        }
+        expect(shouldAlert(cand({ code: 'claude_panel_computer_changed' }))).toBe(false);
+        expect(shouldAlert(cand({ code: 'claude_panel_computer_changed', distinctUsers: 3 }))).toBe(true);
+        expect(KNOWN_CODES.has('claude_panel_computer_changed')).toBe(true);
+        const shell = readFileSync(new URL('../../../../shell/ezil/apps/code-claude-panel.js', import.meta.url), 'utf8');
+        for (const code of [...PANEL_START_FAILURE_CODES, 'claude_panel_computer_changed']) expect(shell).toContain(`'${code}'`);
+        expect(shell).toContain("'ezil-os:apps/code#claudePanel'");
     });
     it('alerts a terminal class or a single-user code at one real user, other classes only at several users', () => {
         for (const eventClass of ['crash', 'worker_exception', 'contract_violation']) expect(shouldAlert(cand({ eventClass }))).toBe(true);

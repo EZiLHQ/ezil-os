@@ -3,10 +3,10 @@
  * (schema-validated, but still client-chosen), so the mail never repeats one that is not listed here: it says
  * `(other)` and the fingerprint plus the admin link carry the triage. Adding a producer label means adding it here.
  */
-import { TERMINAL_AI_CODES } from './types';
+import { PANEL_START_FAILURE_CODES, TERMINAL_AI_CODES } from './types';
 
 export const KNOWN_SITES: ReadonlySet<string> = new Set([
-    'ezil-os:apps/code#aiRequest', 'compute.pool_session_timing', 'compute.transition', 'container:neko#app_exit', 'container:neko#decor',
+    'ezil-os:apps/code#aiRequest', 'ezil-os:apps/code#claudePanel', 'compute.pool_session_timing', 'compute.transition', 'container:neko#app_exit', 'container:neko#decor',
     'container_start', 'ezil-os:apps/code#confirmFrame', 'ezil-os:apps/code#drawer', 'ezil-os:apps/code#mint',
     'ezil-os:apps/code#open', 'ezil-os:apps/code#project', 'ezil-os:apps/desktop#close',
     'ezil-os:apps/desktop#confirmFrame', 'ezil-os:apps/desktop#drawer', 'ezil-os:apps/desktop#mint',
@@ -23,7 +23,7 @@ export const KNOWN_SITES: ReadonlySet<string> = new Set([
 ]);
 
 export const KNOWN_CODES: ReadonlySet<string> = new Set([
-    ...TERMINAL_AI_CODES, '08006', '22023', '23502', '23505', '42501', '42704', '42883', 'access_denied', 'account_conflict',
+    ...TERMINAL_AI_CODES, ...PANEL_START_FAILURE_CODES, 'claude_panel_computer_changed', '08006', '22023', '23502', '23505', '42501', '42704', '42883', 'access_denied', 'account_conflict',
     'account_not_found', 'already_imported', 'app_exit_clean', 'app_open_threw', 'app_preview_url_missing',
     'ask_cap_reached', 'assignment_not_found', 'auth0_disabled', 'auth0_failed', 'aws_caller_unavailable',
     'aws_capacity', 'aws_config', 'aws_config_invalid', 'aws_desktop_config_unapplied', 'aws_desktop_failed',

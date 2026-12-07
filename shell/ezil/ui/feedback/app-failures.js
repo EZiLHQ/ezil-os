@@ -74,6 +74,10 @@ export function validate_failure (record) {
 }
 
 const TERMINAL_AI = Object.freeze({"provider_error": "ai_provider_error", "provider_overloaded": "ai_provider_overloaded", "model_unavailable": "ai_model_unavailable", "stream_interrupted": "ai_stream_interrupted", "first_token_timeout": "ai_first_token_timeout", "request_timeout": "ai_request_timeout", "app_start_failed": "ai_app_start_failed", "app_start_timeout": "ai_app_start_timeout", "chat_unavailable": "ai_chat_unavailable"});
+/** Contract §6: an unclassified failure before anything was sent (no Gateway response) is its own terminal code. */
+const PRESEND = 'ai_presend_failed';
+const presend = failure => failure.code === 'unexpected_error' && failure.stage === 'admission'
+    && !Object.hasOwn(failure, 'httpStatus') && !Object.hasOwn(failure, 'gatewayRequestId');
 
 const TTL = 30 * 60_000;
 const bytes = value => new TextEncoder().encode(JSON.stringify(value)).length;
@@ -156,9 +160,11 @@ export function create_app_failure_store ({ now = () => Date.now() } = {}) {
             ring.entries.push({ failure, app, receivedAt: at, sequence: ++sequence });
             ring.entries = ring.entries.slice(-50);
             rings.set(key, ring);
-            if (failure.outcome === 'failed' && Object.hasOwn(TERMINAL_AI, failure.code)) {
+            const terminal = failure.outcome !== 'failed' ? null
+                : Object.hasOwn(TERMINAL_AI, failure.code) ? TERMINAL_AI[failure.code] : presend(failure) ? PRESEND : null;
+            if (terminal) {
                 try { onTerminalFailure?.({ eventClass: 'api_failure', site: 'ezil-os:apps/code#aiRequest',
-                    code: TERMINAL_AI[failure.code], outcome: 'error' }); } catch { /* optional telemetry cannot break collection */ }
+                    code: terminal, outcome: 'error' }); } catch { /* optional telemetry cannot break collection */ }
             }
         }
         context.unregister = unregister;

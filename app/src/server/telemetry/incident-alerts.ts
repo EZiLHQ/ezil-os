@@ -17,7 +17,7 @@
  */
 import { sql, type SQL } from 'drizzle-orm';
 import type { IncidentMailer, IncidentNotice } from './incident-alert-mail';
-import { WORKER_SENTINEL_USER_HASH, TERMINAL_AI_CODES } from './types';
+import { WORKER_SENTINEL_USER_HASH, TERMINAL_AI_CODES, PANEL_START_FAILURE_CODES } from './types';
 
 /** Minimal SQL port, independent of feedback and billing modules. */
 export interface IncidentDb {
@@ -42,7 +42,7 @@ export const ALERT_POLICY = {
     terminalMinUsers: 1,
     otherMinUsers: 3,
     /** Actionable on their own: a real failure code that one user is enough to act on. */
-    singleUserCodes: ['computer_rebase_required', ...TERMINAL_AI_CODES] as readonly string[],
+    singleUserCodes: ['computer_rebase_required', ...TERMINAL_AI_CODES, ...PANEL_START_FAILURE_CODES] as readonly string[],
     transientCodes: ['sandbox_starting'] as readonly string[],
     transientMinUsers: 3,
     transientMinSpanMs: 10 * MINUTE,
