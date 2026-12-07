@@ -7,8 +7,9 @@
 //   - the current skill is kept under the distinct name ezil-claude-code in ~/.copilot/skills, which no copy named
 //     ezil-provider-setup can hide;
 //   - a copy of ezil-provider-setup in ~/.agents or ~/.copilot whose files are exactly a published release (r1, r2, r3:
-//     SKILL.md and ezil-provider-setup.mjs) is backed up under ~/.ezil-skill-backups and replaced by the current one
-//     (r4: SKILL.md only, which runs the EZiL CLI's `ezil setup claude`; the replacement drops the old helper file).
+//     SKILL.md and ezil-provider-setup.mjs; r4: SKILL.md only) is backed up under ~/.ezil-skill-backups and replaced by
+//     the current one (r5: SKILL.md only, which runs the EZiL CLI's `ezil setup claude` and then points the member at
+//     Open Claude Code with EZiL for the editor panel; a replacement of r1-r3 drops the old helper file).
 // With --workspace (editor-state.sh passes it unless EZIL_SKILL_SEED_WORKSPACE=off), the same exact-release replacement
 // also covers the opened folder, its direct sub-folders and the Open-in-OS checkouts <folder>/projects/<uuid> and their
 // direct sub-folders. Nothing is ever installed there. Any other copy (edited, extra or missing files, a link) is left
@@ -36,21 +37,25 @@ const release = (skill, helper) => helper === undefined ? { 'SKILL.md': skill } 
 const R3_HELPER = 'a1c38e8303899ff06f32579d6bd2c1b9f738645e90d8ce8b2dd65f9758cd1374';
 /**
  * Every published release of each name, by member SHA-256: a release is exactly these files, no more and no fewer.
- * `current` is the one this image installs. r4 is the EZiL CLI's skills/ezil-provider-setup/SKILL.md at 5689e8ec, and
- * d2 is the same bytes with only the frontmatter name changed to ezil-claude-code.
+ * `current` is the one this image installs. r4 is the EZiL CLI's skills/ezil-provider-setup/SKILL.md at 5689e8ec; r5 is
+ * r4 with steps 5-6 pointing the member at Open Claude Code with EZiL for the editor panel and reporting the CLI check and
+ * the panel apart, and the stock Codex section restated.
+ * Each d is the same bytes as its r with only the frontmatter name changed to ezil-claude-code (d2 = r4, d3 = r5).
  */
 export const RELEASES = {
     [PRIMARY]: {
-        current: 'r4',
+        current: 'r5',
         r1: release('d8546980c8a5199e5fa380bf190e89f6e4162ce223e8099d2838e790b5e9d440', '174c793ef64b7dba51917c9282d512cdc195c141d480f32ca58137b44c821d45'),
         r2: release('d8546980c8a5199e5fa380bf190e89f6e4162ce223e8099d2838e790b5e9d440', '60396976d86e9455a1a52f3fed17fa29248337ad50cc73e04ffca2a2393a298a'),
         r3: release('2f00eecfa599df5cc13f8cf0fcc6ef2ee17e4cf34e61725c3b513d9f9c6b3590', R3_HELPER),
         r4: release('72e757519551aaa9bf216a3dba4b5c1228cdf6d9024d14caf5ba023e45adb5b4'),
+        r5: release('c6454e055c6112d6e891170242139aa2b6569ed909c7e0030c9958c02beea29b'),
     },
     [DISTINCT]: {
-        current: 'd2',
+        current: 'd3',
         d1: release('77706383e1c1767f36136e4324e1fe204ce1c55e3e7f233f1c6a8a28e0b3920d', R3_HELPER),
         d2: release('0d654063b8f98750c2f56c0aff29dc9157c25d4d25bfa0b12520cf8eee406af1'),
+        d3: release('cb86d5deaa9bbc90b99a0e530f1837ae182b21dac700b02e034d33a633c39de4'),
     },
 };
 const sameFiles = (a, b) => a.length === b.length && [...a].sort().every((file, i) => file === [...b].sort()[i]);

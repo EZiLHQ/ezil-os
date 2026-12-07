@@ -339,9 +339,11 @@ RUN chown root:root /usr/local/lib/ezil/claude-process-wrapper \
   && grep -qx "pinned=/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude" /usr/local/lib/ezil/claude-process-wrapper \
   && test ! -e "/usr/local/lib/ezil/claude-code/${CLAUDE_CODE_VERSION}/claude" \
   && command -v findmnt >/dev/null
-# The EZiL Claude Code setup skill (repository skills/ezil-provider-setup, release r4 = the EZiL CLI's
-# skills/ezil-provider-setup/SKILL.md at 5689e8ec, byte for byte; it runs `ezil setup claude`, so no helper file), its
-# distinct ezil-claude-code entry (d2: the same bytes, frontmatter name changed), and the desktop-start seed that keeps
+# The EZiL Claude Code setup skill (repository skills/ezil-provider-setup, release r5 = the EZiL CLI's
+# skills/ezil-provider-setup/SKILL.md at 5689e8ec (r4) with steps 5-6 pointing the member at Open Claude Code with EZiL
+# for the editor panel and reporting the CLI check and the panel apart, and the stock Codex section restated; it runs
+# `ezil setup claude`, so no helper file), its
+# distinct ezil-claude-code entry (d3: the same bytes, frontmatter name changed), and the desktop-start seed that keeps
 # copies current from them (claude-code/ezil-skill-seed.mjs, run by editor-state.sh before code-server opens; exact
 # published copies in the opened folder and its Open-in-OS checkouts too, unless EZIL_SKILL_SEED_WORKSPACE=off).
 # Files only: the seed never runs the skill or contacts anything.
@@ -351,8 +353,8 @@ COPY claude-code/ezil-skill-seed.mjs /usr/local/lib/ezil/ezil-skill-seed.mjs
 RUN chown -R root:root /usr/local/lib/ezil/skills /usr/local/lib/ezil/ezil-skill-seed.mjs \
   && chmod -R u=rwX,go=rX /usr/local/lib/ezil/skills /usr/local/lib/ezil/ezil-skill-seed.mjs \
   && printf '%s  %s\n' \
-    72e757519551aaa9bf216a3dba4b5c1228cdf6d9024d14caf5ba023e45adb5b4 /usr/local/lib/ezil/skills/ezil-provider-setup/SKILL.md \
-    0d654063b8f98750c2f56c0aff29dc9157c25d4d25bfa0b12520cf8eee406af1 /usr/local/lib/ezil/skills/ezil-claude-code/SKILL.md \
+    c6454e055c6112d6e891170242139aa2b6569ed909c7e0030c9958c02beea29b /usr/local/lib/ezil/skills/ezil-provider-setup/SKILL.md \
+    cb86d5deaa9bbc90b99a0e530f1837ae182b21dac700b02e034d33a633c39de4 /usr/local/lib/ezil/skills/ezil-claude-code/SKILL.md \
     | sha256sum -c --quiet - \
   && test "$(find /usr/local/lib/ezil/skills -type f | wc -l)" = 2
 
