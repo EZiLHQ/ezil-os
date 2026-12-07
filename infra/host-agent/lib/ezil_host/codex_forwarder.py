@@ -42,13 +42,14 @@ Refusals never make Codex offer ChatGPT sign-in: nothing this forwarder answers 
 Measured on stock codex-cli 0.173.0's app-server (custom Responses provider, retries 0, one
 provider request each): a 401 or 403 surfaces as codexErrorInfo httpConnectionFailed{401|403}, not
 "unauthorized", so whether the VSIX keys a sign-in prompt on that status was not observable; a 400
-is "other" with the body shown VERBATIM; 404/409/413/502/503 show the JSON body's error.message;
-a 429 shows only "exceeded retry limit" and a 500 a generic "high demand" text. So:
+is "other" with the body shown VERBATIM; 402/404/409/413/422/502/503/504 show the JSON body's
+error.message; a 429 shows only "exceeded retry limit" and a 500 a generic "high demand" text. So:
   * the forwarder's own policy refusals (INLINE_REFUSALS) are a non-retryable 400 whose
     text/plain body is a fixed EZiL line, which the panel shows as the turn's error;
-  * an upstream 401 or 403 (an expired or revoked `ezg_` grant, an endpoint, model or plan
-    refusal) is answered the same way (codex_grant_refused, codex_upstream_forbidden), with no
-    upstream byte relayed; the upstream status and allow-listed error code are kept in the record;
+  * an upstream 401, 403, 429 or 500 (an expired or revoked `ezg_` grant; an endpoint, model or
+    plan refusal; a rate, concurrency, credit-window or spend limit; an internal error) is answered
+    the same way (UPSTREAM_REFUSALS), with no upstream byte relayed; the upstream status and
+    allow-listed error code are kept in the record. Every other upstream status is relayed;
   * protocol refusals keep their status (404, 411, 413, 400, 502, 503, 504) with an OpenAI-shaped
     JSON body {"error": {"message": "EZiL: ...", "type", "code", "param"}}.
 
@@ -117,9 +118,16 @@ INLINE_REFUSALS = {
                            "EZiL again to renew it, then send your message again.",
     "codex_upstream_forbidden": "EZiL: EZiL AI refused this request for your account, plan or model. Switch back "
                                 "to the default model or check your EZiL plan, then send your message again.",
+    "codex_upstream_limited": "EZiL: EZiL AI is limiting requests for your account right now (too many at once or "
+                              "this minute, or a credit window or spend limit is reached). Wait a little, then send "
+                              "your message again.",
+    "codex_upstream_failed": "EZiL: EZiL AI could not complete this request. Send your message again.",
 }
-# Upstream statuses answered as an inline refusal instead of being relayed.
-UPSTREAM_REFUSALS = {401: "codex_grant_refused", 403: "codex_upstream_forbidden"}
+# Upstream statuses answered as an inline refusal instead of being relayed: 401/403 would read as
+# Codex's own credential failing; codex 0.173 drops the body of a 429 or 500 (measured), so the
+# Gateway's reason would never reach the user.
+UPSTREAM_REFUSALS = {401: "codex_grant_refused", 403: "codex_upstream_forbidden", 429: "codex_upstream_limited",
+                     500: "codex_upstream_failed"}
 # Protocol refusals: their own status, an OpenAI-shaped JSON body with this fixed message.
 MESSAGES = {
     "not_found": "EZiL: Codex with EZiL serves only POST /v1/responses.",
@@ -481,8 +489,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def _upstream_refusal(self, resp):
         """An upstream 401/403 concerns the EZiL grant, account, plan or model, never Codex's own
         placeholder bearer. Relayed as is, the panel could take it for its own credential and send
-        the user to ChatGPT sign-in; it is answered as the inline 400 instead. Only an allow-listed
-        error code is kept, in the record; no upstream byte is relayed."""
+        the user to ChatGPT sign-in; a relayed 429 or 500 would lose the Gateway's reason. Each is
+        answered as the inline 400 instead. Only an allow-listed error code is kept, in the record;
+        no upstream byte is relayed."""
         try:
             raw = resp.read(UPSTREAM_ERROR_MAX + 1)
         except (OSError, http.client.HTTPException):

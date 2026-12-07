@@ -21,8 +21,8 @@ render() writes, atomically and only by these names (nothing else in the directo
         request_max_retries = 0
         stream_max_retries = 0
     No retries: the forwarder's Idempotency-Key binds the exact body bytes, and Codex's
-    client_metadata is a hash map whose key order changes between requests, so a client retry
-    could carry other bytes, get another key and be charged again.
+    client_metadata key order differed between the captured requests (no retry was captured), so
+    a client retry might carry other bytes, get another key and be charged again.
   * ezil-models.json, only when the caller passes a catalog: {"models": [...]}, exactly the
     allowed models in order. model_catalog_json is a FILE PATH (an inline JSON string fails with
     "Filename too long"). Each entry is Codex's own model-info for that slug at the exact Codex

@@ -11,7 +11,8 @@ codex-cli 0.173.0 wire (header names, body keys); every id is synthetic:
   * other paths and methods are 404; an unlisted model, an ended session and an overlap are an
     inline 400 (text/plain EZiL line); no grant is 503; a body over 4 MiB is 413. None calls
     upstream, and nothing the forwarder answers is 401 or 403;
-  * an upstream 401/403 becomes the inline 400 with no upstream byte relayed; a 3xx is 502;
+  * an upstream 401/403/429/500 becomes the inline 400 with no upstream byte relayed (other
+    statuses are relayed); a 3xx is 502;
   * the body is streamed: chunk 1 reaches the client before the mock sends chunk 2;
   * one metering record per request (refusals included); the sentinel grant never reaches a client
     response, a metering record or stderr.
@@ -309,16 +310,19 @@ class HappyPath(Base):
         self.assertEqual(self.up_headers(self.gw.calls[0])["accept"], "application/json")
         self.assertEqual(json.loads(self.gw.calls[0]["body"])["model"], ASTRA)
 
-    def test_upstream_errors_other_than_401_403_are_relayed(self):
-        for mode, code in (("error", 400), ("replay", 409), ("refuse:402:insufficient_credits", 402),
-                           ("refuse:429:rate_limited", 429), ("refuse:503:no_provider_route", 503)):
+    def test_other_upstream_statuses_are_relayed_with_their_body(self):
+        # codex 0.173 shows these bodies' error.message (measured), so they pass through unchanged.
+        cases = (("error", 400), ("replay", 409), ("refuse:402:insufficient_credits", 402),
+                 ("refuse:422:idempotency_conflict", 422), ("refuse:503:codex_native_route_unavailable", 503))
+        for mode, code in cases:
             self.gw.mode = mode
             status, hdrs, out = self.call()
             self.assertEqual(status, code, mode)
             self.assertEqual(hdrs["content-type"], "application/json")
-        recs = self.wait_records(5)
+            self.assertIsInstance(json.loads(out)["error"]["code"], str)     # the Gateway's own body, as sent
+        recs = self.wait_records(len(cases))
         self.assertEqual([(r["status"], r["upstreamStatus"], r["outcome"]) for r in recs],
-                         [(400, 400, "ok"), (409, 409, "ok"), (402, 402, "ok"), (429, 429, "ok"), (503, 503, "ok")])
+                         [(code, code, "ok") for _, code in cases])
 
     def test_tcp_listener_on_loopback(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -569,15 +573,18 @@ class Refusals(Base):
         self.assertEqual((got, json.loads(out)["error"]["code"]), (502, "upstream_unavailable"))
 
 
-class UpstreamAuthRefusals(Base):
-    def test_an_upstream_401_or_403_becomes_the_inline_400_and_relays_no_upstream_byte(self):
+class UpstreamRefusals(Base):
+    def test_an_upstream_401_403_429_or_500_becomes_the_inline_400_and_relays_no_upstream_byte(self):
         cases = ((401, "unauthorized", "codex_grant_refused"), (401, "key_environment_mismatch", "codex_grant_refused"),
                  (403, "key_endpoint_forbidden", "codex_upstream_forbidden"),
-                 (403, "model_not_allowed", "codex_upstream_forbidden"))
+                 (403, "model_not_allowed", "codex_upstream_forbidden"),
+                 (429, "window_budget_reached", "codex_upstream_limited"), (429, "rate_limited", "codex_upstream_limited"),
+                 (500, "internal_error", "codex_upstream_failed"))
         for status, code, inline in cases:
             self.gw.mode = f"refuse:{status}:{code}"
             got, hdrs, out = self.call()
-            self.assertEqual((got, hdrs["content-type"], hdrs["x-should-retry"]), (400, "text/plain; charset=utf-8", "false"))
+            self.assertEqual((got, hdrs.get("content-type"), hdrs.get("x-should-retry")),
+                             (400, "text/plain; charset=utf-8", "false"), f"upstream {status} {code}")
             self.assertEqual(out.decode(), cf.INLINE_REFUSALS[inline])
             self.assertNotIn(UPSTREAM_MARKER.encode(), out)
             self.assertNotIn("x-ezil-request-id", hdrs)
