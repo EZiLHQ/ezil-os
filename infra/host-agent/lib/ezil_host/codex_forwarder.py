@@ -65,7 +65,9 @@ Decisions:
 Upstream kind: the Gateway origin only, `POST /v1/responses`, with the owner-scoped `ezg_` grant
 (the Gateway's opaque form, ^ezg_[A-Za-z0-9_-]{43}$, src/auth/delegation.ts). There is no
 "os_proxy" kind: the OS proxy (worker/src/ai-proxy.ts) has a `/ai/v1/responses` route, but it caps
-that body at 262,144 bytes, below what a Codex session sends after a few turns.
+that body at 262,144 bytes, while the stock client's first request alone carried about 54 KB of
+instructions and tools (captured) and every later request resends the whole conversation
+(store=false), its tool output and encrypted reasoning included.
 """
 import hashlib
 import http.client
