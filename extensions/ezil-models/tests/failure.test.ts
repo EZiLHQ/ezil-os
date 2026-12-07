@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { APP_FAILURE_CODES, appFailure, emittableModelKey, isAppFailure, isSafeModelKey, MODEL_KEY_NAMESPACES, type AppFailureInput } from '../src/failure';
 import { GatewayError } from '../src/gateway';
 import { GatewayResponseError } from '../src/gateway-response';
@@ -76,8 +76,39 @@ describe('appFailure mapping', () => {
         ['upstream_error', 'provider', 'provider_error'], ['upstream_unavailable', 'provider', 'provider_error'], ['max_tokens', 'provider', 'provider_error'],
         ['model_disabled', 'provider', 'model_unavailable'], ['model_unavailable', 'provider', 'model_unavailable'], ['catalog_unavailable', 'provider', 'model_unavailable'],
         ['killswitch', 'provider', 'model_unavailable'], ['pause', 'provider', 'model_unavailable'],
+        ['os_plan_unavailable', 'network', 'network_failed'],
+        ['image_input_unsupported', 'provider', 'provider_refused'], ['file_input_unsupported', 'provider', 'provider_refused'],
+        ['local_tools_unsupported', 'provider', 'provider_refused'], ['local_output_budget_invalid', 'provider', 'provider_refused'],
+        ['local_input_too_large', 'provider', 'provider_refused'], ['local_too_many_messages', 'provider', 'provider_refused'],
+        ['local_too_many_blocks', 'provider', 'provider_refused'],
         ['input_too_large', 'provider', 'unexpected_error'], ['local_build_error', 'provider', 'unexpected_error'], ['future_code', 'provider', 'unexpected_error'],
     ];
+    test('before sending, only an unclassified failure is unexpected_error: every local refusal the extension throws is mapped', () => {
+        // Every code a `new GatewayError(..., 'local')` or LocalRequestError names in src/, read from the source itself.
+        const src = `${import.meta.dir}/../src`;
+        const codes = new Set<string>();
+        for (const name of readdirSync(src).filter(name => name.endsWith('.ts'))) {
+            const text = readFileSync(`${src}/${name}`, 'utf8');
+            for (const m of text.matchAll(/undefined, '([a-z_]+)', undefined, undefined, 'local'/g)) codes.add(m[1]!);
+            for (const m of text.matchAll(/new LocalRequestError\('([a-z_]+)'/g)) codes.add(m[1]!);
+            for (const m of text.matchAll(/code: '((?:image|file)_input_unsupported)'/g)) codes.add(m[1]!);
+            // A module's own `local(message, code)` refusal helper (the Responses builder): every code literal in the call.
+            for (const m of text.matchAll(/\blocal\(([\s\S]*?)\);/g)) for (const c of m[1]!.matchAll(/'([a-z]+(?:_[a-z]+)+)'/g)) codes.add(c[1]!);
+        }
+        expect(codes.has('local_build_error')).toBe(true);
+        const unmapped = [...codes].filter(code => appFailure({ ...base, stage: 'admission', attempts: 0, error: gatewayError(code, undefined, 'local') }).code === 'unexpected_error');
+        // A new local code fails here until it is classified: mapped in FROM_CODE (the user can act on it) or listed in
+        // UNCLASSIFIED (a defect, so it alerts as ai_presend_failed).
+        expect(unmapped.filter(code => !UNCLASSIFIED.includes(code))).toEqual([]);
+        expect(unmapped).toContain('local_build_error');
+    });
+    // Deliberately unmapped local codes. `local_request_empty` (the GPT-6.1 Sol request builder) defaults to alerting
+    // until its owner says the user can act on it.
+    const UNCLASSIFIED = ['local_build_error', 'local_request_empty'];
+    for (const code of UNCLASSIFIED) test(`${code} stays unclassified: provider/unexpected_error, not retryable`, () => {
+        expect(appFailure({ ...base, stage: 'admission', attempts: 0, gatewayRequestId: undefined, error: gatewayError(code, undefined, 'local') }))
+            .toMatchObject({ category: 'provider', code: 'unexpected_error', stage: 'admission', retryable: false });
+    });
     for (const [from, category, code] of table) test(`${from} -> ${category}/${code}`, () => {
         const record = appFailure({ ...base, error: gatewayError(from, 400) });
         expect(record).toMatchObject({ category, code, stage: 'headers', outcome: 'failed', httpStatus: 400 });

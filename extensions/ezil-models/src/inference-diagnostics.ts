@@ -86,7 +86,10 @@ export class InferenceTrace {
     }
     transport(value: { clientRequestId?: string; gatewayRequestId?: string; wireBytes: number | null; totalWireBytes: number; offered: Record<Category, number>; attempts: number; replayed: boolean }): void {
         this.record.clientRequestId = safeId(value.clientRequestId); this.record.gatewayRequestId = safeId(value.gatewayRequestId);
-        this.record.wireBytes = value.wireBytes; this.record.totalWireBytes = value.totalWireBytes; this.record.offered = { ...value.offered }; this.record.attempts = value.attempts; this.record.thought_signature_replayed = value.replayed;
+        this.record.wireBytes = value.wireBytes; this.record.totalWireBytes = value.totalWireBytes; this.record.attempts = value.attempts; this.record.thought_signature_replayed = value.replayed;
+        // The tools the built body offered. Nothing built (refused or failed while preparing): keep the per-category
+        // counts of the tools Copilot offered this request, taken above, rather than four zeros.
+        if (value.wireBytes !== null) this.record.offered = { ...value.offered };
     }
     finish(cancelled: boolean, failed: boolean): InferenceDiagnostic {
         this.record.cancelled = cancelled; this.record.outcome = cancelled ? 'cancelled' : failed ? 'failed' : 'completed';

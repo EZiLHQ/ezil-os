@@ -33,7 +33,8 @@ const complete = () => new Response(frames('end_turn').filter((_, i) => i < 4 ||
     { headers: { 'content-type': 'text/event-stream' } });
 const failed = () => Response.json({ error: { code: 'unauthorized', message: 'synthetic refusal' } }, { status: 401 });
 
-function setup(answer: (init: RequestInit) => Response | Promise<Response>, sink: ProviderHost['appFailure'] = sendAppFailure, direct = false) {
+function setup(answer: (init: RequestInit) => Response | Promise<Response>, sink: ProviderHost['appFailure'] = sendAppFailure, direct = false,
+    modelOptions: Record<string, unknown> = {}) {
     const model = gw();
     if (direct) model.provider = { ...model.provider, type: 'openai-compatible' };
     const cancellation = token();
@@ -50,7 +51,7 @@ function setup(answer: (init: RequestInit) => Response | Promise<Response>, sink
         }) as typeof fetch,
     });
     const turn = () => provider.provideLanguageModelChatResponse({ id: model.id } as never,
-        [{ role: 1, content: [new TextPart('synthetic prompt')] }] as never, { tools: [], modelOptions: {} } as never,
+        [{ role: 1, content: [new TextPart('synthetic prompt')] }] as never, { tools: [], modelOptions } as never,
         { report: part => progress.push(part) }, cancellation as never);
     return { turn, cancellation, progress, logs, finished: () => finished };
 }
@@ -67,6 +68,27 @@ describe('gateway outcome -> provider -> extension host command', () => {
         expect(b.finished()).toBe(1);
         expect(JSON.stringify(sent)).not.toContain('synthetic prompt');
         expect(JSON.stringify(sent)).not.toContain('synthetic refusal');
+    });
+    // Copilot 0.69 makeChatRequest2 passes its own request UUID as `_capturingTokenCorrelationId`; the patched workbench
+    // shows that same UUID on a failed EZiL request (patch-copilot-chat.sh `failed-request-id`).
+    const WORKBENCH_ID = '7e5b0c1d-2f3a-4b5c-8d6e-9f0a1b2c3d4e';
+    test('the workbench request id is the record\'s vscodeRequestId and never enters the request body', async () => {
+        const bodies: string[] = [];
+        const b = setup(init => { bodies.push(new TextDecoder().decode(init.body as Uint8Array)); return failed(); },
+            sendAppFailure, false, { _capturingTokenCorrelationId: WORKBENCH_ID, _conversationId: 'conversation-1' });
+        await expect(b.turn()).rejects.toThrow();
+        expect(sent).toHaveLength(1); expect(isAppFailure(sent[0]![1])).toBe(true);
+        expect(sent[0]![1]).toMatchObject({ category: 'auth', outcome: 'failed', vscodeRequestId: WORKBENCH_ID });
+        expect(bodies).toHaveLength(1); expect(bodies[0]).toContain('synthetic prompt'); expect(bodies[0]).not.toContain(WORKBENCH_ID);
+        expect(b.logs.join('\n')).not.toContain(WORKBENCH_ID);
+    });
+    test('a malformed workbench request id is omitted, never repaired, and the record is kept', async () => {
+        for (const value of [WORKBENCH_ID.toUpperCase(), `${WORKBENCH_ID}\n`, 'not-a-uuid', 42, null]) {
+            sent = [];
+            await expect(setup(failed, sendAppFailure, false, { _capturingTokenCorrelationId: value }).turn()).rejects.toThrow();
+            expect(sent).toHaveLength(1); expect(isAppFailure(sent[0]![1])).toBe(true);
+            expect(sent[0]![1]).not.toHaveProperty('vscodeRequestId');
+        }
     });
     test('a success sends nothing and retains its response', async () => {
         const b = setup(complete); await b.turn();
@@ -125,6 +147,40 @@ describe('gateway outcome -> provider -> extension host command', () => {
             category: 'network', code: 'network_failed', stage: 'request', outcome: 'failed' };
         for (const invalid of [undefined, null, {}, { ...record, extra: true }, { ...record, eventId: 'bad' }]) sendAppFailure(invalid);
         expect(sent).toEqual([]); sendAppFailure(record); expect(sent).toEqual([['_ezil.appFailure', record]]);
+    });
+});
+
+// The staging QA fixture's trigger (e2e/fixtures/ezil-presend-fixture): a real provider, a Responses model, one empty user
+// message. Reclassifying this failure means changing that fixture too.
+describe('presend QA fixture trigger', () => {
+    test('one empty user message to a Responses model fails before sending as provider/unexpected_error with both local ids', async () => {
+        const model = { ...gw('gpt-6.1-sol'), gatewayProtocol: 'openai-responses' as const };
+        const posts: string[] = [], logs: string[] = [];
+        const provider = new EZiLModelsProvider({
+            models: () => [model], configError: () => undefined, secrets: () => [], logRequests: () => false,
+            log: line => logs.push(line), recordUsage() {}, appFailure: sendAppFailure,
+            fetch: (async (url: unknown) => {
+                if (String(url).endsWith('/models')) return Response.json({ contract: CATALOG_CONTRACT, data: [{ id: model.model, enabled: true,
+                    max_input_tokens: 131072, max_output_tokens: 8192, protocols: ['openai-responses'], availability: { state: 'available' } }] });
+                posts.push(String(url)); return complete();
+            }) as typeof fetch,
+        });
+        const FIXTURE_ID = 'f1f1f1f1-0000-4000-8000-000000000001';
+        await expect(provider.provideLanguageModelChatResponse({ id: model.id } as never, [{ role: 1, content: [new TextPart('')] }] as never,
+            { tools: [], modelOptions: { _capturingTokenCorrelationId: FIXTURE_ID } } as never, { report() {} }, token() as never)).rejects.toThrow();
+        expect(posts).toEqual([]);
+        expect(sent).toHaveLength(1); expect(sent[0]![0]).toBe('_ezil.appFailure');
+        const record = sent[0]![1] as AppFailure;
+        expect(isAppFailure(record)).toBe(true);
+        expect(record).toMatchObject({ category: 'provider', code: 'unexpected_error', stage: 'admission', outcome: 'failed', retryable: false,
+            modelKey: 'gpt-6.1-sol', vscodeRequestId: FIXTURE_ID });
+        expect(record.clientRequestId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+        for (const field of ['gatewayRequestId', 'httpStatus', 'attempt']) expect(record).not.toHaveProperty(field);
+        // The EZiL Models output line the runbook reads: the same client key, nothing sent. The Responses builder names the
+        // empty conversation local_request_empty; before it did, a plain throw made it local_build_error.
+        const line = JSON.parse(logs.find(entry => entry.startsWith('{'))!);
+        expect(line).toMatchObject({ client_request_id: record.clientRequestId, request_id: null, http_status: null, attempts: 0, origin: 'local' });
+        expect(['local_request_empty', 'local_build_error']).toContain(line.error_code);
     });
 });
 
@@ -208,6 +264,21 @@ describe('Gateway admission boundary', () => {
         const b = setupAdmission();
         await expect(b.turn([{ role: 1, get content() { throw new Error(SENTINEL); } }])).rejects.toThrow();
         admission(); expect(b.posts()).toBe(0);
+    });
+    test('an admission failure carries the workbench request id too: the only id it has', async () => {
+        const workbench = '0c9d8e7f-6a5b-4c3d-9e2f-1a0b9c8d7e6f';
+        const b = setupAdmission();
+        await expect(b.turn([{ role: 1, get content() { throw new Error(SENTINEL); } }], { _capturingTokenCorrelationId: workbench })).rejects.toThrow();
+        expect(sent).toHaveLength(1); expect(isAppFailure(sent[0]![1])).toBe(true);
+        expect(sent[0]![1]).toMatchObject({ stage: 'admission', outcome: 'failed', category: 'provider', code: 'unexpected_error', vscodeRequestId: workbench });
+        expect(sent[0]![1]).not.toHaveProperty('clientRequestId'); expect(b.posts()).toBe(0);
+    });
+    test('a local refusal before sending is provider_refused, not the unclassified unexpected_error', async () => {
+        const b = setupAdmission();
+        await expect(b.turn(undefined, { maxTokens: 1 })).rejects.toThrow();
+        expect(sent).toHaveLength(1); expect(isAppFailure(sent[0]![1])).toBe(true);
+        expect(sent[0]![1]).toMatchObject({ stage: 'admission', outcome: 'failed', category: 'provider', code: 'provider_refused', retryable: false });
+        expect(b.posts()).toBe(0);
     });
     test('a non-GatewayError before chat is always an unexpected provider admission failure', async () => {
         const b = setupAdmission(); await b.list();

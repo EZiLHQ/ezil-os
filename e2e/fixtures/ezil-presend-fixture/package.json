@@ -1,0 +1,17 @@
+{
+  "name": "ezil-qa-presend-fixture",
+  "publisher": "ezil-qa",
+  "displayName": "EZiL QA pre-send failure fixture (uninstall after use)",
+  "description": "QA fixture, not a product extension: on command, asks EZiL Models for one empty GPT-6.1 Sol request, which EZiL refuses before anything is sent. Install only on a QA staging computer for one controlled run, then uninstall.",
+  "version": "0.0.1",
+  "private": true,
+  "license": "AGPL-3.0-only",
+  "categories": ["Testing"],
+  "engines": { "vscode": "^1.100.0" },
+  "extensionKind": ["workspace"],
+  "main": "./extension.js",
+  "activationEvents": ["onCommand:ezilQa.inducePresendFailure"],
+  "contributes": {
+    "commands": [{ "command": "ezilQa.inducePresendFailure", "title": "EZiL QA: Induce one pre-send failure (fixture)" }]
+  }
+}

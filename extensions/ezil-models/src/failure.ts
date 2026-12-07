@@ -15,7 +15,7 @@ export type CancellationSource = 'caller' | 'user_stop' | 'unknown';
 export type AppFailure = {
     eventId: string; source: 'ezil_chat'; operation: 'chat_request' | 'app_start'; category: AppFailureCategory; code: string;
     stage: AppFailureStage; outcome: AppFailureOutcome; streamReason?: StreamReason; cancellationSource?: CancellationSource;
-    clientRequestId?: string; gatewayRequestId?: string; attempt?: number; retryable?: boolean; durationMs?: number;
+    clientRequestId?: string; gatewayRequestId?: string; vscodeRequestId?: string; attempt?: number; retryable?: boolean; durationMs?: number;
     modelKey?: string; httpStatus?: number;
 };
 
@@ -33,11 +33,15 @@ export const APP_FAILURE_CODES: Readonly<Record<string, AppFailureCategory>> = O
     app_start_failed: 'app_startup', app_start_timeout: 'app_startup', chat_unavailable: 'app_startup',
 });
 
-/** EZiL Models, OS proxy and Gateway codes -> the contract's code. Anything absent is `unexpected_error`. */
+/**
+ * EZiL Models, OS proxy and Gateway codes -> the contract's code. Anything absent is `unexpected_error`. Before anything is
+ * sent, `unexpected_error` therefore means an unclassified failure (`local_build_error`, a throw while preparing): the shell
+ * alerts on exactly that (contract §6), so every refusal the user can act on is mapped here and never reaches it.
+ */
 const FROM_CODE: Readonly<Record<string, string>> = Object.freeze({
     first_byte_timeout: 'first_token_timeout', stream_idle_timeout: 'request_timeout', completion_timeout: 'request_timeout',
     os_completion_timeout: 'request_timeout', upstream_timeout: 'request_timeout',
-    os_unreachable: 'network_failed', os_ai_unavailable: 'network_failed', connection_lost: 'network_failed',
+    os_unreachable: 'network_failed', os_ai_unavailable: 'network_failed', connection_lost: 'network_failed', os_plan_unavailable: 'network_failed',
     stream_interrupted: 'stream_interrupted', invalid_response: 'stream_interrupted',
     access_token_expired: 'auth_expired', os_session_expired: 'session_expired', os_session_missing: 'auth_invalid',
     unauthorized: 'auth_invalid', os_proxy_unauthorized: 'auth_invalid', account_suspended: 'auth_invalid', suspended: 'auth_invalid',
@@ -52,6 +56,10 @@ const FROM_CODE: Readonly<Record<string, string>> = Object.freeze({
     model_disabled: 'model_unavailable', model_not_found: 'model_unavailable', model_unavailable: 'model_unavailable',
     no_provider_route: 'model_unavailable', catalog_unavailable: 'model_unavailable', killswitch: 'model_unavailable',
     paused: 'model_unavailable', pause: 'model_unavailable', global_cap_reached: 'model_unavailable',
+    // EZiL's own refusals before sending ("Nothing was sent or charged"), each with what the user can change.
+    image_input_unsupported: 'provider_refused', file_input_unsupported: 'provider_refused', local_tools_unsupported: 'provider_refused',
+    local_output_budget_invalid: 'provider_refused', local_input_too_large: 'provider_refused',
+    local_too_many_messages: 'provider_refused', local_too_many_blocks: 'provider_refused',
 });
 /** The code an SSE error event named (Gateway src/app.ts streamErrorEvent, or the provider's error type). */
 const FROM_STREAM_ERROR: Readonly<Record<string, string>> = Object.freeze({

@@ -200,7 +200,13 @@ export const BROWSER_FIX_SITES = {
 
 export type BrowserFixSite = (typeof BROWSER_FIX_SITES)[keyof typeof BROWSER_FIX_SITES];
 
-/** Metadata-only Code terminal projection; mirror asserted by shell tests. */
+/** Metadata-only Code terminal projection; mirror asserted by shell tests. `ai_presend_failed`: an unclassified failure
+ * before anything was sent (FEEDBACK-APP-FAILURES-CONTRACT.md §6). */
 export const TERMINAL_AI_CODES = [
     'ai_provider_error', 'ai_provider_overloaded', 'ai_model_unavailable', 'ai_stream_interrupted', 'ai_first_token_timeout', 'ai_request_timeout', 'ai_app_start_failed', 'ai_app_start_timeout', 'ai_chat_unavailable',
+    'ai_presend_failed',
 ] as const;
+
+/** A failed "Open Claude Code with EZiL" start (`shell/ezil/apps/code-claude-panel.js` `claudePanelFailure`, site
+ * `ezil-os:apps/code#claudePanel`) one owner is enough to act on. `claude_panel_computer_changed` is a race and is not. */
+export const PANEL_START_FAILURE_CODES = ['claude_panel_start_failed', 'claude_panel_model_not_offered'] as const;

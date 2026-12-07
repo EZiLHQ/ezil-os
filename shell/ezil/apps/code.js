@@ -1567,6 +1567,7 @@ export async function openCodeWindow (ctx = {}) {
     const claude_panel = typeof claude_panel_endpoint === 'string' && claude_panel_endpoint.startsWith('/api/shell/')
         ? createClaudePanelAction({
             endpoint: claude_panel_endpoint, computerId: computer.id, notice: show_claude_panel_notice,
+            report: event => telemetry.capture(event),
             busy: (on) => {
                 if ( ! el_claude_panel_btn ) return;
                 el_claude_panel_btn.disabled = on;

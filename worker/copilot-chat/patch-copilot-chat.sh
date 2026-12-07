@@ -352,6 +352,12 @@ A_AI_LIMIT='"Limited"'; R_AI_LIMIT='"View EZiL AI status"'
 # sent. Say that a retry was scheduled, without implying that it succeeded.
 A_REQUEST_RETRY='this.options.request.permissionLevel==="autopilot"?this.showAutopilotProgress(n,wl.t("Autopilot: recovering from a request error\u2026"),wl.t("Autopilot recovered from a request error")):this.showAutopilotProgress(n,wl.t("Recovering from a request error\u2026"),wl.t("Recovered from a request error"))'
 R_REQUEST_RETRY='this.options.request.permissionLevel==="autopilot"?this.showAutopilotProgress(n,wl.t("Autopilot: request failed. Retrying\u2026"),wl.t("Autopilot scheduled a retry after a request error")):this.showAutopilotProgress(n,wl.t("Request failed. Retrying\u2026"),wl.t("Retry scheduled after a request error"))'
+# Extension-contributed endpoints (`Ok.makeChatRequest2`) send their own request UUID `g` to the provider as
+# modelOptions._capturingTokenCorrelationId, then answer a throw with a NEW UUID, so the id shown with a failed request
+# matched nothing. For the EZiL vendor only, the failed result names `g`: the id ezil-models records as vscodeRequestId
+# (PATCHES.md "Failed request id"). Every other vendor still gets a fresh id. Once in 0.69.0.
+A_FAILED_REQUEST_ID='catch(_){return{type:"failed",reason:_m(_,!0),requestId:vt(),serverRequestId:void 0}}finally{x9(g)}}'
+R_FAILED_REQUEST_ID='catch(_){return{type:"failed",reason:_m(_,!0),requestId:this.languageModel.vendor==="ezil"?g:vt(),serverRequestId:void 0}}finally{x9(g)}}'
 
 # Part 3 — EZiL Chat history (workbench.js). Upstream the ChatSessionStore keeps sessions in
 # <user-data>/User/workspaceStorage/<id>/chatSessions, where the id hashes
@@ -525,6 +531,7 @@ P_STATIC_WEBVIEW='webviewEndpoint:I+"/out/vs/workbench/contrib/webview/browser/p
 if [ "$VERIFY_ONLY" = 0 ] && [ "$(count "$WB" "$R_APP_FAILURE")" = 1 ]; then VERIFY_ONLY=1; fi
 if [ "$VERIFY_ONLY" = 0 ]; then
   patch request-retry "$EXT" 1 "$A_REQUEST_RETRY" "$R_REQUEST_RETRY"
+  patch failed-request-id "$EXT" 1 "$A_FAILED_REQUEST_ID" "$R_FAILED_REQUEST_ID"
   patch summary-owner "$EXT" 1 "$A_SUMMARY_OWNER" "$R_SUMMARY_OWNER"
   patch summary-bridge "$EXT" 1 "$A_SUMMARY_BRIDGE" "$R_SUMMARY_BRIDGE"
   patch summary-frontier "$EXT" 1 "$A_SUMMARY_FRONTIER" "$R_SUMMARY_FRONTIER"
@@ -641,6 +648,7 @@ gate picker-locked-pin "$WB" 0 "$A_PICKER_LOCKED_PIN"; gate picker-locked-pin "$
 gate picker-locked-select "$WB" 0 "$A_PICKER_LOCKED_SELECT"; gate picker-locked-select "$WB" 1 "$R_PICKER_LOCKED_SELECT"
 gate picker-locked-configure "$WB" 0 "$A_PICKER_LOCKED_CONFIGURE"; gate picker-locked-configure "$WB" 1 "$R_PICKER_LOCKED_CONFIGURE"
 gate request-retry "$EXT" 0 "$A_REQUEST_RETRY"; gate request-retry "$EXT" 1 "$R_REQUEST_RETRY"
+gate failed-request-id "$EXT" 0 "$A_FAILED_REQUEST_ID"; gate failed-request-id "$EXT" 1 "$R_FAILED_REQUEST_ID"
 gate request-retry "$EXT" 0 'Recovered from a request error'; gate request-retry "$EXT" 0 'Autopilot recovered from a request error'
 gate summary-owner "$EXT" 0 "$A_SUMMARY_OWNER"; gate summary-owner "$EXT" 1 "$R_SUMMARY_OWNER"
 gate summary-bridge "$EXT" 0 "$A_SUMMARY_BRIDGE"; gate summary-bridge "$EXT" 1 "$R_SUMMARY_BRIDGE"

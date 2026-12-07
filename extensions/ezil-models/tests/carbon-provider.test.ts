@@ -82,6 +82,20 @@ describe('Carbon provider ordered replay', () => {
         expect(f.records[1]!.thought_signature_replayed).toBe(false);
         expect(f.bodies[1].messages.filter((m: any) => m.role === 'assistant').flatMap((m: any) => m.content).some((p: any) => p.type === 'thinking')).toBe(false);
     });
+    test('a request that fails before its body is built keeps the offered tool counts in its trace', async () => {
+        const f = fixture();
+        await expect(f.provider.provideLanguageModelChatResponse(toInformation(f.model), initial as never,
+            { tools, modelOptions: { maxTokens: 1 } } as never, { report() {} }, token() as never)).rejects.toThrow();
+        expect(f.bodies).toHaveLength(0);
+        expect(f.records).toHaveLength(1);
+        expect(f.records[0]).toMatchObject({ outcome: 'failed', wireBytes: null, attempts: 0 });
+        expect(f.records[0]!.offered.read).toBe(1);
+        expect(Object.values(f.records[0]!.offered).reduce((n, v) => n + v, 0)).toBe(tools.length);
+        await f.send(initial);
+        // A built body still reports what it offered.
+        expect(f.records[1]).toMatchObject({ outcome: 'completed', offered: f.records[0]!.offered });
+        expect(f.records[1]!.wireBytes).toBeGreaterThan(0);
+    });
     test('throwing diagnostic observer preserves a completed response and local ring', async () => {
         const f = fixture(true); const parts = await f.send(initial);
         expect(parts.some(p => p instanceof ToolCallPart)).toBe(true);
