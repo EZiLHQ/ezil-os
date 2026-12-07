@@ -34,7 +34,9 @@ def expected(models=(SOL, ASTRA), port=PORT, catalog_path=None):
            "model_providers": {"ezil": {"name": "EZiL", "base_url": f"http://127.0.0.1:{port}/v1",
                                         "wire_api": "responses", "env_key": "EZIL_CODEX_LAUNCH_KEY",
                                         "requires_openai_auth": False, "request_max_retries": 0,
-                                        "stream_max_retries": 0}}}
+                                        "stream_max_retries": 0}},
+           # Its own table: --analytics-default-enabled turns analytics on otherwise (contract §1).
+           "analytics": {"enabled": False}}
     if catalog_path is not None:
         doc["model_catalog_json"] = catalog_path
     return doc
@@ -316,6 +318,93 @@ class Inputs(Base):
         for value in ('a"b', "a\\b", "a\nb", "", "x" * 1025, "café", 7):
             self.refused("codex_home_unsafe_value", ch._toml_str, value)
         self.assertEqual(ch._toml_str("http://127.0.0.1:8788/v1"), '"http://127.0.0.1:8788/v1"')
+
+
+def synthetic_binary(entry_obj, *, pretty=True, models_before=(), models_after=(), prefix=b"\x7fELF\0\0junk{\"x\":1}",
+                     suffix=b"\0\xff\xfe trailing {not json"):
+    """A stand-in for the codex binary: arbitrary bytes around an embedded {"models": [...]} object, pretty-printed
+    as the pinned build embeds it (`{\\n  "models": [`)."""
+    doc = {"models": [*models_before, entry_obj, *models_after]}
+    text = json.dumps(doc, indent=2, ensure_ascii=False) if pretty else json.dumps(doc, separators=(",", ":"))
+    return prefix + b"ShellToolType" + text.encode("utf-8") + suffix
+
+
+class EmbeddedCatalog(Base):
+    def setUp(self):
+        super().setUp()
+        self.sol = entry(SOL, description='braces } { and "quotes" \\ inside strings', nested={"a": [{"b": "}"}]})
+        self.pin = ch.entry_digest(self.sol)
+
+    def write(self, data):
+        path = os.path.join(self.tmp, "codex")
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def test_the_entry_is_extracted_verbatim_from_the_embedded_object(self):
+        blob = synthetic_binary(self.sol, models_before=[entry("gpt-other")], models_after=[entry(ASTRA)])
+        self.assertEqual(ch.extract_catalog_entry(blob, SOL, self.pin), self.sol)
+        compact = synthetic_binary(self.sol, pretty=False)
+        self.assertEqual(ch.extract_catalog_entry(compact, SOL, self.pin), self.sol)
+        path = self.write(blob)
+        self.assertEqual(ch.catalog_entry_from_binary(path, SOL, self.pin), self.sol)
+
+    def test_the_shipped_pin_refuses_any_other_entry(self):
+        self.assertEqual(ch.CATALOG_ENTRY_SHA256, "9facdcab82e33a3edd76b6fbc7b990562f4f466bd310d6a32b5457a8bfe9bc34")
+        self.assertEqual(ch.CATALOG_SLUG, SOL)
+        self.refused("codex_catalog_digest_mismatch", ch.extract_catalog_entry, synthetic_binary(self.sol))
+        changed = dict(self.sol, context_window=1)
+        self.refused("codex_catalog_digest_mismatch", ch.extract_catalog_entry, synthetic_binary(changed), SOL, self.pin)
+
+    def test_missing_ambiguous_or_broken_embeddings_are_refused(self):
+        self.refused("codex_catalog_not_found", ch.extract_catalog_entry, synthetic_binary(entry(ASTRA)), SOL, self.pin)
+        twice = synthetic_binary(self.sol) + synthetic_binary(self.sol)
+        self.refused("codex_catalog_ambiguous", ch.extract_catalog_entry, twice, SOL, self.pin)
+        no_object = b"junk" + json.dumps(self.sol, indent=2).encode() + b"junk"
+        self.refused("codex_catalog_not_found", ch.extract_catalog_entry, no_object, SOL, self.pin)
+        unclosed = synthetic_binary(self.sol)
+        unclosed = unclosed[:unclosed.rindex(b"}", 0, unclosed.index(b"\0\xff"))] + b"\0\xff"
+        self.refused("codex_catalog_malformed", ch.extract_catalog_entry, unclosed, SOL, self.pin)
+        # A {"models"} object that closes BEFORE the slug never encloses it.
+        decoy = b'{"models": []}' + b"x" * 10 + json.dumps(self.sol, indent=2).encode()
+        self.refused("codex_catalog_malformed", ch.extract_catalog_entry, decoy, SOL, self.pin)
+
+    def test_unreadable_or_linked_binaries_are_refused(self):
+        self.refused("codex_catalog_unreadable", ch.catalog_entry_from_binary, os.path.join(self.tmp, "nope"))
+        path = self.write(synthetic_binary(self.sol))
+        link = os.path.join(self.tmp, "link")
+        os.symlink(path, link)
+        self.refused("codex_catalog_unreadable", ch.catalog_entry_from_binary, link, SOL, self.pin)
+        self.refused("codex_catalog_unreadable", ch.catalog_entry_from_binary, self.write(b""), SOL, self.pin)
+
+    def test_the_cache_scans_once_per_binary_identity_and_serves_only_the_slug(self):
+        path = self.write(synthetic_binary(self.sol))
+        calls = []
+
+        def extract(p, slug, sha):
+            calls.append(p)
+            return ch.catalog_entry_from_binary(p, slug, sha)
+        cache = ch.CatalogCache(expected_sha256=self.pin, extract=extract)
+        self.assertEqual(cache.catalog(path, [SOL]), [self.sol])
+        cache.entry(path)["slug"] = "mutated"
+        self.assertEqual(cache.entry(path), self.sol, "callers get a copy")
+        self.assertEqual(len(calls), 1)
+        self.write(synthetic_binary(dict(self.sol, context_window=1)))
+        self.refused("codex_catalog_digest_mismatch", cache.entry, path)
+        self.refused("codex_home_catalog_not_the_allowed_models", cache.catalog, path, [SOL, ASTRA])
+        self.refused("codex_home_catalog_not_the_allowed_models", cache.catalog, path, [ASTRA])
+
+    def test_a_rendered_catalog_from_the_cache_is_the_one_entry(self):
+        path = self.write(synthetic_binary(self.sol))
+        cache = ch.CatalogCache(expected_sha256=self.pin)
+        ch.render(self.home, port=PORT, models=[SOL], runtime_home=RUNTIME, catalog=cache.catalog(path, [SOL]))
+        self.assertEqual(json.loads(self.read(ch.CATALOG)), {"models": [self.sol]})
+        self.assertEqual(self.config()["model_catalog_json"], f"{RUNTIME}/{ch.CATALOG}")
+
+    @unittest.skipUnless(os.environ.get("EZIL_CODEX_REAL_BINARY"), "set EZIL_CODEX_REAL_BINARY to the pinned codex")
+    def test_the_real_pinned_binary_yields_the_pinned_entry(self):
+        entry_obj = ch.catalog_entry_from_binary(os.environ["EZIL_CODEX_REAL_BINARY"])
+        self.assertEqual((entry_obj["slug"], ch.entry_digest(entry_obj)), (SOL, ch.CATALOG_ENTRY_SHA256))
 
 
 if __name__ == "__main__":

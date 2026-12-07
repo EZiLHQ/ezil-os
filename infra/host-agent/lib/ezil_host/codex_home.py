@@ -20,6 +20,8 @@ render() writes, atomically and only by these names (nothing else in the directo
         requires_openai_auth = false
         request_max_retries = 0
         stream_max_retries = 0
+        [analytics]
+        enabled = false                             (--analytics-default-enabled turns it on)
     No retries: the forwarder's Idempotency-Key binds the exact body bytes, and Codex's
     client_metadata key order differed between the captured requests (no retry was captured), so
     a client retry might carry other bytes, get another key and be charged again.
@@ -41,12 +43,17 @@ The returned environment ({CODEX_HOME: <runtime home>, EZIL_CODEX_LAUNCH_KEY: <p
 what the launcher adds to Codex's otherwise host-built environment. The placeholder is minted per
 launch, is never a credential, and the forwarder never reads it (it copies no client header).
 """
+import copy
+import hashlib
+import hmac
 import json
+import mmap
 import os
 import posixpath
 import re
 import secrets
 import stat
+import threading
 
 from .fsops import Refused
 
@@ -126,6 +133,10 @@ def config_toml(*, port, models, runtime_home, env_key=ENV_KEY, with_catalog=Fal
         "requires_openai_auth = false",
         "request_max_retries = 0",
         "stream_max_retries = 0",
+        "",
+        # The extension starts app-server with --analytics-default-enabled; this turns it off again (contract §1).
+        "[analytics]",
+        "enabled = false",
     ]
     return "\n".join(lines) + "\n"
 
@@ -227,3 +238,136 @@ def render(home, *, port, models, runtime_home=None, catalog=None, env_key=ENV_K
     finally:
         os.close(dfd)
     return {"CODEX_HOME": runtime_home, env_key: mint_placeholder()}
+
+
+# ------------------------------------------------------------------ embedded catalog entry
+# The catalog entry is the verified binary's OWN embedded model-info for the slug (contract §1): extracted at
+# launch, never committed or redistributed. The pinned binary embeds a pretty-printed {"models": [...]} object
+# (`{\n  "models": [`), so the object start allows whitespace. Accepted only if the entry's canonical digest is
+# the pin (§6): sha256 of json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False).
+CATALOG_SLUG = "gpt-6.1-sol"
+CATALOG_ENTRY_SHA256 = "9facdcab82e33a3edd76b6fbc7b990562f4f466bd310d6a32b5457a8bfe9bc34"
+MAX_BINARY_BYTES = 1 << 30
+# How far before the slug the enclosing object may start, and how long it may be (the pinned build: ~195 KB
+# before, ~668 KB long).
+CATALOG_LOOKBEHIND = 4 << 20
+CATALOG_MAX_SPAN = 8 << 20
+_MODELS_START_RE = re.compile(rb'\{\s*"models"\s*:')
+_STRUCTURAL_RE = re.compile(rb'[{}"\\]')
+
+
+def entry_digest(entry):
+    return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                          .encode("utf-8")).hexdigest()
+
+
+def _enclosing_end(data, start, limit):
+    """Index just past the object that opens at data[start] ('{'), by brace matching outside JSON strings."""
+    depth, in_str, i = 0, False, start
+    end = min(len(data), start + limit)
+    while i < end:
+        m = _STRUCTURAL_RE.search(data, i, end)
+        if m is None:
+            break
+        c, i = m.group(), m.end()
+        if in_str:
+            if c == b"\\":
+                i += 1                               # the escaped character, whatever it is
+            elif c == b'"':
+                in_str = False
+        elif c == b'"':
+            in_str = True
+        elif c == b"{":
+            depth += 1
+        elif c == b"}":
+            depth -= 1
+            if depth == 0:
+                return i
+    raise Refused("codex_catalog_malformed")
+
+
+def extract_catalog_entry(data, slug=CATALOG_SLUG, expected_sha256=CATALOG_ENTRY_SHA256):
+    """The `slug` entry of the {"models": [...]} object embedded in `data` (bytes, or an mmap of the verified
+    binary), verbatim, accepted only if its canonical digest is `expected_sha256`; Refused otherwise."""
+    if not (isinstance(slug, str) and MODEL_RE.fullmatch(slug)):
+        raise Refused("codex_catalog_bad_slug")
+    hits = []
+    for needle in (f'"slug": "{slug}"'.encode(), f'"slug":"{slug}"'.encode()):
+        at = data.find(needle)
+        while at >= 0:
+            hits.append(at)
+            at = data.find(needle, at + 1)
+    if not hits:
+        raise Refused("codex_catalog_not_found")
+    if len(hits) != 1:
+        raise Refused("codex_catalog_ambiguous")
+    at = hits[0]
+    window_start = max(0, at - CATALOG_LOOKBEHIND)
+    starts = [m.start() for m in _MODELS_START_RE.finditer(data, window_start, at)]
+    if not starts:
+        raise Refused("codex_catalog_not_found")
+    start = starts[-1]
+    end = _enclosing_end(data, start, CATALOG_MAX_SPAN)
+    if not start < at < end:
+        raise Refused("codex_catalog_malformed")
+    try:
+        doc = json.loads(bytes(data[start:end]).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise Refused("codex_catalog_malformed") from None
+    models = doc.get("models") if isinstance(doc, dict) else None
+    entries = [m for m in models if isinstance(m, dict) and m.get("slug") == slug] if isinstance(models, list) else []
+    if len(entries) != 1:
+        raise Refused("codex_catalog_malformed")
+    if not hmac.compare_digest(entry_digest(entries[0]), expected_sha256):
+        raise Refused("codex_catalog_digest_mismatch")
+    return entries[0]
+
+
+def catalog_entry_from_binary(path, slug=CATALOG_SLUG, expected_sha256=CATALOG_ENTRY_SHA256):
+    """extract_catalog_entry over the regular file at `path` (not followed if a link), memory-mapped."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise Refused("codex_catalog_unreadable") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= MAX_BINARY_BYTES:
+            raise Refused("codex_catalog_unreadable")
+        try:
+            mm = mmap.mmap(fd, 0, prot=mmap.PROT_READ)
+        except (OSError, ValueError):
+            raise Refused("codex_catalog_unreadable") from None
+        try:
+            return extract_catalog_entry(mm, slug, expected_sha256)
+        finally:
+            mm.close()
+    finally:
+        os.close(fd)
+
+
+class CatalogCache:
+    """The extracted entry per binary identity (st_dev, st_ino, st_size, st_mtime_ns): the ~300 MB binary is
+    scanned once, not at every tick or launch. A refusal is not cached."""
+
+    def __init__(self, slug=CATALOG_SLUG, expected_sha256=CATALOG_ENTRY_SHA256, extract=catalog_entry_from_binary):
+        self.slug, self.expected, self.extract = slug, expected_sha256, extract
+        self._key, self._entry = None, None
+        self._lock = threading.Lock()
+
+    def entry(self, path):
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            raise Refused("codex_catalog_unreadable") from None
+        key = (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        with self._lock:
+            if self._key != key:
+                entry = self.extract(path, self.slug, self.expected)
+                self._key, self._entry = key, entry
+            return copy.deepcopy(self._entry)
+
+    def catalog(self, path, models):
+        """The catalog render() takes for `models`: one entry per model, so only [slug] is ever served."""
+        if list(models) != [self.slug]:
+            raise Refused("codex_home_catalog_not_the_allowed_models")
+        return [self.entry(path)]
