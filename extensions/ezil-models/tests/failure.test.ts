@@ -92,6 +92,8 @@ describe('appFailure mapping', () => {
             for (const m of text.matchAll(/undefined, '([a-z_]+)', undefined, undefined, 'local'/g)) codes.add(m[1]!);
             for (const m of text.matchAll(/new LocalRequestError\('([a-z_]+)'/g)) codes.add(m[1]!);
             for (const m of text.matchAll(/code: '((?:image|file)_input_unsupported)'/g)) codes.add(m[1]!);
+            // A module's own `local(message, code)` refusal helper (the Responses builder): every code literal in the call.
+            for (const m of text.matchAll(/\blocal\(([\s\S]*?)\);/g)) for (const c of m[1]!.matchAll(/'([a-z]+(?:_[a-z]+)+)'/g)) codes.add(c[1]!);
         }
         expect(codes.has('local_build_error')).toBe(true);
         const unmapped = [...codes].filter(code => appFailure({ ...base, stage: 'admission', attempts: 0, error: gatewayError(code, undefined, 'local') }).code === 'unexpected_error');
