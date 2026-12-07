@@ -119,5 +119,6 @@ check "managed Claude Code panel: per-boot socket (peer namespaces, framing, int
 check "managed Codex panel: Responses forwarder (fresh headers, derived Idempotency-Key, never 401/403, no credential leak) and managed CODEX_HOME (never a user's own ~/.codex)" pyunit test_codex_forwarder test_codex_home
 check "managed Codex panel: host composition (Codex intent only, injected grant, drain/renew/off as the Claude panel, unclaimed home refused)" pyunit test_codex_service test_vendor_codex
 check "managed Codex panel: grant source (one exchange per 5-minute ezg_ grant, renewed before expiry, nothing secret logged, root-only fixture files)" pyunit test_codex_grant
+check "managed Codex panel: owner intent ci1 (contract §6 vectors; pi1 never opens Codex; exact refusal codes; own route, store and count)" pyunit test_codex_intent
 check "AMI agent.json: claudePanel only for the exact staging enroll URL (other URLs byte-identical), no tool permission, local readiness" pyunit test_ami_agent_config
 summary "units + pure functions"

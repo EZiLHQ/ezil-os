@@ -22,6 +22,8 @@ Routing is by the signed path only:
                                        route, with this boot's capability (staging hosts only).
   POST /__ezil/control/panel-intent/<sha256(body)> -> the managed panel's owner intent, verified
                                        for this host and stored in runDir (panel_intent_store.py).
+  POST /__ezil/control/codex-intent/<sha256(body)> -> the managed Codex panel's owner intent (ci1), the same
+                                       way, in its own store (codex_intent.py).
   POST /__ezil/control/open-url/<sha256(body)> -> the agent's `open-url`: a checked loopback dev link opened in
                                        the desktop's visible Chromium, which is then raised (aws-open-url.ts).
 Anything else is 404.
@@ -52,6 +54,7 @@ import time
 from urllib.parse import unquote
 
 from . import agent as agentmod
+from . import codex_intent
 from . import desktop
 from . import export
 from . import fsops
@@ -112,6 +115,8 @@ MAX_BROWSER_RESPONSE = 98304
 # covered by the path-only gw1 signature, so its sha256 is in the signed path and the body must hash to it.
 PANEL_INTENT_RE = re.compile(r"^/__ezil/control/panel-intent/([0-9a-f]{64})$")
 PANEL_INTENT_CL_RE = re.compile(r"[1-9][0-9]{0,3}")
+# The managed Codex panel's owner intent (ci1, codex_intent.py): the same delivery, its own route and store.
+CODEX_INTENT_RE = re.compile(r"^/__ezil/control/codex-intent/([0-9a-f]{64})$")
 # A loopback dev link to open in the visible Chromium (worker/src/aws-open-url.ts): the body {"v":1,"url":…} is not
 # covered by the path-only gw1 signature, so its sha256 is in the signed path and the body must hash to it.
 OPEN_URL_PATH_RE = re.compile(r"^/__ezil/control/open-url/([0-9a-f]{64})$")
@@ -492,6 +497,10 @@ class Edge:
         if m:
             self._panel_intent(client, head, m.group(1), query)
             return
+        m = CODEX_INTENT_RE.fullmatch(path)
+        if m:
+            self._panel_intent(client, head, m.group(1), query, store=codex_intent.STORE)
+            return
         m = OPEN_URL_PATH_RE.fullmatch(path)
         if m:
             self._open_url(client, head, m.group(1), query)
@@ -578,36 +587,39 @@ class Edge:
             return
         self._agent(client, "ice", config=config)
 
-    def _panel_intent(self, client, head, digest, query):
+    def _panel_intent(self, client, head, digest, query, store=panel_intent_store.PANEL):
         """POST /__ezil/control/panel-intent/<sha256>: exactly Content-Length bytes (1..4096, no
         chunking), hashed BEFORE parsing and compared with the signed digest, then verified as a
         `pi1` owner intent for THIS host's computer, generation, lease epoch and boot under this
         epoch's control key, and stored atomically in runDir (panel_intent_store.deliver).
         Answers 200 {"ok": true, "state": stored|unchanged, "operationId", "notAfter"}; a refused
-        intent is 409 with the verifier's code. The MAC is never logged or echoed."""
+        intent is 409 with the verifier's code. The MAC is never logged or echoed.
+        POST /__ezil/control/codex-intent/<sha256> is the same for a `ci1` intent (codex_intent.STORE),
+        with codex_intent_* codes."""
+        p = store.prefix
         cl, te = head.get("content-length"), head.get("transfer-encoding")
         if head.method != "POST" or query:
             _reply(client, 404, {"ok": False, "error": "not_found"})
             return
         if te or len(cl) != 1 or not PANEL_INTENT_CL_RE.fullmatch(cl[0]) or int(cl[0]) > panel_intent_store.MAX_BODY:
-            _reply(client, 400, {"ok": False, "error": "panel_intent_body_invalid"})
+            _reply(client, 400, {"ok": False, "error": f"{p}_body_invalid"})
             return
         try:
             body, _ = _recv_exact(client, int(cl[0]), head.rest)
         except (ValueError, OSError):
-            _reply(client, 400, {"ok": False, "error": "panel_intent_body_invalid"})
+            _reply(client, 400, {"ok": False, "error": f"{p}_body_invalid"})
             return
         if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
-            _reply(client, 400, {"ok": False, "error": "panel_intent_digest_mismatch"})
+            _reply(client, 400, {"ok": False, "error": f"{p}_digest_mismatch"})
             return
         try:
             binding = {**self.binding, "bootId": self.boot_id()}
-            stored = panel_intent_store.deliver(self.cfg.runDir, self.key, binding, body, int(self.clock() * 1000))
+            stored = store.deliver(self.cfg.runDir, self.key, binding, body, int(self.clock() * 1000))
         except Refused as e:
             _reply(client, 409, {"ok": False, "error": e.code})
             return
         except (OSError, ValueError):
-            _reply(client, 503, {"ok": False, "error": "panel_intent_unavailable"})
+            _reply(client, 503, {"ok": False, "error": f"{p}_unavailable"})
             return
         _reply(client, 200, {"ok": True, **stored})
 
